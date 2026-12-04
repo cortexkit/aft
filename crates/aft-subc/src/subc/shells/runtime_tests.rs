@@ -1458,12 +1458,40 @@ async fn shells_v1_list_pages_fifty_running_first_and_cursor_is_filter_bound() {
 }
 
 #[cfg(target_os = "linux")]
+fn desktop_operator_refusal_vectors(vectors: &[(String, Vec<u8>)]) {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(vectors.len(), 3);
+    let dir = std::path::Path::new(crate::test_support::manifest_dir())
+        .join("testdata/desktop-operator-app-refusals-v1");
+    let sums: String = vectors
+        .iter()
+        .map(|(name, body)| format!("{:x}  {name}\n", Sha256::digest(body)))
+        .collect();
+    if std::env::var_os("AFT_REGENERATE_DESKTOP_OPERATOR_REFUSALS").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in vectors {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+    }
+    for (name, body) in vectors {
+        assert_eq!(&std::fs::read(dir.join(name)).unwrap(), body, "{name}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        sums
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
     use super::super::super::{
         control_flags, read_frame, run_module_loop, write_frame, ModuleControlCommand,
         ModuleControlRequest, QuiescedLsp, RouteTarget, HELLO_CORR,
     };
+    use subc_protocol::peer::{encode_route_bind, OperatorApp, RouteBindPeer};
 
     async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1540,30 +1568,39 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
             None,
         ))
     });
-    assert_eq!(
-        receive(&mut daemon, 0, HELLO_CORR).await.header.ty,
-        FrameType::Hello
-    );
+    let hello = receive(&mut daemon, 0, HELLO_CORR).await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let hello: subc_protocol::ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
+    assert!(hello
+        .manifest
+        .capabilities
+        .unwrap()
+        .provides
+        .iter()
+        .any(|capability| { capability == subc_protocol::peer::OPERATOR_APP_CAPABILITY }));
     write(&mut daemon, FrameType::HelloAck, 0, HELLO_CORR, json!({})).await;
     std::fs::create_dir_all(&storage).unwrap();
     app.open_db(&storage.join("aft.db")).unwrap();
-    let bind = |channel: u16, harness: &str, principal: subc_protocol::Principal| {
-        serde_json::to_value(ModuleControlRequest::RouteBind {
-            route_channel: channel,
-            epoch: 1,
-            target: RouteTarget::ManagementSurface {
-                module_id: "aft".into(),
-            },
-            identity: subc_protocol::BindIdentity::new(harness, format!("shells:{channel}")),
-            principal: Some(principal),
-            consumer_capabilities: None,
-            admission_facts: Default::default(),
-            scope: None,
-            role_versions: None,
-            call_mode: None,
-        })
-        .unwrap()
-    };
+    let bind =
+        |channel: u16, harness: &str, principal: subc_protocol::Principal, app: Option<&str>| {
+            let bind = ModuleControlRequest::RouteBind {
+                route_channel: channel,
+                epoch: 1,
+                target: RouteTarget::ManagementSurface {
+                    module_id: "aft".into(),
+                },
+                identity: subc_protocol::BindIdentity::new(harness, format!("shells:{channel}")),
+                principal: Some(principal),
+                consumer_capabilities: None,
+                admission_facts: Default::default(),
+                scope: None,
+                role_versions: None,
+                call_mode: None,
+            };
+            let peer =
+                RouteBindPeer::new().with_operator_app(app.map(|app| OperatorApp::new(app, 42)));
+            serde_json::from_slice::<Value>(&encode_route_bind(&bind, &peer).unwrap()).unwrap()
+        };
     let callosum = || subc_protocol::Principal::Reserved {
         module_id: "callosum".into(),
     };
@@ -1579,7 +1616,7 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
             &mut daemon,
             0,
             channel as u64,
-            bind(channel, harness, callosum()),
+            bind(channel, harness, callosum(), None),
         )
         .await;
         assert_eq!(
@@ -1608,6 +1645,7 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
             subc_protocol::Principal::Reserved {
                 module_id: "prefrontal".into(),
             },
+            None,
         ),
     )
     .await;
@@ -1627,7 +1665,12 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
         &mut daemon,
         0,
         47,
-        bind(47, "operator", subc_protocol::Principal::Direct),
+        bind(
+            47,
+            "operator",
+            subc_protocol::Principal::Direct,
+            Some("alfonso-desktop"),
+        ),
     )
     .await;
     assert_eq!(bound.header.ty, FrameType::Response);
@@ -1648,6 +1691,27 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
     assert_eq!(
         serde_json::from_slice::<Value>(&invalid.body).unwrap()["code"],
         "invalid_params"
+    );
+    for (corr, method, params) in [
+        (3, "shells.list", json!({})),
+        (4, "permissions.list", json!({})),
+        (5, "permissions.revoke", json!({"id":"missing-grant"})),
+    ] {
+        let frame = request(
+            &mut daemon,
+            47,
+            corr,
+            json!({"method":method,"params":params}),
+        )
+        .await;
+        assert_eq!(frame.header.ty, FrameType::Response, "{method}: {frame:?}");
+    }
+    let watch = request(&mut daemon, 47, 6, json!({"method":"shells.watch"})).await;
+    assert_eq!(watch.header.ty, FrameType::StreamData);
+    write(&mut daemon, FrameType::Cancel, 47, 6, json!({})).await;
+    assert_eq!(
+        receive(&mut daemon, 47, 6).await.header.ty,
+        FrameType::StreamEnd
     );
     let list = request(
         &mut daemon,
@@ -1748,6 +1812,56 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
         receive(&mut daemon, 48, 7).await.header.ty,
         FrameType::StreamEnd
     );
+    let mut vectors = Vec::new();
+    for (channel, app) in [(49, None), (50, Some("another-app"))] {
+        let bound = request(
+            &mut daemon,
+            0,
+            channel.into(),
+            bind(channel, "operator", subc_protocol::Principal::Direct, app),
+        )
+        .await;
+        assert_eq!(bound.header.ty, FrameType::Response);
+        for (corr, method, params, fixture) in [
+            (1, "shells.list", json!({}), Some("read.json")),
+            (2, "shells.watch", json!({}), Some("watch.json")),
+            (
+                3,
+                "permissions.revoke",
+                json!({"id":"missing-grant"}),
+                Some("write.json"),
+            ),
+            (
+                4,
+                "shells.output",
+                json!({"task_id":"bash-0123456789abcdef"}),
+                None,
+            ),
+            (5, "aft.status", json!({}), None),
+            (6, "permissions.list", json!({}), None),
+        ] {
+            let reply = request(
+                &mut daemon,
+                channel,
+                corr,
+                json!({"method":method, "params":params, "operator_app":{"app":"alfonso-desktop","pid":42}}),
+            )
+            .await;
+            assert_eq!(reply.header.ty, FrameType::Error, "{method}: {reply:?}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "code": "operator_carrier_required",
+                    "message": format!("{method} is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`"),
+                })
+            );
+            if let Some(name) = fixture.filter(|_| app.is_none()) {
+                vectors.push((name.to_owned(), reply.body.to_vec()));
+            }
+        }
+    }
+    desktop_operator_refusal_vectors(&vectors);
     let initial = request(
         &mut daemon,
         42,

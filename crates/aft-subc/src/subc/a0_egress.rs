@@ -1452,7 +1452,7 @@ mod ordering_tests {
             body.find("completion=control_completion_rx.recv()")
                 .unwrap()
                 < body
-                    .find("(maybe_frame,database_waited,ledger_waited,project_view)")
+                    .find("(maybe_frame,database_waited,ledger_waited,project_view,step_resume)")
                     .unwrap()
         );
         let egress = include_str!("a0_egress.rs");

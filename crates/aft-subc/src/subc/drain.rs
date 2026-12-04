@@ -306,6 +306,15 @@ struct HeldBashCall {
     detach: Option<BashDetachTarget>,
     _progress: Option<RequestProgress>,
     keepalive_key: Option<usize>,
+    startup: Option<BashStartup>,
+}
+
+#[derive(Clone)]
+pub(super) struct BashStartup {
+    pub(super) session: cortexkit_role_tool_provider::stop_session::SessionKey,
+    pub(super) root: ProjectRootId,
+    pub(super) receipt: Arc<crate::bash_background::SpawnReceipt>,
+    pub(super) cancel: JobCancellation,
 }
 
 struct RequestProgress {
@@ -341,24 +350,227 @@ impl Drop for ProgressLifetimeGuard {
 #[derive(Default)]
 pub(super) struct HeldBashCalls {
     calls: StdMutex<HashMap<(RouteChannel, u64), HeldBashCall>>,
+    approvals: StdMutex<HashMap<(RouteChannel, u64), std::sync::Weak<ProgramBashApproval>>>,
+    /// Calls held across a runner restart, by task ID. A person's message can
+    /// release one later, and its late entry must be the reply a live handoff
+    /// of the same call would have sent.
+    restart_holds: StdMutex<HashMap<String, BashDetachTarget>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalPhase {
+    Waiting,
+    Starting,
+    Stopped { terminal_owned: bool },
+    ReplyClaimed,
+}
+
+pub(super) struct ProgramBashApproval {
+    session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    request: RequestFrameMeta,
+    phase: StdMutex<ApprovalPhase>,
+    pub(super) claim: Arc<BashCallClaim>,
+}
+
+impl ProgramBashApproval {
+    /// Keep a stop from slipping between approval and startup registration.
+    pub(super) fn launch<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let mut phase = self.phase.lock().unwrap();
+        if matches!(
+            *phase,
+            ApprovalPhase::Stopped { .. } | ApprovalPhase::ReplyClaimed
+        ) {
+            return None;
+        }
+        *phase = ApprovalPhase::Starting;
+        Some(submit())
+    }
+
+    pub(super) fn wait_for_permission(&self) -> Result<(), bool> {
+        let mut phase = self.phase.lock().unwrap();
+        if let ApprovalPhase::Stopped { terminal_owned } = *phase {
+            return Err(terminal_owned);
+        }
+        if *phase == ApprovalPhase::ReplyClaimed {
+            return Err(true);
+        }
+        *phase = ApprovalPhase::Waiting;
+        Ok(())
+    }
+
+    pub(super) fn stop_owns_terminal(&self) -> bool {
+        matches!(
+            *self.phase.lock().unwrap(),
+            ApprovalPhase::Stopped {
+                terminal_owned: true
+            }
+        )
+    }
+
+    /// Reserve the original reply before enqueue can suspend the approval task.
+    pub(super) fn claim_terminal(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if matches!(
+            *phase,
+            ApprovalPhase::Stopped {
+                terminal_owned: true
+            } | ApprovalPhase::ReplyClaimed
+        ) {
+            return false;
+        }
+        *phase = ApprovalPhase::ReplyClaimed;
+        true
+    }
 }
 
 impl HeldBashCalls {
+    /// Keeps the detach target of a call that a runner restart left held.
+    /// Entries for tasks that have since finished are dropped here: their
+    /// holds end with the real result and can no longer be released.
+    pub(super) fn remember_restart_hold(&self, target: BashDetachTarget) {
+        let mut holds = self
+            .restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds.retain(|_, held| held.reply_cache.snapshot().completion_finished_at.is_none());
+        holds.insert(target.task_id.clone(), target);
+    }
+
+    /// The detach target kept for the restart-held call running `task_id`.
+    pub(super) fn restart_hold(&self, task_id: &str) -> Option<BashDetachTarget> {
+        self.restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .cloned()
+    }
+
+    pub(super) fn forget_restart_hold(&self, task_id: &str) {
+        self.restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id);
+    }
+
     /// Starts tracking a call and returns the claim its wait task must honour.
     pub(super) fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
         let claim = Arc::new(BashCallClaim::default());
+        self.insert_claim(route, corr, claim.clone());
+        claim
+    }
+
+    pub(super) fn insert_claim(&self, route: RouteChannel, corr: u64, claim: Arc<BashCallClaim>) {
         self.lock().insert(
             (route, corr),
             HeldBashCall {
                 since: Instant::now(),
                 phase: BashHoldPhase::Spawning,
-                claim: Arc::clone(&claim),
+                claim,
                 detach: None,
                 _progress: None,
                 keepalive_key: None,
+                startup: None,
             },
         );
-        claim
+    }
+
+    pub(super) fn register_approval(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+        request: RequestFrameMeta,
+    ) -> Arc<ProgramBashApproval> {
+        let approval = Arc::new(ProgramBashApproval {
+            session,
+            request,
+            phase: StdMutex::new(ApprovalPhase::Waiting),
+            claim: Arc::new(BashCallClaim::default()),
+        });
+        let mut approvals = self.approvals.lock().unwrap();
+        approvals.retain(|_, pending| pending.strong_count() > 0);
+        approvals.insert((route, corr), Arc::downgrade(&approval));
+        approval
+    }
+
+    pub(super) fn stop_approvals(
+        &self,
+        session: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        let approvals: Vec<_> = self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&key, approval)| {
+                let approval = approval.upgrade()?;
+                (approval.session.as_ref() == Some(session)).then_some((key, approval))
+            })
+            .collect();
+        approvals
+            .into_iter()
+            .filter_map(|((route, corr), approval)| {
+                let mut phase = approval.phase.lock().unwrap();
+                if matches!(
+                    *phase,
+                    ApprovalPhase::Stopped { .. } | ApprovalPhase::ReplyClaimed
+                ) {
+                    return None;
+                }
+                let awaiting = *phase == ApprovalPhase::Waiting;
+                *phase = ApprovalPhase::Stopped {
+                    terminal_owned: awaiting,
+                };
+                approval.claim.request_cancel();
+                awaiting.then_some((route, corr, approval.request))
+            })
+            .collect()
+    }
+
+    pub(super) fn record_startup(&self, route: RouteChannel, corr: u64, startup: BashStartup) {
+        if let Some(call) = self.lock().get_mut(&(route, corr)) {
+            call.startup = Some(startup);
+        }
+    }
+
+    pub(super) fn stop_startups(
+        &self,
+        session: &cortexkit_role_tool_provider::stop_session::SessionKey,
+        executor: &Executor,
+    ) -> Vec<(
+        RouteChannel,
+        u64,
+        crate::bash_background::registry::SessionStopOutcome,
+    )> {
+        use crate::bash_background::registry::SessionStopOutcome;
+        use crate::bash_background::StartupOutcome;
+        let starting: Vec<_> = self
+            .lock()
+            .iter()
+            .filter_map(|(&(route, corr), call)| {
+                let startup = call.startup.as_ref()?;
+                (&startup.session == session && call.detach.is_none())
+                    .then(|| (route, corr, startup.clone()))
+            })
+            .collect();
+        starting
+            .into_iter()
+            .filter_map(|(route, corr, startup)| {
+                // Expiring the existing startup receipt prevents a queued shell
+                // from publishing a task after the registry scan. A committed task
+                // instead belongs to the registry's process-kill path.
+                let stopped = match startup.receipt.expire_with_claim() {
+                    (StartupOutcome::Task(_), _) => return None,
+                    (StartupOutcome::Refused, true) => SessionStopOutcome::Stopped,
+                    (StartupOutcome::Refused, false) => SessionStopOutcome::AlreadyFinished,
+                    (StartupOutcome::Inline, _) => SessionStopOutcome::Unconfirmed,
+                };
+                if stopped != SessionStopOutcome::AlreadyFinished {
+                    executor.cancel_job(&startup.root, &startup.cancel);
+                }
+                Some((route, corr, stopped))
+            })
+            .collect()
     }
 
     pub(super) fn record_keepalive(

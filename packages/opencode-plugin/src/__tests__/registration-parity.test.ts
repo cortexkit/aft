@@ -657,6 +657,8 @@ describe("hashline edit schema selection", () => {
 describe("truncation contract description parity", () => {
   const TRUNCATION_SENTENCE =
     "When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.";
+  const BASH_TRUNCATION_SENTENCE =
+    "When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.";
 
   test("truncation sentence is byte-identical across both plugins for every shared list tool", () => {
     const opencode = openCodeTools(profileConfigs["REG-V049-OC-ALL"]) as Record<
@@ -676,15 +678,14 @@ describe("truncation contract description parity", () => {
     for (const tool of sharedListTools) {
       const ocDesc = opencode[tool]?.description ?? "";
       const piDesc = (pi.get(tool) as { description?: string } | undefined)?.description ?? "";
+      const sentence = tool === "bash" ? BASH_TRUNCATION_SENTENCE : TRUNCATION_SENTENCE;
 
-      const ocSentence = ocDesc.includes(TRUNCATION_SENTENCE) ? TRUNCATION_SENTENCE : null;
-      const piSentence = piDesc.includes(TRUNCATION_SENTENCE) ? TRUNCATION_SENTENCE : null;
+      const ocSentence = ocDesc.includes(sentence) ? sentence : null;
+      const piSentence = piDesc.includes(sentence) ? sentence : null;
 
       expect(ocSentence, `cross-plugin identity mismatch for ${tool}`).toBe(piSentence);
-      expect(ocSentence, `missing truncation sentence in OpenCode ${tool}`).toBe(
-        TRUNCATION_SENTENCE,
-      );
-      expect(piSentence, `missing truncation sentence in Pi ${tool}`).toBe(TRUNCATION_SENTENCE);
+      expect(ocSentence, `missing truncation sentence in OpenCode ${tool}`).toBe(sentence);
+      expect(piSentence, `missing truncation sentence in Pi ${tool}`).toBe(sentence);
     }
   });
 
@@ -704,6 +705,16 @@ describe("truncation contract description parity", () => {
       }
       return count;
     };
+    const countTruncationSentences = (name: string, description = "") => {
+      const standard = countOccurrences(description, TRUNCATION_SENTENCE);
+      const bash = countOccurrences(description, BASH_TRUNCATION_SENTENCE);
+      if (name === "bash") {
+        expect(standard, "bash must not also contain the standard truncation sentence").toBe(0);
+        return bash;
+      }
+      expect(bash, `${name} must not contain the bash truncation sentence`).toBe(0);
+      return standard;
+    };
 
     const ocListTools = new Set([
       "aft_callgraph",
@@ -716,7 +727,7 @@ describe("truncation contract description parity", () => {
     ]);
 
     for (const [name, def] of Object.entries(opencode)) {
-      const occurrences = countOccurrences(def.description ?? "", TRUNCATION_SENTENCE);
+      const occurrences = countTruncationSentences(name, def.description);
       if (ocListTools.has(name)) {
         expect(
           occurrences,
@@ -740,7 +751,7 @@ describe("truncation contract description parity", () => {
     ]);
 
     for (const [name, def] of pi.entries()) {
-      const occurrences = countOccurrences(def.description ?? "", TRUNCATION_SENTENCE);
+      const occurrences = countTruncationSentences(name, def.description);
       if (piListTools.has(name)) {
         expect(occurrences, `Pi tool ${name} must contain truncation sentence exactly once`).toBe(
           1,
@@ -756,7 +767,7 @@ describe("truncation contract description parity", () => {
 
 describe("background input guidance parity", () => {
   test("both bash descriptions protect background command inputs", () => {
-    const sentence = "Do not change or delete files a background command uses until it finishes.";
+    const sentence = "Don't change or delete files a background command uses until it finishes.";
     const opencode = openCodeTools(profileConfigs["REG-V049-OC-ALL"]) as Record<
       string,
       { description?: string }

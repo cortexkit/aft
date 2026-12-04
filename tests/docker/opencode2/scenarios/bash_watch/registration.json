@@ -77,8 +77,11 @@
           },
           {
             "kind": "field",
-            "field": "watch_outcome",
-            "pattern": "^Waited \\d+ms \\(limit \\d+ms(, the bash\\.watch_sync_max_ms cap)?\\); (?<value>timeout reached without match)\\..*$"
+            "field": "watch_limit_ms",
+            "pattern": "^(?:Waited \\d+ms|Still running after \\d+ms of waiting) \\(limit (?<value>\\d+)ms(?:, the bash\\.watch_sync_max_ms cap)?\\)(?:; timeout reached without match\\..*|\\. Do other work or end your turn; the completion reminder wakes you\\.)$",
+            "types": {
+              "value": "number"
+            }
           },
           {
             "kind": "kill_deadline",
@@ -87,7 +90,7 @@
         ],
         "expected": {
           "task_state": "running",
-          "watch_outcome": "timeout reached without match",
+          "watch_limit_ms": 1000,
           "kill_deadline": {
             "limit": "30 minutes",
             "source": "default",

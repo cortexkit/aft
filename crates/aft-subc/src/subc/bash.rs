@@ -5,8 +5,20 @@ use crate::bash_background::TaskIdentityAuth;
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
+mod program_approval;
+#[cfg(all(test, unix))]
+pub(super) use program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
+
+#[path = "bash_handoff.rs"]
+mod retained_handoff;
+use retained_handoff::background_handoff_frame;
+pub(super) use retained_handoff::{background_handoff_result, person_detach_message};
 
 use super::*;
+mod handoff;
+use self::handoff::build_detached_frame;
+#[cfg(all(test, unix))]
+mod step_order_tests;
 
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
@@ -55,7 +67,7 @@ pub(super) struct BashDeferredCompletion {
     root: ProjectRootId,
     request_id: String,
     result: Option<ToolCallResult>,
-    held_frame: Option<Frame>,
+    held_frame: Option<WriterFrame>,
     fatal: bool,
     /// True for the completion that removes the held request and decrements its
     /// root and route wait counts. A panic observed after a deadline reply sets
@@ -135,6 +147,7 @@ enum BashSpawnControl {
 
 enum BashPollControl {
     Done,
+    HandedOff,
     Promote,
     Wait,
     /// The module loop already answered the call; the poll changed nothing.
@@ -960,58 +973,6 @@ pub(super) fn detach_held_bash_in_background(target: drain::BashDetachTarget, ca
     tokio::task::spawn_blocking(move || detach_held_bash_sync(target, cancelled));
 }
 
-/// The `detached` error for a held call the server completes, answered by the
-/// module loop while AFT restarts. The task ID also goes in the message: the
-/// runner shows the agent only the code and message, so a task ID carried
-/// only in `detail` left the caller unable to watch, read or stop the
-/// command that keeps running.
-fn build_detached_frame(
-    target: &drain::BashDetachTarget,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-) -> Result<Frame, SubcError> {
-    Frame::build_with_version(
-        target.ver,
-        FrameType::Error,
-        target.flags,
-        channel,
-        epoch,
-        corr,
-        serde_json::to_vec(
-            &ErrorBody::new("detached", detached_call_message(target)).with_detail(
-                json!({"task_id": target.task_id, "late_results": target.late_results}),
-            ),
-        )
-        .map_err(SubcError::Json)?,
-    )
-    .map_err(SubcError::FrameBuild)
-}
-
-/// The text of a `detached` error, formatted only from values the task
-/// published with its metadata: the module loop must not read task state.
-fn detached_call_message(target: &drain::BashDetachTarget) -> String {
-    let cached = target.reply_cache.snapshot();
-    format!(
-        "{}{}",
-        format_detached_call_message(
-            &target.task_id,
-            cached.remote.as_ref(),
-            cached.inputs_captured == Some(false),
-            target.worker_session,
-            target
-                .format_context
-                .bash_watch_available
-                .unwrap_or(target.worker_session),
-        ),
-        crate::commands::bash_orchestrate::kill_deadline_note_from_parts(
-            cached.execution_note.as_deref(),
-            cached.deadline,
-            target.worker_session,
-        ),
-    )
-}
-
 fn running_hold_route(identity: &RouteIdentity) -> bool {
     identity.call_mode == subc_protocol::call_mode::CallMode::Codemode
         && identity.held_reply
@@ -1062,24 +1023,25 @@ async fn running_hold_frame(
     route: RouteChannel,
     corr: u64,
     include_structured: bool,
-) -> Result<Option<Frame>, SubcError> {
+) -> Result<Option<WriterFrame>, SubcError> {
+    use cortexkit_role_tool_provider::result::held_reasons::RUNNING;
     let frame = wire::build_held_frame(
         target.ver,
         route,
         corr,
         target.flags,
-        cortexkit_role_tool_provider::result::held_reasons::RUNNING,
+        RUNNING,
         Some(json!({"task_id": target.task_id})),
     )?;
     let registry = target.registry.clone();
     let task = target.task_id.clone();
-    let body = frame.body.clone();
+    let body = retained_release_body(&frame, target)?;
     let persisted = tokio::task::spawn_blocking(move || {
         registry.hold_running_call(&task, &body, include_structured)
     })
     .await;
     match persisted {
-        Ok(Ok(publish)) => Ok(publish.then_some(frame)),
+        Ok(Ok(publish)) => Ok(publish.then(|| WriterFrame::held(frame, RUNNING, false))),
         error => {
             let registry = target.registry.clone();
             let task = target.task_id.clone();
@@ -1091,9 +1053,29 @@ async fn running_hold_frame(
     }
 }
 
-fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) {
+fn retained_release_body(
+    frame: &Frame,
+    target: &drain::BashDetachTarget,
+) -> Result<Vec<u8>, SubcError> {
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&frame.body).map_err(SubcError::Json)?;
+    body["_aft_release_watch_available"] = json!(target
+        .format_context
+        .bash_watch_available
+        .unwrap_or(target.worker_session));
+    serde_json::to_vec(&body).map_err(SubcError::Json)
+}
+
+fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bool {
+    let mut stopped = false;
     if cancelled && target.server_completion {
-        let _ = target.registry.kill(&target.task_id, &target.session_id);
+        stopped = target
+            .registry
+            .kill(&target.task_id, &target.session_id)
+            .is_ok_and(|task| {
+                let status = task.info.status;
+                status.is_terminal() && status != crate::protocol::BgTaskStatus::FateUnknown
+            });
     } else if target.run_scoped {
         // A run's carrier can reconnect without ending the run. Leave its
         // process alive until the daemon's scope.describe response confirms the run ended; the
@@ -1121,6 +1103,7 @@ fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) {
         &target.task_id,
         target.wait_mode,
     );
+    stopped
 }
 
 /// Answers the held bash calls the module loop must answer itself (see
@@ -1156,7 +1139,6 @@ pub(super) async fn answer_held_bash_calls_from_module_loop(
                     !matches!(identity.trust, BindTrust::Untrusted),
                 )
                 .await?
-                .map(WriterFrame::plain)
             }
             (drain::BashLoopAnswer::Drain, Some(_)) if target.server_completion => {
                 Some(build_detached_frame(&target, route.channel, route.epoch, corr)?.into())
@@ -1193,7 +1175,17 @@ pub(super) async fn answer_held_bash_calls_from_module_loop(
                 .into(),
             ),
         };
-        detach_held_bash_in_background(target, matches!(reason, drain::BashLoopAnswer::Cancel));
+        let observation = metrics
+            .step_order
+            .handoff(route, corr)
+            .then(|| Arc::clone(&metrics.step_order));
+        tokio::task::spawn_blocking(move || {
+            if detach_held_bash_sync(target, matches!(reason, drain::BashLoopAnswer::Cancel)) {
+                if let Some(step_order) = observation {
+                    step_order.stopped_after_handoff(route, corr);
+                }
+            }
+        });
         if let Some(frame) = frame {
             send_reliable_writer_frame(tx, metrics, frame, "held bash answer").await?;
         }
@@ -1215,61 +1207,6 @@ fn held_bash_handoff_action(
     }
 }
 
-/// The terminal reply of a held bash call whose command now runs in the
-/// background: `message`, then the task's kill deadline.
-fn background_handoff_frame(
-    target: &drain::BashDetachTarget,
-    identity: &RouteIdentity,
-    route: RouteChannel,
-    corr: u64,
-    message: String,
-) -> Result<WriterFrame, SubcError> {
-    let cached = target.reply_cache.snapshot();
-    let response = Response::success(
-        &target.request_id,
-        json!({
-            "output": format!(
-                "{message}{}",
-                crate::commands::bash_orchestrate::kill_deadline_note_from_parts(
-                    cached.execution_note.as_deref(),
-                    cached.deadline,
-                    target.worker_session,
-                ),
-            ),
-            "task_id": target.task_id,
-            "status": "running",
-        }),
-    );
-    // The module loop awaits this reply itself, not a separate wait task.
-    // Even awaiting a blocking-pool read here would stop it serving other
-    // routes. Metadata writers publish the note and capture inputs before
-    // releasing task state; only pure response formatting happens here.
-    let response = if cached.inputs_captured == Some(false) {
-        if let Some(terminal) = cached
-            .uncaptured_terminal
-            .or(cached.uncaptured_terminal_facts)
-        {
-            crate::commands::bash_orchestrate::foreground_result_response(
-                &target.request_id,
-                (*terminal).clone(),
-            )
-        } else {
-            with_capture_warning(&response)
-        }
-    } else {
-        response
-    };
-    let result = bash_result_from_response(response, &target.format_context);
-    build_tool_response_frame(
-        target.ver,
-        route,
-        corr,
-        target.flags,
-        &result,
-        identity.reply_policy(),
-    )
-}
-
 /// Answers a held bash call that `tool.yield` handed back (see
 /// [`drain::HeldBashCalls::claim_for_yield`]). The reply names the task the
 /// command now runs as, in the words a foreground wait gets when a user
@@ -1286,23 +1223,54 @@ pub(super) async fn answer_yielded_bash_call(
     restart: bool,
 ) -> Result<(), SubcError> {
     if restart {
-        let frame = super::call_yield::restart_held_frame(
-            target.ver,
-            route,
-            corr,
-            target.flags,
-            Some(json!({"task_id": target.task_id})),
-        )?;
+        let detail = Some(json!({"task_id": target.task_id}));
+        let frame =
+            super::call_yield::restart_held_frame(target.ver, route, corr, target.flags, detail)?;
+        // The conformance kit expects a first reply that did not answer a
+        // yield. Its synthetic restart trigger still uses the real task and
+        // ledger hold, but emits the ordinary running-held first reply.
+        #[cfg(feature = "test-hooks")]
+        let frame = if runner_head_route(identity)
+            && std::env::var_os("AFT_TEST_CONFORMANCE_BASH_WAIT_READY").is_some_and(|dir| {
+                PathBuf::from(dir)
+                    .join(format!(
+                        "{}-{}-{corr}.held-release",
+                        route.channel, route.epoch
+                    ))
+                    .is_file()
+            }) {
+            WriterFrame::held(
+                wire::build_held_frame(
+                    target.ver,
+                    route,
+                    corr,
+                    target.flags,
+                    "running",
+                    Some(json!({"task_id": target.task_id})),
+                )?,
+                "running",
+                false,
+            )
+        } else {
+            frame
+        };
         let registry = target.registry.clone();
         let task = target.task_id.clone();
-        let body = frame.body.clone();
+        let body = retained_release_body(&frame, &target)?;
         let structured = !matches!(identity.trust, BindTrust::Untrusted);
         let persisted = tokio::task::spawn_blocking(move || {
             registry.hold_running_call(&task, &body, structured)
         })
         .await;
         let frame = match persisted {
-            Ok(Ok(_)) => frame,
+            Ok(Ok(_)) => {
+                // A person's message may later release this hold through the
+                // ledger; keep what its live handoff reply is built from.
+                metrics
+                    .held_bash_calls
+                    .remember_restart_hold(target.clone());
+                frame
+            }
             error => {
                 log::warn!("runner restart hold failed: {error:?}");
                 let registry = target.registry.clone();
@@ -1325,6 +1293,7 @@ pub(super) async fn answer_yielded_bash_call(
                     unknown.body,
                 )
                 .map_err(SubcError::FrameBuild)?
+                .into()
             }
         };
         // Keep the task foreground to avoid a session notice that would
@@ -1342,20 +1311,14 @@ pub(super) async fn answer_yielded_bash_call(
         identity,
         route,
         corr,
-        crate::commands::bash_orchestrate::format_wait_detach_message(
-            &target.task_id,
-            target.worker_session,
-            target
-                .format_context
-                .bash_watch_available
-                .unwrap_or(target.worker_session),
-        ),
+        person_detach_message(&target),
     )?;
     log::info!(
         "subc attach: handed back bash call {} on route {route} corr={corr} for tool.yield; task {} keeps running in the background",
         target.request_id,
         target.task_id,
     );
+    metrics.step_order.handoff(route, corr);
     detach_held_bash_in_background(target, false);
     send_reliable_writer_frame(tx, metrics, frame, "yielded bash answer").await
 }
@@ -2021,22 +1984,20 @@ fn finish_bash_poll_done(
     format_context: &crate::subc_format::FormatContext,
     text_tx: &mut Option<oneshot::Sender<String>>,
     control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
-    allow_bg_completions: bool,
+    terminal: bool,
 ) -> Response {
-    let result = finalized_bash_result(
-        response,
-        ctx,
-        session_id,
-        format_context,
-        allow_bg_completions,
-        None,
-    );
+    let result = finalized_bash_result(response, ctx, session_id, format_context, terminal, None);
     let ToolCallResult { text, response } = result;
     if let Some(tx) = text_tx.take() {
         let _ = tx.send(text);
     }
     if let Some(tx) = control_tx.take() {
-        let _ = tx.send(BashPollControl::Done);
+        let control = if terminal {
+            BashPollControl::Done
+        } else {
+            BashPollControl::HandedOff
+        };
+        let _ = tx.send(control);
     }
     response
 }
@@ -2143,211 +2104,38 @@ pub(super) fn submit_deferred_bash(
             )
     });
     if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
-        let executor = executor.clone();
-        let completion_tx = completion_tx.clone();
-        let poll_touch_tx = poll_touch_tx.clone();
-        let metrics = metrics.clone();
-        let initial_route = crate::access_policy::current_ask_route();
-        let request = request_id.clone();
-        let mut held = super::consent::HeldCall {
-            reply_deadline: super::consent::program_reply_deadline(),
-            identity: identity.clone(),
-            tool: "bash".into(),
-            arguments: arguments.clone(),
-            request_id: request_id.clone(),
-            executor: executor.clone(),
+        program_approval::submit(
+            identity,
+            handles_progress,
+            executor,
+            completion_tx,
+            poll_touch_tx,
+            metrics,
+            dispatch,
+            root,
+            project_root,
+            session_id,
+            request_id,
             route,
             corr,
-            active: Arc::default(),
-            connection_cancel: cancel.connection.clone(),
-            drain: cancel.drain.clone(),
-            ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-                carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-                call_key: key.clone(),
-            }),
-            shell_claim: None,
-        };
-        tokio::spawn(async move {
-            let handed_off = Arc::new(AtomicBool::new(false));
-            let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
-                let approved_budget = if permissions.is_empty() {
-                    reply_budget
-                } else {
-                    crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
-                };
-                let (tx, mut rx) = mpsc::channel(2);
-                let _scope = crate::access_policy::scope_guard(Some(
-                    super::access_grants::policy_scope_key(&identity),
-                ));
-                let _grants = crate::access_policy::scope_grants_guard(
-                    super::access_grants::scope_grants_denial(&identity),
-                );
-                let _identity =
-                    super::secret_consent::SecretIdentityGuard::install(identity.clone());
-                let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
-                // The program's permission wait has its own budget. Startup
-                // and command execution get their ordinary fresh reply window.
-                submit_deferred_bash(
-                    handles_progress,
-                    &executor,
-                    &tx,
-                    &poll_touch_tx,
-                    &metrics,
-                    dispatch,
-                    root.clone(),
-                    project_root.clone(),
-                    session_id.clone(),
-                    request_id.clone(),
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    arguments.clone(),
-                    format_context.clone(),
-                    cancel.clone(),
-                    bind_trust.clone(),
-                    spawn_principal.clone(),
-                    edit_slot_survives,
-                    call_key.clone(),
-                    schema_pin.clone(),
-                    Some(permissions),
-                    repeat.clone(),
-                    worker_session,
-                    worker_preset,
-                    worker_jail,
-                    server_completion,
-                    remote_source.clone(),
-                    approved_budget,
-                );
-                let metrics = metrics.clone();
-                let request_id = request_id.clone();
-                let completion_tx = completion_tx.clone();
-                let handed_off = handed_off.clone();
-                async move {
-                    match rx.recv().await {
-                        Some(done) => {
-                            decrement_counted_channel(&metrics.bash_deferred_queued);
-                            if done.result.is_none() {
-                                handed_off.store(true, Ordering::SeqCst);
-                                let _ = send_counted_channel(
-                                    &completion_tx,
-                                    &metrics.bash_deferred_queued,
-                                    done,
-                                )
-                                .await;
-                                None
-                            } else {
-                                done.result.map(|result| (result.response, result.text))
-                            }
-                        }
-                        None => Some((
-                            Response::error(&request_id, "internal_error", "executor dropped"),
-                            String::new(),
-                        )),
-                    }
-                }
-            };
-            let first = if matches!(bind_trust, BindTrust::Untrusted) {
-                let command = arguments
-                    .get("params")
-                    .unwrap_or(&arguments)
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Some((
-                    Response::error_with_data(
-                        &request,
-                        crate::protocol::ERROR_PERMISSION_REQUIRED,
-                        "bash command requires permission",
-                        json!({"asks":[{
-                            "kind":"bash", "patterns":[command], "always":[],
-                        }]}),
-                    ),
-                    String::new(),
-                ))
-            } else {
-                launch(initial_route, Vec::new()).await
-            };
-            let Some(first) = first else {
-                return;
-            };
-            let _claim = metrics.held_bash_calls.insert(route, corr);
-            held.shell_claim = Some(_claim.clone());
-            if first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED
-                && call_key.is_some()
-            {
-                if super::consent::persist_permission_hold(&held)
-                    .await
-                    .is_err()
-                {
-                    send_bash_deferred_completion(
-                        &completion_tx,
-                        &metrics,
-                        route,
-                        corr,
-                        flags,
-                        ver,
-                        root,
-                        request_id,
-                        Some(ToolCallResult {
-                            response: first.0,
-                            text: first.1,
-                        }),
-                        false,
-                    )
-                    .await;
-                    return;
-                }
-                let _ = send_counted_channel(
-                    &completion_tx,
-                    &metrics.bash_deferred_queued,
-                    BashDeferredCompletion {
-                        route,
-                        corr,
-                        flags,
-                        ver,
-                        root: root.clone(),
-                        request_id: request_id.clone(),
-                        result: None,
-                        held_frame: None,
-                        fatal: false,
-                        settles_hold: false,
-                    },
-                )
-                .await;
-            }
-            let result = super::consent::run_with_consent(held, first, launch)
-                .await
-                .map(|(response, text)| {
-                    let text = text.unwrap_or_else(|| {
-                        crate::subc_format::format_response_with_context(
-                            "bash",
-                            &response,
-                            &format_context,
-                        )
-                    });
-                    ToolCallResult { response, text }
-                });
-            let fatal = result
-                .as_ref()
-                .is_some_and(|result| note_fatal_panic_response(&result.response));
-            if result.is_none() && handed_off.load(Ordering::SeqCst) {
-                return;
-            }
-            send_bash_deferred_completion(
-                &completion_tx,
-                &metrics,
-                route,
-                corr,
-                flags,
-                ver,
-                root,
-                request_id,
-                result,
-                fatal,
-            )
-            .await;
-        });
+            flags,
+            ver,
+            arguments,
+            format_context,
+            cancel,
+            bind_trust,
+            spawn_principal,
+            edit_slot_survives,
+            call_key,
+            schema_pin,
+            repeat,
+            worker_session,
+            worker_preset,
+            worker_jail,
+            server_completion,
+            remote_source,
+            reply_budget,
+        );
         return;
     }
     let received_at = reply_budget.received_at;
@@ -2740,10 +2528,24 @@ pub(super) fn submit_deferred_bash(
     let task_requester = cancel.ledger_carrier.clone();
     let submit_executor = executor.clone();
     let spawn_cancel = JobCancellation::new();
+    if let Some(session) = super::stop_session::key_for_principal(&spawn_principal) {
+        metrics.held_bash_calls.record_startup(
+            route,
+            corr,
+            drain::BashStartup {
+                session,
+                root: root.clone(),
+                receipt: receipt.clone(),
+                cancel: spawn_cancel.clone(),
+            },
+        );
+    }
     let submit_cancel = spawn_cancel.clone();
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
+    let step_metrics =
+        super::step_order::shell_starts_in_background(raw_args).then(|| Arc::clone(metrics));
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
@@ -2976,7 +2778,12 @@ pub(super) fn submit_deferred_bash(
                             })
                             })
                         });
-                    if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
+                     if response.success && response.data["task_id"].is_string() {
+                         if let Some(metrics) = &step_metrics {
+                             metrics.step_order.shell_started(route, corr);
+                         }
+                     }
+                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
                         if let Ok(conn) = db.lock() {
                             if let Err(error) =
                                 crate::db::call_ledger::note_native_outcome(&conn, key, &response)
@@ -3641,6 +3448,7 @@ pub(super) fn submit_deferred_bash(
                         wait_for_bash_reply_deadline(reply_deadline, reply_budget).await;
                     } => {
                         if claim.claim_for_deadline_handoff() {
+                            task_metrics.step_order.handoff(route, corr);
                             if program_held {
                                 let held_frame = match running_hold_frame(&deadline_target, route, corr, !matches!(bind_trust, BindTrust::Untrusted)).await {
                                     Ok(frame) => frame,
@@ -4560,7 +4368,10 @@ async fn run_deferred_bash_wait(
                 )
                 .await;
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
-                    BashPollControl::Done => {
+                    control @ (BashPollControl::Done | BashPollControl::HandedOff) => {
+                        if matches!(control, BashPollControl::HandedOff) {
+                            metrics.step_order.handoff(route, corr);
+                        }
                         let text = poll_text_rx.await.unwrap_or_else(|_| {
                             crate::subc_format::format_response_with_context(
                                 "bash",
@@ -4612,6 +4423,7 @@ async fn run_deferred_bash_wait(
                         break;
                     }
                     BashPollControl::Promote => {
+                        metrics.step_order.handoff(route, corr);
                         let result = submit_bash_promote(
                             &executor,
                             root.clone(),
@@ -5014,20 +4826,14 @@ pub(super) async fn handle_bash_deferred_completion(
         return send_reliable_writer_frame(tx, metrics, frame, "permission hold").await;
     }
     if done.settles_hold {
-        metrics.held_bash_calls.remove(done.route, done.corr);
-        if let Some(meta) = live_roots.get_mut(&done.root) {
-            meta.active_bash_waits = meta.active_bash_waits.saturating_sub(1);
-            meta.note_activity();
-        }
-        let remove_route_cancel = if let Some(cancel) = route_bash_cancels.get_mut(&route_id) {
-            cancel.active_waits = cancel.active_waits.saturating_sub(1);
-            cancel.active_waits == 0
-        } else {
-            false
-        };
-        if remove_route_cancel {
-            route_bash_cancels.remove(&route_id);
-        }
+        super::stop_session::retire_bash_hold(
+            done.route,
+            done.corr,
+            &done.root,
+            live_roots,
+            route_bash_cancels,
+            metrics,
+        );
     }
 
     if let Some(frame) = held_frame {
@@ -8927,6 +8733,88 @@ mod grant_path_tests {
         assert!(log.iter().any(|(_, body)| body["method"] == "exec.attach"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_session_remote_runon_is_unconfirmed_until_the_runner_settles() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::{id, Script};
+        use cortexkit_role_tool_provider::stop_session::{outcomes, SessionKey};
+
+        let (daemon, _dir, root, executor, ctx) =
+            capture_fixture(Script::AcceptedCancelStalls).await;
+        let owner = crate::bash_background::TaskIdentity {
+            principal: Some("direct".into()),
+            harness: "runner".into(),
+            session: "deadline-session".into(),
+        };
+        let mut replies = deadline_test_call(
+            &executor,
+            &root,
+            |request, ctx| {
+                let _owner = crate::bash_background::task_identity_scope(Some(
+                    crate::bash_background::TaskIdentity {
+                        principal: Some("direct".into()),
+                        harness: "runner".into(),
+                        session: "deadline-session".into(),
+                    },
+                ));
+                remote_runon_stub(request, ctx)
+            },
+            json!({"command":"uname -s", "description":"Remote fixture task", "runon":"linux", "background":true}),
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(8), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let task_id = reply.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx
+                .bash_background()
+                .runon_inputs_captured(&task_id, "deadline-session")
+                != Some(true)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner acceptance");
+        let stop = || {
+            crate::subc::stop_session::stop_shells(
+                executor.clone(),
+                ctx.storage_dir(),
+                SessionKey::new(
+                    owner.principal.as_deref().unwrap(),
+                    &owner.harness,
+                    &owner.session,
+                ),
+                crate::bash_background::persistence::unix_millis(),
+                tokio::time::Instant::now() + Duration::from_secs(3),
+                Vec::new(),
+            )
+        };
+        let report = stop().await;
+        assert_eq!(report.items.len(), 1, "{report:?}");
+        assert_eq!(report.items[0].id.as_deref(), Some(task_id.as_str()));
+        assert_eq!(report.items[0].kind, "remote_build");
+        assert_eq!(report.items[0].outcome, outcomes::COULD_NOT_STOP);
+        daemon.wait_for_requests("exec.cancel", 1).await;
+        assert!(daemon.log().lock().unwrap().iter().any(|(_, body)| {
+            body["method"] == "exec.cancel" && body["params"]["job_id"] == id().to_string()
+        }));
+        daemon.wait_for_requests("exec.attach", 1).await;
+        daemon.completion_gate().notify_one();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !ctx.bash_background().is_task_terminal(&task_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner terminal");
+        assert_eq!(stop().await.items[0].outcome, outcomes::ALREADY_FINISHED);
+    }
+
     /// A codemode agent run's shell call as AFT admits it: the run route,
     /// bound under the run's `ephemeral` scope, acts for the head route bound
     /// under the run's parent scope, in the head's session `deadline-session`.
@@ -9475,7 +9363,7 @@ mod grant_path_tests {
         let response = done.response_for_test();
         assert!(!response.success, "{response:?}");
         assert_eq!(response.data["code"], "remote_unavailable");
-        assert_eq!(response.data["message"], "runon refused: remote refused: unreachable; command was not run; retry, or omit runon to run locally; remote job 0192a64a-1234-7000-8000-000000000001");
+        assert_eq!(response.data["message"], "runon refused: remote refused: unreachable; command was not run; retry on the same platform; remote job 0192a64a-1234-7000-8000-000000000001");
         assert!(response.data["task_id"].as_str().is_some());
     }
 

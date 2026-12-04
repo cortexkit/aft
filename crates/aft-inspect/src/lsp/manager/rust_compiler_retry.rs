@@ -2,6 +2,45 @@ use super::*;
 use crate::lsp::client::RustCheckRetryTarget;
 
 impl LspManager {
+    pub(crate) fn is_compiler_only_merge_input(
+        &self,
+        key: &ServerKey,
+        row: &StoredDiagnostic,
+    ) -> bool {
+        let pair = (key.clone(), row.file.clone());
+        let native = self.diagnostics.latest_pull_for_rust.get(&pair);
+        if native.is_none()
+            && self
+                .diagnostics
+                .report_for_server_file(key, &row.file)
+                .is_some_and(|entry| entry.from_document_pull)
+        {
+            // A new native pull may not yet be merged. Do not treat any of
+            // its rows as compiler-only based on a preceding push.
+            return false;
+        }
+        self.diagnostics
+            .latest_push_for_pull_servers
+            .get(&pair)
+            .is_some_and(|pushed| pushed.contains(row))
+            && native.is_none_or(|pulled| !pulled.contains(row))
+    }
+
+    pub(crate) fn has_current_native_rust_report(&self, key: &ServerKey, file: &Path) -> bool {
+        self.has_client(key)
+            && !self.server_is_warming(key)
+            && self.has_diagnostic_report_for_server_file(key, file)
+            && (!self.server_supports_pull_for_file(key, file)
+                || self
+                    .diagnostics
+                    .latest_pull_for_rust
+                    .contains_key(&(key.clone(), file.to_path_buf()))
+                || self
+                    .diagnostics
+                    .report_for_server_file(key, file)
+                    .is_some_and(|entry| entry.from_document_pull))
+    }
+
     /// Ask again when a check did not report by its deadline, so a new caller
     /// can wait for it rather than returning unknown at once. When only
     /// package checks are enabled, rust-analyzer needs a document URI.

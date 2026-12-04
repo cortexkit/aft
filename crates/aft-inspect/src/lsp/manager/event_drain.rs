@@ -4,6 +4,12 @@ use crate::lsp::analysis_progress::{Transition, ANALYSIS_TOKEN_LIMIT};
 use crate::lsp::completed_rust_check::trace;
 use crate::lsp::event_ingress::{IngressOverflow, ScopedReportLease};
 
+#[path = "rust_certification.rs"]
+mod rust_certification;
+#[cfg(all(test, unix))]
+#[path = "rust_certification_tests.rs"]
+mod rust_certification_tests;
+
 fn earliest_settle(current: Option<Instant>, candidate: Option<Instant>) -> Option<Instant> {
     current.into_iter().chain(candidate).min()
 }
@@ -43,12 +49,16 @@ impl LspManager {
             || self
                 .rust_publish_settle_at
                 .is_some_and(|deadline| deadline <= self.retry_clock.now())
+            || self
+                .versionless_push_settle_at
+                .is_some_and(|deadline| deadline <= Instant::now())
             || self.event_tx.pending(|key, id| self.ingress_ready(key, id))
             || self
                 .clients
                 .values()
                 .any(|client| client.watched_stale() && !client.has_pending_requests())
             || !self.pending_diagnostic_observations.is_empty()
+            || self.rust_certification_ready()
             || !self.ready_startup_events.is_empty()
             || (!self.is_quiesced()
                 && self.pending_watched_changes.keys().any(|key| {
@@ -187,7 +197,7 @@ impl LspManager {
                 accepted_snapshots.push(snapshot);
             }
         }
-        let mut completed_checks = Vec::new();
+        let certification_notify = self.rust_certification_notify();
         let now = self.retry_clock.now();
         #[cfg(feature = "test-hooks")]
         let was_scheduled = self.rust_publish_settle_at;
@@ -195,6 +205,9 @@ impl LspManager {
         // check that still lacks authority needs a new server event instead.
         self.rust_publish_settle_at = None;
         for (key, client) in &mut self.clients {
+            // Only the trace below names the server.
+            #[cfg(not(feature = "test-hooks"))]
+            let _ = key;
             client.advance_rust_check_barrier(now);
             self.rust_publish_settle_at = earliest_settle(
                 self.rust_publish_settle_at,
@@ -223,60 +236,42 @@ impl LspManager {
             if client.rust_check_completed_current(now, FLYCHECK_PUBLISH_SETTLE)
                 && !client.diagnostics_are_provisional()
             {
-                if let Some(check) = client
-                    .completed_rust_check
-                    .as_mut()
-                    .and_then(|cache| cache.complete())
-                {
-                    completed_checks.push((key.clone(), check));
+                // Fingerprinting the inputs can take seconds on a large
+                // workspace: it runs on the check's certification worker, and
+                // a later drain or the worker applies the result.
+                if let Some(cache) = client.completed_rust_check.as_mut() {
+                    cache.request_certification(certification_notify.clone());
                 }
             }
         }
-        for (key, check) in completed_checks {
-            for (file, compiler) in &check.diagnostics {
-                let Some(hash) = check.content_hash(file) else {
-                    continue;
-                };
-                let document = self.documents.get(&key).and_then(|store| store.entry(file));
-                if document.is_some_and(|document| document.content_hash != Some(hash)) {
-                    continue;
-                }
-                // A bounded inspect can close and reopen a document before a
-                // delayed compiler push arrives. Its old or absent version is
-                // not document authority, but the completed check's verified
-                // inputs prove which bytes its compiler diagnostics describe.
-                self.latest_push_for_pull_servers
-                    .insert((key.clone(), file.clone()), compiler.clone());
-                // The completed check's verified inputs match these rows to
-                // the file's content.
-                self.unproven_rust_compiler_reports
-                    .remove(&(key.clone(), file.clone()));
-                let pulled = self.latest_pull_for_rust.get(&(key.clone(), file.clone()));
-                let merged =
-                    union_of_diagnostics(pulled.cloned().unwrap_or_default(), compiler.clone());
-                let version = document.map(|document| document.version);
-                self.diagnostics.publish_full_with_provisional(
-                    key.clone(),
-                    file.clone(),
-                    merged,
-                    None,
-                    version,
-                    false,
-                );
-                self.diagnostics.certify_content(&key, file, Some(hash));
-                if pulled.is_some() {
-                    self.diagnostics.mark_document_pull(&key, file);
-                }
-                diagnostics_changed = true;
-                if let Some(snapshot) = self.accepted_snapshot_for_file(&key, file) {
-                    accepted_snapshots.push(snapshot);
-                }
-            }
-        }
+        let completed_checks = self.take_rust_certifications();
+        diagnostics_changed |=
+            self.apply_completed_rust_checks(completed_checks, &mut accepted_snapshots);
+        // A drain must run when a pending certification times out, even if
+        // no server event arrives.
+        self.rust_publish_settle_at = earliest_settle(
+            self.rust_publish_settle_at,
+            self.rust_certification_deadline(),
+        );
         overflowed.extend(self.apply_ingress_overflows());
         if !overflowed.is_empty() {
             diagnostics_changed = true;
             accepted_snapshots.retain(|snapshot| !overflowed.contains(&snapshot.server_key));
+        }
+        let now = Instant::now();
+        if !has_more
+            && self
+                .versionless_push_settle_at
+                .is_some_and(|deadline| deadline <= now)
+        {
+            let (settled, next) = self.diagnostics.settled_push_reports(now);
+            self.versionless_push_settle_at = next;
+            diagnostics_changed |= !settled.is_empty();
+            for (key, file) in settled {
+                if let Some(snapshot) = self.accepted_snapshot_for_file(&key, &file) {
+                    accepted_snapshots.push(snapshot);
+                }
+            }
         }
         DrainedLspEvents {
             events,
@@ -447,6 +442,14 @@ impl LspManager {
                         "discarded language server events for {key:?}: event queue overflow"
                     );
                     self.invalidate_server_diagnostics(&key);
+                    if let Some(store) = self.documents.get_mut(&key) {
+                        let client = &self.clients[&key];
+                        // Wait for a diagnostics request before asking push-only
+                        // servers to analyze open text again.
+                        store.mark_for_analysis_resync(|file| {
+                            !client.uses_document_pull(Some(file))
+                        });
+                    }
                     if let Some(status) = rust_status {
                         self.handle_rust_status(&status);
                     }
@@ -455,7 +458,7 @@ impl LspManager {
                     // provider. The reader already recorded which providers
                     // the server offers, but the nudge to pull again may be
                     // gone, and the diagnostics were just invalidated. So
-                    // pull again for every open file.
+                    // queue pull recovery for the clients that support it.
                     self.queue_open_document_pulls(&key);
                 }
                 IngressOverflow::ProgressLimit => {
@@ -478,9 +481,11 @@ impl LspManager {
         self.diagnostics.clear_for_server(key);
         self.pending_diagnostic_observations
             .retain(|snapshot| &snapshot.server_key != key);
-        self.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .retain(|(server, _), _| server != key);
-        self.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .retain(|(server, _), _| server != key);
         self.unproven_rust_compiler_reports
             .retain(|(server, _), _| server != key);

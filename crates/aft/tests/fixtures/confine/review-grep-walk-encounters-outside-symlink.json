@@ -7,11 +7,11 @@
   "skipped_foreign_mounts": 0,
   "matches": [
     {
-      "file": "<fixture>/pin/only.rs",
       "line": 1,
       "column": 4,
       "line_text": "fn pinned_token() {}",
-      "match_text": "pinned_token"
+      "match_text": "pinned_token",
+      "file": "<fixture>/pin/only.rs"
     }
   ],
   "rendered_matches": 1,

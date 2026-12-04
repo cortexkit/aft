@@ -387,7 +387,7 @@ pub fn disclose_index_gaps(
         super::parent::text_planes(ctx, session.root(), &children)
             .into_iter()
             .filter_map(|plane| match plane {
-                super::parent_session::Plane::Ready(view) => Some((*view).clone()),
+                super::parent_session::Plane::Ready(source) => Some(source.view.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -584,7 +584,17 @@ fn report_inner(ctx: &dyn IndexHost, cached_only: bool) -> Option<DataStoreRepor
         DataCheckoutProbe::Withheld(Withheld::IndexesOff) => {
             DataStoreReport::both(PlaneReport::of(OFF))
         }
-        DataCheckoutProbe::Bound(checkout) => report_of_inner(&checkout, cached_only),
+        DataCheckoutProbe::Bound(checkout) => {
+            let mut report = report_of_inner(&checkout, cached_only);
+            if ctx.watcher_gap_pending() {
+                for plane in [&mut report.text, &mut report.callgraph] {
+                    if plane.status == READY {
+                        plane.status = BUILDING;
+                    }
+                }
+            }
+            report
+        }
     })
 }
 
@@ -1266,6 +1276,18 @@ pub struct DataLayerMemory {
 }
 
 impl DataLayerMemory {
+    /// The checkout's own bytes across all its index planes (text, call graph,
+    /// meaning), excluding process-wide caches.
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> u64 {
+        self.shared
+            .estimated_bytes
+            .unwrap_or(0)
+            .saturating_add(self.text)
+            .saturating_add(self.callgraph)
+            .saturating_add(self.meaning)
+    }
+
     /// The age of the oldest checkout walk included in this figure.
     pub(crate) fn measured_age_ms(&self) -> u64 {
         self.shared
@@ -1675,9 +1697,13 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
 #[cfg(test)]
 #[test]
 fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_measurements() {
+    let wait = Duration::from_secs(30);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("store"), b"first").unwrap();
     let measurement = DiskMeasurement::for_family(dir.path(), status_disk_tests::family_id());
+    // This test checks coalescing, not whether the fixture's disk can finish
+    // a walk within the production sampling budget.
+    measurement.set_walk_budget_for_test(wait);
     let gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
     *measurement.gate.lock().unwrap() = Some(gate.clone());
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
@@ -1700,8 +1726,9 @@ fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_
         })
     };
     // Both reads must return while the directory walk is held at its test gate.
+    let read_deadline = Instant::now() + wait;
     let reads = (0..2)
-        .map(|_| read_rx.recv_timeout(std::time::Duration::from_secs(60)))
+        .map(|_| read_rx.recv_timeout(read_deadline.saturating_duration_since(Instant::now())))
         .collect::<Vec<_>>();
     *gate.0.lock().unwrap() = false;
     gate.1.notify_all();
@@ -1712,8 +1739,8 @@ fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_
         assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
     }
     completed_rx
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap();
+        .recv_timeout(wait)
+        .expect("disk walk did not finish");
     let mut payload = json!({"disk":{}});
     apply_to_status_operator(&mut payload, &report);
     assert_eq!(payload["disk"]["data_store_bytes"], 5);
@@ -2054,6 +2081,7 @@ pub(crate) mod tests {
             error: format!("{stage} broke"),
             refusal: None,
             busy,
+            names_no_member: busy,
             at_ms: 7,
         })
     }
@@ -2486,6 +2514,63 @@ mod status_disk_tests {
     }
 
     #[test]
+    fn status_disk_measurement_publishes_a_large_manifest_and_counts_a_stray() {
+        use aft_store::family::{Family, Publication, PublishSync};
+        use std::fs;
+
+        const SEGMENT_COUNT: usize = 10_000;
+        let dir = tempfile::tempdir().unwrap();
+        let family = Family::open(dir.path(), family_id()).unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        let add_segments = (0..SEGMENT_COUNT)
+            .map(|_| {
+                let pending = writer.create_segment().unwrap();
+                writer.finish_segment(pending).unwrap()
+            })
+            .collect();
+        let publication = writer
+            .publish(&Publication {
+                add_segments,
+                ..Publication::default()
+            })
+            .unwrap();
+        assert_eq!(publication.sync, PublishSync::Synced);
+        drop(writer);
+
+        let segments = dir.path().join("segments");
+        let stray = segments.join(format!("{}.seg", SEGMENT_COUNT + 1));
+        fs::write(stray, b"unpublished segment").unwrap();
+        let root_entries = fs::read_dir(dir.path()).unwrap().count();
+        let expected = [dir.path(), segments.as_path()]
+            .into_iter()
+            .flat_map(|path| fs::read_dir(path).unwrap())
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum::<u64>();
+
+        let start = Instant::now();
+        let usage = measure_disk_usage(
+            dir.path(),
+            family_id(),
+            None,
+            DISK_ENTRY_CAP,
+            start + Duration::from_secs(60),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let payload = status_for_disk_usage(dir.path(), usage);
+        eprintln!(
+            "{SEGMENT_COUNT} published segments plus one stray: expected {expected} bytes; \
+             examined {}; stop {:?}; walk {elapsed:?}; status {}",
+            usage.examined, usage.stop, payload["disk"]
+        );
+        assert_eq!(payload["disk"]["data_store_bytes"], expected);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], false);
+        assert_eq!(usage.examined, root_entries + 1);
+    }
+
+    #[test]
     fn status_disk_measurement_marks_a_capped_scratch_scan_as_partial() {
         let dir = tempfile::tempdir().unwrap();
         let builds = dir.path().join("builds");
@@ -2505,7 +2590,32 @@ mod status_disk_tests {
         assert_eq!(usage.examined, 16);
         assert_eq!(usage.bytes, 15 * 7);
 
-        let measurement = DiskMeasurement::for_family(dir.path(), family_id());
+        let payload = status_for_disk_usage(dir.path(), usage);
+        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+    }
+
+    #[test]
+    fn user_commands_operator_projection_marks_an_expired_walk_as_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("store"), b"first").unwrap();
+        let usage = measure_disk_usage(
+            dir.path(),
+            family_id(),
+            None,
+            DISK_ENTRY_CAP,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(usage.stop, Some(DiskUsageStop::Deadline));
+
+        let payload = status_for_disk_usage(dir.path(), usage);
+        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+    }
+
+    fn status_for_disk_usage(dir: &Path, usage: aft_store::family::DiskUsage) -> Value {
+        let measurement = DiskMeasurement::for_family(dir, family_id());
         let now = std::time::Instant::now();
         *measurement.sample.lock().unwrap() = DiskSample {
             last_walk: Some(DiskWalk {
@@ -2517,12 +2627,11 @@ mod status_disk_tests {
             ..DiskSample::default()
         };
         let mut report = DataStoreReport::both(PlaneReport::of(READY));
-        report.family_dir = Some(dir.path().to_path_buf());
+        report.family_dir = Some(dir.to_path_buf());
         report.disk_measurement = Some(measurement);
         let mut payload = json!({"disk":{}});
         apply_to_status_operator(&mut payload, &report);
-        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
-        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+        payload
     }
 
     #[test]

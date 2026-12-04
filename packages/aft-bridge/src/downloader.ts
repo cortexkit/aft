@@ -15,7 +15,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -34,21 +33,22 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { error, log, warn } from "./active-logger.js";
 import {
+  binaryStampKey,
   isTrustedCachedBinary,
   recordBinaryIdentity,
-  removeBinaryIdentitySidecar,
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { spawnSync } from "./child-process.js";
 import { formatFetchError } from "./fetch-proxy.js";
 import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
-import { parseAftVersionOutput, readBinaryVersionOffThread } from "./version-probe.js";
+import { parseAftVersionOutput, probeBinaryVersionWithStamp } from "./version-probe.js";
 
 const REPO = "cortexkit/aft";
 const DOWNLOAD_TIMEOUT_MS = 300_000;
 const LATEST_TAG_TIMEOUT_MS = 30_000;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES = 64 * 1024;
 const DOWNLOAD_LOCK_STALE_MS = 10 * 60_000;
 // A waiter must remain active past the stale threshold so a lock held by a
 // crashed or unreachable writer can be reclaimed without a second launch.
@@ -97,13 +97,13 @@ function expectedVersionFromTag(tag: string): string {
 async function isExpectedCachedBinary(binaryPath: string, tag: string): Promise<boolean> {
   const expected = expectedVersionFromTag(tag);
   if (isTrustedCachedBinary(binaryPath, expected)) return true;
-  const actual = await readBinaryVersionOffThread(binaryPath);
-  if (actual === expected) {
-    void recordBinaryIdentity(binaryPath, expected);
+  const probe = await probeBinaryVersionWithStamp(binaryPath);
+  if (probe?.version === expected && binaryStampKey(binaryPath) === probe.stampKey) {
+    void recordBinaryIdentity(binaryPath, expected, probe.stampKey);
     return true;
   }
   warn(
-    `Cached binary at ${binaryPath} reports ${actual ?? "no version"}, expected ${expected}; refreshing cache entry`,
+    `Cached binary at ${binaryPath} reports ${probe?.version ?? "no version"}, expected ${expected}; refreshing cache entry`,
   );
   return false;
 }
@@ -275,7 +275,7 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       return null;
     }
 
-    const checksumText = await checksumResponse.text();
+    const checksumText = await readChecksumManifest(checksumResponse);
     clearTimeout(checksumTimeout);
     checksumTimeout = null;
     const expectedHash = parseChecksumForAsset(checksumText, assetName);
@@ -321,18 +321,10 @@ export async function downloadBinary(version?: string): Promise<string | null> {
     }
     log(`Checksum verified (SHA-256: ${actualHash.slice(0, 16)}...)`);
 
-    // Drop the old entry's sidecar first so no reader pairs it with the new
-    // bytes; the stat check would reject that pairing anyway.
-    removeBinaryIdentitySidecar(binaryPath);
-    // Atomic rename (POSIX) or copy (Windows — renameSync fails with EEXIST
-    // when target exists). On Windows, copyFileSync overwrites the target;
-    // if it fails the original binary at binaryPath is preserved.
-    if (process.platform === "win32") {
-      copyFileSync(tmpPath, binaryPath);
-    } else {
-      chmodSync(tmpPath, 0o755);
-      renameSync(tmpPath, binaryPath);
-    }
+    if (process.platform !== "win32") chmodSync(tmpPath, 0o755);
+    // Publish the verified file in one same-directory rename. If Windows
+    // refuses to replace an open executable, leave the old entry in place.
+    renameSync(tmpPath, binaryPath);
     // The bytes matched the release checksum for `tag`, so the version is
     // known without running the binary. Recorded only once the binary is in
     // its final place, so the sidecar describes that exact file.
@@ -342,14 +334,6 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       warn(
         `Could not record identity for ${binaryPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
-    }
-
-    // Binary was replaced successfully. Clean up the temp file best-effort;
-    // a cleanup failure should NOT propagate as a download failure.
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
-    } catch {
-      warn(`Could not clean up temporary download file ${tmpPath} — it can be removed manually.`);
     }
 
     log(`AFT binary ready at ${binaryPath}`);
@@ -372,6 +356,37 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       clearTimeout(checksumTimeout);
     }
     releaseLock?.();
+  }
+}
+
+/** Limit decoded body bytes, even if a compressed or chunked response has a smaller header. */
+async function readChecksumManifest(response: Response): Promise<string> {
+  const advertised = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+  if (advertised > MAX_CHECKSUM_BYTES) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error(`Content-Length ${advertised} exceeds max ${MAX_CHECKSUM_BYTES}`);
+  }
+  if (!response.body) return "";
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > MAX_CHECKSUM_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        throw new Error(
+          `download exceeded ${MAX_CHECKSUM_BYTES} bytes after streaming (server lied about size or sent unbounded body)`,
+        );
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 

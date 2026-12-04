@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
-      "catalog_digest": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
+      "generation": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
+      "catalog_digest": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
       "tools": [
         {
           "remote": true,
@@ -37,7 +37,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -50,7 +50,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -64,7 +64,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -330,6 +330,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -362,7 +363,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1012,7 +1013,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1034,7 +1035,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -1240,8 +1241,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
-      "catalog_digest": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
+      "generation": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
+      "catalog_digest": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
       "tools": [
         {
           "remote": true,
@@ -1261,7 +1262,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -1274,7 +1275,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -1288,7 +1289,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -1554,6 +1555,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -1586,7 +1588,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2236,7 +2238,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2258,7 +2260,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -2466,8 +2468,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
-      "catalog_digest": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
+      "generation": "3cb7fd039f506aab4233e121be62f717694048fab3e809032d978d94acc52c88",
+      "catalog_digest": "3cb7fd039f506aab4233e121be62f717694048fab3e809032d978d94acc52c88",
       "tools": [
         {
           "read_only": true,
@@ -2696,6 +2698,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -2728,7 +2731,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3378,7 +3381,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3400,7 +3403,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -3607,8 +3610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
-      "catalog_digest": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
+      "generation": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
+      "catalog_digest": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
       "tools": [
         {
           "remote": true,
@@ -3628,7 +3631,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -3641,7 +3644,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -3655,7 +3658,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -3921,6 +3924,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -3953,7 +3957,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4555,7 +4559,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4577,7 +4581,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -4784,8 +4788,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
-      "catalog_digest": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
+      "generation": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
+      "catalog_digest": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
       "tools": [
         {
           "remote": true,
@@ -4805,7 +4809,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -4818,7 +4822,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -4832,7 +4836,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -5098,6 +5102,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -5130,7 +5135,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5729,7 +5734,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5751,7 +5756,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -5959,8 +5964,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
-      "catalog_digest": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
+      "generation": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
+      "catalog_digest": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
       "tools": [
         {
           "remote": true,
@@ -5980,7 +5985,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -5993,7 +5998,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -6007,7 +6012,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -6273,6 +6278,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -6305,7 +6311,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6847,7 +6853,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6869,7 +6875,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -7076,8 +7082,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
-      "catalog_digest": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
+      "generation": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
+      "catalog_digest": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
       "tools": [
         {
           "remote": true,
@@ -7097,7 +7103,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -7110,7 +7116,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -7124,7 +7130,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -7390,6 +7396,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -7422,7 +7429,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7961,7 +7968,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7983,7 +7990,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -8190,8 +8197,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
-      "catalog_digest": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
+      "generation": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
+      "catalog_digest": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
       "tools": [
         {
           "remote": true,
@@ -8211,7 +8218,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -8224,7 +8231,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -8238,7 +8245,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -8504,6 +8511,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -8536,7 +8544,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9070,7 +9078,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9092,7 +9100,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -9299,8 +9307,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
-      "catalog_digest": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
+      "generation": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
+      "catalog_digest": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
       "tools": [
         {
           "remote": true,
@@ -9320,7 +9328,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -9333,7 +9341,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -9347,7 +9355,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -9613,6 +9621,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -9645,7 +9654,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10176,7 +10185,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10198,7 +10207,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -10402,8 +10411,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
-      "catalog_digest": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
+      "generation": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
+      "catalog_digest": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
       "tools": [
         {
           "remote": true,
@@ -10423,7 +10432,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -10436,7 +10445,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -10450,7 +10459,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -10511,7 +10520,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -10525,7 +10534,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -10790,6 +10799,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -10822,7 +10832,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11472,7 +11482,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11494,7 +11504,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -11701,8 +11711,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
-      "catalog_digest": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
+      "generation": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
+      "catalog_digest": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
       "tools": [
         {
           "remote": true,
@@ -11722,7 +11732,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -11735,7 +11745,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -11749,7 +11759,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -11810,7 +11820,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -11824,7 +11834,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -12089,6 +12099,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -12121,7 +12132,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12771,7 +12782,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12793,7 +12804,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -13002,8 +13013,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
-      "catalog_digest": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
+      "generation": "cb220087fb3ec20a7a1a6412d5815f9483d30eef484a43c9d18e32e0676eec55",
+      "catalog_digest": "cb220087fb3ec20a7a1a6412d5815f9483d30eef484a43c9d18e32e0676eec55",
       "tools": [
         {
           "name": "powershell",
@@ -13027,7 +13038,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -13041,7 +13052,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -13306,6 +13317,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -13338,7 +13350,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13988,7 +14000,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14010,7 +14022,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -14218,8 +14230,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
-      "catalog_digest": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
+      "generation": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
+      "catalog_digest": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
       "tools": [
         {
           "remote": true,
@@ -14239,7 +14251,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -14252,7 +14264,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -14266,7 +14278,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -14327,7 +14339,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -14341,7 +14353,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -14606,6 +14618,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -14638,7 +14651,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15240,7 +15253,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15262,7 +15275,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -15470,8 +15483,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
-      "catalog_digest": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
+      "generation": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
+      "catalog_digest": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
       "tools": [
         {
           "remote": true,
@@ -15491,7 +15504,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -15504,7 +15517,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -15518,7 +15531,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -15579,7 +15592,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -15593,7 +15606,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -15858,6 +15871,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -15890,7 +15904,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16489,7 +16503,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16511,7 +16525,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -16720,8 +16734,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
-      "catalog_digest": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
+      "generation": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
+      "catalog_digest": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
       "tools": [
         {
           "remote": true,
@@ -16741,7 +16755,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -16754,7 +16768,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -16768,7 +16782,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -16829,7 +16843,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -16843,7 +16857,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -17108,6 +17122,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -17140,7 +17155,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17682,7 +17697,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17704,7 +17719,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -17912,8 +17927,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
-      "catalog_digest": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
+      "generation": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
+      "catalog_digest": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
       "tools": [
         {
           "remote": true,
@@ -17933,7 +17948,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -17946,7 +17961,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -17960,7 +17975,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -18021,7 +18036,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -18035,7 +18050,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -18300,6 +18315,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -18332,7 +18348,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18871,7 +18887,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18893,7 +18909,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -19101,8 +19117,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
-      "catalog_digest": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
+      "generation": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
+      "catalog_digest": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
       "tools": [
         {
           "remote": true,
@@ -19122,7 +19138,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -19135,7 +19151,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -19149,7 +19165,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -19210,7 +19226,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -19224,7 +19240,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -19489,6 +19505,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -19521,7 +19538,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20055,7 +20072,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20077,7 +20094,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {
@@ -20285,8 +20302,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
-      "catalog_digest": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
+      "generation": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
+      "catalog_digest": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
       "tools": [
         {
           "remote": true,
@@ -20306,7 +20323,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -20319,7 +20336,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -20333,7 +20350,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -20394,7 +20411,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -20408,7 +20425,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -20673,6 +20690,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -20705,7 +20723,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -21236,7 +21254,7 @@
           "capabilities": [
             "aft:safety/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available named checkpoints. No extra params needed.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -21258,7 +21276,7 @@
                 "type": "string"
               },
               "name": {
-                "description": "Checkpoint name (required for checkpoint, restore)",
+                "description": "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
                 "type": "string"
               },
               "files": {

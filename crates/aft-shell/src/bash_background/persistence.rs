@@ -2983,12 +2983,23 @@ pub fn replace_artifact_with_tail(
     let mut tail = source.read_range(len.saturating_sub(retain_bytes), retain_bytes)?;
     align_tail_start(&mut tail);
     let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
+    let removed = len.saturating_sub(tail.len() as u64);
+    // Readers paging through the capture need to know its front is gone.
+    // Without the record they keep stale offsets, which is no reason to keep
+    // the capture over its cap, so a failed record does not stop the cut.
+    if let Err(error) = super::capture_cut::record_cut(&resolved, artifact, len, removed) {
+        crate::slog_warn!(
+            "task {}: could not record the bytes cut from its {} capture: {error}",
+            paths.task_id,
+            artifact.file_name()
+        );
+    }
     randomized_atomic_replace(
         &resolved.dirs.io,
         &resolved.paths.artifact_name(artifact),
         &tail,
     )?;
-    Ok(len.saturating_sub(tail.len() as u64))
+    Ok(removed)
 }
 
 #[derive(Debug)]

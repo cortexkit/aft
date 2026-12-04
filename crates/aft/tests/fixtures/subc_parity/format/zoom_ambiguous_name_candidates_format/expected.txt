@@ -1,5 +1,5 @@
-src/main.ts:1-1 [ambiguous_symbol run]
+src/main.ts
 
-1: symbol 'run' is ambiguous (2 candidates) — zoom a qualified name for its body
-2: - run() — function run(): void
-3: - Worker.run() — method run(): Promise<void>
+symbol 'run' is ambiguous (2 candidates) and cannot choose a body. Retrying this exact zoom call will fail again. Pick one of these qualified names and pass the backticked name as `symbols`:
+- `run` — function run(): void (lines 3-5)
+- `Worker.run` — run(): Promise<void> (lines 9-11)

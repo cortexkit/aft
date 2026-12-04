@@ -70,6 +70,9 @@ pub enum Lane {
     /// and serialize publication internally, so no actor epoch guard wraps the
     /// command or the delivery of its response.
     HeavyInit,
+    /// Search with resident views. Uses general worker and actor capacity,
+    /// but does not need a heavy permit or take the actor epoch gate.
+    WarmSearch,
     /// Mutating work. Becomes a writer barrier at the actor queue head, drains
     /// in-flight reads, and runs under the actor epoch write gate. Reserved for
     /// configure and user-initiated tool mutations: background maintenance must
@@ -105,7 +108,7 @@ pub enum Lane {
     CallLedger,
 }
 
-const ALL_LANES: [Lane; 7] = [
+const ALL_LANES: [Lane; 8] = [
     Lane::PureRead,
     Lane::SerialLspStatus,
     Lane::HeavyInit,
@@ -113,6 +116,7 @@ const ALL_LANES: [Lane; 7] = [
     Lane::MaintenanceCommit,
     Lane::ProviderMetadata,
     Lane::CallLedger,
+    Lane::WarmSearch,
 ];
 
 /// Scheduler class used to keep deferrable maintenance from occupying the
@@ -2137,6 +2141,7 @@ struct ClassQueues<C: ExecutorContext> {
     pure_reads: VecDeque<QueuedJob<C>>,
     lsp_status: VecDeque<QueuedJob<C>>,
     heavy_init: VecDeque<QueuedJob<C>>,
+    warm_search: VecDeque<QueuedJob<C>>,
     mutating: VecDeque<QueuedJob<C>>,
     maintenance_commit: VecDeque<QueuedJob<C>>,
     provider_metadata: VecDeque<QueuedJob<C>>,
@@ -2151,6 +2156,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             pure_reads: VecDeque::new(),
             lsp_status: VecDeque::new(),
             heavy_init: VecDeque::new(),
+            warm_search: VecDeque::new(),
             mutating: VecDeque::new(),
             maintenance_commit: VecDeque::new(),
             provider_metadata: VecDeque::new(),
@@ -2317,6 +2323,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
         fail_queued_job_queue(&mut self.pure_reads);
         fail_queued_job_queue(&mut self.lsp_status);
         fail_queued_job_queue(&mut self.heavy_init);
+        fail_queued_job_queue(&mut self.warm_search);
         fail_queued_job_queue(&mut self.mutating);
         fail_queued_job_queue(&mut self.maintenance_commit);
         fail_queued_job_queue(&mut self.provider_metadata);
@@ -2328,6 +2335,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
         cancel_queued_job_queue(&mut self.pure_reads)
             + cancel_queued_job_queue(&mut self.lsp_status)
             + cancel_queued_job_queue(&mut self.heavy_init)
+            + cancel_queued_job_queue(&mut self.warm_search)
             + cancel_queued_job_queue(&mut self.mutating)
             + cancel_queued_job_queue(&mut self.maintenance_commit)
             + cancel_queued_job_queue(&mut self.provider_metadata)
@@ -2434,6 +2442,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             Lane::PureRead => &self.pure_reads,
             Lane::SerialLspStatus => &self.lsp_status,
             Lane::HeavyInit => &self.heavy_init,
+            Lane::WarmSearch => &self.warm_search,
             Lane::Mutating => &self.mutating,
             Lane::MaintenanceCommit => &self.maintenance_commit,
             Lane::ProviderMetadata => &self.provider_metadata,
@@ -2446,6 +2455,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             Lane::PureRead => &mut self.pure_reads,
             Lane::SerialLspStatus => &mut self.lsp_status,
             Lane::HeavyInit => &mut self.heavy_init,
+            Lane::WarmSearch => &mut self.warm_search,
             Lane::Mutating => &mut self.mutating,
             Lane::MaintenanceCommit => &mut self.maintenance_commit,
             Lane::ProviderMetadata => &mut self.provider_metadata,
@@ -2535,6 +2545,7 @@ fn lane_index(lane: Lane) -> usize {
         Lane::MaintenanceCommit => 4,
         Lane::ProviderMetadata => 5,
         Lane::CallLedger => 6,
+        Lane::WarmSearch => 7,
     }
 }
 
@@ -2944,6 +2955,7 @@ fn complete_job<C: ExecutorContext>(
                     actor.callgraph_acquisition_inflight = false;
                 }
             }
+            Lane::WarmSearch => {}
             Lane::Mutating => {
                 actor.writer_inflight = false;
                 actor.shared_bind_inflight = false;
@@ -3487,7 +3499,7 @@ fn try_admit_actor<C: ExecutorContext>(
     let shared_bind_admits_lane = actor.shared_bind_inflight
         && matches!(
             lane,
-            Lane::PureRead | Lane::SerialLspStatus | Lane::HeavyInit
+            Lane::PureRead | Lane::SerialLspStatus | Lane::HeavyInit | Lane::WarmSearch
         );
     if !matches!(lane, Lane::ProviderMetadata | Lane::CallLedger) {
         if actor.writer_inflight && !shared_bind_admits_lane {
@@ -3539,6 +3551,7 @@ fn try_admit_actor<C: ExecutorContext>(
     let runnable = match lane {
         Lane::PureRead => actor.read_inflight < config.read_cap && actor_has_interactive_capacity,
         Lane::SerialLspStatus => !actor.lsp_inflight && actor_has_interactive_capacity,
+        Lane::WarmSearch => actor_has_interactive_capacity,
         Lane::HeavyInit => {
             let capacity = if callgraph_acquisition {
                 !actor.callgraph_acquisition_inflight
@@ -3583,7 +3596,7 @@ fn try_admit_actor<C: ExecutorContext>(
     if !runnable {
         let blocker = match lane {
             Lane::Mutating if has_epoch_reader => QueueBlocker::EpochReaders,
-            Lane::PureRead | Lane::Mutating => QueueBlocker::RootCapacity,
+            Lane::PureRead | Lane::Mutating | Lane::WarmSearch => QueueBlocker::RootCapacity,
             Lane::SerialLspStatus | Lane::HeavyInit if !actor_has_interactive_capacity => {
                 QueueBlocker::RootCapacity
             }
@@ -3634,6 +3647,7 @@ fn try_admit_actor<C: ExecutorContext>(
             }
             actor.actor_total_inflight += 1;
         }
+        Lane::WarmSearch => actor.actor_total_inflight += 1,
         Lane::Mutating => {
             actor.writer_inflight = true;
             actor.shared_bind_inflight = shared_bind_gate;
@@ -3977,7 +3991,11 @@ fn run_lane_job<C: ExecutorContext>(run_job: &mut RunJob<C>) -> LaneRun {
         // publication internally. Taking the actor write gate after the command
         // constructs its response would delay completion behind maintenance and
         // park later readers behind an otherwise unnecessary writer.
-        Lane::HeavyInit => run(job),
+        // Warm searches take no scheduler mutex or epoch gate around checkout
+        // or index access, even if a view went cold in the queue. Edits still
+        // take the mutating lane and epoch gate before source-file admission
+        // and backup/checkpoint locks.
+        Lane::HeavyInit | Lane::WarmSearch => run(job),
         Lane::ProviderMetadata => {
             let _config = run_job.ctx.pin_config();
             run(job)

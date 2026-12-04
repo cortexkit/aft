@@ -1,4 +1,5 @@
 use super::wire::{ListParams, OutputParams, WatchParams, MAX_CHUNK_BYTES};
+use crate::subc::{ManagementAdmission, ManagementIdentity};
 use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::{ErrorBody, Principal};
@@ -27,15 +28,8 @@ pub(super) fn operation(body: &Value) -> &'static str {
     }
 }
 
-pub(super) fn caller_kind(
-    principal: Option<&Principal>,
-    harness: Option<&str>,
-    scoped: bool,
-) -> &'static str {
-    if !operator(principal, harness, scoped) {
-        return "other";
-    }
-    match harness {
+pub(super) fn caller_kind(identity: &ManagementIdentity) -> &'static str {
+    match identity.harness.as_deref() {
         Some(harness) if harness.starts_with("fed-phone:") => "phone",
         Some(harness) if harness.starts_with("fed-sim:") => "simulator",
         // A desktop app reaching this computer from another one.
@@ -54,23 +48,34 @@ pub(in crate::subc) fn operator_refusal(body: &Value) -> ErrorBody {
     error
 }
 
-/// Federated agent routes must never inherit the operator's authority: only
-/// the person's own paired phone, simulator or desktop app may view shells.
-/// Keep this predicate shared by route admission and request dispatch.
-pub(in crate::subc) fn operator(
+/// A federated agent must not inherit the authority of the person's paired devices.
+pub(in crate::subc) fn federated_operator(
     principal: Option<&Principal>,
     harness: Option<&str>,
     scoped: bool,
 ) -> bool {
     !scoped
-        && (matches!(principal, Some(Principal::Direct))
-            && !harness.is_some_and(crate::subc::harness_forces_untrusted)
-            || matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
-                && harness.is_some_and(|h| {
-                    h.starts_with("fed-phone:")
-                        || h.starts_with("fed-sim:")
-                        || h.starts_with("fed-app:")
-                }))
+        && matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
+        && harness.is_some_and(|h| {
+            h.starts_with("fed-phone:") || h.starts_with("fed-sim:") || h.starts_with("fed-app:")
+        })
+}
+
+fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result<(), ErrorBody> {
+    if matches!(identity.principal, Some(Principal::Direct)) {
+        return identity.require_desktop_operator(method);
+    }
+    let scoped = identity.scope.is_some()
+        || matches!(identity.admission, ManagementAdmission::ProjectFree { .. });
+    if federated_operator(
+        identity.principal.as_ref(),
+        identity.harness.as_deref(),
+        scoped,
+    ) {
+        Ok(())
+    } else {
+        Err(operator_required())
+    }
 }
 
 pub(in crate::subc) fn operator_required() -> ErrorBody {
@@ -91,15 +96,8 @@ pub(super) enum Request {
     Status { agent_ids: Option<Vec<String>> },
 }
 
-pub(super) fn admit(
-    principal: Option<&Principal>,
-    harness: Option<&str>,
-    scoped: bool,
-    body: &Value,
-) -> Result<Request, ErrorBody> {
-    if !operator(principal, harness, scoped) {
-        return Err(operator_required());
-    }
+pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Request, ErrorBody> {
+    admit_operator(identity, operation(body))?;
     let params = body
         .get("params")
         .filter(|v| !v.is_null())
@@ -149,16 +147,25 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use subc_protocol::{
+        peer::OperatorApp,
+        scope::{ScopeKind, ScopeStamp},
+    };
+
+    fn desktop() -> ManagementIdentity {
+        ManagementIdentity {
+            principal: Some(Principal::Direct),
+            operator_app: Some(OperatorApp::new("alfonso-desktop", 42)),
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn shells_v1_operator_gate_checks_every_principal_and_stamp() {
-        let direct = Principal::Direct;
+    fn shells_v1_federated_operator_gate_checks_principal_and_harness() {
         let callosum = Principal::Reserved {
             module_id: "callosum".into(),
         };
         for (principal, harness, expected) in [
-            (Some(&direct), None, true),
-            (Some(&direct), Some("fed:facade"), false),
             (Some(&callosum), Some("fed-phone:person"), true),
             (Some(&callosum), Some("fed-sim:person"), true),
             (Some(&callosum), Some("fed-app:person"), true),
@@ -169,29 +176,35 @@ mod tests {
             (Some(&callosum), None, false),
             (None, Some("fed-phone:person"), false),
         ] {
-            assert_eq!(operator(principal, harness, false), expected);
-            assert!(!operator(principal, harness, true));
+            assert_eq!(federated_operator(principal, harness, false), expected);
+            assert!(!federated_operator(principal, harness, true));
+            let mut identity = ManagementIdentity {
+                principal: principal.cloned(),
+                harness: harness.map(str::to_owned),
+                ..Default::default()
+            };
             for method in OPERATIONS {
                 let request = serde_json::json!({"method":method, "params":{"task_id":"bg_1"}});
                 if !expected {
                     assert_eq!(
-                        admit(principal, harness, false, &request)
-                            .err()
-                            .unwrap()
-                            .code,
+                        admit(&identity, &request).err().unwrap().code,
                         "shells_operator_required"
                     );
                 }
-                assert_eq!(
-                    admit(principal, harness, true, &request)
-                        .err()
-                        .unwrap()
-                        .code,
-                    "shells_operator_required"
-                );
             }
+            identity.scope = Some(ScopeStamp::new(
+                callosum.clone(),
+                "test",
+                1,
+                ScopeKind::Head,
+            ));
+            assert_eq!(
+                admit_operator(&identity, "shells.list").unwrap_err().code,
+                "shells_operator_required"
+            );
         }
         for principal in [
+            Principal::Direct,
             Principal::Unverified,
             Principal::Reserved {
                 module_id: "prefrontal-core".into(),
@@ -200,7 +213,44 @@ mod tests {
                 module_id: "cingulate".into(),
             },
         ] {
-            assert!(!operator(Some(&principal), Some("fed-phone:person"), false));
+            assert!(!federated_operator(
+                Some(&principal),
+                Some("fed-phone:person"),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn shells_v1_direct_operator_requires_the_desktop_stamp_on_an_unscoped_local_route() {
+        assert!(admit_operator(&desktop(), "shells.list").is_ok());
+        for identity in [
+            ManagementIdentity {
+                operator_app: None,
+                ..desktop()
+            },
+            ManagementIdentity {
+                operator_app: Some(OperatorApp::new("other-app", 42)),
+                ..desktop()
+            },
+            ManagementIdentity {
+                harness: Some("fed:facade".into()),
+                ..desktop()
+            },
+            ManagementIdentity {
+                scope: Some(ScopeStamp::new(
+                    Principal::Direct,
+                    "test",
+                    1,
+                    ScopeKind::Head,
+                )),
+                ..desktop()
+            },
+        ] {
+            assert_eq!(
+                admit_operator(&identity, "shells.list").unwrap_err().code,
+                "operator_carrier_required"
+            );
         }
     }
 
@@ -226,9 +276,7 @@ mod tests {
         ] {
             assert_eq!(
                 admit(
-                    Some(&Principal::Direct),
-                    None,
-                    false,
+                    &desktop(),
                     &serde_json::json!({"method":method,"params":params})
                 )
                 .err()

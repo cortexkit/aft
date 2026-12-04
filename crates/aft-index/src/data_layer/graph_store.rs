@@ -29,6 +29,26 @@ use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
 use crate::callgraph_store::join::CallgraphBlob;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static INJECTED_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes every stored graph read on this thread report `failures` as read
+/// failures, as if loading those slices had failed, until the guard drops.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn inject_read_failures_for_test(failures: Vec<String>) -> impl Drop {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            INJECTED_FAILURES.with(|injected| injected.borrow_mut().clear());
+        }
+    }
+    INJECTED_FAILURES.with(|injected| *injected.borrow_mut() = failures);
+    Clear
+}
+
 /// The sections a call-graph segment holds.
 #[must_use]
 #[doc(hidden)]
@@ -822,10 +842,15 @@ impl StoredSlices {
 
     /// Reads that failed.
     pub(crate) fn failures(&self) -> Vec<String> {
-        self.failures
+        #[allow(unused_mut)]
+        let mut failures = self
+            .failures
             .lock()
             .expect("no panics while holding it")
-            .clone()
+            .clone();
+        #[cfg(any(test, feature = "test-support"))]
+        INJECTED_FAILURES.with(|injected| failures.extend(injected.borrow().iter().cloned()));
+        failures
     }
 
     fn fail(&self, what: String) {

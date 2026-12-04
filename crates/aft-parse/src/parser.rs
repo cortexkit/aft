@@ -35,6 +35,7 @@ pub use data_langs::json_document_value;
 mod nix;
 pub mod outline_facts;
 mod reusable;
+mod swift;
 #[cfg(any(test, feature = "test-support"))]
 pub use freshness::{fresh_file_stamp, Stamp};
 #[cfg(not(any(test, feature = "test-support")))]
@@ -549,25 +550,6 @@ const KOTLIN_QUERY: &str = r#"
   (type_identifier) @type.name) @type.def
 "#;
 
-const SWIFT_QUERY: &str = r#"
-;; types
-(class_declaration
-  name: (type_identifier) @class.name) @class.def
-(protocol_declaration
-  name: (type_identifier) @interface.name) @interface.def
-
-;; functions and members
-(function_declaration
-  name: (simple_identifier) @fn.name) @fn.def
-(protocol_function_declaration
-  name: (simple_identifier) @fn.name) @fn.def
-(property_declaration
-  name: (pattern
-    bound_identifier: (simple_identifier) @var.name)) @var.def
-(typealias_declaration
-  name: (type_identifier) @type.name) @type.def
-"#;
-
 const PHP_QUERY: &str = r#"
 ;; namespaces and types
 (namespace_definition
@@ -777,7 +759,7 @@ fn query_for(lang: LangId) -> Option<&'static str> {
         LangId::Java => Some(JAVA_QUERY),
         LangId::Ruby => Some(RUBY_QUERY),
         LangId::Kotlin => Some(KOTLIN_QUERY),
-        LangId::Swift => Some(SWIFT_QUERY),
+        LangId::Swift => Some(swift::QUERY),
         LangId::Php => Some(PHP_QUERY),
         LangId::Lua => Some(LUA_QUERY),
         LangId::Perl => Some(PERL_QUERY),
@@ -2408,7 +2390,7 @@ fn extract_symbols_from_tree_unbounded<'tree>(
         LangId::Java => extract_java_symbols(source, &root, query),
         LangId::Ruby => extract_ruby_symbols(source, &root, query),
         LangId::Kotlin => extract_kotlin_symbols(source, &root, query),
-        LangId::Swift => extract_swift_symbols(source, &root, query),
+        LangId::Swift => swift::extract(source, &root, query),
         LangId::Php => extract_php_symbols(source, &root, query),
         LangId::Lua => extract_lua_symbols(source, &root, query),
         LangId::Perl => extract_perl_symbols(source, &root, query),
@@ -7340,152 +7322,6 @@ fn extract_kotlin_symbols(
                 def_node,
                 SymbolKind::TypeAlias,
                 kotlin_scope_chain(&def_node, source),
-                true,
-            );
-        }
-    }
-
-    dedup_symbols(&mut symbols);
-    Ok(symbols)
-}
-
-fn swift_scope_chain(node: &Node, source: &str) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut current = node.parent();
-
-    while let Some(parent) = current {
-        if matches!(parent.kind(), "class_declaration" | "protocol_declaration") {
-            if let Some(name_node) = parent.child_by_field_name("name") {
-                chain.push(node_text(source, &name_node).to_string());
-            }
-        }
-        current = parent.parent();
-    }
-
-    chain.reverse();
-    chain
-}
-
-fn swift_type_kind(source: &str, node: &Node) -> SymbolKind {
-    match node
-        .child_by_field_name("declaration_kind")
-        .map(|kind_node| node_text(source, &kind_node))
-    {
-        Some("struct") => SymbolKind::Struct,
-        Some("enum") => SymbolKind::Enum,
-        _ => SymbolKind::Class,
-    }
-}
-
-fn extract_swift_symbols(
-    source: &str,
-    root: &Node,
-    query: &Query,
-) -> Result<Vec<Symbol>, AftError> {
-    let lang = LangId::Swift;
-    let capture_names = query.capture_names();
-    let mut symbols = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, *root, source.as_bytes());
-
-    while let Some(m) = {
-        matches.advance();
-        matches.get()
-    } {
-        let mut class_name_node = None;
-        let mut class_def_node = None;
-        let mut interface_name_node = None;
-        let mut interface_def_node = None;
-        let mut fn_name_node = None;
-        let mut fn_def_node = None;
-        let mut var_name_node = None;
-        let mut var_def_node = None;
-        let mut type_name_node = None;
-        let mut type_def_node = None;
-
-        for cap in m.captures {
-            let Some(&name) = capture_names.get(cap.index as usize) else {
-                continue;
-            };
-            match name {
-                "class.name" => class_name_node = Some(cap.node),
-                "class.def" => class_def_node = Some(cap.node),
-                "interface.name" => interface_name_node = Some(cap.node),
-                "interface.def" => interface_def_node = Some(cap.node),
-                "fn.name" => fn_name_node = Some(cap.node),
-                "fn.def" => fn_def_node = Some(cap.node),
-                "var.name" => var_name_node = Some(cap.node),
-                "var.def" => var_def_node = Some(cap.node),
-                "type.name" => type_name_node = Some(cap.node),
-                "type.def" => type_def_node = Some(cap.node),
-                _ => {}
-            }
-        }
-
-        if let (Some(name_node), Some(def_node)) = (class_name_node, class_def_node) {
-            let kind = swift_type_kind(source, &def_node);
-            push_captured_symbol(
-                &mut symbols,
-                source,
-                lang,
-                name_node,
-                def_node,
-                kind,
-                swift_scope_chain(&def_node, source),
-                true,
-            );
-        }
-        if let (Some(name_node), Some(def_node)) = (interface_name_node, interface_def_node) {
-            push_captured_symbol(
-                &mut symbols,
-                source,
-                lang,
-                name_node,
-                def_node,
-                SymbolKind::Interface,
-                swift_scope_chain(&def_node, source),
-                true,
-            );
-        }
-        if let (Some(name_node), Some(def_node)) = (fn_name_node, fn_def_node) {
-            let scope_chain = swift_scope_chain(&def_node, source);
-            let kind = if scope_chain.is_empty() {
-                SymbolKind::Function
-            } else {
-                SymbolKind::Method
-            };
-            push_captured_symbol(
-                &mut symbols,
-                source,
-                lang,
-                name_node,
-                def_node,
-                kind,
-                scope_chain,
-                true,
-            );
-        }
-        if let (Some(name_node), Some(def_node)) = (var_name_node, var_def_node) {
-            push_captured_symbol(
-                &mut symbols,
-                source,
-                lang,
-                name_node,
-                def_node,
-                SymbolKind::Variable,
-                swift_scope_chain(&def_node, source),
-                true,
-            );
-        }
-        if let (Some(name_node), Some(def_node)) = (type_name_node, type_def_node) {
-            push_captured_symbol(
-                &mut symbols,
-                source,
-                lang,
-                name_node,
-                def_node,
-                SymbolKind::TypeAlias,
-                swift_scope_chain(&def_node, source),
                 true,
             );
         }

@@ -31,6 +31,19 @@ SHA-256. `.bench/` is ignored by git and must not be committed. The runners
 validate the exact-recall record and the complete evidence-tree digest before
 starting AFT.
 
+When staging the evidence tree for another machine, preserve file mtimes at
+nanosecond precision. The regex ranker uses modification time to break ties,
+but the evidence digest covers only names and contents. In particular, use
+explicit PAX format rather than the default `bsdtar -czf` format, which can
+round mtimes to whole seconds:
+
+```bash
+tar --format pax -czf "$archive" -C "$evidence_root" .
+```
+
+Extract into the empty evidence directory on the replay host with `tar -xzf`;
+do not reset file timestamps after extraction.
+
 ## In-tree benchmark
 
 The existing AFT fixtures are unchanged in `fixtures.json` and still use

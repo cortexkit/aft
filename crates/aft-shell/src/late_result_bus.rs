@@ -253,6 +253,7 @@ async fn run(
     };
     // SubcConsumer restores dropped daemon connections itself. Keep one consumer
     // for the process, rather than opening another on each credential retry.
+    health.share_daemon_consumer(&consumer);
     let daemon_connected = Arc::new(AtomicBool::new(true));
     let state = daemon_connected.clone();
     consumer.on_connection_state(move |event| {
@@ -304,7 +305,10 @@ async fn drive(
             bus = None;
         }
         if bus.is_none() {
-            let options = BusClientOptions::new("aft").expect("static module id");
+            let mut options = BusClientOptions::new("aft").expect("static module id");
+            // This loop already times out and retries connect. Let it see the
+            // first failure instead of hiding it behind that timeout.
+            options.startup_grace = Duration::ZERO;
             match tokio::time::timeout(IO_TIMEOUT, BusClient::connect(consumer.clone(), options))
                 .await
             {

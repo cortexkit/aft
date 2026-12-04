@@ -253,6 +253,15 @@ impl Replaced {
 }
 
 impl<B: SliceSource> OverlaySlices<B> {
+    /// Keeps the replaced and removed files over an equivalent stored base.
+    pub(crate) fn over_equivalent_base(&self, base: B) -> Self {
+        Self {
+            base,
+            replaced: Arc::clone(&self.replaced),
+            removed: self.removed.clone(),
+        }
+    }
+
     pub(crate) fn new(base: B) -> Self {
         Self {
             base,

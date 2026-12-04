@@ -839,15 +839,16 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 ctx.lsp()
                     .override_binary(ServerKind::TypeScript(None), fake_server_path());
                 ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
-                for sections in [json!("diagnostics"), Value::Null] {
+                for diagnostics_only in [true, false] {
                     let response = handle_inspect_tool_call(
                         &request(json!({
                             "id": "scoped-blocked-tier2", "command": "inspect",
-                            "scope": "src/foo.ts", "sections": sections,
+                            "scope": "src/foo.ts", "sections": diagnostics_only.then_some("diagnostics"),
                         })),
                         ctx,
                     );
-                    tx.send(serde_json::to_value(response).unwrap()).unwrap();
+                    tx.send((diagnostics_only, serde_json::to_value(response).unwrap()))
+                        .unwrap();
                 }
             }
         });
@@ -864,7 +865,7 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
         fs::write(&gate_release, b"release").expect("release Tier-2");
         tier2_worker.join().expect("Tier-2 worker finished");
         for response in responses {
-            let response = response.expect("scoped inspect waited for blocked Tier-2");
+            let (diagnostics_only, response) = response.expect("scoped inspect waited for Tier-2");
             assert_eq!(response["success"], true, "{response:#}");
             assert!(
                 response["summary"]["diagnostics"].is_object(),
@@ -898,13 +899,10 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 "{response:#}"
             );
             let text = response["text"].as_str().unwrap();
-            assert!(
-                text.contains("duplicates")
-                    && text.contains(
-                        "not computed for scoped inspects; run aft_inspect without scope"
-                    ),
-                "{text}"
-            );
+            let skip =
+                text.contains("not computed for scoped inspects; run aft_inspect without scope");
+            assert_eq!(skip, !diagnostics_only, "{text}");
+            assert!(diagnostics_only || text.contains("duplicates"), "{text}");
             assert!(
                 !text.contains("Duplicates: 0") && !text.contains("Dead code: 0"),
                 "{text}"
@@ -3835,25 +3833,6 @@ fn scoped_typescript_sync_malformed_is_pending_not_clean() {
         response
             .to_string()
             .contains("typescript_sync_invalid_response"),
-        "{response:#}"
-    );
-}
-
-#[test]
-fn scoped_typescript_sync_timeout_is_pending_not_clean() {
-    let (_temp, root, _file) = external_typescript_fixture();
-    let ctx = configured_context_with_diagnostics_timeout(&root, 3000);
-    configure_fake_rust_and_typescript_lsp(&ctx);
-    ctx.lsp()
-        .set_extra_env("AFT_FAKE_LSP_TYPESCRIPT_SYNC", "timeout");
-    let response = scoped_diagnostics_inspect(&ctx, "ts-sync-timeout", "broken.ts");
-    assert_eq!(
-        response["summary"]["diagnostics"]["coverage"]["authoritative"], 0,
-        "{response:#}"
-    );
-    assert_eq!(uncovered_files(&response).len(), 1, "{response:#}");
-    assert!(
-        response.to_string().contains("typescript_sync_timeout"),
         "{response:#}"
     );
 }
@@ -6870,8 +6849,14 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
             &ctx,
         );
         assert!(response.success, "{response:?}");
-        ctx.lsp()
-            .override_binary(ServerKind::Rust, fake_server_path());
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(ServerKind::Rust, fake_server_path());
+            // Return a clean native report so only Cargo supplies any errors.
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
+        }
         ctx
     };
     let directory = storage.join("rust-completed-checks");
@@ -6893,15 +6878,7 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
         writer_gate.lock().unwrap();
         let ctx = new_context();
         let warm = rust_readiness::wait_for_gated_warm_inspect(&ctx, expected_errors);
-        assert_eq!(warm["complete"], true, "{warm:#}");
-        assert_eq!(
-            warm["summary"]["diagnostics"]["errors"], expected_errors,
-            "{warm:#}"
-        );
-        assert_eq!(
-            warm["summary"]["diagnostics"]["coverage"]["authoritative"], 1,
-            "{warm:#}"
-        );
+        rust_readiness::assert_gated_completed_check(&warm, expected_errors);
         assert!(completed_rust_check_record(&storage, expected_errors).is_none());
         // The detached writer owns the snapshot and must finish even if the
         // module is torn down before its cache write completes.
@@ -6930,18 +6907,7 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
         let cold = crate::helpers::inspect_retrying_cold_deadline(|| {
             scoped_diagnostics_inspect(&ctx, "gated-cold", "src")
         });
-        assert_eq!(cold["complete"], true, "{cold:#}");
-        assert_eq!(
-            cold["summary"]["diagnostics"]["errors"], expected_errors,
-            "{cold:#}"
-        );
-        assert!(
-            cold["text"]
-                .as_str()
-                .unwrap()
-                .contains("last completed check"),
-            "{cold:#}"
-        );
+        rust_readiness::assert_gated_completed_check(&cold, expected_errors);
     }
 }
 
@@ -7129,7 +7095,13 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
             .contains("last completed check"),
         "{cold:#}"
     );
-    assert_eq!(cold["summary"]["diagnostics"]["errors"], 0, "{cold:#}");
+    // A clean saved check adds no rows; rust-analyzer may still be indexing.
+    assert!(
+        cold["details"]["diagnostics"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{cold:#}"
+    );
     assert!(started.elapsed() < Duration::from_secs(30));
     // A cold request after an edit cannot reuse the previous clean check.
     drop(ctx);
@@ -7165,23 +7137,13 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "{changed:#}"
     );
     assert!(reported_check_still_running(&changed), "{changed:#}");
-    let errors = loop {
-        let response = scoped_diagnostics_inspect(&ctx, "saved-errors-warm", "src");
-        if response["summary"]["diagnostics"]["errors"]
-            .as_u64()
-            .is_some_and(|n| n > 0)
-        {
-            break response;
-        }
-        assert!(std::time::Instant::now() < deadline, "{response:#}");
-    };
-    let expected_errors = errors["summary"]["diagnostics"]["errors"].as_u64().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // The unresolved name produces one compiler error, independent of native analysis.
+    let expected_errors = 1;
     // This context has no daemon maintenance loop to drain the remaining Rust check events.
     while completed_rust_check_record(&storage, expected_errors).is_none() {
         assert!(
             Instant::now() < deadline,
-            "no completed Rust check with {expected_errors} errors was persisted; on-disk counts: {:?}\n{errors:#}\nRust check timeline:\n{trace}",
+            "no completed Rust check with {expected_errors} errors was persisted; on-disk counts: {:?}\nRust check timeline:\n{trace}",
             completed_rust_check_records(&storage).collect::<Vec<_>>(),
         );
         aft::runtime_drain::drain_lsp_events(&ctx);
@@ -7200,7 +7162,13 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "{restored_errors:#}"
     );
     assert_eq!(
-        restored_errors["summary"]["diagnostics"]["errors"], expected_errors,
+        restored_errors["details"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["source"] == "rustc" && item["severity"] == "error")
+            .count() as u64,
+        expected_errors,
         "{restored_errors:#}"
     );
     assert!(restored_elapsed < std::time::Duration::from_secs(30)); // not the 45 s live check

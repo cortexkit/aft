@@ -1,5 +1,6 @@
 use super::*;
 use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK};
+use subc_transport::read_frame;
 
 /// Backoff bounds for retrying the first settings fetch after a transient
 /// control failure.
@@ -330,6 +331,7 @@ pub(super) async fn pre_ready_reply(
                     status: HealthStatus::Degraded,
                     detail: Some(WAITING_HEALTH.into()),
                     metrics: Some(json!({"settings": {"ready": false, "reason": reason}})),
+                    summary: None,
                 };
                 (
                     FrameType::Response,

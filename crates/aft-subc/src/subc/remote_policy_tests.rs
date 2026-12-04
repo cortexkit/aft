@@ -857,6 +857,7 @@ fn identity(root: &Path, session: &str, epoch: u64, scoped: bool) -> RouteIdenti
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         run_scope: OnceLock::new(),
@@ -1830,10 +1831,9 @@ fn enabled_worker_sessions_offer_runon_and_guidance_from_the_persisted_plan() {
                 .contains("When remote runs are available"),
             "{bash}"
         );
-        assert!(bash["description"]
-            .as_str()
-            .unwrap()
-            .contains("including chains and pipes"));
+        assert!(bash["description"].as_str().unwrap().contains(
+            "Only output, the exit code and return_paths files come back, so edit locally first."
+        ));
     }
 }
 
@@ -2401,7 +2401,7 @@ async fn exercise_catalog_remote_bash(
         assert!(!response.success, "{response:?}");
         assert_eq!(response.data["code"], "remote_unavailable", "{response:?}");
         assert_eq!(response.data["message"], format!(
-            "runon refused: remote refused: {reason}; command was not run; retry, or omit runon to run locally; remote job 0192a64a-1234-7000-8000-000000000001"
+            "runon refused: remote refused: {reason}; command was not run; retry on the same platform; remote job 0192a64a-1234-7000-8000-000000000001"
         ));
     } else {
         assert!(response.success, "{response:?}");

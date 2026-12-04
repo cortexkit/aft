@@ -402,6 +402,56 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
     });
 }
 
+#[test]
+fn parent_path_exclusions_apply_in_loading_and_ready_children() {
+    with_loading_child(|parent, root, storage| {
+        // Grep matches paths relative to each child checkout; glob matches
+        // them relative to the parent folder being listed.
+        let grep_include = "**/*.{rs,md},!src/lib.rs";
+        let glob_pattern = "**/*.{rs,md},!beta/**/util.rs,!**/lib.rs";
+        let grep = || {
+            crate::commands::grep::handle_grep(
+                &request(json!({
+                    "id": "parent-path-exclusions", "command": "grep", "pattern": COMMON,
+                    "include": grep_include,
+                })),
+                parent,
+            )
+            .data
+        };
+        let check = |grep_reply: Value, glob_reply: Value| {
+            let glob_paths = glob_reply["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| path.as_str().unwrap().replace('\\', "/"))
+                .collect();
+            assert_eq!(
+                (
+                    relative_files(root, matched_files(&grep_reply)),
+                    relative_files(root, glob_paths),
+                ),
+                (
+                    vec![
+                        "alpha/src/util.rs".to_string(),
+                        "beta/src/util.rs".to_string()
+                    ],
+                    vec!["alpha/src/util.rs".to_string()]
+                ),
+                "grep: {grep_reply}; glob: {glob_reply}"
+            );
+        };
+        check(grep(), glob(parent, glob_pattern));
+
+        let ready = DataCheckout::open(&root.join("beta"), storage, None).unwrap();
+        parent
+            .data_children()
+            .insert_for_test(root, &root.join("beta"), ready);
+        let indexed = settled(grep, |reply| reply["index_status"] == "Ready");
+        check(indexed, glob(parent, glob_pattern));
+    });
+}
+
 /// A ready child's unreadable folder is named in a parent glob even when
 /// another child, still building, is walked instead: walking one child says
 /// nothing about the folders the ready child's index skipped.
@@ -1002,15 +1052,78 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         "{}",
         split.data
     );
-    assert!(split.data["text"].as_str().unwrap().starts_with(&format!(
-        "[pattern `cross_parent`: 2 files matched the regex, 0 also found by the query; defined in {definition}:1]\n\n"
-    )), "{}", split.data["text"]);
+    assert!(
+        split.data["text"].as_str().unwrap().starts_with(&format!(
+            "[pattern `cross_parent`: 2 files matched the regex; defined in {definition}:1]\n\n"
+        )),
+        "{}",
+        split.data["text"]
+    );
 
     let empty = search(json!({}));
     let req = request(json!({"id":"parent-search", "command":"semantic_search"}));
     let ordinary = crate::commands::semantic_search::handle_semantic_search(&req, &parent);
     assert!(!empty.success);
     assert_eq!(empty.data, ordinary.data);
+}
+
+#[test]
+fn split_search_places_parent_header_definitions_before_cutting_pages() {
+    let parents = tempfile::tempdir().expect("parents");
+    let storage = tempfile::tempdir().expect("storage");
+    let root = std::fs::canonicalize(parents.path()).expect("canonical parent");
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
+    let query = "scheduler drains the work queue";
+    let pattern = "cross_parent";
+    init_repo(&alpha, "alpha");
+    init_repo(&beta, "beta");
+    for i in 0..12 {
+        write(&alpha, &format!("builder{i:02}.md"), query);
+    }
+    write(&beta, "src/definition.rs", "pub fn cross_parent() {}\n");
+    for repo in [&alpha, &beta] {
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "search fixtures"]);
+    }
+    let parent = {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        configure(&root, storage.path(), false)
+    };
+    wait_for_search_text_indexes(&parent, json!({"pattern": pattern}));
+    let page = |offset, top_k| {
+        search(
+            &parent,
+            json!({"query": query, "pattern": pattern, "offset": offset, "topK": top_k}),
+        )
+    };
+    let names = |reply: &Response| {
+        assert!(reply.success, "{reply:?}");
+        reply.data["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|row| row["file"].as_str().expect("file").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let definition = "beta/src/definition.rs";
+    let queries = (0..12)
+        .map(|i| format!("alpha/builder{i:02}.md"))
+        .collect::<Vec<_>>();
+    let mut expected = names(&search(&parent, json!({"query": query, "topK": 20})));
+    assert_eq!(expected[..12], queries);
+    assert!(!expected.iter().any(|file| file == definition));
+    expected.insert(3, definition.into());
+    let first = page(0, 10);
+    assert!(first.data["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .contains(definition));
+    assert_eq!(names(&first), expected[..10]);
+    assert_eq!(names(&page(10, 10)), expected[10..]);
 }
 
 #[test]

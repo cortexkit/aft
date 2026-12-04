@@ -1449,6 +1449,46 @@ fn bash_changed_files_diff_respects_configured_and_credential_read_floors() {
         .contains("SECRET_MUST_NOT_APPEAR"));
 }
 
+#[cfg(unix)]
+#[test]
+fn bash_changed_files_scan_refuses_live_link_in_credential_folder() {
+    let repo = repo();
+    let root = repo.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let credential_dir = home.join(".ssh");
+    std::fs::create_dir_all(&credential_dir).unwrap();
+    let public = root.join("public.txt");
+    std::fs::write(&public, "readable directly\n").unwrap();
+    std::os::unix::fs::symlink(&public, credential_dir.join("live.txt")).unwrap();
+    std::os::unix::fs::symlink(&credential_dir, root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&root, credential_dir.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink("home/.ssh/live.txt", root.join("first.txt")).unwrap();
+    let access = crate::access_policy::AccessPolicy::from_config(
+        &crate::config::Config::default(),
+        &root.join("storage"),
+        vec![root.clone()],
+        &home,
+    );
+    let policy = ReadPolicy::new(access, None);
+    assert!(policy.allows(&public));
+    assert!(!policy.allows(&root.join("alias/live.txt")));
+    assert!(!policy.allows(&root.join("alias/dirlink/public.txt")));
+    assert!(!policy.allows(&root.join("first.txt")));
+
+    let (journal, mut capture) = capture(&root, BashChangedFiles::Diff);
+    Arc::get_mut(&mut capture).unwrap().read_policy = Some(policy);
+    event(
+        &journal,
+        &root,
+        "alias/live.txt",
+        notify::EventKind::Modify(ModifyKind::Any),
+    );
+    let report = capture.finish();
+    assert_eq!(report.files.len(), 1, "{report:?}");
+    assert_eq!(report.files[0].reason.as_deref(), Some(NOT_SHOWN));
+    assert!(report.files[0].diff.is_none());
+}
+
 #[cfg(windows)]
 #[test]
 fn bash_changed_files_windows_read_policy_compares_path_spellings_without_rewriting() {

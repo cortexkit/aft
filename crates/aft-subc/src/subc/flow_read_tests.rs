@@ -31,6 +31,7 @@ fn identity(root: &Path, scope: Value, principal: &str) -> RouteIdentity {
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         scope: Some(serde_json::from_value(scope).unwrap()),

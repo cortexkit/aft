@@ -67,6 +67,7 @@ fn handle_restore_checkpoint_impl(
     } else {
         validate_restore_paths(&req.id, ctx, &checkpoint_paths)?
     };
+    crate::concurrent_change::add_write_paths(restore_paths.iter().map(PathBuf::as_path));
     let restored_path_strings = restore_paths
         .iter()
         .map(|path| path.display().to_string())

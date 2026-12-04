@@ -211,7 +211,7 @@ export function bridgeFor(ctx: PluginContext, cwd: string): AftProjectTransport 
   }
   // A tool call is a session using AFT: make sure the deferred startup (which
   // hands cached LSP server paths to new bridges) has run before this spawn.
-  ctx.startSessionWork?.();
+  ctx.startSessionWork?.(cwd);
   const bridge = ctx.pool.getBridge(cwd);
   bridgePools.set(bridge, ctx.pool);
   return bridge;

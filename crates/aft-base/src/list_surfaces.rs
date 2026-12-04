@@ -258,7 +258,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "SearchTrailer::shared_envelope_projection, StopState::S1MoreAtDepth, StopState::S2Exhausted, more_available, handle_external_semantic_or_hybrid_search, handle_external_grep_search, handle_semantic_or_hybrid_search, handle_grep_search, from_matches, run_engine_ranking, blast_radius_annotation_for_result, enrich_snippets_from_source_reference, enrich_snippets_from_source_with_context, read_bounded_snippet_line, truncate_chars, split_semantic_results, split_semantic_from_data, handle_split_search, reply",
+                predicate_name: "SearchTrailer::shared_envelope_projection, StopState::S1MoreAtDepth, StopState::S2Exhausted, more_available, handle_external_semantic_or_hybrid_search, handle_external_grep_search, handle_semantic_or_hybrid_search, handle_grep_search, from_matches, run_engine_ranking, recut_page, blast_radius_annotation_for_result, enrich_snippets_from_source_reference, enrich_snippets_from_source_with_context, read_bounded_snippet_line, truncate_chars, split_semantic_results, split_semantic_from_data, handle_split_search, search_with_disclosure, reply",
             },
         ],
     },
@@ -432,7 +432,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "details_for, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
+            predicate_name: "details_for, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
         }],
     },
     SurfaceEntry {
@@ -655,6 +655,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "late_results_for_consumer",
         location_or_primitive: "LATE_RESULTS_PAGE_MAX (256), SQL LIMIT cap + 1, take(cap), max_body",
         reason: "tool-provider protocol feed pagination uses entries, cursor and more, not an AFT ListEnvelope; the existing 256-entry limit and encoded reply-byte bound retain continuation through the shared cursor",
+    },
+    ExclusionEntry {
+        file: "subc/stop_session.rs",
+        enclosing_item: "bounded_reply, display_label",
+        location_or_primitive: "MAX_ITEMS, MAX_LABEL_CHARS",
+        reason: "The tool-provider stop-session/v1 control reply counts omitted items in more and limits its display labels; all selected work is still stopped regardless of the reply size.",
     },
     ExclusionEntry {
         file: "db/display_records.rs",
@@ -1240,7 +1246,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "commands/glob.rs",
-        enclosing_item: "glob_root_files_for_test, review_search_glob_lower_bound_only_counts_checked_files, review_search_indexed_glob_retains_only_the_page_and_refill_window",
+        enclosing_item: "glob_root_files_for_test, review_search_glob_lower_bound_only_counts_checked_files, review_search_indexed_glob_retains_only_the_page_and_refill_window, glob_path_exclusions_apply_before_the_page_cap",
         location_or_primitive: "DEFAULT_MAX_RESULTS",
         reason: "test-only fixtures and assertions reuse the production page size; they do not cut a reply list",
     },
@@ -1769,6 +1775,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "LineWindow",
         location_or_primitive: "SNIPPET_LINE_MAX_CHARS",
         reason: "incremental implementation of the existing per-line text window, with exactly the same ellipsis and truncation marker; bounds retained characters, not result rows",
+    },
+    ExclusionEntry {
+        file: "commands/grep.rs",
+        enclosing_item: "match_fields",
+        location_or_primitive: "STRUCTURED_LINE_BYTES",
+        reason: "bounds text inside one structured grep or search match; matching rows and locations are retained, and changed fields carry the original byte count and a truncation flag",
+    },
+    ExclusionEntry {
+        file: "commands/semantic_search/snippet_bounds.rs",
+        enclosing_item: "set_structured_snippet",
+        location_or_primitive: "STRUCTURED_SNIPPET_BYTES",
+        reason: "bounds a snippet inside one structured search result; the result and its location are retained, and a cut snippet carries the original byte count and a truncation flag",
     },
     ExclusionEntry {
         file: "data_layer/surfaces.rs",

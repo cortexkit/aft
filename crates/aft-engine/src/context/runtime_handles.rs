@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct WatcherGap {
     // Odd epochs are unverified. A delayed rescan clears only its own epoch.
     epoch: AtomicU64,
+    // The first standalone watcher's scan never withholds published views.
+    pub(super) standalone_reconcile: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     cleared: tokio::sync::Notify,
 }
@@ -28,9 +30,137 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
 }
 
 impl AppContext {
+    pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
+        let _runtime_guard = self.watcher_runtime_lock.lock();
+        let thread_live = self
+            .watcher_thread
+            .lock()
+            .as_ref()
+            .is_some_and(|runtime| !runtime.is_finished());
+        thread_live
+            && self.watcher_rx.lock().is_some()
+            && self
+                .watcher_runtime_identity
+                .lock()
+                .as_ref()
+                .is_some_and(|identity| {
+                    identity.root == root && identity.gitignore_generation == gitignore_generation
+                })
+    }
+
+    pub(super) fn watch_runtime_bytes(&self) -> Option<u64> {
+        self.watcher_thread
+            .try_lock()?
+            .as_ref()
+            .map_or(Some(0), WatcherThreadHandle::try_raw_inbox_slot_bytes)
+    }
+
+    pub(super) fn try_evict_idle_artifacts_for_root(
+        &self,
+        deleted_root: Option<&crate::path_identity::ProjectRootId>,
+        allow_standing: bool,
+    ) -> bool {
+        if self
+            .try_artifact_eviction_blocker_for_root(true, deleted_root, allow_standing)
+            .is_some()
+        {
+            return false;
+        }
+        let Some(mut semantic_index) = try_write_unpoisoned(&self.semantic_index) else {
+            return false;
+        };
+        let Some(mut backup) = self.backup.try_lock() else {
+            return false;
+        };
+        let Some(mut embedding_model) = self.semantic_embedding_model.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_events) = self.semantic_refresh_event_rx.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_requests) = self.semantic_refresh_tx.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_worker) = self.semantic_refresh_worker.try_lock() else {
+            return false;
+        };
+        // The checkouts rebuild their in-memory state from disk on the next use.
+        let Some(mut data_checkout) = self.data_checkout.try_lock() else {
+            return false;
+        };
+        let Some(mut data_external) = self.data_external.try_lock() else {
+            return false;
+        };
+        let Some(mut side_callgraphs) = self.try_idle_side_callgraphs() else {
+            return false;
+        };
+        let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
+            return false;
+        };
+        if !self.search_exact_memo.try_clear_idle() {
+            return false;
+        }
+        if !allow_standing
+            && !self.canonical_cache_root.try_lock().is_some_and(|root| {
+                root.as_deref()
+                    .is_none_or(crate::semantic_index::try_retire_root_embedding_state)
+            })
+        {
+            return false;
+        }
+        semantic_index.take();
+        backup.release_memory();
+        let released = (
+            embedding_model.take(),
+            refresh_events.take(),
+            refresh_requests.take(),
+            refresh_worker.take(),
+            data_checkout.take(),
+            std::mem::take(&mut *data_external),
+            // Release the engine without removing the saved side-copy state.
+            std::mem::take(&mut *side_callgraphs),
+            data_children.take(),
+        );
+        self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
+        self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
+        self.invalidate_semantic_refresh_probe();
+        drop((
+            embedding_model,
+            refresh_events,
+            refresh_requests,
+            refresh_worker,
+            data_checkout,
+            data_external,
+            side_callgraphs,
+        ));
+        // Checkout, native session and worker teardown may block the frame loop.
+        let _ = std::thread::Builder::new()
+            .name("aft-embedding-release".into())
+            .spawn(move || drop(released));
+        drop((semantic_index, backup));
+        self.inspect_manager.evict_idle_caches();
+        self.reset_symbol_cache();
+        self.clear_tsconfig_membership_cache();
+        true
+    }
+
     #[doc(hidden)]
     pub fn watcher_gap_pending(&self) -> bool {
         self.watcher_gap_epoch() & 1 != 0
+    }
+
+    #[doc(hidden)]
+    pub fn request_standalone_watcher_reconcile(&self) {
+        self.watcher_gap
+            .standalone_reconcile
+            .store(true, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn standalone_watcher_reconcile_pending(&self) -> bool {
+        self.watcher_gap
+            .standalone_reconcile
+            .load(Ordering::Acquire)
     }
 
     #[doc(hidden)]
@@ -72,6 +202,28 @@ impl AppContext {
     /// their retained text and call-graph views are eligible again.
     #[doc(hidden)]
     pub fn rescan_after_watcher_gap(&self, expected_generation: u64, epoch: u64) {
+        self.rescan_after_watcher_gap_from(self.watcher_drain_source(), expected_generation, epoch);
+    }
+
+    pub(crate) fn rescan_after_standalone_watcher_attachment(&self, expected_generation: u64) {
+        if !self.standalone_watcher_reconcile_pending()
+            || !self.take_initial_watcher_attachment(expected_generation)
+        {
+            return;
+        }
+        // A checkout bound after this snapshot reads disk with the watcher
+        // already live, so it does not need the attachment scan.
+        for checkout in self.watcher_gap_checkouts() {
+            checkout.rescan_watcher_gap(|_| {});
+        }
+    }
+
+    fn rescan_after_watcher_gap_from(
+        &self,
+        source: WatcherDrainSource,
+        expected_generation: u64,
+        epoch: u64,
+    ) {
         if epoch & 1 == 0
             || self.watcher_gap_epoch() != epoch
             || self.subc_unbound_quiesced()
@@ -81,8 +233,23 @@ impl AppContext {
         }
         let gap = Arc::clone(&self.watcher_gap);
         let generation = Arc::clone(&self.configure_generation);
+        let notify_status = self.status_completion_notifier();
+        let WatcherDrainSource {
+            repair, shutdown, ..
+        } = source;
+        if shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || repair.pending_native_loss().is_some()
+        {
+            return;
+        }
         let clear = move || {
             if generation.load(Ordering::Acquire) == expected_generation
+                && !shutdown
+                    .as_ref()
+                    .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
+                && repair.pending_native_loss().is_none()
                 && gap
                     .epoch
                     .compare_exchange(
@@ -95,10 +262,10 @@ impl AppContext {
             {
                 #[cfg(any(test, feature = "test-support"))]
                 gap.cleared.notify_waiters();
+                notify_status();
             }
         };
-        let mut checkouts = self.data_children.bound();
-        checkouts.extend(self.data_checkout.lock().as_ref().cloned());
+        let checkouts = self.watcher_gap_checkouts();
         if checkouts.is_empty() {
             clear();
             return;
@@ -108,14 +275,19 @@ impl AppContext {
         for checkout in checkouts {
             let remaining = remaining.clone();
             let clear = clear.clone();
-            // A failed or refused rescan leaves the gap open, rather than
-            // treating incomplete coverage as a fresh view.
+            // A failed or refused scan retries without clearing the gap.
             checkout.rescan_watcher_gap(move |scanned| {
                 if scanned && remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                     clear();
                 }
             });
         }
+    }
+
+    fn watcher_gap_checkouts(&self) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
+        let mut checkouts = self.data_children.bound();
+        checkouts.extend(self.data_checkout.lock().as_ref().cloned());
+        checkouts
     }
 
     /// Gate every watcher-maintained artifact after a watcher stops. Files

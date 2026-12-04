@@ -1006,13 +1006,11 @@ impl<'f> WriteSession<'f> {
             None => {
                 if !dir.is_dir() {
                     std::fs::create_dir_all(&dir).map_err(FamilyError::io(&dir))?;
-                    // The manifest will name a file inside this new
-                    // directory, so the directory's own entry must be
-                    // durable first: sync the folder that holds it.
-                    if let Some(parent) = dir.parent() {
-                        crate::fs::sync_dir(parent).map_err(FamilyError::io(parent))?;
-                    }
                 }
+                // A failed writer may have left a visible but unsynced
+                // directory entry. Make it durable before writing state.
+                let parent = layout.checkouts_dir();
+                crate::fs::sync_dir(&parent).map_err(FamilyError::io(&parent))?;
                 numbered_desc(&dir, STATE_PREFIX)?
                     .first()
                     .map_or(1, |(number, _)| number + 1)

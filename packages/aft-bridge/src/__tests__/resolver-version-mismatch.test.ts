@@ -16,15 +16,25 @@
  * present, so this test focuses on the version-check helper directly.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  promises as fsPromises,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import {
   __waitForIdentityWritesForTests,
   identitySidecarPath,
+  isTrustedCachedBinary,
   readBinaryIdentity,
   writeBinaryIdentitySidecar,
 } from "../binary-identity.js";
@@ -37,6 +47,10 @@ import {
   readBinaryVersion,
   __test__ as resolverTest,
 } from "../resolver.js";
+import {
+  __setOffThreadVersionProbeForTests,
+  readBinaryVersionOffThread,
+} from "../version-probe.js";
 import { writeAftFixture, writeAftVersionFixture } from "./test-utils/aft-executable-fixture.js";
 import { linkCachedExecutable } from "./test-utils/cached-executable.js";
 import { acquireEnv } from "./test-utils/env-guard.js";
@@ -45,6 +59,65 @@ import { acquireEnv } from "./test-utils/env-guard.js";
 // `.exe`) fixture names. The direct version/cache tests use native executable
 // fixtures on POSIX so they do not depend on shebang shell-script dispatch.
 const skipPosixPathLookup = process.platform === "win32";
+
+test("resolver rejects a cache file replaced during its version probe without vouching for it", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "aft-cache-probe-"));
+  const release = await acquireEnv({
+    AFT_CACHE_DIR: tmp,
+    AFT_BINARY_PATH: undefined,
+    HOME: tmp,
+    USERPROFILE: tmp,
+    PATH: "",
+  });
+  const cached = join(tmp, "bin", "v1.2.7", process.platform === "win32" ? "aft.exe" : "aft");
+  mkdirSync(dirname(cached), { recursive: true });
+  writeFileSync(cached, "first binary");
+  const replacement = join(tmp, "replacement");
+  writeFileSync(replacement, "different binary");
+  __setNpmPlatformPackageForTests(() => null);
+  __setEnsureBinaryForTests(async () => null);
+  __setOffThreadVersionProbeForTests(async (path) => {
+    expect(path).toBe(cached);
+    renameSync(replacement, path);
+    return "1.2.7";
+  });
+  try {
+    const resolved = await findBinary("1.2.7").catch((error: unknown) => error);
+    await __waitForIdentityWritesForTests();
+    expect({ resolved, trusted: isTrustedCachedBinary(cached, "1.2.7") }).toEqual({
+      resolved: expect.objectContaining({
+        message: expect.stringContaining("Could not find the `aft` binary"),
+      }),
+      trusted: false,
+    });
+  } finally {
+    __setOffThreadVersionProbeForTests(null);
+    __setNpmPlatformPackageForTests(null);
+    __setEnsureBinaryForTests(null);
+    release();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a version probe never joins an in-flight probe for a previous file stamp", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "aft-version-singleflight-"));
+  const path = join(tmp, "binary");
+  writeFileSync(path, "first binary");
+  const { promise, resolve } = Promise.withResolvers<string>();
+  let probes = 0;
+  __setOffThreadVersionProbeForTests(async () => (++probes === 1 ? promise : "1.2.8"));
+  try {
+    const first = readBinaryVersionOffThread(path);
+    writeFileSync(path, "different binary");
+    const second = readBinaryVersionOffThread(path);
+    resolve("1.2.7");
+    expect(await Promise.all([first, second])).toEqual([null, "1.2.8"]);
+    expect(probes).toBe(2);
+  } finally {
+    __setOffThreadVersionProbeForTests(null);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 describe("readBinaryVersion", () => {
   let tmpDir: string;
@@ -397,6 +470,27 @@ describe.skipIf(skipPosixPathLookup)("npm platform package copy into the version
     expect(readFileSync(cachedPath, "utf8")).toBe(readFileSync(npmBinary, "utf8"));
     expect(findBinarySync("1.2.3")).toBe(cachedPath);
     expect(execs()).toBe("");
+  });
+
+  test("Windows npm cache copy never unlinks the public executable before rename", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const target = `${cachedPath}.exe`;
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "previous bytes");
+    Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+    const rename = spyOn(fsPromises, "rename").mockImplementation(async (_from, to) => {
+      expect(to).toBe(target);
+      throw new Error("EPERM: sharing violation");
+    });
+    try {
+      expect(findBinarySync("1.2.3")).toBe(npmBinary);
+      await __waitForCacheCopiesForTests();
+      expect(rename).toHaveBeenCalledTimes(1);
+      expect(existsSync(target) && readFileSync(target, "utf8")).toBe("previous bytes");
+    } finally {
+      rename.mockRestore();
+      Object.defineProperty(process, "platform", descriptor);
+    }
   });
 
   test("a boot racing the sidecar write never runs the unrecorded cache copy", async () => {

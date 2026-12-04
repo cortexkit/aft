@@ -41,18 +41,17 @@ fn grant(path: &Path, kind: GrantKind, operation: AccessOperation) -> AccessGran
     }
 }
 
-fn cingulate() -> Option<Principal> {
-    Some(Principal::Reserved {
-        module_id: "cingulate".into(),
-    })
+fn cingulate() -> ManagementIdentity {
+    ManagementIdentity {
+        principal: Some(Principal::Reserved {
+            module_id: "cingulate".into(),
+        }),
+        ..Default::default()
+    }
 }
 
 fn request(method: &str, params: Value) -> Request {
-    admit(
-        cingulate().as_ref(),
-        &json!({"method": method, "params": params}),
-    )
-    .unwrap()
+    admit(&cingulate(), &json!({"method": method, "params": params})).unwrap()
 }
 
 fn list_all(db: &Mutex<crate::db::TrackedConnection>) -> Vec<Value> {
@@ -415,7 +414,7 @@ fn permissions_revoke_reports_stopping_only_when_running_work_lost_access() {
 }
 
 #[test]
-fn permissions_refuse_callers_other_than_cingulate_and_direct() {
+fn permissions_refuse_callers_other_than_cingulate_and_stamped_desktop() {
     let body = json!({"method": REVOKE_OPERATION, "params": {"id": "aftg_1"}});
     for principal in [
         Some(Principal::Reserved {
@@ -431,15 +430,28 @@ fn permissions_refuse_callers_other_than_cingulate_and_direct() {
         None,
     ] {
         for body in [&body, &json!({"method": LIST_OPERATION, "params": {}})] {
-            let refused = admit(principal.as_ref(), body).err().unwrap();
+            let identity = ManagementIdentity {
+                principal: principal.clone(),
+                ..Default::default()
+            };
+            let refused = admit(&identity, body).err().unwrap();
             assert_eq!(
                 refused.code, "permissions_operator_required",
                 "{principal:?}"
             );
         }
     }
-    assert!(admit(cingulate().as_ref(), &body).is_ok());
-    assert!(admit(Some(&Principal::Direct), &body).is_ok());
+    assert!(admit(&cingulate(), &body).is_ok());
+    let mut desktop = ManagementIdentity {
+        principal: Some(Principal::Direct),
+        ..Default::default()
+    };
+    assert_eq!(
+        admit(&desktop, &body).err().unwrap().code,
+        "operator_carrier_required"
+    );
+    desktop.operator_app = Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42));
+    assert!(admit(&desktop, &body).is_ok());
     // An admitted caller still sends well-formed parameters.
     for bad in [
         json!({"method": REVOKE_OPERATION, "params": {}}),
@@ -448,7 +460,7 @@ fn permissions_refuse_callers_other_than_cingulate_and_direct() {
         json!({"method": LIST_OPERATION, "params": []}),
     ] {
         assert_eq!(
-            admit(cingulate().as_ref(), &bad).err().unwrap().code,
+            admit(&cingulate(), &bad).err().unwrap().code,
             "invalid_params"
         );
     }
@@ -877,7 +889,7 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         .unwrap()
     };
 
-    let ack = request(&mut daemon, 0, 41, bind(41, cingulate())).await;
+    let ack = request(&mut daemon, 0, 41, bind(41, cingulate().principal)).await;
     assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
     let listed = result(
         &request(

@@ -101,8 +101,16 @@ fn config_language(path: &Path) -> String {
 /// [`TodoLanguage::name`]), such as `markers-markdown`.
 pub const MARKERS_PREFIX: &str = "markers-";
 
-/// Record identity is language-local: changing a downloaded grammar never invalidates a
-/// built-in language's records. Extraction always receives the bare name.
+fn builtin_language_revision(language: &str) -> Option<&'static str> {
+    match language {
+        // Swift outlines keep declaration lines and include init, deinit and subscripts.
+        "swift" => Some("swift@outline-v1"),
+        _ => None,
+    }
+}
+
+/// Qualify one language's record key without invalidating other languages'
+/// records. Extraction always receives the bare name.
 pub fn keyed_language(language: &str) -> std::borrow::Cow<'_, str> {
     if let (Some(entry), Some(version)) = (
         crate::grammar::manifest(language),
@@ -110,7 +118,9 @@ pub fn keyed_language(language: &str) -> std::borrow::Cow<'_, str> {
     ) {
         format!("{language}@{}:{version}", entry.sha256).into()
     } else {
-        language.into()
+        builtin_language_revision(language)
+            .unwrap_or(language)
+            .into()
     }
 }
 
@@ -122,24 +132,27 @@ pub fn record_key(
     aft_store::content::RecordKey::new(content, &keyed_language(language), EXTRACTOR_VERSION)
 }
 
-/// A publication with downloaded grammars cannot pair older grammar fragments
-/// with newer records another checkout wrote to the shared store.
+/// Keep old graph fragments from being paired with newer records another
+/// checkout wrote for a changed language in the shared store.
 pub(super) fn graph_version(
     state: &aft_store::checkout::CheckoutState,
 ) -> std::borrow::Cow<'static, str> {
-    let grammars: std::collections::BTreeSet<_> = state
+    let languages: std::collections::BTreeSet<_> = state
         .paths()
         .iter()
         .filter_map(|record| {
+            if builtin_language_revision(&record.language).is_some() {
+                return Some(record.language.as_str());
+            }
             let path = Path::new(std::str::from_utf8(&record.path).ok()?);
             super::grammar::downloaded_language(path)
         })
         .collect();
-    if grammars.is_empty() {
+    if languages.is_empty() {
         EXTRACTOR_VERSION.into()
     } else {
         let mut version = EXTRACTOR_VERSION.to_owned();
-        for language in grammars {
+        for language in languages {
             version.push('+');
             version.push_str(&keyed_language(language));
         }

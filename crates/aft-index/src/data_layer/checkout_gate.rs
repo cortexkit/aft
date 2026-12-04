@@ -885,7 +885,9 @@ fn settle(handle: &DataCheckout, wait: Duration) -> Result<(), String> {
                     handle.checkout().status()
                 ))
             }
-            Fresh::Failed(reason) => return Err(format!("the call graph failed: {reason}")),
+            Fresh::Failed(failure) => {
+                return Err(format!("the call graph failed: {}", failure.error))
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(

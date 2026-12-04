@@ -103,15 +103,15 @@ impl LspManager {
                 send_to.push(key);
             }
         }
-        match self.notify_captured_file_change_for_keys(
-            canonical_path,
-            content,
-            send_to,
-            captured_at,
-        ) {
-            Ok(versions) => notification.versions.extend(versions),
-            Err(error) => notification.sync_error = Some(error),
-        }
+        notification.sync_error = self
+            .send_captured_file_change(
+                canonical_path,
+                content,
+                send_to,
+                captured_at,
+                &mut notification.versions,
+            )
+            .err();
         Ok(notification)
     }
 
@@ -153,15 +153,33 @@ impl LspManager {
         server_keys: Vec<ServerKey>,
         captured_at: Instant,
     ) -> Result<Vec<(ServerKey, i32)>, LspError> {
+        let mut versions = Vec::with_capacity(server_keys.len());
+        self.send_captured_file_change(
+            canonical_path,
+            content,
+            server_keys,
+            captured_at,
+            &mut versions,
+        )?;
+        Ok(versions)
+    }
+
+    fn send_captured_file_change(
+        &mut self,
+        canonical_path: PathBuf,
+        content: &str,
+        server_keys: Vec<ServerKey>,
+        captured_at: Instant,
+        versions: &mut Vec<(ServerKey, i32)>,
+    ) -> Result<(), LspError> {
         if server_keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.end_inspect_close_exception_on_reopen(&canonical_path);
 
         let uri = uri_for_path(&canonical_path)?;
         let language_id = language_id_for_path(&canonical_path, Some(content)).to_string();
 
-        let mut versions: Vec<(ServerKey, i32)> = Vec::with_capacity(server_keys.len());
         let mut first_error = None;
         // Read once for every server's store (see `ensure_file_open`).
         let disk = DiskSnapshot::for_content(&canonical_path, content, captured_at);
@@ -208,6 +226,7 @@ impl LspManager {
                         &disk.clone().with_sync_order(sync_order),
                     );
                 }
+                self.note_document_sync_for_diagnostics(&key, &canonical_path);
                 self.queue_background_document_pull(&key, &canonical_path);
                 versions.push((key, next_version));
                 continue;
@@ -256,10 +275,11 @@ impl LspManager {
                 canonical_path.clone(),
                 &disk.clone().with_sync_order(sync_order),
             );
+            self.note_document_sync_for_diagnostics(&key, &canonical_path);
             self.queue_background_document_pull(&key, &canonical_path);
             versions.push((key, version));
         }
 
-        first_error.map_or(Ok(versions), Err)
+        first_error.map_or(Ok(()), Err)
     }
 }

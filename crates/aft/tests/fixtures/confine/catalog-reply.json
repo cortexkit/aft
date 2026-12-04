@@ -1,6 +1,6 @@
 {
-  "generation": "fca695657e8fbd1b3ef81d3752382ef195c5b8e1f297bbdd74de9464b5096b6c",
-  "catalog_digest": "fca695657e8fbd1b3ef81d3752382ef195c5b8e1f297bbdd74de9464b5096b6c",
+  "generation": "4716c47be1d7386620d5be151e9688491fe06ce24e4ce3d0813bdd111f4e5d5b",
+  "catalog_digest": "4716c47be1d7386620d5be151e9688491fe06ce24e4ce3d0813bdd111f4e5d5b",
   "tools": [
     {
       "read_only": true,
@@ -67,7 +67,7 @@
       "name": "grep",
       "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
       "semantics": 1,
-      "version": "1.0.0",
+      "version": "1.1.0",
       "modes": [
         "classic",
         "codemode",
@@ -86,6 +86,7 @@
             "type": "string"
           },
           "include": {
+            "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
             "type": "string"
           },
           "path": {
@@ -109,7 +110,7 @@
       "name": "glob",
       "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
       "semantics": 1,
-      "version": "1.0.0",
+      "version": "1.1.0",
       "modes": [
         "classic",
         "codemode",
@@ -119,7 +120,7 @@
       "capabilities": [
         "code.search/v1"
       ],
-      "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

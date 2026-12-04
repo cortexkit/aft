@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::commands::callgraph_store_adapter::serialized_response_with_view;
 use crate::commands::callgraph_store_adapter::{
     callers_result, disclose_macro_gaps, macro_gap_paths, note_callgraph_served,
     store_error_response,
@@ -45,92 +44,60 @@ fn answer_callers(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or(1)
         .min(100) as usize;
 
-    let file_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        Ok(path) => path,
+    let target = match crate::commands::data_callgraph::scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
 
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
-        };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            );
-        }
-    }
-
-    let (snapshot, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
-        "callers",
-        ctx,
-        &[file_path.as_path()],
-    ) {
+    let graph = match crate::commands::data_callgraph::ops_graph(req, "callers", ctx, &target, None)
+    {
         Ok(graph) => graph,
         Err(response) => return response,
     };
-    let started = Instant::now();
-    let include_tests = include_tests_param(req);
-    let outcome =
-        callers_result(&snapshot, &file_path, symbol, depth, include_tests).and_then(|result| {
-            let gaps = macro_gap_paths(&snapshot, &result.file)?;
-            Ok((result, gaps))
-        });
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "callers", data_view.as_ref())
-    {
-        return response;
-    }
-    let elapsed_ms = started.elapsed().as_millis();
+    graph.answer(|| {
+        let started = Instant::now();
+        let include_tests = include_tests_param(req);
+        let outcome = callers_result(graph.reader(), file_path, symbol, depth, include_tests)
+            .and_then(|result| {
+                let gaps = macro_gap_paths(graph.reader(), &result.file)?;
+                Ok((result, gaps))
+            });
+        if let Some(response) = graph.failed_reads(&req.id, "callers") {
+            return response;
+        }
+        let elapsed_ms = started.elapsed().as_millis();
 
-    match outcome {
-        Ok((result, gaps)) => {
-            slog_info!(
-                "callers: '{}' in {} → {} sites in {}ms",
-                result.symbol,
-                file_path.display(),
-                result.total_callers,
-                elapsed_ms
-            );
-            note_callgraph_served(
-                ctx,
-                "callers",
-                elapsed_ms.min(u64::MAX as u128) as u64,
-                "ok",
-            );
-            let mut response = serialized_response_with_view(
-                &req.id,
-                "callers",
-                &result,
-                data_view.as_ref(),
-                &[&file_path],
-            );
-            disclose_macro_gaps(&mut response, gaps);
-            response
+        match outcome {
+            Ok((result, gaps)) => {
+                slog_info!(
+                    "callers: '{}' in {} → {} sites in {}ms",
+                    result.symbol,
+                    file_path.display(),
+                    result.total_callers,
+                    elapsed_ms
+                );
+                note_callgraph_served(
+                    ctx,
+                    "callers",
+                    elapsed_ms.min(u64::MAX as u128) as u64,
+                    "ok",
+                );
+                let mut response = graph.serialize(&req.id, "callers", &result, &[file_path]);
+                disclose_macro_gaps(&mut response, gaps);
+                response
+            }
+            Err(error) => {
+                slog_warn!(
+                    "callers: '{}' failed after {}ms: {}",
+                    symbol,
+                    elapsed_ms,
+                    error
+                );
+                store_error_response(&req.id, "callers", error)
+            }
         }
-        Err(error) => {
-            slog_warn!(
-                "callers: '{}' failed after {}ms: {}",
-                symbol,
-                elapsed_ms,
-                error
-            );
-            store_error_response(&req.id, "callers", error)
-        }
-    }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

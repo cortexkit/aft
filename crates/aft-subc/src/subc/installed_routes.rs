@@ -23,7 +23,40 @@ pub(super) struct RouteIdentity(
     Option<aft_engine::context::MeaningOpenerGuard>,
 );
 
+impl RouteIdentityData {
+    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+        if let Some(identity) = self
+            .run_owner
+            .as_ref()
+            .and_then(|owner| owner.task_identity.as_ref())
+        {
+            return identity.clone();
+        }
+        let principal = match &self.spawn_principal {
+            AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.clone(),
+            AuthenticatedPrincipal::FirstParty => None,
+        };
+        crate::bash_background::TaskIdentity {
+            principal,
+            harness: self
+                .harness
+                .parse::<crate::harness::Harness>()
+                .map(|harness| harness.wire_label())
+                .unwrap_or_else(|_| self.harness.clone()),
+            session: self.session.clone(),
+        }
+    }
+}
+
 impl RouteIdentity {
+    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+        self.0.task_identity()
+    }
+
+    pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
+        self.into()
+    }
+
     pub(super) fn new(data: Arc<RouteIdentityData>) -> Self {
         Self(data, None)
     }

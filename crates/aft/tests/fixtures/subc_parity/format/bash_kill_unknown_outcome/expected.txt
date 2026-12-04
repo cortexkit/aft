@@ -1,0 +1,2 @@
+Task bash-unknown: fate_unknown
+Termination not confirmed. Check bash_status before starting a replacement.

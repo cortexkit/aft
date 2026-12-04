@@ -331,6 +331,7 @@ mod tests {
             secret_outbound_url(&current, "/normalized", "key=echo-fetch-key-0123456789").unwrap();
         assert!(trace.wait_for(0).is_empty(), "the protected serialization must stay owned until handover, not be replaced by an ordinary Url string");
         let request_url = Url::parse(outbound.as_str()).unwrap();
+        crate::platform_tls::install_default_provider();
         let client = Client::builder().build().unwrap();
         let request = client.get(request_url).build().unwrap();
         assert_eq!(request.url().query(), Some("key=echo-fetch-key-0123456789"));

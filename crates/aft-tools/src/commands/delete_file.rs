@@ -765,7 +765,9 @@ pub fn handle_delete_deferred_with_restriction(
     force_restrict: bool,
 ) -> crate::response_finalize::DispatchOutcome {
     use crate::response_finalize::{DispatchOutcome, PendingResponse};
+    let writer = crate::concurrent_change::new_writer(req, &ctx);
     let Some((request, reason)) = external_unbacked_request(req, &ctx) else {
+        let _writer = crate::concurrent_change::WriteScope::enter(writer);
         return DispatchOutcome::Immediate(handle_delete_file(req, &ctx));
     };
     let config = ctx.config();
@@ -777,6 +779,7 @@ pub fn handle_delete_deferred_with_restriction(
     let worker_cancellation = cancellation.clone();
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     std::thread::spawn(move || {
+        let writer = crate::concurrent_change::WriteScope::enter(writer);
         let _io = crate::bounded_io::enter(io_budget);
         let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
         let _grant_scope = crate::access_policy::scope_guard(grant_scope);
@@ -786,7 +789,9 @@ pub fn handle_delete_deferred_with_restriction(
         // Preserve the admitted no-backup decision even if a concurrent bind
         // changes the policy; this continuation must never acquire snapshots.
         let response = handle_delete_file_with_skip(&request, &ctx, Some(reason));
-        let _ = tx.send(crate::bounded_io::finish_response(response));
+        let response = crate::bounded_io::finish_response(response);
+        drop(writer);
+        let _ = tx.send(response);
     });
     DispatchOutcome::Deferred(
         PendingResponse::from_receiver(
@@ -1230,7 +1235,7 @@ fn delete_directory(
         return delete_directory_without_backups(
             req,
             ctx,
-            path,
+            (path, identity),
             original,
             op_id,
             &boundary,
@@ -1277,6 +1282,7 @@ fn delete_directory(
         .into());
     }
 
+    track_deleted_tree_files(&manifest, path, identity);
     let file_plan = plan_file_backups(&manifest);
     let mut warnings = Vec::new();
     let mut backup_ids: Vec<String> = Vec::new();
@@ -1514,6 +1520,22 @@ fn capture_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+fn track_deleted_tree_files(manifest: &TreeManifest, path: &Path, resolved_root: &Path) {
+    crate::concurrent_change::add_resolved_write_paths(manifest.entries.iter().filter_map(
+        |entry| {
+            if matches!(entry.kind, NodeKind::File { .. }) {
+                let child = entry
+                    .path
+                    .strip_prefix(path)
+                    .expect("entry belongs to the walk root");
+                Some(resolved_root.join(child))
+            } else {
+                None
+            }
+        },
+    ));
+}
+
 /// Recursively delete a directory none of whose entries would be backed up
 /// (it is under a system temp directory, or backups are disabled).
 ///
@@ -1524,7 +1546,7 @@ fn capture_now() -> std::time::Instant {
 fn delete_directory_without_backups(
     req: &RawRequest,
     ctx: &AppContext,
-    path: &Path,
+    (path, resolved_root): (&Path, &Path),
     original: &str,
     op_id: &str,
     boundary: &crate::walk_boundary::DeviceBoundary,
@@ -1572,6 +1594,7 @@ fn delete_directory_without_backups(
         .into());
     }
 
+    track_deleted_tree_files(&manifest, path, resolved_root);
     // Reuse preflight instead of enumerating the tree again in remove_dir_all.
     // Descriptor-relative removal never follows links and can stop between
     // entries, including for an explicit Cancel after some unlinks succeeded.

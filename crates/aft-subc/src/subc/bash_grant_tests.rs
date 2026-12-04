@@ -102,6 +102,7 @@ fn grant_test_route(
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         run_owner: None,

@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u64) {
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert_eq!(response["complete"], true, "{response:#}");
+    assert_eq!(diagnostics["errors"], expected_errors, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["authoritative"], 1, "{response:#}");
+    assert!(
+        response["text"]
+            .as_str()
+            .unwrap()
+            .contains("from the last completed check"),
+        "{response:#}"
+    );
+}
+
 pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(120);
     let pause = Duration::from_millis(50);
@@ -375,6 +389,8 @@ fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_c
         }),
         "the compiler result must not mask the native pull failure: {response:#}"
     );
+    // The saved compiler row is complete evidence from a different source
+    // than the cancelled native pull, which still leaves the file uncovered.
     assert!(
         response["details"]["diagnostics"]
             .as_array()
@@ -386,8 +402,8 @@ fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_c
                     && item["message"]
                         .as_str()
                         .is_some_and(|message| message.starts_with("fake compile error"))
-                    && item["complete"] == false
+                    && item["complete"] == true
             }),
-        "the compiler result must remain visible without certifying the file: {response:#}"
+        "the certified compiler row must remain complete without certifying the native report: {response:#}"
     );
 }

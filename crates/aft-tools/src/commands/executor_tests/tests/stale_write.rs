@@ -168,6 +168,80 @@ fn stale_write_batch_two_roots() {
 fn stale_write_patch_two_roots() {
     race(Tool::Patch);
 }
+
+#[test]
+fn stale_write_hashline_move_waits_for_both_paths() {
+    use crate::edit::mutation::lock_files;
+    use crate::hashline::integration::RegistrationRequest;
+
+    for hold_destination in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let source = root.join("source.ts");
+        let dest = root.join("dest.ts");
+        std::fs::write(&source, ORIGINAL).unwrap();
+        std::fs::write(&dest, "// original destination\n").unwrap();
+        let ctx = context(&root);
+        let session = "hashline-writer";
+        let registration = ctx.hashline_bindings().register(
+            &root,
+            session,
+            RegistrationRequest {
+                configured_enabled: true,
+                edit_slot_survives: true,
+                read_slot_survives: true,
+            },
+        );
+        assert!(registration.effective);
+        let read: RawRequest = serde_json::from_value(json!({
+            "id": "tag-source", "command": "read", "session_id": session,
+            "file": source, "_hashline_requested_path": "source.ts"
+        }))
+        .unwrap();
+        let read = crate::commands::read::handle_read(&read, &ctx);
+        let tag = read.data["hashline_tag"].as_str().expect("tagged read");
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "move-source", "command": "hashline_edit", "session_id": session,
+            "patch": format!("[source.ts#{tag}]\nMV dest.ts")
+        }))
+        .unwrap();
+
+        let executor = test_executor(4, 2, 3, 2);
+        let root_id = ProjectRootId::from_path(&root).unwrap();
+        executor.register_actor(root_id.clone(), ctx);
+        let held = if hold_destination { &dest } else { &source };
+        let admission = lock_files(&[held]);
+        let (arrived, arrival) = crossbeam_channel::bounded(1);
+        set_before_check(held, Some(Arc::new(move || arrived.send(()).unwrap())));
+        let _hook = Hook(held.clone());
+        let reply = executor.submit(
+            root_id,
+            Lane::Mutating,
+            req.id.clone(),
+            Box::new(move |ctx| crate::commands::hashline::handle_edit(&req, ctx)),
+        );
+        arrival
+            .recv_timeout(Duration::from_secs(10))
+            .expect("MV observed its baselines");
+        let early = reply.recv_timeout(Duration::from_secs(1));
+        assert!(
+            matches!(early, Err(crossbeam_channel::RecvTimeoutError::Timeout)),
+            "MV completed while admission was held for {held:?}: {early:?}"
+        );
+        std::fs::write(held, "// admitted writer\n").unwrap();
+        drop(admission);
+
+        let reply = reply.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!reply.success, "{reply:?}");
+        assert_eq!(reply.data["stop_reason"], "hashline_baseline_drift");
+        assert_eq!(
+            std::fs::read_to_string(held).unwrap(),
+            "// admitted writer\n"
+        );
+        assert!(source.exists() && dest.exists());
+    }
+}
+
 #[test]
 fn stale_write_ast_two_roots() {
     race(Tool::Ast);

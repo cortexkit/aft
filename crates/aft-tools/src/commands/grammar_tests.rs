@@ -288,7 +288,7 @@ fn callers(view: &CheckoutView, file: &str) -> Value {
 }
 
 #[test]
-fn luau_s4_keyed_language_preserves_every_builtin_key() {
+fn luau_s4_keyed_language_preserves_unrelated_builtin_keys() {
     let content = ContentKey::of(b"unchanged");
     // Pins the shared extractor version so that a Luau change can never move a
     // built-in language's record keys. Update it only together with a deliberate
@@ -337,9 +337,16 @@ fn luau_s4_keyed_language_preserves_every_builtin_key() {
         "markers-markdown",
         "config",
     ] {
+        // Swift's outline extractor has its own revision; every other
+        // built-in still uses the original language key.
+        let keyed_language = if language == "swift" {
+            "swift@outline-v1"
+        } else {
+            language
+        };
         assert_eq!(
             crate::data_layer::content::record_key(content, language),
-            aft_store::content::RecordKey::new(content, language, ORIGINAL_EXTRACTOR)
+            aft_store::content::RecordKey::new(content, keyed_language, ORIGINAL_EXTRACTOR)
         );
     }
     assert_ne!(

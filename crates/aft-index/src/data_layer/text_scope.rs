@@ -8,12 +8,11 @@
 //! uses the view's paths and modification times; its single-checkout page
 //! needs only the rows that its presence check could examine.
 //!
-//! A path changed since the publication is listed as it is on disk now:
-//! with its current modification time when it is a file, and not at all
-//! when the change was a deletion or the path is now a symlink or a folder.
-//! A path that went from disk with no change recorded for it stays listed,
-//! so a reply that reads it says it was not on disk, as today's replies do
-//! for an index that is out of date.
+//! For paths changed since publication, the checkout's live membership
+//! decides which paths are eligible. An eligible file has its current
+//! modification time; it is left out if it is now a symlink or a folder.
+//! If a file disappears from disk but remains in the checkout view's
+//! membership, it stays listed so the reply can report it missing.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -23,7 +22,8 @@ use aft_store::checkout::{PathKind, PathRecord};
 use aft_store::text::{plan_pattern, Query, Scope};
 
 use crate::data_layer::checkout::{CheckoutView, DataError};
-use crate::data_layer::host::{IndexHost, TextView};
+use crate::data_layer::host::{IndexHost, TextSource, TextView};
+use crate::data_layer::runtime::MissingSourceRepair;
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{FileEntry, PathFilters, SearchIndexSnapshot, DEFAULT_MAX_FILE_SIZE};
 
@@ -33,7 +33,7 @@ use crate::search_index::{FileEntry, PathFilters, SearchIndexSnapshot, DEFAULT_M
 #[doc(hidden)]
 pub fn ready_view(ctx: &(impl IndexHost + ?Sized)) -> Option<CheckoutView> {
     match text_view(ctx) {
-        TextView::Ready(view) => Some(view),
+        TextView::Ready(source) => Some(source.view),
         _ => None,
     }
 }
@@ -51,6 +51,7 @@ pub(crate) fn text_view(ctx: &(impl IndexHost + ?Sized)) -> TextView {
 #[doc(hidden)]
 pub struct ViewScope {
     view: CheckoutView,
+    repair: Option<MissingSourceRepair>,
     /// The root as a checkout path, `/`-separated; empty for the whole
     /// checkout.
     relative: Vec<u8>,
@@ -85,16 +86,18 @@ impl ViewScope {
             .into_iter()
             .filter(|path| in_scope(&relative, path))
             .map(|path| {
-                let now = match absolute(&root, &path).map(std::fs::symlink_metadata) {
-                    Some(Ok(metadata)) if metadata.is_file() => {
-                        OnDisk::File(metadata.len(), metadata.modified().unwrap_or(UNIX_EPOCH))
-                    }
-                    Some(Ok(_)) => OnDisk::Absent,
-                    // The text plane holds nothing for a recorded deletion.
-                    _ => match view.path_text(&path) {
-                        Ok(None) => OnDisk::Absent,
+                // The scan that supplies grep's candidates also records membership.
+                // A newly ignored file is no longer a member even if it still exists.
+                let now = if view.current_state().get(&path).is_none() {
+                    OnDisk::Absent
+                } else {
+                    match absolute(&root, &path).map(std::fs::symlink_metadata) {
+                        Some(Ok(metadata)) if metadata.is_file() => {
+                            OnDisk::File(metadata.len(), metadata.modified().unwrap_or(UNIX_EPOCH))
+                        }
+                        Some(Ok(_)) => OnDisk::Absent,
                         _ => OnDisk::Stale,
-                    },
+                    }
                 };
                 (path, now)
             })
@@ -103,9 +106,16 @@ impl ViewScope {
         test_hooks::note_answer();
         Some(Self {
             view,
+            repair: None,
             relative,
             changed,
         })
+    }
+
+    pub(crate) fn for_source(source: &TextSource, search_root: &Path) -> Option<Self> {
+        let mut scope = Self::of(source.view.clone(), search_root)?;
+        scope.repair = Some(source.checkout.missing_source_repair());
+        Some(scope)
     }
 
     /// Whether the scope is the whole checkout, which always answers from
@@ -182,7 +192,9 @@ impl ViewScope {
                 };
                 self.entry(&path, size, modified)
             });
-        Ok(self.snapshot(files))
+        Ok(self
+            .snapshot(files)
+            .with_missing_source_repair(self.repair.clone()))
     }
 
     /// Every file in scope with its modification time, without a search snapshot.

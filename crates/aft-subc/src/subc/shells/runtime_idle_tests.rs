@@ -82,6 +82,7 @@ async fn shells_v1_last_watch_stops_collection_and_reopens_with_current_first_fr
     let _stop = service.stop.clone().drop_guard();
     let identity = ManagementIdentity {
         principal: Some(subc_protocol::Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
         ..Default::default()
     };
     let metrics = Arc::new(DispatchPathMetrics::new());

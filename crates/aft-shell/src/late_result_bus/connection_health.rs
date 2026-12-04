@@ -1,11 +1,14 @@
 use std::{
-    sync::Arc,
+    sync::{mpsc, Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
 use cortexkit_bus_client::BusClient;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use subc_client_rs::{ServerDescription, SubcConsumer};
+use tokio::{runtime::Handle, sync::watch};
+
+const DESCRIBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 enum State {
@@ -13,17 +16,51 @@ enum State {
     Reconnecting { since: Instant },
 }
 
-/// The reachability of the shared bus client for this attached module session.
+struct Connection {
+    state: Mutex<State>,
+    daemon_consumer: OnceLock<(Weak<SubcConsumer>, Handle)>,
+}
+
+/// Bus connectivity and access to daemon diagnostics for this module session.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct ConnectionHealth(Arc<Mutex<State>>);
+pub struct ConnectionHealth(Arc<Connection>);
 
 impl ConnectionHealth {
     #[doc(hidden)]
     pub fn connecting() -> Self {
-        Self(Arc::new(Mutex::new(State::Reconnecting {
-            since: Instant::now(),
-        })))
+        Self(Arc::new(Connection {
+            state: Mutex::new(State::Reconnecting {
+                since: Instant::now(),
+            }),
+            daemon_consumer: OnceLock::new(),
+        }))
+    }
+
+    pub(super) fn share_daemon_consumer(&self, consumer: &Arc<SubcConsumer>) {
+        let _ = self
+            .0
+            .daemon_consumer
+            .set((Arc::downgrade(consumer), Handle::current()));
+    }
+
+    /// Blocks the rollup thread briefly. Do not call from a reply handler.
+    #[doc(hidden)]
+    pub fn describe_daemon(&self) -> Option<ServerDescription> {
+        let (consumer, runtime) = self.0.daemon_consumer.get()?;
+        let consumer = consumer.upgrade()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        // Poll on the consumer's runtime so SDK reconnect work stays on it.
+        let task = runtime.spawn(async move {
+            let _ = reply.send(consumer.server_describe().await.ok());
+        });
+        match result.recv_timeout(DESCRIBE_TIMEOUT) {
+            Ok(description) => description,
+            Err(_) => {
+                task.abort();
+                None
+            }
+        }
     }
 
     #[doc(hidden)]
@@ -32,14 +69,14 @@ impl ConnectionHealth {
     }
 
     fn reconnecting_at(&self, now: Instant) -> Option<Duration> {
-        match *self.0.lock() {
+        match *self.0.state.lock() {
             State::Connected => None,
             State::Reconnecting { since } => Some(now.saturating_duration_since(since)),
         }
     }
 
     fn sample(&self, now: Instant, read: impl FnOnce(Instant) -> State) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.0.state.lock();
         let since = match *state {
             State::Connected => now,
             State::Reconnecting { since } => since,

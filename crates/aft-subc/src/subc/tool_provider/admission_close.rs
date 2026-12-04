@@ -80,7 +80,10 @@ impl LedgerEdge {
                 return true;
             }
             if self.retire_wait(*key, wait) {
-                frames.push(wait.admission.released_frame());
+                frames.push(
+                    wait.admission
+                        .released_frame_for_close(wait.attached_repeat),
+                );
             }
             false
         });

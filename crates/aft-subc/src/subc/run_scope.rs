@@ -334,6 +334,13 @@ impl RunScopes {
         self.waits.cancel(route, corr)
     }
 
+    pub(super) fn stop_for_owner(
+        &self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        self.waits.stop_for_owner(owner)
+    }
+
     pub(super) fn resume(&self, ready: Ready) -> Option<DecodedFrame> {
         self.waits.resume(ready)
     }

@@ -283,6 +283,13 @@ mod ref_site_tests {
 /// count a checkout's call graph through the source it serves.
 #[doc(hidden)]
 pub trait SliceSource: aft_store::heap::HeapBytes {
+    /// Request-local admission for a stored member, including edge targets.
+    fn admits_file(&self, _path: &str) -> bool {
+        true
+    }
+    fn restricts_paths(&self) -> bool {
+        false
+    }
     fn slice(&self, path: &str) -> Option<Arc<FileSlice>>;
     /// Every file with an edge to `target_symbol` in `target_file`.
     fn caller_files(&self, target_file: &str, target_symbol: &str) -> BTreeSet<String>;
@@ -295,9 +302,18 @@ pub trait SliceSource: aft_store::heap::HeapBytes {
     fn files_of_language(&self, language: &str) -> BTreeSet<String>;
     /// Every file, in path order.
     fn files(&self) -> Vec<String>;
+    fn indexed_file_count(&self) -> usize {
+        self.files().len()
+    }
 }
 
 impl<T: SliceSource + ?Sized> SliceSource for Arc<T> {
+    fn admits_file(&self, path: &str) -> bool {
+        (**self).admits_file(path)
+    }
+    fn restricts_paths(&self) -> bool {
+        (**self).restricts_paths()
+    }
     fn slice(&self, path: &str) -> Option<Arc<FileSlice>> {
         (**self).slice(path)
     }
@@ -315,6 +331,9 @@ impl<T: SliceSource + ?Sized> SliceSource for Arc<T> {
     }
     fn files(&self) -> Vec<String> {
         (**self).files()
+    }
+    fn indexed_file_count(&self) -> usize {
+        (**self).indexed_file_count()
     }
 }
 
@@ -473,6 +492,9 @@ pub struct SliceReader<S> {
     project_root: PathBuf,
     project_key: String,
 }
+
+mod admission;
+pub use admission::AdmittedSlices;
 
 impl<S: SliceSource> SliceReader<S> {
     #[doc(hidden)]
@@ -677,6 +699,40 @@ impl<S: SliceSource> SliceReader<S> {
         (Some(slice.node_id(handle).to_string()), node)
     }
 
+    fn admits_reference(&self, reference: RefView<'_>) -> bool {
+        !self.source.restricts_paths()
+            || reference
+                .target()
+                .is_none_or(|(file, _)| self.source.admits_file(file))
+    }
+
+    /// Whether a call or construction written in a readable file is listed
+    /// as unresolved, given its edges. A call whose every resolution lies in
+    /// files the request may not read is listed too, under the name the
+    /// caller wrote, so it looks the same as a call nothing defines and does
+    /// not reveal which names a denied file defines.
+    ///
+    /// Known limit: resolution ran over every file, so a denied definition
+    /// can still change which readable candidate the resolver picked, or
+    /// make the call ambiguous.
+    fn lists_as_unresolved(&self, reference: RefView<'_>, edges: &[EdgeView<'_>]) -> bool {
+        let denied_target = reference
+            .target()
+            .is_some_and(|(file, _)| !self.source.admits_file(file));
+        let denied_edge = edges
+            .iter()
+            .any(|edge| !self.source.admits_file(edge.target_file()));
+        if denied_target || denied_edge {
+            return reference
+                .target()
+                .is_none_or(|(file, _)| !self.source.admits_file(file))
+                && edges
+                    .iter()
+                    .all(|edge| !self.source.admits_file(edge.target_file()));
+        }
+        !reference.resolved() && !edges.iter().any(|edge| self.edge_kind(*edge) == "call")
+    }
+
     /// An edge's kind as stored: a construction is a call when its target
     /// is a function or method, otherwise a value reference.
     fn edge_kind(&self, edge: EdgeView<'_>) -> &'static str {
@@ -702,6 +758,9 @@ impl<S: SliceSource> SliceReader<S> {
         target_file: &str,
         target_symbol: &str,
     ) -> Vec<(CallerKey, StoreCallSite)> {
+        if !self.source.admits_file(target_file) {
+            return Vec::new();
+        }
         let mut sites = Vec::new();
         for file in self.source.caller_files(target_file, target_symbol) {
             let Some(slice) = self.source.slice(&file) else {
@@ -769,6 +828,7 @@ impl<S: SliceSource> SliceReader<S> {
     ) -> (HashMap<(String, String), Vec<StoreCallSite>>, bool, usize) {
         let wanted = targets
             .iter()
+            .filter(|(file, _)| self.source.admits_file(file))
             .map(|(file, symbol)| (file.as_str(), symbol.as_str()))
             .collect::<BTreeSet<_>>();
         let mut files = BTreeSet::new();
@@ -870,7 +930,10 @@ impl<S: SliceSource> SliceReader<S> {
         };
         let mut calls = Vec::new();
         for edge in slice.edges() {
-            if edge.source() != source || self.edge_kind(edge) != "call" {
+            if edge.source() != source
+                || !self.source.admits_file(edge.target_file())
+                || self.edge_kind(edge) != "call"
+            {
                 continue;
             }
             let Some(reference) = edge.reference() else {
@@ -917,7 +980,10 @@ impl<S: SliceSource> SliceReader<S> {
                 let Some(reference) = edge.reference_index() else {
                     continue;
                 };
-                if remaining.contains(&reference) && self.edge_kind(edge) == "call" {
+                if remaining.contains(&reference)
+                    && (!self.source.admits_file(edge.target_file())
+                        || self.edge_kind(edge) == "call")
+                {
                     found.insert(reference);
                     remaining.remove(&reference);
                     if remaining.is_empty() {
@@ -1001,7 +1067,7 @@ impl<S: SliceSource> SliceReader<S> {
             }
             let mut groups = BTreeMap::<(u64, u64), Vec<u32>>::new();
             for reference in slice.references() {
-                if !matches!(reference.kind(), "call" | "construction") || reference.resolved() {
+                if !matches!(reference.kind(), "call" | "construction") {
                     continue;
                 }
                 if name_index.is_some() {
@@ -1012,10 +1078,10 @@ impl<S: SliceSource> SliceReader<S> {
                         continue;
                     }
                 }
-                let has_call_edge = edges_by_ref
+                let edges = edges_by_ref
                     .get(&reference.index())
-                    .is_some_and(|edges| edges.iter().any(|edge| self.edge_kind(*edge) == "call"));
-                if has_call_edge {
+                    .map_or(&[][..], Vec::as_slice);
+                if !self.lists_as_unresolved(reference, edges) {
                     continue;
                 }
                 groups
@@ -1063,6 +1129,15 @@ fn unused(operation: &str) -> CallGraphStoreError {
 }
 
 impl<S: SliceSource> CallGraphRead for SliceReader<S> {
+    fn restricts_paths(&self) -> bool {
+        self.source.restricts_paths()
+    }
+
+    fn admits_auxiliary_path(&self, absolute: &Path) -> bool {
+        absolute
+            .to_str()
+            .is_some_and(|path| self.source.admits_file(path))
+    }
     fn project_root(&self) -> &Path {
         &self.project_root
     }
@@ -1086,6 +1161,9 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
                 continue;
             };
             for edge in slice.edges() {
+                if !self.source.admits_file(edge.target_file()) {
+                    continue;
+                }
                 let Some(source) = slice.node(edge.source()) else {
                     continue;
                 };
@@ -1103,7 +1181,7 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
     }
 
     fn indexed_file_count(&self) -> Result<usize> {
-        Ok(self.source.files().len())
+        Ok(self.source.indexed_file_count())
     }
 
     fn node_for(&self, file_rel: &Path, symbol: &str) -> Result<StoreNode> {
@@ -1287,18 +1365,41 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         let Some(caller) = slice.handle_of(node.node_id()) else {
             return Ok(Vec::new());
         };
-        let wanted = slice
+        // A resolved call can be listed only when its resolutions are all
+        // hidden from this request (see `lists_as_unresolved`).
+        let restricts = self.source.restricts_paths();
+        let candidates = slice
             .references()
             .filter(|reference| {
                 reference.caller() == Some(caller)
                     && reference.kind() == "call"
-                    && !reference.resolved()
+                    && (restricts || !reference.resolved())
             })
             .collect::<Vec<_>>();
-        let call_edges = self.call_edge_references(&slice, &wanted);
-        let mut calls = wanted
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted = candidates
+            .iter()
+            .map(RefView::index)
+            .collect::<HashSet<_>>();
+        let mut edges_by_ref = HashMap::<u32, Vec<EdgeView<'_>>>::new();
+        for edge in slice.edges() {
+            if let Some(reference) = edge
+                .reference_index()
+                .filter(|index| wanted.contains(index))
+            {
+                edges_by_ref.entry(reference).or_default().push(edge);
+            }
+        }
+        let mut calls = candidates
             .into_iter()
-            .filter(|reference| !call_edges.contains(&reference.index()))
+            .filter(|reference| {
+                let edges = edges_by_ref
+                    .get(&reference.index())
+                    .map_or(&[][..], Vec::as_slice);
+                self.lists_as_unresolved(*reference, edges)
+            })
             .map(|reference| {
                 (
                     (reference.byte_start(), reference.line(), reference.ref_id()),
@@ -1310,6 +1411,46 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         Ok(calls.into_iter().map(|(_, call)| call).collect())
     }
 
+    fn omitted_call_spans_of(&self, node: &StoreNode) -> Result<Vec<(usize, usize)>> {
+        if !self.source.restricts_paths() {
+            return Ok(Vec::new());
+        }
+        let Some(slice) = self.source.slice(&node.file) else {
+            return Ok(Vec::new());
+        };
+        let Some(caller) = slice.handle_of(node.node_id()) else {
+            return Ok(Vec::new());
+        };
+        let mut spans = BTreeSet::new();
+        let mut record = |reference: RefView<'_>| {
+            if let (Ok(start), Ok(end)) = (
+                usize::try_from(reference.byte_start()),
+                usize::try_from(reference.byte_end()),
+            ) {
+                spans.insert((start, end));
+            }
+        };
+        for reference in slice.references() {
+            if reference.caller() == Some(caller)
+                && matches!(reference.kind(), "call" | "construction")
+                && !self.admits_reference(reference)
+            {
+                record(reference);
+            }
+        }
+        for edge in slice.edges() {
+            if edge.source() == caller
+                && matches!(edge.kind(), "call" | "construction")
+                && !self.source.admits_file(edge.target_file())
+            {
+                if let Some(reference) = edge.reference() {
+                    record(reference);
+                }
+            }
+        }
+        Ok(spans.into_iter().collect())
+    }
+
     fn macro_template_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreUnresolvedCall>> {
         let Some(slice) = self.source.slice(&node.file) else {
             return Ok(Vec::new());
@@ -1317,6 +1458,10 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         let Some(caller) = slice.handle_of(node.node_id()) else {
             return Ok(Vec::new());
         };
+        // A template call is shown under the name the template writes, and
+        // the caller matches that name against readable symbols itself: the
+        // stored target is never shown, so a target in a denied file must not
+        // drop the call either (see `lists_as_unresolved`).
         let mut calls = slice
             .references()
             .filter(|reference| {
@@ -1360,7 +1505,12 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
             };
             let starts = found.iter().map(Vec::len).collect::<Vec<_>>();
             for reference in slice.references() {
-                if reference.short_name_index() != Some(name) {
+                // Template calls are matched again by name against readable
+                // symbols, as in `macro_template_calls_of`.
+                if reference.short_name_index() != Some(name)
+                    || (reference.kind() != crate::callgraph_store::MACRO_BODY_CALL_REF_KIND
+                        && !self.admits_reference(reference))
+                {
                     continue;
                 }
                 let Some(slot) = kinds.iter().position(|(kind, _)| reference.kind() == *kind)

@@ -86,6 +86,9 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod session_stop;
+use session_stop::scope_remote_cancel;
+pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
@@ -342,38 +345,6 @@ enum PtyOutputDrainPoll {
     Pending,
     Ready,
     Incomplete(&'static str),
-}
-
-/// What a kill does after it releases the task's state lock. See
-/// [`BgTaskRegistry::kill_with_status_reason`].
-enum KillSignalPlan {
-    /// Nothing to signal; the locked step already settled the task.
-    Nothing,
-    /// Another kill is signaling this task; wait for its outcome.
-    AwaitOtherKill,
-    /// The task is already terminal and its process group is evidently still
-    /// its own: the leader or a member a check found is still running in it.
-    TerminalSurvivors { pgid: i32, live_count: usize },
-    /// Signal a piped task's process group and reap its direct child.
-    Piped {
-        pgid: Option<i32>,
-        child_pid: Option<u32>,
-        child: Option<Child>,
-    },
-    /// The task had already exited; close its retired PTY runtime, if any.
-    RetirePty(Option<PtyRuntime>),
-    /// A Windows PTY has an exit marker, but its reader must drain before a
-    /// natural completion can be published, even when observed by a kill.
-    #[cfg(any(windows, test, feature = "test-support"))]
-    DrainPty,
-    /// Signal a PTY task's process group, then close its pseudoterminal so
-    /// the PTY reader reaches end-of-file.
-    Pty {
-        pid: Option<u32>,
-        master: Option<Box<dyn portable_pty::MasterPty + Send>>,
-        /// What proves the group, gathered before the leader was hung up.
-        evidence: Option<verified_kill::GroupEvidence>,
-    },
 }
 
 /// Longest a completion notice waits for a process-group check another caller
@@ -726,6 +697,9 @@ pub struct BgTaskSnapshot {
     /// Result of probing cancellation of a finished task whose outcome is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_cancel: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub stop_evidence: Option<SessionStopOutcome>,
     /// The task's own kill deadline, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_kill: Option<HardKillDeadline>,
@@ -1022,6 +996,7 @@ pub struct ScopeKillReport {
 
 mod cancelled_notices;
 mod completion_listener;
+mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "scratch_retention.rs"]
 mod scratch_retention;
@@ -1362,7 +1337,7 @@ pub struct BashDrainReplyCache(Arc<Mutex<BashDrainReplyState>>);
 
 #[derive(Clone, Default)]
 pub struct BashDrainReplyState {
-    pub(crate) completion_finished_at: Option<u64>,
+    pub completion_finished_at: Option<u64>,
     pub completion_delivered: bool,
     pub(crate) runner_completion_offers: usize,
     pub execution_note: Option<String>,
@@ -1680,13 +1655,7 @@ impl Drop for DeferredDbWrites<'_> {
     }
 }
 
-pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
-
-pub struct ArtifactPage {
-    pub bytes: Vec<u8>,
-    pub next_offset: u64,
-    pub has_more: bool,
-}
+pub use super::capture_cut::{ArtifactPage, ARTIFACT_PAGE_BYTES};
 
 fn completion_matches_session(completion: &BgCompletion, session_id: Option<&str>) -> bool {
     session_id
@@ -2099,32 +2068,19 @@ impl BgTaskRegistry {
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        let (mut file, len) = super::persistence::sample_task_artifact(&task.paths, artifact)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        #[cfg(test)]
-        ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
-            if let Some(run) = hook.borrow_mut().take() {
-                run(&task.paths);
+        super::capture_cut::read_page_with(&task.paths, artifact, offset, || {
+            #[cfg(test)]
+            ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
+                if let Some(run) = hook.borrow_mut().take() {
+                    run(&task.paths);
+                }
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
+                std::thread::sleep(delay);
             }
-        });
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
-            std::thread::sleep(delay);
-        }
-        let start = offset.min(len);
-        let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-        let bytes = file
-            .read_range(start, requested)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        let next_offset = start + bytes.len() as u64;
-        // A short/empty read reached the handle's current EOF, even if its
-        // length shrank after the sample. Do not spin on a stale sampled end.
-        let has_more = bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-        Ok(ArtifactPage {
-            bytes,
-            next_offset,
-            has_more,
         })
+        .map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn read_artifact(
@@ -7373,11 +7329,11 @@ impl BgTaskRegistry {
             if let Some((harness, pool)) =
                 self.db_harness_and_pool_for_session(&metadata.session_id)
             {
-                let harness = metadata.harness.as_deref().unwrap_or(&harness);
+                let harness = metadata.harness.clone().unwrap_or(harness);
                 let lookup = match pool.lock() {
                     Ok(conn) => crate::db::bash_tasks::get_bash_task(
                         &conn,
-                        harness,
+                        &harness,
                         &metadata.session_id,
                         &metadata.task_id,
                     )
@@ -7386,16 +7342,7 @@ impl BgTaskRegistry {
                 };
                 match lookup {
                     Ok(Some(row)) => {
-                        let checkpoint_ack = row.completion_delivered
-                            && serde_json::from_str::<serde_json::Value>(&row.metadata)
-                                .ok()
-                                .is_some_and(|snapshot| {
-                                    snapshot
-                                        .get("completion_delivered")
-                                        .and_then(serde_json::Value::as_bool)
-                                        == Some(false)
-                                });
-                        metadata.completion_delivered |= row.completion_delivered;
+                        let checkpoint_ack = promotion::reconcile_completion(&mut metadata, &row);
                         if checkpoint_ack {
                             // Checkpoint only the authoritative acknowledgement,
                             // not this potentially older recovery snapshot. The
@@ -7406,7 +7353,7 @@ impl BgTaskRegistry {
                                         pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
                                     crate::db::bash_tasks::checkpoint_bash_task_acknowledgement(
                                         &conn,
-                                        harness,
+                                        &harness,
                                         &metadata.session_id,
                                         &metadata.task_id,
                                     )
@@ -8704,18 +8651,7 @@ impl BgTaskRegistry {
     ) -> std::io::Result<ArtifactPage> {
         let dir = paths.dir.clone();
         crate::bounded_io::run(&dir, Some(deadline), move |_| {
-            let (mut file, len) = super::persistence::sample_task_artifact(&paths, artifact)?;
-            let start = offset.min(len);
-            let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-            let bytes = file.read_range(start, requested)?;
-            let next_offset = start + bytes.len() as u64;
-            let has_more =
-                bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-            Ok(ArtifactPage {
-                bytes,
-                next_offset,
-                has_more,
-            })
+            super::capture_cut::read_page_with(&paths, artifact, offset, || {})
         })
     }
 
@@ -10037,77 +9973,6 @@ impl BgTaskRegistry {
             }
         }
         killed
-    }
-
-    pub fn promote(&self, task_id: &str, session_id: &str) -> Result<bool, String> {
-        self.promote_typed(task_id, session_id)
-            .map_err(|error| error.to_string())
-    }
-
-    pub fn promote_typed(&self, task_id: &str, session_id: &str) -> Result<bool, RegistryError> {
-        let task = self
-            .task_for_session(task_id, session_id)
-            .ok_or_else(|| RegistryError::TaskNotFound(task_id.into()))?;
-        // A promoted foreground command now runs in the background, so it
-        // holds a slot from here on, even when every slot was already taken:
-        // it is already running, and refusing or killing it would lose its
-        // work (see `TaskSlot::Foreground`).
-        let terminal_after_promote = {
-            // Order the slot claim with background admission. A launch that
-            // checks capacity after promotion must count this task, even if
-            // persisting the promotion temporarily stalls.
-            let _admission = self
-                .inner
-                .background_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(test)]
-            if let Some((arrived, release)) =
-                self.inner.before_promotion_commit.lock().unwrap().take()
-            {
-                arrived.send(()).unwrap();
-                release
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("promotion commit test controller");
-            }
-            let mut db = DeferredDbWrites::new(self, &task);
-            with_task_db_fence(session_id, task_id, || {
-                // Foreground tasks start delivered because their reply carries
-                // the result. Promotion creates a new notification obligation;
-                // only this explicit transition may lower the durable bit.
-                if let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) {
-                    let conn = pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
-                    crate::db::bash_tasks::record_store_write(conn.execute(
-                        "UPDATE bash_tasks SET completion_delivered = 0
-                         WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3",
-                        rusqlite::params![harness, session_id, task_id],
-                    ))
-                    .map_err(|e| format!("failed to reset promoted task delivery: {e}"))?;
-                }
-                // SQLite is unlocked before taking task state. Keep the fence
-                // through persistence of the promoted state so an older
-                // foreground snapshot queued in the meantime cannot overwrite it.
-                let mut state = task
-                    .lock_state()
-                    .map_err(|_| "background task lock poisoned".to_string())?;
-                let mut updated = state.metadata.clone();
-                updated.notify_on_completion = true;
-                updated.completion_delivered = false;
-                self.persist_task_locked(&task, &updated, &mut db)
-                    .map_err(|e| format!("failed to promote background task: {e}"))?;
-                state.metadata = updated;
-                task.holds_background_slot.store(true, Ordering::SeqCst);
-                #[cfg(unix)]
-                task.finish_local_capture_command();
-                Ok::<_, String>(state.metadata.status.is_terminal())
-            })?
-        };
-        if terminal_after_promote {
-            self.post_terminal_transition(&task, true)?;
-        } else {
-            crate::gh_shim_ticket::promote_speech_task(session_id, task_id);
-        }
-        Ok(true)
     }
 
     /// Records that the call waiting on this still-running task was cancelled
@@ -12099,96 +11964,6 @@ impl BgTaskRegistry {
         running
     }
 
-    /// Recover this scope's unfinished tasks that an earlier module instance
-    /// saved under `storage_root`, so that an owner's pause can stop them.
-    ///
-    /// After a module restart, saved tasks come back only when their project
-    /// binds and replays them, yet their processes (and runner jobs) keep
-    /// running meanwhile. Each task already held by a `live` registry is left
-    /// to that registry. Every other unfinished record stamped with this exact
-    /// scope is restored through the same rules a replay applies, into a
-    /// private registry per storage directory. The caller pauses the scope in
-    /// the returned registries, then calls `start_held_remote_workers` on each,
-    /// and finally detaches them.
-    ///
-    /// Restored remote tasks get no worker here. A worker started now could
-    /// act before the caller records the pause: a saved draining retry that is
-    /// already due would send `exec.run` again, and a refused job would start
-    /// its local fallback, which is the very command the owner meant to stop.
-    ///
-    /// The storage root's own task directory (the layout before harness
-    /// namespaces) and every harness directory beneath it are searched.
-    /// Records that cannot be read are skipped, as replay skips them; a
-    /// record of this scope that cannot be restored is returned as an error.
-    pub fn recover_saved_scope_tasks(
-        storage_root: &Path,
-        scope: &subc_protocol::scope::ScopeStamp,
-        live: &[BgTaskRegistry],
-    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
-        let mut storage_dirs = vec![storage_root.to_path_buf()];
-        if let Ok(entries) = fs::read_dir(storage_root) {
-            let mut harness_dirs = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.join("bash-tasks").is_dir())
-                .collect::<Vec<_>>();
-            harness_dirs.sort();
-            storage_dirs.extend(harness_dirs);
-        }
-        let mut recovered = Vec::new();
-        let mut errors = Vec::new();
-        for storage_dir in storage_dirs {
-            let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
-            // Harness task directories share the module-root authority database.
-            // Deriving a database beside a harness's bash-tasks would revoke in
-            // the wrong store (or silently fall back to warm tickets only).
-            let speech_db = storage_root.join("aft.db");
-            if speech_db.is_file() {
-                *registry
-                    .inner
-                    .speech_db_path
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(speech_db);
-            }
-            registry
-                .inner
-                .saved_task_recovery
-                .store(true, Ordering::Release);
-            *registry
-                .inner
-                .held_remote_workers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-            for metadata in saved_scope_task_records(&storage_dir, scope) {
-                if live
-                    .iter()
-                    .chain(&recovered)
-                    .any(|other| other.task(&metadata.task_id).is_some())
-                {
-                    continue;
-                }
-                if let Err(error) = registry.recover_watch_task(
-                    &storage_dir,
-                    &metadata.session_id,
-                    &metadata.task_id,
-                    metadata.project_root.as_deref(),
-                    metadata.harness.as_deref(),
-                ) {
-                    errors.push(format!(
-                        "{}: saved task could not be recovered: {error}",
-                        metadata.task_id
-                    ));
-                }
-            }
-            if registry.task_arcs().is_empty() {
-                registry.detach();
-            } else {
-                recovered.push(registry);
-            }
-        }
-        (recovered, errors)
-    }
-
     /// Keep a restored remote task without a worker while this registry
     /// holds them (see `recover_saved_scope_tasks`). Returns false when the
     /// worker should start now.
@@ -13520,6 +13295,10 @@ impl BgTaskRegistry {
         let mut scope_kill_attempted = false;
         let mut coverage_note = None;
         let mut deferred_error = None;
+        let owns_command_stop = matches!(
+            &plan,
+            KillSignalPlan::Piped { .. } | KillSignalPlan::Pty { .. }
+        );
         match plan {
             KillSignalPlan::Nothing => {}
             #[cfg(any(windows, test, feature = "test-support"))]
@@ -13796,6 +13575,9 @@ impl BgTaskRegistry {
             aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         }
         snapshot.kill_signaled = kill_signaled;
+        if owns_command_stop && snapshot.info.status == BgTaskStatus::Killed {
+            snapshot.stop_evidence = Some(SessionStopOutcome::Stopped);
+        }
         snapshot.kill_reached = kill_reached;
         snapshot.kill_state_warning =
             verified_kill::join_kill_warnings(saves.into_warning(), coverage_note);
@@ -15542,45 +15324,6 @@ fn session_recovery_key(storage_dir: &Path, session_id: &str) -> Option<String> 
         .map(str::to_string)
 }
 
-/// Unfinished saved task records under `storage_dir` that carry exactly this
-/// scope stamp (owner, reference and epoch), from every session directory.
-fn saved_scope_task_records(
-    storage_dir: &Path,
-    scope: &subc_protocol::scope::ScopeStamp,
-) -> Vec<PersistedTask> {
-    let Ok(sessions) = fs::read_dir(storage_dir.join("bash-tasks")) else {
-        return Vec::new();
-    };
-    let mut session_dirs = sessions
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect::<Vec<_>>();
-    session_dirs.sort();
-    let mut records = Vec::new();
-    for session_dir in session_dirs {
-        let Ok((task_ids, _invalid)) = discover_task_ids(&session_dir) else {
-            continue;
-        };
-        for task_id in task_ids {
-            let Ok(metadata) =
-                resolve_task_layout(&session_dir, &task_id).and_then(|task| read_task_at(&task))
-            else {
-                continue;
-            };
-            let same_scope = metadata.lifecycle_scope().is_some_and(|stamp| {
-                stamp.owner == scope.owner
-                    && stamp.scope_ref == scope.scope_ref
-                    && stamp.scope_epoch == scope.scope_epoch
-            });
-            if same_scope && !metadata.is_terminal() && metadata.task_id == task_id {
-                records.push(metadata);
-            }
-        }
-    }
-    records
-}
-
 /// A live task can replace its metadata during every optimistic open attempt.
 /// Retry that read while excluding registered metadata writers instead of
 /// treating their progress as corruption and quarantining or skipping the task.
@@ -15664,24 +15407,6 @@ fn task_scope_cleanup_slots() -> &'static Mutex<HashMap<PathBuf, TaskScopeCleanu
     static SLOTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, TaskScopeCleanupSlot>>> =
         std::sync::OnceLock::new();
     SLOTS.get_or_init(Default::default)
-}
-
-/// The remote cancellation outcome `bash.kill_scope` reports for a stopped
-/// task, or `None` for a local one.
-fn scope_remote_cancel(task: &BgTask) -> Option<ScopeRemoteCancel> {
-    task.lock_state().ok().and_then(|state| {
-        state
-            .metadata
-            .remote
-            .as_ref()
-            .map(|remote| ScopeRemoteCancel {
-                job_id: remote.job_id.map(|id| id.to_string()),
-                cancel: remote
-                    .owner_pause_cancel
-                    .clone()
-                    .unwrap_or_else(|| "failed: cancellation outcome unavailable".into()),
-            })
-    })
 }
 
 /// Where a registry sends a task's completion and cancelled-call notices.
@@ -16188,6 +15913,7 @@ fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnapshot {
         kill_reached: 0,
         kill_state_warning: None,
         remote_cancel: None,
+        stop_evidence: None,
         hard_kill,
         elapsed_ms: None,
         remote_job_id,
@@ -16372,6 +16098,7 @@ impl BgTask {
             kill_reached: 0,
             kill_state_warning: None,
             remote_cancel: None,
+            stop_evidence: None,
             hard_kill: if metadata.remote.is_none() {
                 HardKillDeadline::reported(metadata, self.hard_kill_renewable)
             } else {
@@ -16904,7 +16631,7 @@ mod pty_input_write;
 mod adopted_identity;
 mod kill_state;
 mod pty_capture;
-use kill_state::KillStateSave;
+use kill_state::{KillSignalPlan, KillStateSave};
 
 #[path = "awaited_work.rs"]
 #[doc(hidden)]
@@ -17924,6 +17651,92 @@ mod tests {
         let metadata = read_task(&task.paths.json).unwrap();
         assert!(metadata.notify_on_completion);
         assert!(!metadata.completion_delivered);
+    }
+
+    fn completed_frame_count(frames: &Mutex<Vec<PushFrame>>) -> usize {
+        frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| matches!(frame, PushFrame::BashCompleted(_)))
+            .count()
+    }
+
+    #[test]
+    fn promotion_after_routed_foreground_exit_queues_one_completion() {
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, _db, frames) = registry_with_db_and_frames(storage.path());
+        let task = lifecycle_running_fixture(&registry, &storage);
+        {
+            let mut state = task.lock_state().unwrap();
+            state
+                .metadata
+                .mark_terminal(BgTaskStatus::Completed, Some(0), None);
+            assert!(
+                state.metadata.completion_delivered,
+                "a foreground exit starts out delivered"
+            );
+        }
+        // The exit is routed while the call is still a foreground call, so
+        // its notice is suppressed.
+        registry.post_terminal_transition(&task, true).unwrap();
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        assert_eq!(completed_frame_count(&frames), 0);
+
+        registry.promote(&task.task_id, "session").unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1,
+            "promoting a finished foreground task must queue its completion"
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+
+        // A second promotion of the same finished task adds nothing.
+        registry.promote(&task.task_id, "session").unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+    }
+
+    #[test]
+    fn promotion_while_running_delivers_exactly_one_completion() {
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, _db, frames) = registry_with_db_and_frames(storage.path());
+        let task = lifecycle_running_fixture(&registry, &storage);
+        registry.promote(&task.task_id, "session").unwrap();
+        task.lock_state()
+            .unwrap()
+            .metadata
+            .mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        registry.post_terminal_transition(&task, true).unwrap();
+        registry.post_terminal_transition(&task, true).unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+
+        // Once the session has acknowledged that notice, promoting the task
+        // again must not send it a second time.
+        registry.ack_completions_for_session(Some("session"), &[task.task_id.clone()]);
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        registry.promote(&task.task_id, "session").unwrap();
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        assert_eq!(completed_frame_count(&frames), 1);
     }
 
     #[test]

@@ -364,6 +364,40 @@ for (const removal of ["eviction", "replacement"] as const) {
   });
 }
 
+test("standalone status consumers subscribe once per root across repeated evictions", async () => {
+  const pool = new BridgePool("/unused/aft", { maxPoolSize: 1, idleTimeoutMs: Infinity });
+  const owner = new RevivableTransportPool(pool, async () => pool);
+  const publications: string[] = [];
+  const consumers = [new Map<object, () => void>(), new Map<object, () => void>()];
+  try {
+    for (let i = 0; i < 10; i++) {
+      const facade = owner.getBridge(`${TEST_PROJECT_ROOT}${i % 2 === 0 ? "/" : ""}`);
+      for (const [id, subscriptions] of consumers.entries()) {
+        if (!subscriptions.has(facade)) {
+          subscriptions.set(
+            facade,
+            facade.subscribeStatus(() => publications.push(String(id))),
+          );
+        }
+      }
+      const concrete = pool.getBridge(TEST_PROJECT_ROOT);
+      concrete.isAlive = () => true;
+      concrete.send = async () => ({ success: true });
+      await facade.send("status");
+      if (i < 9) pool.getBridge(`${TEST_PROJECT_ROOT}/other`);
+    }
+    const concrete = pool.getBridge(TEST_PROJECT_ROOT) as unknown as {
+      onStdoutData(data: string): void;
+    };
+    concrete.onStdoutData('{"type":"status_changed","snapshot":{}}\n');
+    expect(publications).toEqual(["0", "1"]);
+    expect(consumers.map((consumer) => consumer.size)).toEqual([1, 1]);
+  } finally {
+    for (const consumer of consumers) for (const unsubscribe of consumer.values()) unsubscribe();
+    await owner.shutdown();
+  }
+});
+
 test("shutdown cancels delayed revival before creating another concrete pool", async () => {
   let created = 0;
   const pool = makeSubcPool(new FakeClient());

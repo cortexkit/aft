@@ -1,0 +1,38 @@
+name: Nightly CI soak
+
+# Repeat the full test matrix to catch intermittent failures on hosted macOS
+# and Windows runners before release day.
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+# A caller must grant the permissions declared by the reusable workflow,
+# including actions: write for its cache-prune job, which the soak skips.
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  # GitHub schedules runs on the default branch. A manual dispatch may soak
+  # main or a train branch before it lands; other branches are skipped.
+  soak-1:
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
+    uses: ./.github/workflows/tests.yml
+    with:
+      soak_lane: soak-1
+      cache_write: false
+  soak-2:
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
+    uses: ./.github/workflows/tests.yml
+    with:
+      soak_lane: soak-2
+      cache_write: false
+  soak-3:
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
+    uses: ./.github/workflows/tests.yml
+    with:
+      soak_lane: soak-3
+      cache_write: false

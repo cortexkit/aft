@@ -1,0 +1,124 @@
+use serde_json::{json, Value};
+use std::fmt;
+use subc_client_rs::{CallOptions, CloseRouteOptions, ConsumerOptions};
+use subc_protocol::manifest::ProviderRole;
+use subc_protocol::{BindIdentity, RouteTarget};
+
+pub(super) enum ManagementError {
+    NotConfigured,
+    ModuleNotRunning,
+    Unavailable(String),
+}
+
+impl From<String> for ManagementError {
+    fn from(error: String) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl fmt::Display for ManagementError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::NotConfigured => "no daemon connection file was discovered",
+            Self::ModuleNotRunning => "no running AFT module was found in the daemon catalog",
+            Self::Unavailable(error) => error,
+        })
+    }
+}
+
+pub(super) fn fetch_management(
+    owner: &'static str,
+    harness: &str,
+    operation: &str,
+    params: Value,
+) -> Result<Value, ManagementError> {
+    let connection_file =
+        aft::gh_shim::configured_connection_file().ok_or(ManagementError::NotConfigured)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start daemon client: {error}"))?;
+    runtime.block_on(async move {
+        let consumer = aft::fleet_status::connect_subc_consumer(
+            owner,
+            &connection_file,
+            ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| format!("daemon connection failed: {error}"))?;
+        let catalog = consumer
+            .catalog_list()
+            .await
+            .map_err(|error| format!("daemon catalog failed: {error}"))?;
+        let mut modules = catalog
+            .modules
+            .iter()
+            .filter(|entry| entry.module_id == "aft")
+            .peekable();
+        if modules.peek().is_none() {
+            return Err(ManagementError::ModuleNotRunning);
+        }
+        let advertises_operation = modules.any(|entry| {
+            entry.roles.iter().any(|role| {
+                matches!(role, ProviderRole::ManagementSurface { operations, .. }
+                    if operations.iter().any(|item| item.name == operation))
+            })
+        });
+        if !advertises_operation {
+            return Err(format!("daemon does not advertise AFT's {operation}").into());
+        }
+
+        let route = consumer
+            .open_route(
+                RouteTarget::ManagementSurface {
+                    module_id: "aft".to_string(),
+                },
+                BindIdentity::new(harness, format!("{harness}-{}", std::process::id())),
+                CallOptions::default(),
+            )
+            .await
+            .map_err(|error| format!("{operation} route failed: {error}"))?;
+        let body = serde_json::to_vec(&json!({"op": operation, "params": params}))
+            .map_err(|error| format!("could not encode {operation} request: {error}"))?;
+        let response = consumer
+            .request(&route, body, CallOptions::default())
+            .await
+            .map_err(|error| format!("{operation} request failed: {error}"));
+        let _ = consumer
+            .close_handle(&route, CloseRouteOptions::default())
+            .await;
+        let envelope: Value = serde_json::from_slice(&response?)
+            .map_err(|error| format!("invalid {operation} response: {error}"))?;
+        if envelope.get("op").and_then(Value::as_str) != Some(operation)
+            || envelope.get("status").and_then(Value::as_str) != Some("ok")
+        {
+            // Report the daemon's refusal instead of sending the reader to the daemon log.
+            let status = envelope
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("missing");
+            let detail = envelope.get("error").map_or_else(
+                || envelope.to_string(),
+                |error| {
+                    let code = error.get("code").and_then(Value::as_str);
+                    let message = error.get("message").and_then(Value::as_str);
+                    match (code, message) {
+                        (Some(code), Some(message)) => format!("{code}: {message}"),
+                        (Some(code), None) => code.to_string(),
+                        (None, Some(message)) => message.to_string(),
+                        (None, None) => error.to_string(),
+                    }
+                },
+            );
+            return Err(format!(
+                "daemon returned an unsuccessful {operation} (status {status}): {detail}"
+            )
+            .into());
+        }
+        envelope
+            .get("data")
+            .filter(|data| data.is_object())
+            .cloned()
+            .ok_or_else(|| format!("{operation} response did not contain object data").into())
+    })
+}

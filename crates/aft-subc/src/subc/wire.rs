@@ -133,12 +133,22 @@ enum WriterFrameBody {
     SharedPush(Arc<Vec<u8>>),
 }
 
+/// A held reply's reason and whether a yield produced it, recorded by the code
+/// that built the reply so the ledger proxy need not parse the body.
+#[derive(Clone, Debug)]
+pub(super) struct HeldMark {
+    pub(super) reason: String,
+    pub(super) yielded: bool,
+}
+
 pub(super) struct WriterFrame {
     /// The route-specific header. Shared Push bodies remain outside this frame.
     pub(super) frame: Frame,
     body_storage: WriterFrameBody,
     pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
     pub(super) held_reply: bool,
+    /// Set with `held_reply` by [`WriterFrame::held`].
+    pub(super) held_mark: Option<HeldMark>,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -172,6 +182,7 @@ impl WriterFrame {
             body_storage: WriterFrameBody::Owned,
             tool_response_trace: None,
             held_reply: false,
+            held_mark: None,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -181,6 +192,17 @@ impl WriterFrame {
         }
     }
 
+    /// A held reply built by [`build_held_frame`] with this `reason`.
+    pub(super) fn held(frame: Frame, reason: &str, yielded: bool) -> Self {
+        let mut outgoing = Self::plain(frame);
+        outgoing.held_reply = true;
+        outgoing.held_mark = Some(HeldMark {
+            reason: reason.to_owned(),
+            yielded,
+        });
+        outgoing
+    }
+
     pub(super) fn shared_push(frame: Frame, body: Arc<Vec<u8>>) -> Self {
         debug_assert_eq!(frame.header.len as usize, body.len());
         Self {
@@ -188,6 +210,7 @@ impl WriterFrame {
             body_storage: WriterFrameBody::SharedPush(body),
             tool_response_trace: None,
             held_reply: false,
+            held_mark: None,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -396,11 +419,16 @@ impl WriterFrame {
                     "retained tool reply could not be decoded",
                 )
             }
-            Ok(rendered) => super::result_body::too_large(
-                "response_too_large",
-                rendered.size,
-                "narrow the call with paths, pattern, or offset/limit",
-            ),
+            Ok(rendered) => {
+                let action = super::retained_result::oversized_match_action(&source);
+                super::result_body::too_large(
+                    "response_too_large",
+                    rendered.size,
+                    action
+                        .as_deref()
+                        .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
+                )
+            }
             Err(_) => Response::error(
                 "retained-tool-reply",
                 super::result_body::FALLBACK_ERROR_CODE,
@@ -436,10 +464,13 @@ impl WriterFrame {
         let mut source = super::retained_result::encode(&result, &self.frame.body, limit)
             .map_err(SubcError::Json)?;
         if source.size >= limit {
+            let action = super::result_body::oversized_match_action(&result.response.data);
             let response = super::result_body::too_large(
                 "response_too_large",
                 source.size,
-                "narrow the call with paths, pattern, or offset/limit",
+                action
+                    .as_deref()
+                    .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
             );
             let fallback = ToolCallResult {
                 text: response.data["message"].as_str().unwrap().into(),
@@ -800,6 +831,19 @@ pub(super) async fn send_reliable_writer_frame(
     context: &'static str,
 ) -> Result<(), SubcError> {
     send_reliable_writer_item(tx, metrics, frame.into(), context).await
+}
+
+pub(super) fn spawn_reliable_writer_frame(
+    writer: &WriterSender,
+    metrics: &Arc<DispatchPathMetrics>,
+    frame: Frame,
+    context: &'static str,
+) {
+    let (writer, metrics) = (writer.clone(), metrics.clone());
+    tokio::spawn(async move {
+        let _response = super::ResponseTaskGuard::new(&metrics);
+        let _ = send_reliable_writer_frame(&writer, &metrics, frame, context).await;
+    });
 }
 
 pub(super) async fn send_traced_tool_response_frame(
@@ -1237,7 +1281,12 @@ fn response_too_large_frame(
     tool_result_body: bool,
     source: &Value,
 ) -> Frame {
-    let message = transport_limit_message(body_len, max_body_len);
+    let message = super::result_body::oversized_match_action(source)
+        .filter(|action| action.len() < max_body_len / 8)
+        .map_or_else(
+            || transport_limit_message(body_len, max_body_len),
+            |action| format!("tool response serialized to {body_len} bytes, exceeding the daemon transport limit of {max_body_len} bytes; {action}"),
+        );
     let response = Response::error_with_data(
         format!("subc-{}-{corr}", route.channel),
         RESPONSE_TOO_LARGE_CODE,
@@ -1855,10 +1904,13 @@ fn build_result_body_frame(
             .map_err(SubcError::Json)?;
     // The result contract is strictly below 3 MiB, independently of the transport cap.
     if body.len() >= super::result_body::MAX_RESULT_BYTES || body.len() > max_body_len {
+        let action = super::result_body::oversized_match_action(&result.response.data);
         let mut response = super::result_body::too_large(
             "response_too_large",
             body.len(),
-            "narrow the call with paths, pattern, or offset/limit",
+            action
+                .as_deref()
+                .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
         );
         if result.response.data["task_id"].is_string() {
             if let (Value::Object(fields), Some(data)) = (

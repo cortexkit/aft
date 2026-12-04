@@ -415,10 +415,10 @@ pub(crate) fn format_response_unbounded(
     let data = &response.data;
     if !response.success {
         let text = format_error(bare_name, data, ctx);
-        return if matches!(bare_name, "edit" | "grep" | "glob") {
-            append_ast_skipped_files(text, data.get("skipped_files"))
-        } else {
-            text
+        return match bare_name {
+            "edit" | "grep" | "glob" => append_ast_skipped_files(text, data.get("skipped_files")),
+            "callgraph" => prepend_callgraph_skipped_denied(text, data),
+            _ => text,
         };
     }
 
@@ -474,6 +474,7 @@ pub(crate) fn format_response_unbounded(
     crate::response_finalize::append_watcher_query_notice(&mut text, response);
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
+        text = prepend_callgraph_skipped_denied(text, data);
     }
     if let Some(reason) = data.get("backup_skipped_reason").and_then(Value::as_str) {
         let notice = format!(
@@ -600,12 +601,17 @@ fn format_apply_patch(data: &Value) -> String {
                     .get("file")
                     .and_then(Value::as_str)
                     .map(|p| p.replace('\\', "/"));
+                // Both sides get forward slashes: on Windows the patch
+                // metadata keeps backslashes, so a raw comparison never
+                // matches and the row would show the full path.
                 let relative = path.as_deref().and_then(|path| {
                     files.iter().find_map(|file| {
                         (file
                             .get("movePath")
                             .or_else(|| file.get("filePath"))
                             .and_then(Value::as_str)
+                            .map(|candidate| candidate.replace('\\', "/"))
+                            .as_deref()
                             == Some(path))
                         .then(|| file.get("relativePath").and_then(Value::as_str))
                         .flatten()
@@ -1079,7 +1085,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 _ => format!("files {files}"),
             };
             let mut lines = vec![header, files_line];
-            lines.extend(checkpoint_path_lines(&paths, &[]));
+            lines.extend(checkpoint_path_lines(&name, &paths, &[]));
             if file_count == 0 {
                 lines.push(if requested.is_none() {
                     "Nothing was snapshotted: no files were named and this session has no AFT-edited files to fall back on. Name the files to keep with 'files' or 'path'.".to_string()
@@ -1141,13 +1147,29 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                     format!("files {files}"),
                 ]
             };
-            lines.extend(checkpoint_path_lines(&paths, &unchanged));
+            lines.extend(checkpoint_path_lines(&name, &paths, &unchanged));
             if let Some(durability) = import_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("list") => {
+            if let Some(paths) = response.get("paths") {
+                let name = import_string_field(response, "name")
+                    .or_else(|| ctx.safety_name_arg.clone())
+                    .unwrap_or_else(|| "(checkpoint)".to_string());
+                let paths = string_array(Some(paths));
+                let mut lines = vec![
+                    format!("checkpoint {name}"),
+                    format!("files {}", paths.len()),
+                ];
+                lines.extend(
+                    paths
+                        .iter()
+                        .map(|path| format!("  ↳ {}", shorten_path(path))),
+                );
+                return lines.join("\n");
+            }
             let checkpoints = records_field(response, "checkpoints");
             let mut lines = vec![format!("{} checkpoint(s)", checkpoints.len())];
             if checkpoints.is_empty() {
@@ -1249,7 +1271,7 @@ const CHECKPOINT_PATH_LINE_LIMIT: usize = 10;
 
 /// One `↳ path` line per checkpoint file, marking those in `unchanged`, so an
 /// agent can see which files a checkpoint or restore actually covered.
-fn checkpoint_path_lines(paths: &[String], unchanged: &[String]) -> Vec<String> {
+fn checkpoint_path_lines(name: &str, paths: &[String], unchanged: &[String]) -> Vec<String> {
     let mut lines = paths
         .iter()
         .take(CHECKPOINT_PATH_LINE_LIMIT)
@@ -1263,8 +1285,9 @@ fn checkpoint_path_lines(paths: &[String], unchanged: &[String]) -> Vec<String> 
         .collect::<Vec<_>>();
     if paths.len() > CHECKPOINT_PATH_LINE_LIMIT {
         lines.push(format!(
-            "  ↳ … and {} more",
-            paths.len() - CHECKPOINT_PATH_LINE_LIMIT
+            "  ↳ … and {} more. List checkpoint files with op: \"list\", name: {}",
+            paths.len() - CHECKPOINT_PATH_LINE_LIMIT,
+            serde_json::json!(name),
         ));
     }
     lines
@@ -1499,6 +1522,8 @@ fn format_bash_status(
 // consumers show the model the same text.
 fn format_bash_kill(data: &Value) -> String {
     let task_id = bash_task_id(data);
+    let status = data.get("status").and_then(Value::as_str);
+    let remote_cancel = data.get("remote_cancel").and_then(Value::as_str);
     let mut outcome = if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
         let reached = data
             .get("kill_reached")
@@ -1506,16 +1531,23 @@ fn format_bash_kill(data: &Value) -> String {
             .unwrap_or(0);
         format!("Task {task_id}: kill_signaled · reached {reached} live descendants")
     } else {
-        let status = data
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("killed");
-        if let Some(cancel) = data.get("remote_cancel").and_then(Value::as_str) {
+        let status = status.unwrap_or("killed");
+        if let Some(cancel) = remote_cancel {
             format!("Task {task_id}: {status} · {cancel}")
         } else {
             format!("Task {task_id}: {status}")
         }
     };
+    if status == Some("fate_unknown")
+        && !matches!(
+            remote_cancel,
+            Some("runner confirmed cancellation" | "runner reports job already ended")
+        )
+    {
+        outcome.push_str(
+            "\nTermination not confirmed. Check bash_status before starting a replacement.",
+        );
+    }
     for key in ["kill_state_warning", "bot_write_revocation_warning"] {
         if let Some(warning) = data.get(key).and_then(Value::as_str) {
             outcome.push('\n');
@@ -1786,6 +1818,29 @@ mod edit_diagnostics_tests {
             concat!(
                 "Updated first.ts\nUpdated second.ts\n\ndiagnostics details:",
                 "\n- first.ts:2:5 error bad type [typescript]\n- second.ts:2:1 error unknown name"
+            )
+        );
+    }
+
+    #[test]
+    fn patch_multiple_files_matches_windows_paths_to_relative_names() {
+        let result = serde_json::json!({
+            "output": "Updated first.ts\nUpdated second.ts",
+            "metadata": {"lsp_file_count": 2, "files": [
+                {"filePath": "C:\\project\\first.ts", "relativePath": "first.ts"},
+                {"filePath": "C:\\project\\src\\second.ts", "relativePath": "src/second.ts"}
+            ]},
+            "lsp_diagnostics": [
+                {"file": "C:\\project\\first.ts", "line": 2, "column": 5, "severity": "error", "message": "bad type"},
+                {"file": "C:/project/src/second.ts", "line": 2, "column": 1, "severity": "error", "message": "unknown name"}
+            ],
+            "lsp_complete": true
+        });
+        assert_eq!(
+            super::format_apply_patch(&result),
+            concat!(
+                "Updated first.ts\nUpdated second.ts\n\ndiagnostics details:",
+                "\n- first.ts:2:5 error bad type\n- src/second.ts:2:1 error unknown name"
             )
         );
     }
@@ -2141,7 +2196,7 @@ pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> S
     let end = data.get("end_line").and_then(Value::as_u64);
     let total = data.get("total_lines").and_then(Value::as_u64);
     match (start, end, total) {
-        (Some(start), Some(end), Some(total)) => format!(
+        (Some(start), Some(end), Some(total)) if end < total => format!(
             "\n(Showing lines {start}-{end} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
         ),
         _ => String::new(),
@@ -2663,10 +2718,27 @@ fn append_ast_skipped_files(output: String, skipped_files: Option<&Value>) -> St
         })
         .collect::<Vec<_>>();
     format!(
-        "{output}\n\nIncomplete: skipped {} file(s)\n{}",
-        skipped_files.len(),
+        "{output}\n\n{}\n{}",
+        skipped_file_summary(skipped_files.len()),
         lines.join("\n")
     )
+}
+
+fn skipped_file_summary(count: impl std::fmt::Display) -> String {
+    format!("Incomplete: skipped {count} file(s)")
+}
+
+fn prepend_callgraph_skipped_denied(text: String, data: &Value) -> String {
+    let Some(count) = data["skipped_denied"].as_u64().filter(|count| *count > 0) else {
+        return text;
+    };
+    let summary = skipped_file_summary(count);
+    if text.is_empty() {
+        summary
+    } else {
+        // Keep a list's "shown N of M" line last.
+        format!("{summary}\n\n{text}")
+    }
 }
 
 fn js_template_string(value: &Value) -> String {
@@ -3008,6 +3080,9 @@ fn format_zoom(data: &Value, ctx: &FormatContext) -> String {
 }
 
 fn format_zoom_multi_target_result(entries: &[Value]) -> String {
+    let has_ambiguity = entries
+        .iter()
+        .any(|entry| is_zoom_ambiguity(&entry["response"]));
     let rendered = entries
         .iter()
         .map(|entry| {
@@ -3034,7 +3109,10 @@ fn format_zoom_multi_target_result(entries: &[Value]) -> String {
                 );
             }
             match response {
-                Some(response) => (true, format_zoom_text(target_label, response)),
+                Some(response) => (
+                    !is_zoom_ambiguity(response),
+                    format_zoom_text(target_label, response),
+                ),
                 None => (
                     false,
                     format!("Symbol \"{name}\" not found in {target_label}: missing zoom response"),
@@ -3043,13 +3121,7 @@ fn format_zoom_multi_target_result(entries: &[Value]) -> String {
         })
         .collect::<Vec<_>>();
 
-    let complete = rendered.iter().all(|(success, _)| *success);
-    let mut sections = Vec::new();
-    if !complete {
-        sections.push("Incomplete zoom results: one or more symbols failed.".to_string());
-    }
-    sections.extend(rendered.into_iter().map(|(_, content)| content));
-    sections.join("\n\n")
+    format_zoom_batch_sections(rendered, has_ambiguity)
 }
 
 fn unwrap_rust_zoom_batch_envelope(data: &Value) -> Option<(Vec<String>, Vec<Value>)> {
@@ -3092,7 +3164,10 @@ fn format_zoom_batch_result(target_label: &str, symbols: &[String], responses: &
                 return (false, format!("Symbol \"{name}\" not found: {message}"));
             }
             match response {
-                Some(response) => (true, format_zoom_text(target_label, response)),
+                Some(response) => (
+                    !is_zoom_ambiguity(response),
+                    format_zoom_text(target_label, response),
+                ),
                 None => (
                     false,
                     format!("Symbol \"{name}\" not found: missing zoom response"),
@@ -3101,9 +3176,22 @@ fn format_zoom_batch_result(target_label: &str, symbols: &[String], responses: &
         })
         .collect::<Vec<_>>();
 
-    let complete = entries.iter().all(|(success, _)| *success);
+    format_zoom_batch_sections(entries, responses.iter().any(is_zoom_ambiguity))
+}
+
+fn is_zoom_ambiguity(response: &Value) -> bool {
+    response["kind"] == crate::commands::zoom::AMBIGUOUS_SYMBOL_KIND
+}
+
+fn format_zoom_batch_sections(entries: Vec<(bool, String)>, has_ambiguity: bool) -> String {
+    let unresolved = entries.iter().filter(|(resolved, _)| !resolved).count();
     let mut sections = Vec::new();
-    if !complete {
+    if has_ambiguity {
+        sections.push(format!(
+            "Incomplete zoom results: {unresolved} of {} symbols unresolved.",
+            entries.len()
+        ));
+    } else if unresolved != 0 {
         sections.push("Incomplete zoom results: one or more symbols failed.".to_string());
     }
     sections.extend(entries.into_iter().map(|(_, content)| content));
@@ -3131,6 +3219,9 @@ fn format_zoom_text(target_label: &str, response: &Value) -> String {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if is_zoom_ambiguity(response) {
+        return format!("{target_label}\n\n{content_text}");
+    }
     let context_before = string_array(response.get("context_before"));
     let context_after = string_array(response.get("context_after"));
 
@@ -3604,7 +3695,7 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
         "impact" => format_impact_sections(record),
         _ => format_trace_data_sections(record),
     };
-    if matches!(op, "callers" | "impact") {
+    if op == "impact" {
         if let Some(reason) = string_field(record, "incomplete_reason") {
             sections.insert(0, reason.to_string());
         }
@@ -4015,15 +4106,51 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
     } else {
         hub_summary_line(record)
     };
+    let visible_callers = number_field(record, "total_callers")
+        .unwrap_or(0)
+        .saturating_sub(hidden_test_callers);
     let total_str = if let Some(env) = &envelope {
         crate::list_envelope::render_total(&env.total)
     } else {
-        let total = number_field(record, "total_callers").unwrap_or(0);
-        format!("{}", total.saturating_sub(hidden_test_callers))
+        visible_callers.to_string()
     };
     let callback_note = callback_reference_count_suffix(record);
     let unresolved = record.get("unresolved_callers").and_then(Value::as_object);
-    let mut sections = if let Some(unresolved) = unresolved {
+    let incomplete_reason = string_field(record, "incomplete_reason");
+    let mut sections = if unresolved.is_some() {
+        vec!["No resolved callers.".to_string()]
+    } else {
+        let qualifier = if incomplete_reason.is_some() {
+            "resolved "
+        } else {
+            ""
+        };
+        vec![join_non_empty(&[
+            Some(format!(
+                "{total_str} {qualifier}caller{}{callback_note}",
+                if total_str == "1" { "" } else { "s" }
+            )),
+            Some(format!(
+                "{} file group{}",
+                groups.len(),
+                if groups.len() == 1 { "" } else { "s" }
+            )),
+            (!warning.is_empty()).then_some(warning),
+        ])]
+    };
+    if let Some(note) = string_field(record, "test_filter_note") {
+        sections.push(note.to_string());
+    }
+    if let Some(reason) = incomplete_reason {
+        // With no visible callers the producer reports a language-wide count, not name hits.
+        sections.push(
+            match (visible_callers, reason.strip_prefix("Incomplete: ")) {
+                (0, Some(detail)) => format!("Project-wide limit: {detail}"),
+                _ => reason.to_string(),
+            },
+        );
+    }
+    if let Some(unresolved) = unresolved {
         let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
         let name = string_field(unresolved, "name").unwrap_or_default();
         let site_phrase = if total == 1 {
@@ -4032,7 +4159,7 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
             "sites name"
         };
         let mut lines = vec![format!(
-            "No resolved callers; {total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
+            "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
         )];
         let sites = records_field(unresolved, "sites");
         for site in &sites {
@@ -4052,21 +4179,8 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         {
             lines.push(trailer);
         }
-        vec![lines.join("\n")]
-    } else {
-        vec![join_non_empty(&[
-            Some(format!(
-                "{total_str} caller{}{callback_note}",
-                if total_str == "1" { "" } else { "s" }
-            )),
-            Some(format!(
-                "{} file group{}",
-                groups.len(),
-                if groups.len() == 1 { "" } else { "s" }
-            )),
-            (!warning.is_empty()).then_some(warning),
-        ])]
-    };
+        sections.push(lines.join("\n"));
+    }
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }
@@ -5947,11 +6061,18 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_kill_bare_unknown_outcome_explains_safe_next_step() {
+        assert_eq!(
+            format_bash_kill(&json!({"task_id": "bash-4230508d41777fb1", "status": "fate_unknown"})),
+            "Task bash-4230508d41777fb1: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement."
+        );
+    }
+
+    #[test]
     fn bash_kill_unknown_outcome_reports_runner_answer() {
         for cancel in [
             "runner confirmed cancellation",
             "runner reports job already ended",
-            "remote cancellation unconfirmed; outcome is still unknown: runner unavailable",
         ] {
             assert_eq!(
                 format_bash_kill(&json!({
@@ -5960,6 +6081,14 @@ mod bash_companion_format_tests {
                 format!("Task bash-unknown: fate_unknown · {cancel}")
             );
         }
+        assert_eq!(
+            format_bash_kill(&json!({
+                "task_id": "bash-unknown", "status": "fate_unknown",
+                "remote_cancel": "remote cancellation unconfirmed; outcome is still unknown: runner unavailable",
+                "kill_state_warning": "kill state warning",
+            })),
+            "Task bash-unknown: fate_unknown · remote cancellation unconfirmed; outcome is still unknown: runner unavailable\nTermination not confirmed. Check bash_status before starting a replacement.\nkill state warning"
+        );
     }
 
     #[test]

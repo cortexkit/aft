@@ -4,18 +4,21 @@ use aft_store::{
     family::{Family, Publication, PublishSync, WriteSession},
     ids::{FamilyId, Generation},
 };
-use std::collections::HashMap;
-use std::path::PathBuf;
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+const MAX_GROWTH_BYTES: u64 = 1 << 30;
 
 /// Disk-full retry classes. An edit publication uses much less scratch
 /// space than a build, fold or vector fill, even in the same family store.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WriteClass {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteClass {
     Large,
     Small,
 }
@@ -38,9 +41,10 @@ struct Registry {
     sweep_at: usize,
 }
 
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
 impl DiskRetry {
-    pub(super) fn for_family(family: &Family) -> Arc<Self> {
-        static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    pub(super) fn for_family(family: &Family, root: &Path) -> Arc<Self> {
         let path = family
             .dir()
             .canonicalize()
@@ -54,7 +58,10 @@ impl DiskRetry {
                 .retain(|_, gate| Arc::strong_count(gate) > 1 || gate.paused());
             registry.sweep_at = registry.entries.len().saturating_mul(2).max(64);
         }
-        Arc::clone(registry.entries.entry((path, family.id())).or_default())
+        let gate = registry.entries.entry((path, family.id())).or_default();
+        // A paused gate can outlive every bound checkout for this family.
+        gate.0.lock().unwrap().roots.insert(root.to_path_buf());
+        Arc::clone(gate)
     }
 
     fn paused(&self) -> bool {
@@ -67,10 +74,109 @@ impl DiskRetry {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct PausedFamily {
+    pub roots: Vec<String>,
+    pub writes: Vec<PausedWrite>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PausedWrite {
+    pub class: WriteClass,
+    pub since_ms: u64,
+    pub retry: RetryCondition,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RetryCondition {
+    FreeSpaceGrowth {
+        max_growth_bytes: u64,
+        no_growth_after_ms: u64,
+        no_sample_after_ms: u64,
+    },
+    Backoff {
+        after_ms: u64,
+    },
+}
+
+/// Report the currently paused write classes without opening stores, sampling
+/// disks, changing the schedule, or binding any checkout.
+pub fn paused_families() -> Vec<PausedFamily> {
+    let Some(registry) = REGISTRY.get() else {
+        return Vec::new();
+    };
+    let gates = registry
+        .lock()
+        .unwrap()
+        .entries
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut families = Vec::new();
+    for gate in gates {
+        let state = gate.0.lock().unwrap();
+        let now = state.now();
+        let wall = epoch_ms(SystemTime::now());
+        let deadline_ms = |deadline: Instant| {
+            if deadline >= now {
+                wall.saturating_add(duration_ms(deadline.duration_since(now)))
+            } else {
+                wall.saturating_sub(duration_ms(now.duration_since(deadline)))
+            }
+        };
+        let writes: Vec<_> = [WriteClass::Large, WriteClass::Small]
+            .into_iter()
+            .filter_map(|class| {
+                let pause = state.class(class).pause.as_ref()?;
+                let no_sample_after_ms = deadline_ms(pause.retry_without_sample_at);
+                let retry = if pause.baseline.is_some() {
+                    RetryCondition::FreeSpaceGrowth {
+                        max_growth_bytes: MAX_GROWTH_BYTES,
+                        no_growth_after_ms: deadline_ms(pause.retry_without_growth_at),
+                        no_sample_after_ms,
+                    }
+                } else {
+                    RetryCondition::Backoff {
+                        after_ms: no_sample_after_ms,
+                    }
+                };
+                Some(PausedWrite {
+                    class,
+                    since_ms: pause.since_ms,
+                    retry,
+                })
+            })
+            .collect();
+        if !writes.is_empty() {
+            families.push(PausedFamily {
+                roots: state
+                    .roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect(),
+                writes,
+            });
+        }
+    }
+    families.sort_by(|a, b| a.roots.cmp(&b.roots));
+    families
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn epoch_ms(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, duration_ms)
+}
+
 #[derive(Debug, Default)]
 struct State {
     serial: u64,
     classes: [ClassState; 2],
+    roots: BTreeSet<PathBuf>,
     #[cfg(test)]
     test_now: Option<Instant>,
 }
@@ -109,6 +215,7 @@ struct Pause {
     retry_without_growth_at: Instant,
     retry_without_sample_at: Instant,
     at_ms: u64,
+    since_ms: u64,
 }
 
 pub(in crate::data_layer) struct DiskWrite<'a> {
@@ -118,6 +225,7 @@ pub(in crate::data_layer) struct DiskWrite<'a> {
     retry: Option<u64>,
     recoveries: Option<[u64; 2]>,
     published: Option<PublishSync>,
+    generation: Option<Generation>,
     adopted_state: Option<bool>,
 }
 
@@ -153,6 +261,7 @@ impl DiskWrite<'_> {
     ) -> Result<Generation, DataError> {
         let outcome = session.publish(change).map_err(DataError::store)?;
         self.published = Some(outcome.sync);
+        self.generation = Some(outcome.generation);
         match outcome.sync {
             // Admit siblings as soon as the writer is released, even if
             // installing the new live view takes longer.
@@ -241,7 +350,7 @@ impl ClassState {
         }
         match pause.baseline.zip(available) {
             Some((baseline, space)) => {
-                let growth = space.capacity.div_ceil(100).clamp(1, 1 << 30);
+                let growth = space.capacity.div_ceil(100).clamp(1, MAX_GROWTH_BYTES);
                 space.available.saturating_sub(baseline) >= growth
                     || now >= pause.retry_without_growth_at
             }
@@ -254,15 +363,14 @@ impl ClassState {
         let wait = FIRST_WAIT
             .saturating_mul(1 << (self.failures - 1).min(16))
             .min(MAX_WAIT);
+        let at_ms = epoch_ms(SystemTime::now());
+        let since_ms = self.pause.as_ref().map_or(at_ms, |pause| pause.since_ms);
         self.pause = Some(Pause {
             baseline,
             retry_without_growth_at: now + MAX_WAIT,
             retry_without_sample_at: now + wait,
-            at_ms: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |time| {
-                    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
-                }),
+            at_ms,
+            since_ms,
         });
     }
 }
@@ -364,6 +472,7 @@ impl Checkout {
                 error: crate::view_disk_full::MESSAGE.to_string(),
                 refusal: None,
                 busy: false,
+                names_no_member: true,
                 at_ms,
             }),
             None => local.filter(|failure| family_pause_class(failure).is_none()),
@@ -404,6 +513,7 @@ impl Checkout {
             retry,
             recoveries: None,
             published: None,
+            generation: None,
             adopted_state: None,
         })
     }
@@ -436,13 +546,21 @@ impl Checkout {
         })();
         // A successful sync lets writes resume, but opening the published
         // view can still run out of space while writing its lease.
-        if write.published == Some(PublishSync::DiskFull)
-            || matches!(result, Err(DataError::DiskFull))
-        {
+        let full = write.published == Some(PublishSync::DiskFull)
+            || matches!(result, Err(DataError::DiskFull));
+        if full {
             write.finish_disk_full();
-            return Err(DataError::DiskFull);
         }
-        result
+        let generation = write.generation;
+        drop(write);
+        if let Some(generation) = generation {
+            super::super::runtime::family_published(self, generation);
+        }
+        if full {
+            Err(DataError::DiskFull)
+        } else {
+            result
+        }
     }
 
     fn record_disk_write_success(&self, class: WriteClass) {

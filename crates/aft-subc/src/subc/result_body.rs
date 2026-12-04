@@ -7,6 +7,39 @@ pub(super) const DECLARE_RESULT_FORMAT: bool = true;
 pub(crate) use crate::response_finalize::{too_large, MAX_RESULT_BYTES};
 pub(crate) const FALLBACK_ERROR_CODE: &str = "tool_error";
 
+pub(super) fn oversized_match_action(data: &serde_json::Value) -> Option<String> {
+    let rows = if data["rendered_matches"].is_number() {
+        data["matches"].as_array()?
+    } else if data["semantic_status"].is_string() {
+        data["results"].as_array()?
+    } else {
+        return None;
+    };
+    oversized_match_rows_action(rows)
+}
+
+pub(super) fn oversized_match_rows_action(rows: &[serde_json::Value]) -> Option<String> {
+    let (_, file, line) = rows
+        .iter()
+        .flat_map(|row| {
+            let lines = row["lines"]
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(row), Vec::as_slice);
+            lines.iter().map(move |line| (row, line))
+        })
+        .filter_map(|(row, record)| {
+            let file = row["file"].as_str()?;
+            let line = record["line"]
+                .as_u64()
+                .or_else(|| record["start_line"].as_u64())?;
+            Some((serde_json::to_vec(record).ok()?.len(), file, line))
+        })
+        .max_by_key(|(bytes, _, _)| *bytes)?;
+    Some(format!(
+        "largest match record: {file}:{line}. Narrow the call with paths, pattern, or offset/limit, or use read at that line."
+    ))
+}
+
 pub(super) fn accepts(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|items| items.iter().any(|item| item == RESULT_FORMAT))
 }

@@ -462,16 +462,20 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
     expect(waited?.reason).toBe("timeout");
     expect(realElapsed).toBeGreaterThanOrEqual(1_900);
     expect(realElapsed).toBeLessThan(10_000);
-    const reported = Number(/Waited (\d+)ms \(limit 2000ms\)/.exec(text)?.[1]);
+    // A watch without a pattern that runs out reports the command as still
+    // running, with how long it waited.
+    const reported = Number(
+      /Still running after (\d+)ms of waiting \(limit 2000ms\)/.exec(text)?.[1],
+    );
     expect(Math.abs(reported - realElapsed)).toBeLessThan(500);
     expect(waited?.elapsed_ms).toBe(reported);
-    expect(text).toContain("timeout reached without match");
+    expect(text).not.toContain("without match");
     // A delegated worker whose watch ran out is told the command is still
-    // running and how to go on; leaving the timeout out waits up to the worker
-    // wait limit. It is not pointed at the primary cap.
-    expect(text).toContain("The command is still running after");
-    expect(text).toContain("without timeoutMs a watch waits up to the worker wait limit");
-    expect(text).toContain(`bash_kill({ taskId: "${taskId}" })`);
+    // running and to keep waiting before it reports; it is not pointed at the
+    // primary cap.
+    expect(text).toContain(
+      "Call bash_watch again to keep waiting; don't report a result until the command finishes.",
+    );
     expect(text).not.toContain("timeoutMs up to");
   }, 30_000);
 

@@ -55,7 +55,9 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal, Priority,
     RouteTarget, MAX_FRAME_BODY_LEN, PROTOCOL_VERSION,
 };
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+#[cfg(test)]
+use subc_transport::read_frame;
+use subc_transport::{authenticate_client, connection_file, write_frame};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -214,7 +216,10 @@ use bind_reply::*;
 mod call_policy;
 pub(crate) mod call_yield;
 mod carrier_read_only;
+mod held_release;
 pub(crate) mod lower_hooks;
+mod stop_session;
+use stop_session::{cancel_active_tool_call, end_withdrawn_bash_ask};
 #[cfg(test)]
 mod straddling_tests;
 #[cfg(test)]
@@ -230,6 +235,9 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+mod deferred_reply;
+#[cfg(test)]
+use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]
 mod deleted_root_reclaim_tests;
 mod diagnostics_findings;
@@ -248,6 +256,8 @@ mod installed_routes;
 use installed_routes::{insert_route_channel, remove_root_channel};
 use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
 mod legacy_root;
+mod management;
+use management::{ManagementIdentity, ShellsRouteLifetime};
 mod metadata_route;
 mod remote_calls;
 use legacy_root::*;
@@ -284,7 +294,7 @@ use aft_engine::bash_background::notice_text as bash_notice_text;
 mod keepalive;
 mod lifecycle_probe;
 pub use lifecycle_probe::run_subc_mode_for_test_with_lifecycle_probe;
-pub(crate) mod manifest;
+pub mod manifest;
 mod page_collect;
 mod permissions;
 mod persistence;
@@ -326,13 +336,16 @@ mod user_commands;
 pub(crate) mod watch_delivery;
 #[cfg(all(test, unix))]
 pub(crate) use scope_describe::confirm_secret_rebind_for_test;
+mod reader;
 #[cfg(test)]
 mod scope_workdir_tests;
 mod stall_watchdog;
 mod standing;
+mod step_order;
 mod tool_provider;
 mod wire;
 mod work_step;
+use self::reader::spawn_reader_task;
 
 use self::health::{
     build_health_report, route_bind_deadline_refusal, warn_slow_pending_binds,
@@ -649,6 +662,7 @@ struct RequestFrameMeta {
 #[derive(Clone)]
 struct ActiveToolCall {
     root_id: ProjectRootId,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     cancellation: JobCancellation,
     detach_policy: RouteDetachPolicy,
     /// Tool name and submission time, reported by the drain census.
@@ -723,13 +737,14 @@ struct ResolvedSubcResponse {
     response: Response,
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 struct PendingSubcResponses {
     entries: Vec<PendingSubcResponse>,
     dirty: bool,
     wake_generation: u64,
     next_deadline_poll: Option<Instant>,
     minimum_poll_interval: Option<Duration>,
+    replies: deferred_reply::Delivery,
 }
 
 #[derive(Clone)]
@@ -748,6 +763,17 @@ impl DeferredResponseSender {
 }
 
 impl PendingSubcResponses {
+    fn new(replies: deferred_reply::Delivery) -> Self {
+        Self {
+            entries: Vec::new(),
+            dirty: false,
+            wake_generation: 0,
+            next_deadline_poll: None,
+            minimum_poll_interval: None,
+            replies,
+        }
+    }
+
     fn register(&mut self, pending: PendingSubcResponse) {
         self.dirty = true;
         if let Some(interval) = pending.pending.poll_interval() {
@@ -977,9 +1003,7 @@ impl PersistentCancelSignal {
     }
 
     fn cancel(&self) {
-        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
-            self.inner.notify.notify_waiters();
-        }
+        self.cancel_once();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1011,6 +1035,7 @@ fn submit_active_tool_call(
     active: &ActiveToolCalls,
     route: RouteChannel,
     corr: u64,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     root_id: ProjectRootId,
     lane: Lane,
     request_id: String,
@@ -1029,6 +1054,7 @@ fn submit_active_tool_call(
         (route, corr),
         ActiveToolCall {
             root_id: root_id.clone(),
+            stop_key,
             cancellation: cancellation.clone(),
             detach_policy,
             tool: tool.to_string(),
@@ -1118,44 +1144,6 @@ fn active_tool_call_is_registered(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&(route, corr))
-}
-
-/// Stops tracking a call and cancels its job. Returns the request's frame
-/// metadata when the caller now owns the call's terminal frame: the call's own
-/// response task will find it gone and send nothing. Returns `None` when the
-/// call is not tracked, or when its response task has already claimed it and
-/// will answer it itself. Incremental deletes also answer themselves after
-/// cancellation, with the removed counts and remaining tree location.
-fn cancel_active_tool_call(
-    active: &ActiveToolCalls,
-    executor: &Executor,
-    route: RouteChannel,
-    corr: u64,
-    reason: &str,
-) -> Option<RequestFrameMeta> {
-    let call = {
-        let mut calls = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if calls.get(&(route, corr)).is_none_or(|call| call.answering) {
-            return None;
-        }
-        if let Some(call) = calls
-            .get(&(route, corr))
-            .filter(|call| call.tool == "delete")
-        {
-            // Keep both the active call and its deferred response tracked. The
-            // next delete checkpoint returns the detailed cancellation result.
-            executor.cancel_job(&call.root_id, &call.cancellation);
-            return None;
-        }
-        calls.remove(&(route, corr))?
-    };
-    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
-    log::debug!(
-        "subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}"
-    );
-    Some(call.request)
 }
 
 /// Stops tracking every call on a route whose project root is being reclaimed,
@@ -1622,24 +1610,6 @@ struct PendingBind {
     session: Option<String>,
 }
 
-#[derive(Default)]
-struct ManagementIdentity {
-    principal: Option<Principal>,
-    harness: Option<String>,
-    scope: Option<subc_protocol::scope::ScopeStamp>,
-    admission: ManagementAdmission,
-    shells_cancel: ShellsRouteLifetime,
-}
-
-#[derive(Debug, Default)]
-struct ShellsRouteLifetime(tokio_util::sync::CancellationToken);
-
-impl Drop for ShellsRouteLifetime {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 #[derive(Default, PartialEq, Eq)]
 enum ManagementAdmission {
     #[default]
@@ -1668,35 +1638,6 @@ enum ManagementAdmission {
     },
 }
 
-impl RouteIdentity {
-    fn task_identity(&self) -> crate::bash_background::TaskIdentity {
-        if let Some(identity) = self
-            .run_owner
-            .as_ref()
-            .and_then(|owner| owner.task_identity.as_ref())
-        {
-            return identity.clone();
-        }
-        let principal = match &self.spawn_principal {
-            AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.clone(),
-            AuthenticatedPrincipal::FirstParty => None,
-        };
-        crate::bash_background::TaskIdentity {
-            principal,
-            harness: self
-                .harness
-                .parse::<crate::harness::Harness>()
-                .map(|harness| harness.wire_label())
-                .unwrap_or_else(|_| self.harness.clone()),
-            session: self.session.clone(),
-        }
-    }
-
-    fn reply_policy(&self) -> wire::ToolResponsePolicy {
-        self.into()
-    }
-}
-
 #[derive(Debug)]
 struct RouteIdentityData {
     output_scope: OnceLock<Arc<crate::output_store::OutputScope>>,
@@ -1717,6 +1658,7 @@ struct RouteIdentityData {
     /// The consumer opted in to `tool.yield` when it opened the route (see
     /// `call_yield::consumer_reads_call_yield`).
     call_yield: bool,
+    held_release: bool,
     tool_result_body: bool,
     /// `disabled_tools` resolved from the config files when this route bound.
     /// Every tool call on the route is checked against this snapshot, so a
@@ -3283,18 +3225,20 @@ async fn answer_deferred_responses_for_module_drain(
     let resolved = pending_responses.drain_for_module_drain(executor);
     let answered = resolved.len();
     for resolved in resolved {
-        deliver_resolved_subc_response(
-            tx,
-            resolved,
-            routes,
-            live_roots,
-            executor,
-            active_tool_calls,
-            shutdown,
-            metrics,
-            tool_response_body_limit,
-        )
-        .await?;
+        pending_responses
+            .replies
+            .deliver(
+                tx,
+                resolved,
+                routes,
+                live_roots,
+                executor,
+                active_tool_calls,
+                shutdown,
+                metrics,
+                tool_response_body_limit,
+            )
+            .await?;
     }
     Ok(answered)
 }
@@ -3494,52 +3438,6 @@ async fn cancel_pending_bash_ask_for_tool_call(
             )
             .await?;
         }
-    }
-    Ok(())
-}
-
-/// Ends a held bash call that `tool.withdraw` settled while its permission
-/// question was pending. The question is already removed, so a later answer
-/// finds nothing to act on; the request gets the `not_started` frame recorded
-/// on its ledger row.
-#[allow(clippy::too_many_arguments)]
-async fn end_withdrawn_bash_ask(
-    tx: &WriterSender,
-    ledger_edge: &tool_provider::LedgerEdge,
-    pending: PendingBashAsk,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
-    shutdown: &Arc<Notify>,
-    metrics: &DispatchPathMetrics,
-) -> Result<(), SubcError> {
-    let route = pending.route;
-    let withdrawn = ledger_edge.withdrawn_frame(
-        pending.route,
-        pending.tool_corr,
-        pending.tool_ver,
-        pending.tool_flags,
-    );
-    bash::handle_bash_deferred_completion(
-        tx,
-        bash::bash_withdrawn_completion(
-            pending.route,
-            pending.tool_corr,
-            pending.tool_flags,
-            pending.tool_ver,
-            pending.root,
-            pending.request_id,
-        ),
-        routes,
-        live_roots,
-        route_bash_cancels,
-        shutdown,
-        metrics,
-    )
-    .await?;
-    if let Some(frame) = withdrawn.filter(|_| routes.contains_key(&route)) {
-        let frame = frame.map_err(SubcError::FrameBuild)?;
-        send_reliable_writer_frame(tx, metrics, frame, "withdrawn held call").await?;
     }
     Ok(())
 }
@@ -3746,18 +3644,20 @@ async fn teardown_installed_route(
     }
     metrics.held_bash_calls.clear_progress_for_route(channel);
     for resolved in pending_responses.drain_route(channel, executor) {
-        deliver_resolved_subc_response(
-            tx,
-            resolved,
-            routes,
-            live_roots,
-            executor.as_ref(),
-            active_tool_calls,
-            shutdown,
-            metrics,
-            tool_response_body_limit,
-        )
-        .await?;
+        pending_responses
+            .replies
+            .deliver(
+                tx,
+                resolved,
+                routes,
+                live_roots,
+                executor.as_ref(),
+                active_tool_calls,
+                shutdown,
+                metrics,
+                tool_response_body_limit,
+            )
+            .await?;
     }
     // AFT keeps registered native work across higher-epoch replacement using
     // its retained call/job records; the daemon does not preserve the old handle.
@@ -4554,6 +4454,7 @@ where
         .map(|hooks| Arc::clone(&hooks.metrics))
         .unwrap_or(dispatch_path_metrics);
     let _progress_lifetime = drain::ProgressLifetimeGuard::new(Arc::clone(&dispatch_path_metrics));
+    let step_order = &dispatch_path_metrics.step_order;
     // Lives until this function returns, i.e. for the whole attached session,
     // including teardown. Dropping it stops the thread.
     #[cfg(test)]
@@ -4807,32 +4708,31 @@ where
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
+    let session_stops = stop_session::Requests::new();
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
     let gh_relay_requests = gh_relay_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
-    let mut pending_responses = PendingSubcResponses::default();
+    let (deferred_replies, deferred_reply_task) =
+        deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
+    let mut pending_responses = PendingSubcResponses::new(deferred_replies);
     let mut database_waits = persistence::DatabaseWaits::default();
-    let health_rollup_cache = Arc::new(HealthRollupCache::new().with_dependencies(
-        dependencies.attach(bus_health, agent_commands.is_some(), a0.manifest_sync()),
-    ));
-    let health_rollup_worker = match lifecycle_probe
-        .as_ref()
-        .and_then(|probe| probe.health_rollup.clone())
-    {
-        Some(probe) => HealthRollupWorker::start_with_test_probe(
-            Arc::clone(&health_rollup_cache),
-            Arc::clone(&executor),
-            Arc::clone(&shared_app),
-            probe,
-        ),
-        None => HealthRollupWorker::start(
-            Arc::clone(&health_rollup_cache),
-            Arc::clone(&executor),
-            Arc::clone(&shared_app),
-        ),
-    };
+    let health_rollup_cache = Arc::new(
+        HealthRollupCache::new()
+            .with_dependencies(dependencies.attach(
+                bus_health.clone(),
+                agent_commands.is_some(),
+                a0.manifest_sync(),
+            ))
+            .with_storage_disk(storage_dir, startup_ctx.as_deref(), bus_health),
+    );
+    let health_rollup_worker = HealthRollupWorker::start_for_session(
+        Arc::clone(&health_rollup_cache),
+        Arc::clone(&executor),
+        Arc::clone(&shared_app),
+        lifecycle_probe.as_ref(),
+    );
 
     // Arm the existing promised-wake marker before the first turn too: a lock
     // taken before the first select must be just as recoverable as a later one.
@@ -4846,6 +4746,7 @@ where
     );
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
+        database_waits.prune_stop_fences();
         dispatch_path_metrics.mark_frame_loop_step("ShellDetaches::start", "", 0);
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
@@ -4867,18 +4768,20 @@ where
                 &resolved.entry.bare_name,
                 resolved.entry.corr,
             );
-            if let Err(error) = deliver_resolved_subc_response(
-                &writer_tx,
-                resolved,
-                &routes,
-                &mut live_roots,
-                executor.as_ref(),
-                &active_tool_calls,
-                &shutdown,
-                &dispatch_path_metrics,
-                tool_response_body_limit,
-            )
-            .await
+            if let Err(error) = pending_responses
+                .replies
+                .deliver(
+                    &writer_tx,
+                    resolved,
+                    &routes,
+                    &mut live_roots,
+                    executor.as_ref(),
+                    &active_tool_calls,
+                    &shutdown,
+                    &dispatch_path_metrics,
+                    tool_response_body_limit,
+                )
+                .await
             {
                 break 'module_loop Err(error);
             }
@@ -5144,6 +5047,11 @@ where
                 run_scopes.revoke(&ended.stamp);
                 session_identity.end_scope(&ended.stamp, &mut push_buffer, &dispatch_path_metrics);
                 ledger_edge.scope_ended(&ended.keys);
+                for frame in step_order.end_scope(&ended.stamp) {
+                    if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, frame, "scope-ended step call").await {
+                        break 'module_loop Err(error);
+                    }
+                }
                 let keys: Vec<_> = pending_bash_asks.iter().filter(|(_, pending)| {
                     pending.cancel.scope.as_ref().is_some_and(|stamp| scope_describe::stamp_key(stamp) == scope_describe::stamp_key(&ended.stamp))
                         && pending.call_key.as_ref().is_some_and(|key| ended.keys.iter().any(|ended| &ended.call_key == key))
@@ -5204,16 +5112,18 @@ where
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
-            (maybe_frame, database_waited, ledger_waited, project_view) = async {
+            _ = pending_responses.replies.closed() => break Err(SubcError::WriterClosed),
+            (maybe_frame, database_waited, ledger_waited, project_view, step_resume) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
-                    return (Some(Ok(frame)), false, false, None);
+                    return (Some(Ok(frame)), false, false, None, None);
                 }
                 tokio::select! {
-                    frame = reader_rx.recv() => (frame, false, false, None),
-                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None),
-                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None),
-                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None),
-                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view)),
+                    frame = reader_rx.recv() => (frame, false, false, None, None),
+                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
+                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, None),
+                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
+                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
+                    ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
                 }
             } => {
                 let frame = match maybe_frame {
@@ -5270,7 +5180,7 @@ where
                     continue;
                 }
 
-                if !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
+                if step_resume.is_none() && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
                     dispatch_path_metrics.tool_received_decoded(&frame);
                 }
                 let DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies } = frame;
@@ -5431,12 +5341,54 @@ where
                     FrameType::Request => {
                         let route = route_key(frame.header.channel, frame.header.epoch);
                         let decoded = DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies };
+                        let decoded = if step_resume.is_some() || ledger_waited || database_waited {
+                            decoded
+                        } else {
+                            match step_order.admit(decoded, routes.get(&route)) {
+                                step_order::Admission::Ready(decoded) => decoded,
+                                step_order::Admission::Wait => continue,
+                                step_order::Admission::Invalid(decoded, error) => {
+                                    if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
+                                        break Err(error);
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
                         // Exact-read carriers cannot use the request handlers below that bypass tool dispatch.
                         if let Some(identity) = routes.get(&route).filter(|identity| flow_read::is_head_read_route(identity)) {
                             if let Err(error) = flow_read::dispatch_head_read_route(&writer_tx, &dispatch_path_metrics, &decoded, identity, &routes, &executor, &active_tool_calls, Some(&control)).await {
                                 break Err(error);
                             }
                             continue;
+                        }
+                        if let Ok(body) = decoded.body() {
+                            if stop_session::is_request(body) {
+                                let key = routes.get(&route)
+                                    .filter(|identity| identity.role == tool_provider::RouteRole::ToolProviderV1)
+                                    .and_then(stop_session::key_for_route)
+                                    .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
+                                match session_stops.begin(body, key, |key| database_waits.can_fence_owner(key) && dispatch_path_metrics.watch_yields.can_fence_owner(key)) {
+                                     Ok(start) => {
+                                         let mut batch = stop_session::StopBatch::new();
+                                         if let Some(key) = start.session_key() {
+                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order());
+                                             batch.items = remote_calls.stop_session(key);
+                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
+                                                 &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
+                                                 &mut database_waits, &run_scopes, &mut pending_bash_asks,
+                                                 &mut live_roots, &mut route_bash_cancels) {
+                                                 break Err(error);
+                                             }
+                                         }
+                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, start, batch);
+                                     }
+                                     Err(refusal) => {
+                                         stop_session::spawn_refusal(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal);
+                                     }
+                                }
+                                continue;
+                            }
                         }
                         if let Some(identity @ ManagementIdentity { admission: ManagementAdmission::RemoteTools(binding), .. }) = management_routes.get(&route) {
                             let body = decoded.body().ok().cloned();
@@ -5548,7 +5500,7 @@ where
                             if permissions::is_request(body) {
                                 permissions::spawn_request(
                                     &writer_tx, &dispatch_path_metrics, &decoded.frame,
-                                    identity.principal.as_ref(), body, &shared_app, &executor, &remote_calls.bash,
+                                    identity, body, &shared_app, &executor, &remote_calls.bash,
                                 );
                                 continue;
                             }
@@ -5558,7 +5510,7 @@ where
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
-                        let (decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        let (mut decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -5575,6 +5527,7 @@ where
                                 continue;
                             }
                         };
+                        decoded.phase_trace.set_stop_owner(routes_for_call.get(&route).and_then(stop_session::key_for_route));
                         // The run route's own health counter notes its calls; the
                         // head-derived identity does not count them again.
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
@@ -5616,7 +5569,7 @@ where
                         // Path checks refuse grant-dependent access; shells disclose
                         // the missing grants and use only currently effective authority.
                         let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
-                            match ledger_edge.defer(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics) {
+                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_resume) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
                             }
@@ -5652,10 +5605,7 @@ where
                                 Ok(frame) => frame,
                                 Err(error) => break Err(error),
                             };
-                            if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics,
-                                cancelled, "cancelled ledger admission").await {
-                                break Err(error);
-                            }
+                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
                             continue;
                         }
                         let result = if management_routes.contains_key(&route)
@@ -5776,13 +5726,15 @@ where
                         // module's terminal frame, never on the client's Cancel.
                         // A call this Cancel stops tracking will never answer
                         // on its own, so it is answered here.
-                        let cancelled_call = cancel_active_tool_call(
+                        let cancelled_native = cancel_active_tool_call(
                             &active_tool_calls,
                             executor.as_ref(),
                             channel,
                             corr,
                             "Cancel frame",
-                        ).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
+                        );
+                        if cancelled_native.is_some() { step_order.handoff(channel, corr); }
+                        let cancelled_call = cancelled_native.or_else(|| step_order.cancel(channel, corr)).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
                         let cancelled_deferred = pending_responses.cancel_request(channel, corr);
                         if cancelled_call.is_some() || cancelled_deferred {
                             let request = cancelled_call.unwrap_or(RequestFrameMeta {
@@ -5894,7 +5846,8 @@ where
                                  let admission_frames = match database_waits.drain_for_module_drain()
                                      .and_then(|mut frames| {
                                          frames.extend(ledger_edge.drain_for_module_drain()?);
-                                         frames.extend(run_scopes.drain()?);
+                                          frames.extend(run_scopes.drain()?);
+                                          frames.extend(step_order.drain()?);
                                          Ok(frames)
                                      }) {
                                      Ok(frames) => frames,
@@ -6187,7 +6140,7 @@ where
                 if let Some(keys) = completion.unacked_bg_keys {
                     bg_unacked_keys_by_root.insert(root_id.clone(), keys);
                     if let Some(ctx) = executor.actor_context(&root_id) {
-                        tokio::task::spawn_blocking(move || call_yield::recover_watches(ctx));
+                        call_yield::schedule_recovery(ctx, dispatch_path_metrics.clone());
                     }
                 }
                 if let Some(ctx) = executor.actor_context(&root_id) {
@@ -6412,6 +6365,7 @@ where
 
     connection_cancel.cancel();
     ledger_edge.close();
+    step_order.clear();
     cancel_all_active_tool_calls(&active_tool_calls, executor.as_ref(), "connection teardown");
     let setup_drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while pending_deferred_setups.count.load(Ordering::SeqCst) != 0
@@ -6433,22 +6387,25 @@ where
         pending_responses.register(pending);
     }
     for resolved in pending_responses.drain_on_shutdown(executor.as_ref()) {
-        if let Err(error) = deliver_resolved_subc_response(
-            &writer_tx,
-            resolved,
-            &routes,
-            &mut live_roots,
-            executor.as_ref(),
-            &active_tool_calls,
-            &shutdown,
-            &dispatch_path_metrics,
-            tool_response_body_limit,
-        )
-        .await
+        if let Err(error) = pending_responses
+            .replies
+            .deliver(
+                &writer_tx,
+                resolved,
+                &routes,
+                &mut live_roots,
+                executor.as_ref(),
+                &active_tool_calls,
+                &shutdown,
+                &dispatch_path_metrics,
+                tool_response_body_limit,
+            )
+            .await
         {
             log::warn!("subc attach: failed to emit deferred shutdown terminal: {error}");
         }
     }
+    drop(pending_responses);
     // Channel-0 Goodbye, EOF, and fatal exits bypass per-route Goodbye. Settle
     // their root lifecycle state before loop-owned routing metadata is dropped.
     quiesce_connection_roots(
@@ -6506,12 +6463,15 @@ where
     drop(a0);
     drop(writer_tx);
     drop(pong_tx);
+    // Let claimed deferred terminals drain through the ledger proxy. If the
+    // proxy has to be aborted, its closed receiver releases the deferred sender.
     if tokio::time::timeout(Duration::from_secs(5), &mut ledger_writer_task)
         .await
         .is_err()
     {
         ledger_writer_task.abort();
     }
+    let _ = deferred_reply_task.await;
     // The reader keeps consuming input until here: aborting it earlier could
     // leave unread bytes in the socket, and closing over them resets the
     // connection, losing the frames written above.
@@ -6758,91 +6718,6 @@ where
         write_finished: write_finished.expect("measured write has a finish timestamp"),
         frame_bytes,
     }))
-}
-
-fn spawn_reader_task<R>(
-    mut read: R,
-    tx: mpsc::Sender<Result<DecodedFrame, SubcError>>,
-) -> JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        loop {
-            match read_frame(&mut read).await {
-                Ok(Some(frame)) => {
-                    let received_at = Instant::now();
-                    #[cfg(any(test, feature = "test-timing-hooks"))]
-                    let delay_after_ping =
-                        frame.header.ty == FrameType::Ping && frame.header.corr == 124;
-                    let decoded = DecodedFrame {
-                        parsed_body: Default::default(),
-                        confinement: None,
-                        launch_restore: None,
-                        codemode_policies: None,
-                        frame,
-                        phase_trace: PhaseTrace::new(received_at),
-                    };
-                    if tx.send(Ok(decoded)).await.is_err() {
-                        // The loop is done with the connection. Keep consuming
-                        // input until the daemon closes its side, so the
-                        // socket is not closed over unread bytes (teardown
-                        // bounds this wait; see `close_daemon_connection`).
-                        discard_input_until_eof(&mut read).await;
-                        return;
-                    }
-                    #[cfg(any(test, feature = "test-timing-hooks"))]
-                    if delay_after_ping {
-                        let delay = std::env::var("AFT_TEST_TIMING_DELAY_MS")
-                            .ok()
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(0);
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                    }
-                }
-                Ok(None) => {
-                    // EOF: let the loop observe channel close as "daemon closed".
-                    return;
-                }
-                Err(error) => {
-                    // A killed daemon surfaces as ConnectionReset (RST) on
-                    // Windows where Unix delivers a clean EOF (FIN); a
-                    // mid-teardown daemon can also abort the socket. Both mean
-                    // "daemon went away", not a wire fault — normalize them to
-                    // the clean-close path so module exit behavior matches
-                    // across platforms (same class subc-core fixed in d33d9a71).
-                    if let subc_transport::FrameIoError::Io(io_error) = &error {
-                        if matches!(
-                            io_error.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) {
-                            log::info!(
-                                "subc attach: connection reset by daemon; treating as close"
-                            );
-                            return;
-                        }
-                    }
-                    let _ = tx.send(Err(SubcError::FrameIo(error))).await;
-                    return;
-                }
-            }
-        }
-    })
-}
-
-/// Reads and drops connection input until EOF or a read error.
-async fn discard_input_until_eof<R>(read: &mut R)
-where
-    R: AsyncRead + Unpin,
-{
-    let mut scratch = vec![0u8; 16 * 1024];
-    loop {
-        match tokio::io::AsyncReadExt::read(read, &mut scratch).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
 }
 
 async fn finish_writer_task(
@@ -7626,17 +7501,27 @@ async fn handle_control_request(
             };
             let project_free = tool_provider && bind_project_root.is_none();
             if matches!(target, RouteTarget::ManagementSurface { .. }) || project_free {
+                let operator_app =
+                    match serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
+                    {
+                        Ok(peer) => peer.operator_app,
+                        Err(error) => {
+                            return refuse_undecodable_control_request(tx, frame, &error, metrics)
+                                .await
+                        }
+                    };
+                let federated_operator = shells::federated_operator(
+                    principal.as_ref(),
+                    Some(&identity.harness),
+                    scope.is_some(),
+                );
                 let display_reader = crate::late_result_bus::display_reader().ok().flatten();
                 let display_admitted =
                     rich_ui::display::check_reader(principal.as_ref(), display_reader.as_deref())
                         .is_ok();
                 if !project_free
                     && matches!(principal.as_ref(), Some(Principal::Reserved { module_id }) if module_id == "callosum")
-                    && !shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
+                    && !federated_operator
                 {
                     return send_route_bind_error_body(
                         tx,
@@ -7670,11 +7555,7 @@ async fn handle_control_request(
                     && !permissions::is_cingulate(principal.as_ref())
                     && !user_commands::is_occipital(principal.as_ref())
                     && !display_admitted
-                    && !shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
+                    && !federated_operator
                 {
                     return send_route_bind_error(
                         tx,
@@ -7711,13 +7592,7 @@ async fn handle_control_request(
                     .is_some_and(diagnostics_findings::is_flow_scope)
                 {
                     ManagementAdmission::FlowOnly
-                } else if matches!(principal.as_ref(), Some(Principal::Reserved { module_id }) if module_id == "callosum")
-                    && shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
-                {
+                } else if federated_operator {
                     ManagementAdmission::ShellsOnly
                 } else if !matches!(bind_trust, BindTrust::FirstParty)
                     && permissions::is_cingulate(principal.as_ref())
@@ -7797,8 +7672,19 @@ async fn handle_control_request(
                         ControlCompletion::ManagementAckWritten {
                             route: route_id,
                             identity: ManagementIdentity {
+                                stop_session: (project_free
+                                    && route_role == tool_provider::RouteRole::ToolProviderV1)
+                                    .then(|| {
+                                        stop_session::key(
+                                            principal_id(&principal),
+                                            &identity.harness,
+                                            &identity.session,
+                                        )
+                                    })
+                                    .flatten(),
                                 principal,
                                 harness: Some(identity.harness.clone()),
+                                operator_app,
                                 scope,
                                 admission,
                                 shells_cancel: ShellsRouteLifetime::default(),
@@ -7988,6 +7874,9 @@ async fn handle_control_request(
                 .is_some_and(|caps| caps.iter().any(|cap| cap == "held-reply/v1"));
             let call_yield =
                 call_yield::consumer_reads_call_yield(consumer_capabilities.as_deref());
+            let held_release = cortexkit_role_tool_provider::consumer_reads_held_release_v1(
+                consumer_capabilities.as_deref(),
+            );
             log::info!(
                 "subc attach: route {} harness={} principal={} trust={} elicitation={}",
                 route_channel,
@@ -8103,6 +7992,7 @@ async fn handle_control_request(
                 held_update,
                 call_keepalive,
                 call_yield,
+                held_release,
                 disabled_tools: bind_disabled_tools,
                 run_scope: OnceLock::new(),
                 call_mode: call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic),
@@ -8418,7 +8308,7 @@ async fn handle_management_request(
                 .and_then(|v| v.get("params"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            spawn_bash_kill_scope(
+            stop_session::spawn_bash_kill_scope(
                 tx,
                 frame,
                 executor,
@@ -8461,47 +8351,10 @@ async fn handle_management_request(
             return Ok(());
         }
         crate::commands::writes_census::WRITES_CENSUS_OPERATION => {
-            let params = decoded
-                .as_ref()
-                .and_then(|value| value.get("params"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let Some(params) = params.as_object() else {
-                return send_management_response(
-                    tx,
-                    frame,
-                    operation,
-                    Response::error(
-                        "management-writes-census",
-                        "invalid_request",
-                        "writes.census params must be an object",
-                    ),
-                    metrics,
-                )
-                .await;
-            };
-            match shared_app.db() {
-                Some(db) => match db.try_lock() {
-                    Ok(mut conn) => {
-                        crate::commands::writes_census::handle_writes_census(&mut conn, params)
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => Response::error(
-                        "management-writes-census",
-                        "database_busy",
-                        "writes.census database is busy; retry shortly",
-                    ),
-                    Err(std::sync::TryLockError::Poisoned(_)) => Response::error(
-                        "management-writes-census",
-                        "database_unavailable",
-                        "writes.census database mutex is poisoned",
-                    ),
-                },
-                None => Response::error(
-                    "management-writes-census",
-                    "database_unavailable",
-                    "writes.census database is not configured",
-                ),
-            }
+            management::writes_census(shared_app, decoded.as_ref())
+        }
+        aft_tools::cli::doctor_index_pauses::OPERATION => {
+            management::index_disk_pauses(crate::data_layer::checkout::disk_retry::paused_families)
         }
         crate::commands::health_digest::HEALTH_DIGEST_OPERATION => {
             let params = decoded
@@ -8928,59 +8781,6 @@ fn spawn_page_operation(
     });
 }
 
-fn spawn_bash_kill_scope(
-    tx: &WriterSender,
-    frame: &Frame,
-    executor: &Arc<Executor>,
-    metrics: &Arc<DispatchPathMetrics>,
-    principal: Option<Principal>,
-    params: Value,
-    storage_dir: PathBuf,
-) {
-    let tx = tx.clone();
-    let frame = frame.clone();
-    let executor = Arc::clone(executor);
-    let metrics = Arc::clone(metrics);
-    // Signal grace periods and remote cancellation must not hold the frame loop.
-    tokio::spawn(async move {
-        let _response_task = ResponseTaskGuard::new(&metrics);
-        let result = tokio::task::spawn_blocking(move || {
-            let registries = executor
-                .actor_contexts()
-                .iter()
-                .map(|ctx| ctx.bash_background().clone())
-                .collect::<Vec<_>>();
-            // Projects not bound since the module started hold their saved
-            // tasks only on disk, under the module's storage root.
-            crate::commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks(
-                params,
-                principal.as_ref(),
-                &registries,
-                Some(&storage_dir),
-            )
-        })
-        .await
-        .unwrap_or_else(|error| {
-            Response::error(
-                "management-bash-kill-scope",
-                "internal_error",
-                error.to_string(),
-            )
-        });
-        if let Err(error) = send_management_response(
-            &tx,
-            &frame,
-            crate::commands::bash_kill_scope::BASH_KILL_SCOPE_OPERATION,
-            result,
-            &metrics,
-        )
-        .await
-        {
-            log::warn!("bash.kill_scope: could not queue the reply: {error}");
-        }
-    });
-}
-
 /// Run a backup purge off the frame loop. Removing a large tree of backups can
 /// take seconds, and the loop must keep serving other routes meanwhile.
 ///
@@ -9249,6 +9049,7 @@ async fn submit_provider_read(
         active,
         route,
         corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         Lane::ProviderMetadata,
         request_id.clone(),
@@ -10524,7 +10325,13 @@ async fn handle_tool_call_with_capabilities(
     // A keyed watch retains its signal through a runner restart. Only heads
     // use the separate person-message handoff.
     let watch_yield = (bare_name == "bash_watch" && ledger_key.is_some() && identity.call_yield)
-        .then(|| metrics.watch_yields.register(route_id, frame.header.corr));
+        .then(|| {
+            metrics.watch_yields.register(
+                route_id,
+                frame.header.corr,
+                stop_session::key_for_route(&identity),
+            )
+        });
     // Decided before the arguments move into the job: slow-call logging needs
     // to know whether a person is waiting on this call.
     let caller = if manifest::is_native_plumbing_call(&bare_name, &arguments) {
@@ -10956,7 +10763,7 @@ async fn handle_tool_call_with_capabilities(
             ctx.disable_rust_cargo_for_worker();
         }
     }
-    let lane = command_lane(&bare_name);
+    let lane = queued_call::lane(executor, &identity.root, &bare_name, &arguments);
     let tool_call_context = ToolCallContext {
         project_root: identity.project_root.clone(),
         session_id: Some(identity.session.clone()),
@@ -11237,10 +11044,10 @@ async fn handle_tool_call_with_capabilities(
                         }
                     }
                 };
-                // Deferred bash watches must use the same durable namespace as
-                // the route that spawned the task, not the last route to
-                // configure this shared root. The handler captures this scope
-                // for its off-executor recovery and wait thread.
+                // Deferred calls use the caller's task identity, even when routes share a root.
+                let _task_identity = crate::bash_background::task_identity_scope(Some(
+                    identity_for_run.task_identity(),
+                ));
                 crate::sandbox_spawn::with_authenticated_principal(
                     identity_for_run.spawn_principal.clone(),
                     || {
@@ -11283,6 +11090,7 @@ async fn handle_tool_call_with_capabilities(
             active_tool_calls,
             route_id,
             frame.header.corr,
+            stop_session::key_for_route(&identity),
             identity.root.clone(),
             lane,
             request_id.clone(),
@@ -11370,6 +11178,9 @@ async fn handle_tool_call_with_capabilities(
                         None => (response, text, phase_trace),
                     };
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let result = ToolCallResult { text, response };
@@ -11427,6 +11238,9 @@ async fn handle_tool_call_with_capabilities(
                 }
                 Err(_) => {
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let text = crate::subc_format::format_response_with_context(
@@ -11493,6 +11307,7 @@ async fn handle_tool_call_with_capabilities(
         active_tool_calls,
         route_id,
         frame.header.corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         lane,
         request_id.clone(),
@@ -11556,6 +11371,9 @@ async fn handle_tool_call_with_capabilities(
         // Claim, not finish: the call stays tracked (and counted by the drain
         // census) until its response is in the writer queue.
         if !claim_active_tool_call(&active_tool_calls, route, corr) {
+            completion_metrics
+                .step_order
+                .stopped_after_handoff(route, corr);
             return;
         }
         let result = ToolCallResult { text, response };
@@ -11890,147 +11708,6 @@ fn submit_maintenance_job(
 async fn await_executor_response(rx: oneshot::Receiver<Response>, request_id: String) -> Response {
     rx.await
         .unwrap_or_else(|_| Response::error(request_id, "internal_error", "executor dropped"))
-}
-
-async fn deliver_resolved_subc_response(
-    tx: &WriterSender,
-    mut resolved: ResolvedSubcResponse,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    executor: &Executor,
-    active_tool_calls: &ActiveToolCalls,
-    shutdown: &Arc<Notify>,
-    metrics: &DispatchPathMetrics,
-    tool_response_body_limit: usize,
-) -> Result<(), SubcError> {
-    let entry = &mut resolved.entry;
-    finish_active_tool_call(active_tool_calls, entry.route, entry.corr);
-    if let Some(meta) = live_roots.get_mut(&entry.root) {
-        meta.note_activity();
-    }
-
-    let Some(identity) = routes.get(&entry.route) else {
-        log::debug!(
-            "subc attach: dropping deferred {} response {} for unbound route {}",
-            entry.bare_name,
-            entry.pending.request_id,
-            entry.route
-        );
-        return Ok(());
-    };
-    // A missing actor only prevents context-dependent finalization. The route
-    // still needs its terminal, including the actor_not_registered poll result.
-    let ctx = executor.actor_context(&entry.root);
-    resolved.response = crate::bounded_io::with_budget(entry.io_budget.clone(), || {
-        crate::bounded_io::finish_response(resolved.response)
-    });
-    if let (Some(db), Some(budget)) = (ctx.as_ref().and_then(|ctx| ctx.db()), &entry.io_budget) {
-        let mut observations = budget.permissions();
-        if resolved.response.data["code"] != "macos_permission_denied" {
-            observations.retain(|observation| observation.readable);
-        }
-        if !observations.is_empty() {
-            let identity = identity.clone();
-            tokio::spawn(async move {
-                if let Err(error) = consent::macos_permissions(db, identity, observations).await {
-                    log::warn!("macOS permission card could not be updated: {error:?}");
-                }
-            });
-        }
-    }
-    entry.phase_trace.mark_execute_done_after_await();
-    let finalizer = |response: &mut Response, text: &mut String| {
-        // A rich-UI result is a copy, not delivery to the worker: finalization
-        // must not acknowledge completions or consume cancellation notices.
-        if carrier_read_only::restricted(identity) {
-            if let Some(ctx) = &ctx {
-                crate::tool_output::cap(ctx, &entry.session_id, &entry.bare_name, response, text);
-            }
-            return;
-        }
-        if let Some(ctx) = &ctx {
-            crate::response_finalize::finalize_tool_response(
-                response,
-                text,
-                ctx,
-                &entry.session_id,
-                &entry.bare_name,
-                entry.bind_trust.allows_bash_observation(),
-            );
-        }
-    };
-    let result = finish_tool_call_response(
-        &entry.bare_name,
-        &entry.format_context,
-        resolved.response,
-        entry.surface_downgraded,
-        Some(&finalizer),
-        Some(&mut entry.phase_trace),
-    );
-    if let (Some(_), Some(key)) = (&ctx, entry.ledger_key.clone()) {
-        let outcome = if result.response.success {
-            "ok".to_string()
-        } else {
-            result.response.data["code"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string()
-        };
-        // Queue before terminal settlement on the same actor: both run on the
-        // call-ledger lane, one at a time in submission order, so the outcome
-        // lands while the row is still open. The frame loop never locks or
-        // writes SQLite, including for deferred responses.
-        drop(executor.submit_async(
-            entry.root.clone(),
-            Lane::CallLedger,
-            "ledger-deferred-outcome".into(),
-            Box::new(move |ctx| {
-                let response = if outcome == "ok" {
-                    Response::success("ledger-deferred-outcome", json!({}))
-                } else {
-                    Response::error("ledger-deferred-outcome", &outcome, "")
-                };
-                tool_provider::note_native_outcome(ctx, Some(&key), &response);
-                Response::success("ledger-deferred-outcome", json!({}))
-            }),
-        ));
-    }
-    let fatal = note_fatal_panic_response(&result.response);
-    let response_frame = build_tool_response_frame_with_limit(
-        entry.ver,
-        entry.route,
-        entry.corr,
-        entry.flags,
-        &result,
-        identity.reply_policy(),
-        tool_response_body_limit,
-    )?;
-    let trace = ToolResponseWriteTrace::new(
-        std::mem::replace(&mut entry.phase_trace, PhaseTrace::new(Instant::now())),
-        entry.bare_name.clone(),
-        // Only `inspect` and LSP navigation take the deferred-response path,
-        // and both are agent tools.
-        crate::logging::ToolCallCaller::Agent,
-        identity.project_root.clone(),
-        entry.session_id.clone(),
-        entry.route.channel,
-        entry.corr,
-    );
-    // A closed writer means the transport is gone and no terminal can be sent;
-    // propagate that failure rather than treating an unanswered call as success.
-    send_traced_tool_response_frame(tx, metrics, response_frame, trace).await?;
-    if fatal {
-        signal_fatal_teardown(
-            tx,
-            Some(entry.route),
-            entry.ver,
-            entry.corr,
-            shutdown,
-            metrics,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 async fn signal_fatal_teardown(
@@ -13138,6 +12815,7 @@ pub(crate) mod test_support {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(vec![]),
             run_scope: OnceLock::new(),
@@ -13665,6 +13343,7 @@ pub(crate) mod test_support {
             &active,
             route,
             41,
+            None,
             root.clone(),
             Lane::Mutating,
             "delete-cancel".into(),
@@ -13759,6 +13438,7 @@ pub(crate) mod test_support {
             (route, 41),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -13880,6 +13560,7 @@ pub(crate) mod test_support {
             &active,
             route,
             42,
+            None,
             root.clone(),
             Lane::PureRead,
             "tracked-search".to_string(),
@@ -13924,6 +13605,7 @@ pub(crate) mod test_support {
             &active,
             route,
             43,
+            None,
             root.clone(),
             Lane::PureRead,
             "teardown-terminal".to_string(),
@@ -14045,6 +13727,7 @@ pub(crate) mod test_support {
             (route, 42),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -14158,6 +13841,7 @@ pub(crate) mod test_support {
         ));
         let active_call = |root: &ProjectRootId, cancellation, tool: &str| ActiveToolCall {
             root_id: root.clone(),
+            stop_key: None,
             cancellation,
             detach_policy: RouteDetachPolicy::CancelOnDetach,
             tool: tool.to_string(),
@@ -14462,6 +14146,7 @@ pub(crate) mod test_support {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
@@ -15676,6 +15361,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -15800,6 +15486,7 @@ mod tests {
                 (route, 78),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "edit".to_string(),
@@ -15901,6 +15588,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -18536,6 +18224,7 @@ mod tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
@@ -18678,6 +18367,7 @@ mod tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
@@ -19460,7 +19150,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_lsp_diagnostics_timeout_stops_consulting_silent_server() {
+    fn frozen_lsp_diagnostics_timeout_keeps_syncing_text_to_silent_server() {
         use crate::lsp::client::LspEvent;
         use crate::lsp::registry::ServerKind;
 
@@ -19480,7 +19170,7 @@ mod tests {
         ctx.lsp()
             .notify_file_changed(&file, "// original\n", &ctx.config())
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if ctx.lsp().drain_events().into_iter().any(|event| {
                 matches!(event,
@@ -19491,48 +19181,38 @@ mod tests {
             assert!(Instant::now() < deadline, "server did not freeze");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The call can time out before the diagnostics worker has finished.
+        let wait_for_collector = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while ctx.lsp_post_edit_worker_running_for_test() {
+                assert!(
+                    Instant::now() < deadline,
+                    "diagnostics worker did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         std::fs::write(&file, "// small edit\n").unwrap();
         let outcome = ctx.lsp_notify_and_collect_diagnostics(
             &file,
             "// small edit\n",
             Duration::from_millis(100),
         );
+        wait_for_collector();
         let key = ctx.lsp().active_server_keys().pop().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut marked = false;
-        while Instant::now() < deadline {
-            if ctx.lsp().producer_failure(&key) == Some("server not responding") {
-                marked = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // The caller's timeout is not a collector join. Quarantine can become
-        // visible before the collector releases admission for the next edit.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while ctx.lsp_post_edit_worker_running_for_test() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let collector_idle = !ctx.lsp_post_edit_worker_running_for_test();
-        let skipped = ctx.lsp_notify_and_collect_diagnostics(
+        assert_ne!(
+            ctx.lsp().producer_failure(&key),
+            Some("server not responding")
+        );
+        std::fs::write(&file, "// another edit\n").unwrap();
+        let still_waiting = ctx.lsp_notify_and_collect_diagnostics(
             &file,
             "// another edit\n",
-            Duration::from_secs(2),
+            Duration::from_millis(100),
         );
+        wait_for_collector();
         let count = ctx.lsp().server_count();
         std::fs::write(&release, "resume").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut resumed = false;
-        while Instant::now() < deadline {
-            if ctx.lsp().drain_events().into_iter().any(|event| {
-                matches!(event,
-                LspEvent::Notification { method, .. } if method == "custom/resumed")
-            }) {
-                resumed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
         std::fs::write(&file, "// current after resume\n").unwrap();
         let recovered = ctx.lsp_notify_and_collect_diagnostics(
             &file,
@@ -19543,28 +19223,31 @@ mod tests {
             !outcome.complete() && outcome.diagnostics.is_empty(),
             "{outcome:?}"
         );
-        assert!(
-            marked,
-            "diagnostics timeout did not mark the silent server unresponsive"
-        );
-        assert!(
-            collector_idle,
-            "the timed-out diagnostics collector did not settle"
-        );
         assert_eq!(count, 1, "timeout removed the suspended server");
         assert!(
-            resumed && recovered.complete(),
+            !still_waiting.complete() && still_waiting.unresponsive_servers.is_empty(),
+            "a quiet server should leave a diagnostics gap: {still_waiting:?}"
+        );
+        // The collector drains the same event queue as the test and can consume
+        // custom/resumed without preserving it. Use the final versioned snapshot
+        // instead: the fake logs each change before publishing diagnostics, so
+        // the final snapshot also means the queued changes have been logged.
+        assert!(
+            recovered.complete(),
             "resumed server could not resync the current document: {recovered:?}"
         );
+        let [snapshot] = recovered.accepted_snapshots.as_slice() else {
+            panic!("expected one diagnostic snapshot after resuming: {recovered:?}");
+        };
+        assert_eq!(snapshot.server_key, key);
+        assert_eq!(snapshot.document_version, 4, "one open and three edits");
         assert!(
-            !skipped.complete() && skipped.unresponsive_servers.contains(&key),
-            "unresponsive diagnostics were consulted again: {skipped:?}"
+            snapshot
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E0002")),
+            "expected the fake server's didChange diagnostic: {snapshot:?}"
         );
-        // This fake uses push diagnostics, so didChange asks it to recheck.
-        // The `recovered` result above requires diagnostics for the final edit
-        // sent after the release-file gate opened. The fake handles stdin in
-        // order and logs each change before publishing its versioned snapshot,
-        // so that final result fences all notifications queued while it was held.
         let changes: Vec<String> = std::fs::read_to_string(&changes_log)
             .unwrap()
             .lines()
@@ -19580,8 +19263,11 @@ mod tests {
             .collect();
         assert_eq!(
             changes,
-            ["// small edit\n", "// current after resume\n"],
-            "the quarantined edit must send zero diagnostics consultations"
+            [
+                "// small edit\n",
+                "// another edit\n",
+                "// current after resume\n"
+            ],
         );
     }
 
@@ -21827,6 +21513,7 @@ mod terminal_lifecycle_tests {
             (route, corr),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation: cancellation.clone(),
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: tool.into(),
@@ -22101,7 +21788,12 @@ mod compile_fence_tests {
             !branch.contains('?'),
             "cancelled admissions must leave through loop_result, not return early"
         );
-        assert_eq!(branch.matches("break Err(error)").count(), 2);
+        assert_eq!(branch.matches("break Err(error)").count(), 1);
+        assert!(branch.contains("wire::spawn_reliable_writer_frame"));
+        assert!(
+            !branch.contains(".await"),
+            "delivery of a cancelled admission must not park the receive loop"
+        );
     }
 
     #[test]
@@ -22407,13 +22099,7 @@ mod writer_setup_tests {
     #[test]
     fn unanswered_metrics_only_track_ingress_admitted_requests() {
         let source = include_str!("mod.rs");
-        let reader = source
-            .split("fn spawn_reader_task<R>(")
-            .nth(1)
-            .unwrap()
-            .split("async fn finish_writer_task")
-            .next()
-            .unwrap();
+        let reader = include_str!("reader.rs");
         assert!(!reader.contains("tool_received"));
         let loop_source = source
             .split("async fn run_module_loop_with_task_scopes<")
@@ -22428,7 +22114,7 @@ mod writer_setup_tests {
                 .unwrap()
                 < loop_source.find("tool_received").unwrap()
         );
-        assert!(loop_source.contains("!database_waited && !ledger_waited"));
+        assert!(loop_source.contains("step_resume.is_none() && !database_waited && !ledger_waited"));
     }
 }
 
@@ -22547,28 +22233,28 @@ mod pong_priority_tests {
     use std::task::{Context as TaskContext, Poll, Waker};
 
     #[derive(Default)]
-    struct Gate {
-        blocked: AtomicBool,
+    pub(super) struct Gate {
+        pub(super) blocked: AtomicBool,
         waiter: StdMutex<Option<Waker>>,
-        entered: Notify,
+        pub(super) entered: Notify,
     }
     impl Gate {
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.blocked.store(false, Ordering::SeqCst);
             if let Some(waiter) = self.waiter.lock().unwrap().take() {
                 waiter.wake();
             }
         }
     }
-    struct ReleaseOnDrop(Arc<Gate>);
+    pub(super) struct ReleaseOnDrop(pub(super) Arc<Gate>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             self.0.release();
         }
     }
-    struct GatedWriter<W> {
-        inner: W,
-        gate: Arc<Gate>,
+    pub(super) struct GatedWriter<W> {
+        pub(super) inner: W,
+        pub(super) gate: Arc<Gate>,
     }
     impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
         fn poll_write(

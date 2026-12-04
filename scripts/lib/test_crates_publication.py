@@ -75,7 +75,7 @@ class CratesPublicationTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_publish(self, *, already=(), fail="", mismatch=False, tag="v1.2.3",
-                    split_crates=SPLIT_CRATES, missing=(), extra_manifests=()):
+                    split_crates=SPLIT_CRATES, missing=(), extra_manifests=(), rate_limited=""):
         with self.fixture() as directory:
             root = Path(directory)
             manifests = dict(extra_manifests)
@@ -107,6 +107,13 @@ package = args[args.index("--package") + 1]
 if package in json.loads(os.environ["ALREADY"]):
     print("already exists")
     sys.exit(1)
+limited = pathlib.Path("rate-limited-once")
+if package == os.environ["RATE_LIMITED"] and "--dry-run" not in args and not limited.exists():
+    limited.write_text("")
+    print("the remote server responded with an error (status 429 Too Many Requests): You have published "
+          "too many new crates in a short period of time. Please try again after Fri, 04 Dec 2026 03:31:22 GMT "
+          "and see https://crates.io/docs/rate-limits for more details.", file=sys.stderr)
+    sys.exit(101)
 if package == os.environ["FAIL"]:
     print("crates.io refused the package", file=sys.stderr)
     sys.exit(23)
@@ -119,7 +126,7 @@ with pathlib.Path("events").open("a") as log:
             result = subprocess.run(
                 ["bash", str(ROOT / "scripts/publish-crates.sh"), tag], cwd=root,
                 env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                     "ALREADY": json.dumps(already), "FAIL": fail, "MISMATCH": "1" if mismatch else ""},
+                     "ALREADY": json.dumps(already), "FAIL": fail, "RATE_LIMITED": rate_limited, "MISMATCH": "1" if mismatch else ""},
                 capture_output=True, text=True,
             )
             events = root / "events"
@@ -239,6 +246,19 @@ version = "1.2.3"
         self.assertEqual(result.returncode, 23)
         self.assertIn("crates.io refused", result.stderr)
         self.assertEqual(events, self.publish_trace(PACKAGES[:2], already=("aft-secret-rules",)))
+
+    def test_new_crate_rate_limit_waits_and_publishes_the_same_crate_again(self):
+        # The limit's retry time is in the past here, so the wait is the 30 s floor.
+        result, events = self.run_publish(rate_limited="aft-engine")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = self.publish_trace(PACKAGES)
+        retry = expected.index(["publish", "--package", "aft-engine"]) + 1
+        expected[retry:retry] = [
+            ["publish", "--package", "aft-engine", "--dry-run"],
+            ["sleep", "30"],
+            ["publish", "--package", "aft-engine"],
+        ]
+        self.assertEqual(events, expected)
 
     def test_version_mismatch_or_non_tag_input_cannot_publish(self):
         for mismatch, tag in ((True, "v1.2.3"), (False, "main")):

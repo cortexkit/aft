@@ -47,7 +47,7 @@ aft-tokenizer = { path = "../aft-tokenizer", version = "0.69.0" }
 secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
@@ -57,30 +57,30 @@ url = "2"
 content_inspector = "0.2.4"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls.workspace = true
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.0"
-cortexkit-role-tool-provider = "=0.15.23"
-cortexkit-role-llm-runner = "=0.8.53"
-cortexkit-role-tool-display = "=0.1.15"
+cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-llm-runner = "=0.10.9"
+cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 async-trait = "0.1"
-cortexkit-role-user-commands = "=0.1.4"
+cortexkit-role-user-commands = "=0.1.5"
 cortexkit-project-identity = "=0.1.6"
 jsonschema = { version = "0.33", default-features = false }
 serde_path_to_error = "0.1"
-subc-protocol = "=0.37.12"
-subc-control = "=0.45.0"
-subc-transport = "=0.18.0"
-subc-client-rs = "=0.45.0"
-subc-config = "=0.1.12"
+subc-protocol = "=0.39.2"
+subc-control = "=0.47.3"
+subc-transport = "=0.19.0"
+subc-client-rs = ">=0.47.3, <0.48"
+subc-config = "=0.1.17"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.58", features = ["tokio"] }
+subc-os = { version = "=0.1.61", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"
@@ -113,7 +113,7 @@ aft-engine = { path = "../aft-engine", version = "=0.69.0", features = ["test-su
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
-cortexkit-role-tool-provider = { version = "=0.15.23", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.2.0", features = ["test-vectors"] }
 tokio = { version = "1", features = ["test-util"] }

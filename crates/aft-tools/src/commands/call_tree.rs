@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::commands::callgraph_store_adapter::{
-    call_tree_result, note_callgraph_served, serialized_response_with_view, store_error_response,
+    call_tree_result, note_callgraph_served, store_error_response,
 };
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
@@ -41,68 +41,36 @@ fn answer_call_tree(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or(5)
         .min(100) as usize;
 
-    let file_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        Ok(path) => path,
+    let target = match crate::commands::data_callgraph::scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
 
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
+    let graph =
+        match crate::commands::data_callgraph::ops_graph(req, "call_tree", ctx, &target, None) {
+            Ok(graph) => graph,
+            Err(response) => return response,
         };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            );
+    graph.answer(|| {
+        let outcome = call_tree_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            depth,
+            include_tests_param(req),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "call_tree") {
+            return response;
         }
-    }
-
-    let (snapshot, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
-        "call_tree",
-        ctx,
-        &[file_path.as_path()],
-    ) {
-        Ok(graph) => graph,
-        Err(response) => return response,
-    };
-    let outcome = call_tree_result(
-        &snapshot,
-        &file_path,
-        symbol,
-        depth,
-        include_tests_param(req),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "call_tree", data_view.as_ref())
-    {
-        return response;
-    }
-    match outcome {
-        Ok(tree) => {
-            note_callgraph_served(ctx, "call_tree", 0, "ok");
-            serialized_response_with_view(
-                &req.id,
-                "call_tree",
-                &tree,
-                data_view.as_ref(),
-                &[&file_path],
-            )
+        match outcome {
+            Ok(tree) => {
+                note_callgraph_served(ctx, "call_tree", 0, "ok");
+                graph.serialize(&req.id, "call_tree", &tree, &[file_path])
+            }
+            Err(error) => store_error_response(&req.id, "call_tree", error),
         }
-        Err(error) => store_error_response(&req.id, "call_tree", error),
-    }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

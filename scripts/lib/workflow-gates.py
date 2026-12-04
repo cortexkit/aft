@@ -347,7 +347,7 @@ def is_cache_prune(job_id: str, job: dict[str, Any]) -> bool:
     steps = job.get("steps")
     return (
         job_id == "rust-cache-prune"
-        and job.get("if") == "${{ !cancelled() && github.ref == 'refs/heads/main' }}"
+        and job.get("if") == "${{ !cancelled() && github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}"
         and isinstance(steps, list)
         and len(steps) == 2
         and all(isinstance(step, dict) for step in steps)

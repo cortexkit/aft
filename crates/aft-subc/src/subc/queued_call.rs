@@ -1,6 +1,67 @@
-//! Admission deadlines apply only before a command starts, never to its effects.
+//! Executor lane selection and deadlines for queued tool calls.
 
 use super::*;
+
+pub(super) fn lane(
+    executor: &Executor,
+    root: &ProjectRootId,
+    name: &str,
+    arguments: &Value,
+) -> Lane {
+    lane_for(name, arguments, || {
+        executor.try_actor_context(root).flatten()
+    })
+}
+
+fn lane_for(
+    name: &str,
+    arguments: &Value,
+    actor_context: impl FnOnce() -> Option<Arc<AppContext>>,
+) -> Lane {
+    use crate::data_layer::surfaces::DataCheckoutProbe;
+
+    // An explicit path may select another checkout. Don't resolve paths or
+    // open views on the transport thread just to pick an executor lane.
+    if name != "search"
+        || !arguments.is_object()
+        || !arguments.get("path").is_none_or(Value::is_null)
+    {
+        return command_lane(name);
+    }
+    let Some(ctx) = actor_context() else {
+        return Lane::HeavyInit;
+    };
+    let config = ctx.config();
+    if config.indexes.trigram {
+        if let Some(DataCheckoutProbe::Bound(checkout)) = ctx.probe_data_checkout() {
+            // A session opened on a parent folder (one that holds several
+            // repositories) has no checkout of its own, so the bound checkout
+            // must be this root's. One left over from a different root or
+            // index configuration counts as cold.
+            if config.project_root.as_deref() == Some(checkout.root())
+                && checkout.checkout().planes().callgraph == config.indexes.callgraph
+                && checkout.search_views_are_warm(config.indexes.semantic)
+            {
+                return Lane::WarmSearch;
+            }
+        }
+    }
+    Lane::HeavyInit
+}
+
+#[cfg(test)]
+#[path = "search_queue_tests.rs"]
+mod search_queue_tests;
+
+impl PersistentCancelSignal {
+    pub(super) fn cancel_once(&self) -> bool {
+        if self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.inner.notify.notify_waiters();
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct AdmissionWait {
@@ -9,6 +70,8 @@ pub(super) struct AdmissionWait {
     pub(super) meta: RequestFrameMeta,
     bare_name: String,
     pub(super) held_since: Instant,
+    pub(super) stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub(super) unresolved_owner_at: Option<u64>,
 }
 
 impl AdmissionWait {
@@ -23,7 +86,15 @@ impl AdmissionWait {
             },
             bare_name: bare_name.to_owned(),
             held_since: decoded.phase_trace.received_at(),
+            stop_owner: decoded.phase_trace.stop_owner().cloned(),
+            unresolved_owner_at: None,
         }
+    }
+
+    pub(super) fn with_unresolved_owner(mut self, order: u64) -> Self {
+        self.stop_owner = None;
+        self.unresolved_owner_at = Some(order);
+        self
     }
 
     pub(super) fn draining_frame(&self) -> Result<Frame, SubcError> {
@@ -49,6 +120,17 @@ impl AdmissionWait {
 
     pub(super) fn released_frame(&self) -> Result<Frame, SubcError> {
         released_frame(self.route, self.corr, self.meta)
+    }
+
+    pub(super) fn released_frame_for_close(
+        &self,
+        attached_repeat: bool,
+    ) -> Result<Frame, SubcError> {
+        if attached_repeat {
+            attached_repeat_released_frame(self.route, self.corr, self.meta)
+        } else {
+            self.released_frame()
+        }
     }
 }
 
@@ -84,6 +166,24 @@ pub(super) fn released_frame(
     )
 }
 
+/// Route close for an attached repeat: the call keeps running, so the reply
+/// must not claim the tool did not run. The code stays `route_released`.
+pub(super) fn attached_repeat_released_frame(
+    route: RouteChannel,
+    corr: u64,
+    request: RequestFrameMeta,
+) -> Result<Frame, SubcError> {
+    build_error_frame(
+        request.ver,
+        route.channel,
+        route.epoch,
+        corr,
+        request.flags,
+        "route_released",
+        "this request stopped waiting; the call itself was not affected",
+    )
+}
+
 pub(super) async fn close_admissions(
     route: RouteChannel,
     writer: &WriterSender,
@@ -91,6 +191,9 @@ pub(super) async fn close_admissions(
     ledger: Option<&tool_provider::LedgerEdge>,
     runs: Option<&run_scope::RunScopes>,
 ) -> Result<(), SubcError> {
+    for frame in metrics.step_order.close_route(route)? {
+        send_reliable_writer_frame(writer, metrics, frame, "released step call").await?;
+    }
     if let Some(ledger) = ledger {
         ledger.close_route(route, writer, metrics).await?;
     }
@@ -363,6 +466,7 @@ mod tests {
             &active,
             route,
             7,
+            None,
             root.clone(),
             Lane::Mutating,
             "queued-write".into(),
@@ -426,6 +530,7 @@ mod tests {
             &active,
             route,
             8,
+            None,
             root,
             Lane::Mutating,
             "started-write".into(),

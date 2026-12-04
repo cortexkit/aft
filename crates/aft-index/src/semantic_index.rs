@@ -11005,14 +11005,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn install_test_crypto_provider() {
-        // Reqwest and the direct test-server dependency enable different rustls
-        // providers, so select one explicitly before either side builds TLS.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     fn start_platform_verifier_tls_server() -> (String, NamedTempFile, thread::JoinHandle<()>) {
-        install_test_crypto_provider();
+        crate::platform_tls::install_default_provider();
         let ca_key = rcgen::KeyPair::generate().expect("generate test CA key");
         let mut ca_params = rcgen::CertificateParams::default();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -11086,7 +11080,7 @@ pub(crate) mod tests {
     }
 
     fn run_platform_verifier_tls_child() {
-        install_test_crypto_provider();
+        crate::platform_tls::install_default_provider();
         let url = env::var("AFT_PLATFORM_VERIFIER_TLS_URL").expect("test TLS URL");
         let tls_config = crate::platform_tls::client_config().expect("build platform TLS config");
         // This test asserts the ERROR CLASS (certificate trust failure), not
@@ -11939,6 +11933,7 @@ Connection: close
 
     #[test]
     fn response_body_read_failures_are_marked_transient() {
+        crate::platform_tls::install_default_provider();
         let (url, handle) = start_truncated_body_server(EMBEDDING_REQUEST_MAX_ATTEMPTS);
         // Generous client timeout and build deadline: this test classifies
         // BODY-TRUNCATION errors, and a tight budget flips the failure into a

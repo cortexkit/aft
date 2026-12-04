@@ -10,6 +10,15 @@ thread_local! {
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
     static DELTA_COMMIT_GATE: Cell<Option<DeltaCommitGate>> = const { Cell::new(None) };
+    static ADOPTION_VIEW: Cell<Option<mpsc::Sender<CheckoutView>>> = const { Cell::new(None) };
+}
+
+pub(super) fn observe_adoption_view(checkout: &Checkout) {
+    if let Some(sender) = ADOPTION_VIEW.take() {
+        sender
+            .send(checkout.view().expect("adoption installed a publication"))
+            .unwrap();
+    }
 }
 
 struct DeltaCommitGate {
@@ -162,6 +171,52 @@ fn write(root: &Path, path: &str, text: &str) {
 
 fn family() -> FamilyId {
     FamilyId::from_digest(Digest128::of(b"publication-fixture"))
+}
+
+#[test]
+fn index_store_regression_sibling_overlay_precedes_ready_view() {
+    let sibling = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let layer = Arc::new(DataLayer::new(8 << 20, 2));
+    let run_path = "src/run.ts";
+    let target_run = "export function run() { return 2; }\n";
+    for root in [sibling.path(), target.path()] {
+        write(root, "src/helper.ts", "export function oldHelper() {}\n");
+        write(root, "src/other.ts", "export function other() {}\n");
+        write(root, "notes.txt", "same in both worktrees\n");
+    }
+    write(
+        sibling.path(),
+        run_path,
+        "import { oldHelper } from './helper';\nexport function run() { oldHelper(); }\n",
+    );
+    write(target.path(), run_path, target_run);
+    let sibling =
+        Checkout::bind(Arc::clone(&layer), store.path(), family(), sibling.path()).unwrap();
+    sibling.build().unwrap();
+    let target = Checkout::bind(layer, store.path(), family(), target.path()).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    ADOPTION_VIEW.set(Some(sender));
+    assert_eq!(target.build().unwrap().started_from_sibling, Some(1));
+    let view = receiver
+        .try_recv()
+        .expect("sibling adoption released its live write lock");
+    let current = target.view().unwrap();
+    assert_eq!(current.status().callgraph, PlaneStatus::Ready);
+    assert_eq!(
+        view.current_state()
+            .get(run_path.as_bytes())
+            .unwrap()
+            .content,
+        aft_store::ids::ContentKey::of(target_run.as_bytes()),
+        "a reader pinned the sibling's run.ts when adoption unlocked"
+    );
+    assert_ne!(
+        view.status().callgraph,
+        PlaneStatus::Ready,
+        "the pinned graph still needs to resolve the changed run.ts"
+    );
 }
 
 fn scratch() -> tempfile::TempDir {

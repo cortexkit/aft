@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Reject legacy merge admission unless the pinned head's workflow runs are green."""
 
+from __future__ import annotations
+
+from datetime import datetime, timezone
 import json
 import sys
 
@@ -41,17 +44,46 @@ def workflow_runs(pages: object, head: str) -> list[dict]:
     return runs
 
 
+def _created_at(run: dict) -> datetime | None:
+    raw = run.get("created_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
 def refusals(runs: list[dict], head: str) -> list[str]:
     problems = []
     if not any(run["name"] == "Tests" for run in runs):
         problems.append(f"no 'Tests' workflow run found for head {head}")
     succeeded = {run["name"] for run in runs
                  if run["status"] == "completed" and run["conclusion"] == "success"}
+    successes = {}
+    for run in runs:
+        if run["status"] == "completed" and run["conclusion"] == "success":
+            stamp = _created_at(run)
+            if stamp is not None:
+                successes.setdefault(run["name"], []).append(stamp)
     for run in runs:
         name, status, conclusion = run["name"], run["status"], run["conclusion"]
         if status == "completed" and (conclusion in ("success", "skipped")
                                       or (conclusion == "cancelled" and name in succeeded)):
             continue
+        if status == "completed" and conclusion == "startup_failure":
+            # A startup_failure run never started any step (GitHub rejected
+            # the workflow before running it), so it carries no signal about
+            # the head. It is safe to ignore only when superseded: a run of
+            # the same workflow name on the same head, created after it,
+            # completed with success, proving the check on that head. A
+            # missing or malformed created_at fails closed and still refuses.
+            stamp = _created_at(run)
+            if stamp is not None and any(later > stamp for later in successes.get(name, [])):
+                continue
         problems.append(f"workflow {name!r} run {run['id']}: status={status!r}, conclusion={conclusion!r}")
     return problems
 

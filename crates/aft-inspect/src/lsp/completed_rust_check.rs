@@ -15,6 +15,9 @@ use super::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 
 mod inputs;
 use inputs::{CachedFacts, SourceInputs, UnresolvedInput};
+pub(crate) mod certifier;
+#[cfg(test)]
+pub(crate) mod test_hook;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod trace;
 
@@ -22,7 +25,12 @@ pub(crate) mod trace;
 pub const BUDGET: Duration = Duration::from_secs(2);
 // The first completed check has no trusted hash ledger yet. Later requests
 // reuse content hashes and parsed facts, then resolve cross-file macro inputs.
+#[cfg(any(test, not(unix)))]
 const INITIAL_CAPTURE_BUDGET: Duration = Duration::from_secs(15);
+// Time past a certification's capture deadline after which a result that has
+// not arrived counts as a refusal, so a stuck worker cannot leave the check
+// waiting for certification forever.
+const CERTIFY_GRACE: Duration = Duration::from_secs(5);
 // Filesystem timestamps can round a write down to a tick before the wall-clock
 // instant at which it actually happened. Two seconds covers coarse timestamp
 // resolution as well as sub-second Unix clock ticks. Inputs inside that window
@@ -1104,6 +1112,20 @@ impl TryFrom<DiskCheck> for SavedCheck {
 }
 
 impl SavedCheck {
+    #[cfg(test)]
+    pub(crate) fn fixture(root: &Path) -> Self {
+        Self {
+            schema: RECORD_SCHEMA,
+            root: root.to_path_buf(),
+            checkout: root.to_path_buf(),
+            fingerprint: fingerprint(root, "test".into(), None, Instant::now() + BUDGET, None)
+                .expect("fingerprint test workspace"),
+            diagnostics: BTreeMap::new(),
+            completed_seconds: 0,
+            duration_seconds: 0,
+        }
+    }
+
     pub(crate) fn note(&self) -> String {
         // UTC is explicit, so a restart or a timezone change cannot silently
         // change the interpretation of the saved completion timestamp.
@@ -1246,6 +1268,78 @@ fn mark_validated(path: &Path) {
     }
 }
 
+#[derive(Default)]
+struct CompilerReport {
+    rows: Vec<StoredDiagnostic>,
+    receive_order: Option<u64>,
+}
+
+/// One fingerprint probe validating a saved record. Every caller validating
+/// that record while the probe runs waits for the same verdict.
+struct Probe {
+    saved: Arc<SavedCheck>,
+    verdict: parking_lot::Mutex<Option<Option<SavedCheck>>>,
+    done: parking_lot::Condvar,
+}
+
+impl Probe {
+    fn new(saved: Arc<SavedCheck>) -> Self {
+        Self {
+            saved,
+            verdict: parking_lot::Mutex::new(None),
+            done: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.verdict.lock().is_some()
+    }
+
+    fn finish(&self, verdict: Option<SavedCheck>) {
+        *self.verdict.lock() = Some(verdict);
+        self.done.notify_all();
+    }
+}
+
+/// The latest probe for a root's saved record. One probe runs at a time: a
+/// probe that outlived its callers' deadlines keeps the slot until it ends.
+type ValidationSlot = parking_lot::Mutex<Option<Arc<Probe>>>;
+
+/// A validation started or joined by [`CompletedRustCheck::start_validation`].
+pub(crate) struct ValidationWait {
+    probe: Arc<Probe>,
+    deadline: Instant,
+}
+
+impl ValidationWait {
+    /// The saved record, if the inputs still match it. Waits for the probe
+    /// until this caller's own deadline, however long other callers wait.
+    pub(crate) fn wait(&self) -> Option<SavedCheck> {
+        let mut verdict = self.probe.verdict.lock();
+        while verdict.is_none() {
+            if self
+                .probe
+                .done
+                .wait_until(&mut verdict, self.deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        let verdict = verdict.clone().flatten();
+        expired(self.deadline)?;
+        verdict
+    }
+
+    /// Whether `cache` still holds the record this validation checked.
+    pub(crate) fn still_saved_in(&self, cache: &CompletedRustCheck) -> bool {
+        cache
+            .saved
+            .as_ref()
+            .is_some_and(|saved| Arc::ptr_eq(saved, &self.probe.saved))
+    }
+}
+
 pub(crate) struct CompletedRustCheck {
     root: PathBuf,
     checkout: PathBuf,
@@ -1255,17 +1349,40 @@ pub(crate) struct CompletedRustCheck {
     wait_for_persistence: bool,
     runtime: Runtime,
     saved: Option<Arc<SavedCheck>>,
-    validation: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<Option<SavedCheck>>>>,
+    validation: Arc<ValidationSlot>,
     pending: Option<Fingerprint>,
-    pub(crate) reports: BTreeMap<PathBuf, Vec<StoredDiagnostic>>,
+    reports: BTreeMap<PathBuf, CompilerReport>,
     started: Option<Instant>,
     began: Option<SystemTime>,
     pub(crate) finished: bool,
     #[cfg(not(unix))]
     pre_spawn: Option<Fingerprint>,
+    /// Advanced by every BEGIN, END and abort. A certification applies only
+    /// if nothing advanced it after the END that started the certification.
+    generation: u64,
+    /// The BEGIN whose fingerprint the certification worker is capturing.
+    seed_generation: Option<u64>,
+    /// The generation of the certification on the worker, and when it counts
+    /// as refused if no result has arrived.
+    ticket: Option<(u64, Instant)>,
+    certifier: certifier::Certifier,
+    #[cfg(any(test, feature = "test-support"))]
+    certifications_requested: u64,
+    #[cfg(test)]
+    certify_hook: Option<Arc<test_hook::CertifyHook>>,
 }
 
 impl CompletedRustCheck {
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_certify_hook_for_test(&mut self, hook: test_hook::CertifyHook) {
+        self.certify_hook = Some(Arc::new(hook));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn certifier_idle_for_test(&self) -> bool {
+        self.certifier.idle()
+    }
+
     pub(crate) fn in_memory(root: &Path, checkout: &Path, mut runtime: Runtime) -> Option<Self> {
         let root = canonical(root)?;
         let checkout = canonical(checkout)?;
@@ -1282,7 +1399,7 @@ impl CompletedRustCheck {
             #[cfg(all(not(test), unix, feature = "test-support"))]
             wait_for_persistence: false,
             saved: None,
-            validation: parking_lot::Mutex::new(None),
+            validation: Arc::default(),
             pending: None,
             reports: BTreeMap::new(),
             started: None,
@@ -1290,6 +1407,14 @@ impl CompletedRustCheck {
             finished: false,
             #[cfg(not(unix))]
             pre_spawn,
+            generation: 0,
+            seed_generation: None,
+            ticket: None,
+            certifier: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            certifications_requested: 0,
+            #[cfg(test)]
+            certify_hook: None,
         })
     }
 
@@ -1299,6 +1424,32 @@ impl CompletedRustCheck {
 
     pub(crate) fn running(&self) -> bool {
         self.started.is_some()
+    }
+
+    pub(crate) fn record_push(
+        &mut self,
+        file: &Path,
+        rows: &[StoredDiagnostic],
+        order: Option<u64>,
+    ) {
+        let report = self.reports.entry(file.to_path_buf()).or_default();
+        if order
+            .zip(report.receive_order)
+            .is_some_and(|(received, recorded)| received <= recorded)
+        {
+            return;
+        }
+        report.rows = rows.to_vec();
+        report.receive_order = order.or(report.receive_order);
+    }
+
+    pub(crate) fn report_rows(&self) -> impl Iterator<Item = &StoredDiagnostic> {
+        self.reports.values().flat_map(|report| &report.rows)
+    }
+
+    #[cfg(any(test, all(unix, feature = "test-support")))]
+    pub(crate) fn report_rows_for_test(&self, file: &Path) -> Option<&[StoredDiagnostic]> {
+        self.reports.get(file).map(|report| report.rows.as_slice())
     }
 
     /// Compile only for an explicit inspect request. Native analyzer diagnostics
@@ -1358,7 +1509,18 @@ impl CompletedRustCheck {
                 output.stderr.trim()
             ));
         }
-        self.reports = reports;
+        self.reports = reports
+            .into_iter()
+            .map(|(file, rows)| {
+                (
+                    file,
+                    CompilerReport {
+                        rows,
+                        receive_order: None,
+                    },
+                )
+            })
+            .collect();
         let Some(before) = before else {
             self.abort();
             if let Some(unresolved) = unresolved {
@@ -1544,7 +1706,7 @@ impl CompletedRustCheck {
             wait_for_persistence: false,
             runtime,
             saved,
-            validation: parking_lot::Mutex::new(None),
+            validation: Arc::default(),
             pending: None,
             reports: BTreeMap::new(),
             started: None,
@@ -1552,6 +1714,14 @@ impl CompletedRustCheck {
             finished: false,
             #[cfg(not(unix))]
             pre_spawn,
+            generation: 0,
+            seed_generation: None,
+            ticket: None,
+            certifier: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            certifications_requested: 0,
+            #[cfg(test)]
+            certify_hook: None,
         })
     }
 
@@ -1560,6 +1730,8 @@ impl CompletedRustCheck {
         self.wait_for_persistence = true;
     }
 
+    /// Record a check's BEGIN, taking its input fingerprint on this thread.
+    #[cfg(any(test, not(unix)))]
     pub(crate) fn begin(&mut self, began: SystemTime) {
         let deadline = Instant::now()
             + if self.saved.is_none() {
@@ -1570,13 +1742,47 @@ impl CompletedRustCheck {
         self.begin_until(began, deadline);
     }
 
-    fn begin_until(&mut self, began: SystemTime, deadline: Instant) {
+    /// Record a check's BEGIN like [`Self::begin`], but on Unix take its input
+    /// fingerprint on the certification worker rather than on the caller's
+    /// thread, which holds the language-server manager lock. Windows reuses
+    /// the snapshot taken before the server started, which costs nothing.
+    pub(crate) fn begin_off_lock(&mut self, began: SystemTime) {
+        #[cfg(unix)]
+        {
+            self.mark_begin(began);
+            self.seed_generation = Some(self.generation);
+            self.certifier.seed(certifier::SeedJob {
+                generation: self.generation,
+                root: self.root.clone(),
+                runtime: self.runtime.clone(),
+                previous: self.saved.clone(),
+                began,
+            });
+        }
+        #[cfg(not(unix))]
+        self.begin(began);
+    }
+
+    /// Reset what every BEGIN resets. A newer BEGIN supersedes the fingerprint
+    /// and any certification still pending for an earlier run.
+    fn mark_begin(&mut self, began: SystemTime) {
         self.began = Some(began);
         self.started = SystemTime::now()
             .duration_since(began)
             .ok()
             .and_then(|elapsed| Instant::now().checked_sub(elapsed));
         self.finished = false;
+        self.pending = None;
+        self.seed_generation = None;
+        self.ticket = None;
+        self.generation += 1;
+        self.certifier.set_generation(self.generation);
+        self.certifier.forget_seed();
+    }
+
+    #[cfg(any(test, not(unix)))]
+    fn begin_until(&mut self, began: SystemTime, deadline: Instant) {
+        self.mark_begin(began);
         #[cfg(unix)]
         {
             self.pending = self.runtime.capture(
@@ -1605,6 +1811,7 @@ impl CompletedRustCheck {
         );
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn complete(&mut self) -> Option<SavedCheck> {
         self.complete_until(Instant::now() + BUDGET, false)
     }
@@ -1617,152 +1824,155 @@ impl CompletedRustCheck {
         self.complete_with_proof(deadline, captured_before_spawn, cfg!(not(unix)))
     }
 
+    /// Certify the ended check on the calling thread.
     fn complete_with_proof(
         &mut self,
         deadline: Instant,
         captured_before_spawn: bool,
         require_exact_expanded_match: bool,
     ) -> Option<SavedCheck> {
+        let mut ticket = self.ticket_for_end(
+            deadline,
+            captured_before_spawn,
+            require_exact_expanded_match,
+            None,
+        )?;
+        // Only a BEGIN taken with `begin` is ready here; one still on the
+        // worker cannot be waited for on this thread.
+        let Some(certifier::Seed::Ready(pending)) = ticket.seed.take() else {
+            return None;
+        };
+        let record = ticket.certify(pending)?;
+        self.persist(record)
+    }
+
+    /// Hand the ended check to the certification worker, which runs the
+    /// capture without the caller's lock and then calls `notify`.
+    /// [`Self::take_certified`] applies the result. Returns whether a
+    /// certification started.
+    pub(crate) fn request_certification(&mut self, notify: Option<certifier::Notify>) -> bool {
+        let deadline = Instant::now() + certifier::CERTIFY_BUDGET;
+        let Some(ticket) = self.ticket_for_end(deadline, false, cfg!(not(unix)), notify) else {
+            return false;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.certifications_requested += 1;
+        }
+        let expires = deadline + CERTIFY_GRACE;
+        #[cfg(test)]
+        let expires = self
+            .certify_hook
+            .as_ref()
+            .and_then(|hook| hook.expires_after)
+            .map_or(expires, |after| Instant::now() + after);
+        self.ticket = Some((ticket.generation, expires));
+        self.certifier.certify(ticket);
+        true
+    }
+
+    /// How many certifications this cache has handed to its worker.
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub(crate) fn certifications_requested_for_test(&self) -> u64 {
+        self.certifications_requested
+    }
+
+    /// The record certified for the latest ended check, saved like a check
+    /// certified on the caller's thread. `None` while the worker still runs,
+    /// when the check could not be certified, and for the result of a check a
+    /// newer BEGIN, END or abort superseded, which is dropped.
+    pub(crate) fn take_certified(&mut self) -> Option<SavedCheck> {
+        let finished = self.certifier.take_result();
+        let (generation, expires) = self.ticket?;
+        match finished {
+            Some((done, outcome)) if done == generation => {
+                self.ticket = None;
+                self.persist(outcome?)
+            }
+            _ => {
+                if Instant::now() >= expires {
+                    #[cfg(feature = "test-hooks")]
+                    trace::record(
+                        &self.root,
+                        format_args!("check refused: certification did not finish in time"),
+                    );
+                    self.ticket = None;
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether the latest ended check waits for its certification worker.
+    /// Its compiler results are not certified yet, so they count as still
+    /// being checked.
+    pub(crate) fn certification_pending(&self) -> bool {
+        self.ticket
+            .is_some_and(|(_, expires)| Instant::now() < expires)
+    }
+
+    /// When a pending certification counts as refused if no result arrived.
+    pub(crate) fn certification_deadline(&self) -> Option<Instant> {
+        self.ticket.map(|(_, expires)| expires)
+    }
+
+    /// Whether the worker finished a certification that is not applied yet.
+    pub(crate) fn certification_ready(&self) -> bool {
+        self.ticket.is_some() && self.certifier.has_result()
+    }
+
+    /// Take what certifying the ended check needs. The check's state moves
+    /// into the ticket: a second call before the next END returns `None`.
+    fn ticket_for_end(
+        &mut self,
+        deadline: Instant,
+        captured_before_spawn: bool,
+        require_exact_expanded_match: bool,
+        notify: Option<certifier::Notify>,
+    ) -> Option<certifier::Ticket> {
         if !self.finished {
             return None;
         }
         self.finished = false;
         let started = self.started.take();
-        let Some(pending) = self.pending.take() else {
-            #[cfg(feature = "test-hooks")]
-            trace::record(
-                &self.root,
-                format_args!("check refused: no begin fingerprint"),
-            );
-            return None;
-        };
-        let end = if require_exact_expanded_match {
-            // The expanded digest must match the pre-spawn digest anyway.
-            // Discover build inputs from that snapshot to avoid probing both
-            // tool versions twice under the same completion deadline.
-            None
-        } else {
-            let Some(current) = self
-                .runtime
-                .capture(&self.root, Some(&pending), deadline, None)
-            else {
+        let seed = match (self.pending.take(), self.seed_generation.take()) {
+            (Some(pending), _) => certifier::Seed::Ready(pending),
+            (None, Some(generation)) => certifier::Seed::Worker(generation),
+            (None, None) => {
                 #[cfg(feature = "test-hooks")]
                 trace::record(
                     &self.root,
-                    format_args!("check refused: no end fingerprint"),
+                    format_args!("check refused: no begin fingerprint"),
                 );
                 return None;
-            };
-            #[cfg(feature = "test-hooks")]
-            trace::record(
-                &self.root,
-                format_args!(
-                    "fingerprint comparison: begin={} end={} matched={}",
-                    pending.digest,
-                    current.digest,
-                    pending.digest == current.digest,
-                ),
-            );
-            if current.digest != pending.digest {
-                #[cfg(feature = "test-hooks")]
-                trace::record(&self.root, format_args!("check refused: inputs changed"));
-                return None;
             }
-            Some(current)
         };
-        let Some((build_inputs, env_keys)) =
-            self.runtime
-                .build_inputs(&self.root, end.as_ref().unwrap_or(&pending), deadline)
-        else {
-            #[cfg(feature = "test-hooks")]
-            trace::record(
-                &self.root,
-                format_args!("check refused: build-script inputs unavailable"),
-            );
-            return None;
-        };
-        if captured_before_spawn {
-            // Newly discovered build-script inputs were not in the pre-spawn
-            // snapshot. They must predate the run, rather than certify bytes
-            // changed after the compiler might already have read them.
-            let Some(cutoff) = self
-                .began
-                .and_then(|begin| begin.checked_sub(CHECK_BEGIN_TIMESTAMP_MARGIN))
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|time| time.as_nanos())
-            else {
-                return None;
-            };
-            for input in &build_inputs {
-                let Some(input) = canonical(input) else {
-                    return None;
-                };
-                if pending.files.contains_key(&input) {
-                    continue;
-                }
-                let Some(metadata) = fs::metadata(input).ok().and_then(|meta| stamp(&meta)) else {
-                    return None;
-                };
-                if metadata.modified >= cutoff {
-                    return None;
-                }
-                if metadata.changed.is_none_or(|(s, ns)| {
-                    s < 0 || (s as u128 * 1_000_000_000 + ns as u128) >= cutoff
-                }) {
-                    return None;
-                }
-            }
-        }
-        let pre_spawn_digest = require_exact_expanded_match.then(|| pending.digest.clone());
-        let mut current = end.unwrap_or(pending);
-        current.extra_inputs.extend(build_inputs);
-        current.extra_env_keys.extend(env_keys);
-        current.extra_env_keys.sort();
-        current.extra_env_keys.dedup();
-        current.extra_inputs.sort();
-        current.extra_inputs.dedup();
-        let Some(current) = self.runtime.capture(
-            &self.root,
-            Some(&current),
-            deadline,
-            if captured_before_spawn {
-                None
-            } else {
-                self.began
-            },
-        ) else {
-            #[cfg(feature = "test-hooks")]
-            trace::record(
-                &self.root,
-                format_args!("check refused: expanded fingerprint unavailable"),
-            );
-            return None;
-        };
-        if let Some(_begin) = pre_spawn_digest.filter(|digest| *digest != current.digest) {
-            #[cfg(feature = "test-hooks")]
-            trace::record(
-                &self.root,
-                format_args!(
-                    "check refused: expanded fingerprint {} differs from begin {_begin}",
-                    current.digest,
-                ),
-            );
-            return None;
-        }
-        #[cfg(feature = "test-hooks")]
-        trace::record(&self.root, format_args!("check certified"));
-        let record = SavedCheck {
-            schema: RECORD_SCHEMA,
+        self.generation += 1;
+        self.certifier.set_generation(self.generation);
+        Some(certifier::Ticket {
+            generation: self.generation,
+            seed: Some(seed),
             root: self.root.clone(),
             checkout: self.checkout.clone(),
-            fingerprint: current,
-            diagnostics: self.reports.clone(),
-            completed_seconds: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            runtime: self.runtime.clone(),
+            began: self.began,
+            reports: self
+                .reports
+                .iter()
+                .map(|(file, report)| (file.clone(), report.rows.clone()))
+                .collect(),
             duration_seconds: started.map_or(0, |start| start.elapsed().as_secs()),
-        };
+            captured_before_spawn,
+            require_exact_expanded_match,
+            deadline,
+            notify,
+            #[cfg(test)]
+            hook: self.certify_hook.clone(),
+        })
+    }
+
+    /// Keep a certified record and save it on a writer thread.
+    fn persist(&mut self, record: SavedCheck) -> Option<SavedCheck> {
         let path = self.path.clone();
         if !self.persistence_enabled {
             self.saved = Some(Arc::new(record.clone()));
@@ -1819,26 +2029,34 @@ impl CompletedRustCheck {
     }
 
     pub(crate) fn validated(&self, deadline: Instant) -> Option<SavedCheck> {
+        self.start_validation(deadline)?.wait()
+    }
+
+    /// Start checking the saved record against the inputs as they are now, on
+    /// a probe thread, or join the probe already checking the same record. The
+    /// caller can release its own locks before [`ValidationWait::wait`].
+    pub(crate) fn start_validation(&self, deadline: Instant) -> Option<ValidationWait> {
         expired(deadline)?;
         let saved = self.saved.clone()?;
+        // Held only to read or replace the probe, never while one runs, so
+        // taking it under the language-server manager lock cannot wait long.
         let mut active = self.validation.lock();
-        if let Some(receiver) = active.as_ref() {
-            if matches!(
-                receiver.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ) {
-                // An earlier timed-out walk still owns this root's worker.
-                // Never accumulate blocked filesystem workers or reuse its old verdict.
-                return None;
-            }
-            *active = None;
+        if let Some(probe) = active.as_ref().filter(|probe| !probe.finished()) {
+            // A probe still runs for this root. Share its verdict when it
+            // checks the same record; never start a second filesystem walk,
+            // and never reuse a verdict about another record.
+            return Arc::ptr_eq(&probe.saved, &saved).then(|| ValidationWait {
+                probe: Arc::clone(probe),
+                deadline,
+            });
         }
+        let probe = Arc::new(Probe::new(Arc::clone(&saved)));
+        *active = Some(Arc::clone(&probe));
         let runtime = self.runtime.clone();
         let root = self.root.clone();
         let path = self.path.clone();
         let persistence_enabled = self.persistence_enabled;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        *active = Some(rx);
+        let finished = Arc::clone(&probe);
         if std::thread::Builder::new()
             .name("aft-rust-fingerprint".into())
             .spawn(move || {
@@ -1855,26 +2073,34 @@ impl CompletedRustCheck {
                 if persistence_enabled && result.is_some() && expired(deadline).is_some() {
                     mark_validated(&path);
                 }
-                let _ = tx.send(result);
+                finished.finish(result);
             })
             .is_err()
         {
             *active = None;
             return None;
         }
-        let result = active
-            .as_ref()?
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()?;
-        *active = None;
-        expired(deadline)?;
-        result
+        Some(ValidationWait { probe, deadline })
+    }
+
+    /// Occupy the validation slot with a probe that never finishes, checking
+    /// a copy of the saved record rather than the record itself.
+    #[cfg(all(test, unix))]
+    fn hold_validation_for_test(&self) {
+        let saved = Arc::new(SavedCheck::clone(self.saved.as_ref().unwrap()));
+        *self.validation.lock() = Some(Arc::new(Probe::new(saved)));
     }
 
     pub(crate) fn abort(&mut self) {
         self.pending = None;
         self.finished = false;
         self.started = None;
+        // A capture still running on the worker describes the aborted run.
+        self.seed_generation = None;
+        self.ticket = None;
+        self.generation += 1;
+        self.certifier.set_generation(self.generation);
+        self.certifier.forget_seed();
     }
 
     /// Discard the check in progress and its reports. A saved check still
@@ -1910,6 +2136,9 @@ impl CompletedRustCheck {
     }
 
     pub(crate) fn running_reason(&self) -> Option<String> {
+        if self.certification_pending() {
+            return Some(certifier::pending_reason().to_string());
+        }
         let elapsed = self.started?.elapsed().as_secs();
         let last = self.saved.as_ref()?;
         Some(format!("rust-analyzer: cargo check running for {elapsed} s; the last full check here took {}; retry", duration(last.duration_seconds)))
@@ -3689,8 +3918,7 @@ mod tests {
         check.runtime.launch_env = Some(check.runtime.effective_env().unwrap());
         // A timed-out fingerprint worker remains owned until its reply arrives.
         // Its pending verdict must not veto a newly certified explicit check.
-        let (_retained_sender, receiver) = std::sync::mpsc::sync_channel(1);
-        *check.validation.lock() = Some(receiver);
+        check.hold_validation_for_test();
         let completed = check
             .run_for_inspect(Instant::now() + Duration::from_secs(30), || false)
             .expect("the new check supplies its own post-check certificate");
@@ -3804,9 +4032,9 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(began + Duration::from_secs(1)))
             .unwrap();
-        cache.reports.insert(
-            cache.root.join("member/src/lib.rs"),
-            vec![StoredDiagnostic {
+        cache.record_push(
+            &cache.root.join("member/src/lib.rs"),
+            &[StoredDiagnostic {
                 file: cache.root.join("member/src/lib.rs"),
                 line: 1,
                 column: 1,
@@ -3817,12 +4045,57 @@ mod tests {
                 code: None,
                 source: Some("rustc".into()),
             }],
+            None,
         );
         cache.finished = true;
         let _ = cache.complete();
         assert!(
             fs::read(&cache.path).unwrap() == before,
             "an input changed during the check, but its result replaced the saved record"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_validations_share_one_probe_and_keep_their_own_deadlines() {
+        let (_temp, mut cache) = live_fixture();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(4);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        cache.runtime.validation_gate = Some((entered_tx, release_rx));
+        let long = Instant::now() + Duration::from_secs(30);
+        let first = cache
+            .start_validation(long)
+            .expect("the first caller starts a probe");
+        entered_rx
+            .recv_timeout(BUDGET)
+            .expect("the probe reached the gate");
+        let second = cache
+            .start_validation(long)
+            .expect("a second caller shares the running probe");
+        let short = cache
+            .start_validation(Instant::now() + Duration::from_millis(100))
+            .expect("a caller with a short deadline shares it too");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| first.wait());
+            // Give the long wait time to begin, so the short one runs beside it.
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            assert!(short.wait().is_none(), "the probe has not finished");
+            assert!(
+                started.elapsed() < BUDGET,
+                "a caller waited {:?}, past its own deadline, behind another caller",
+                started.elapsed()
+            );
+            release_tx.send(()).unwrap();
+            assert!(waiting.join().unwrap().is_some());
+        });
+        assert!(
+            second.wait().is_some(),
+            "the second caller gets the verdict"
+        );
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "only one probe walked the inputs"
         );
     }
 

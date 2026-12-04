@@ -88,6 +88,47 @@ fn project_frame(mut outgoing: wire::WriterFrame) -> Frame {
     outgoing.frame
 }
 
+#[test]
+fn oversized_match_reply_names_the_file_and_line_instead_of_paging() {
+    let rows = json!([
+        {"file": "short.txt", "line": 1, "match_text": "needle"},
+        {"file": "long.txt", "line": 4, "lines": [
+            {"line": 4, "match_text": "needle"},
+            {"line": 57, "match_text": "x".repeat(900)},
+            {"line": 61, "match_text": "y".repeat(200)},
+        ]},
+    ]);
+    let result = ToolCallResult {
+        text: "search matches".into(),
+        response: Response::success("id", json!({"semantic_status": "off", "results": rows})),
+    };
+    let frame = wire::build_tool_response_frame_with_limit(
+        PROTOCOL_VERSION,
+        route_key(1, 1),
+        7,
+        control_flags(),
+        &result,
+        opted_in(BindTrust::FirstParty),
+        1024,
+    )
+    .unwrap();
+    let frame = project_frame(frame);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["errorCode"], "response_too_large");
+    let text = body["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("largest match record: long.txt:57. Narrow the call with paths, pattern, or offset/limit, or use read at that line."),
+        "{text}"
+    );
+
+    let legacy = wire::tests::legacy_tool_response_body(&result, true);
+    let retained = super::retained_result::encode(&result, &legacy, 4096).unwrap();
+    assert_eq!(
+        super::retained_result::oversized_match_action(&retained.bytes).as_deref(),
+        Some("largest match record: long.txt:57. Narrow the call with paths, pattern, or offset/limit, or use read at that line.")
+    );
+}
+
 #[tokio::test]
 async fn delivered_frame_limit_keeps_bash_status_and_capture_pointer() {
     let metrics = Arc::new(DispatchPathMetrics::new());
@@ -2392,10 +2433,10 @@ fn tool_result_real_reply_validation_report() {
         covered.len()
     );
     live_cases(Arc::new(ctx), root, &scratch);
-    // The catalog loop exercises two invalid-argument replies per tool. It no
-    // longer includes status, so it produces two fewer replies.
+    // Each case exercises both trusted and untrusted replies. The unconfirmed
+    // shell termination fixture adds one case to the captured replies.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 262, "the real-reply corpus must not shrink");
+    assert_eq!(REPLIES.get(), 264, "the real-reply corpus size changed");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),

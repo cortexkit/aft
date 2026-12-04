@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 
 use super::{
-    build_path_filters, canonicalize_for_search_membership, is_within_search_root,
-    project_walk_builder_pruned, PathFilters,
+    canonicalize_for_search_membership, is_within_search_root, project_walk_builder_pruned,
+    PathFilters,
 };
 
 pub struct IndexedGlobMatcher {
@@ -18,8 +18,9 @@ pub struct IndexedGlobMatcher {
 
 impl IndexedGlobMatcher {
     pub fn new(pattern: &str, search_root: &Path) -> Option<Self> {
+        let (_, filters) = crate::grep_executor::glob_path_filters(pattern).ok()?;
         Some(Self {
-            filters: build_path_filters(&[pattern.to_owned()], &[]).ok()?,
+            filters,
             raw_root: search_root.to_path_buf(),
             canonical_root: canonicalize_for_search_membership(search_root),
             file_scope: search_root.is_file(),

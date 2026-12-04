@@ -29,6 +29,14 @@ on:
         required: false
         type: boolean
         default: false
+      soak_lane:
+        description: Distinguish artifacts from parallel calls in the same run
+        type: string
+        default: ''
+      cache_write:
+        description: Allow saving shared CI caches
+        type: boolean
+        default: true
     outputs:
       windows_archive_result:
         description: Result of the Windows nextest archive build
@@ -44,8 +52,10 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Preserve the compiler cache daemon and its statistics between build steps.
   SCCACHE_IDLE_TIMEOUT: "0"
-  # Only main populates the shared compiler baseline; other refs still read it.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+  # Other refs and the soak can still read main's shared compiler cache.
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
+  AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
+  AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}
   # Line tables retain named frames for the native backtrace/dSYM probes without
   # the full variable/type debug information that dominates test-harness builds.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -99,7 +109,7 @@ jobs:
           shared-key: linux-archive-test-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -269,7 +279,7 @@ jobs:
           shared-key: linux-conformance-dev-test-wasm-timing-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -281,6 +291,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: ${{ inputs.cache_write }}
 
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry
@@ -433,7 +444,7 @@ jobs:
         with:
           shared-key: unit-linux-real-daemon
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
       - uses: ./.github/actions/setup-nextest
       - name: Run ignored real-daemon tool-provider tests
         run: bash scripts/ci-real-daemon-tests.sh
@@ -482,7 +493,7 @@ jobs:
           shared-key: linux-plugin-e2e-dev-wasm
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
@@ -490,6 +501,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: ${{ inputs.cache_write }}
       - name: Install search parity dependency
         # Retry package downloads and the index update: Ubuntu mirror outages
         # and mid-sync mirrors have failed these jobs before any AFT code ran.
@@ -594,7 +606,7 @@ jobs:
           shared-key: linux-worker-landlock-dev-test-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
       - name: Build real AFT for the worker-read jail gate
         run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
       - name: Run worker broker host policy and rendered socket rule regressions
@@ -671,7 +683,7 @@ jobs:
           shared-key: linux-sandbox-landlock-dev-test-wasm-timing-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build aft binary for sandbox probes
         run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
@@ -730,7 +742,7 @@ jobs:
           shared-key: linux-storm-ci-storm-off-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -760,7 +772,7 @@ jobs:
           shared-key: linux-storm-ci-storm-thin-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
       - uses: ./.github/actions/setup-nextest
       - uses: ./.github/actions/storm-suite
 
@@ -805,7 +817,7 @@ jobs:
           shared-key: linux-msrv-dev-check-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # Library and binaries as shipped (no test hooks), then every target
       # with the hooks the test suites need.
@@ -881,7 +893,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # Split compilation as well as archive contents: a nextest filter alone
       # still builds the large lib/bin harnesses owned by the other archive jobs.
@@ -980,7 +992,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build nextest archive (macOS lib tests)
         # The selected integration probe makes Cargo build the real aft CLI.
@@ -1091,7 +1103,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build nextest archive (macOS bin tests)
         # Keep the real CLI alongside the binary test harness without compiling
@@ -1387,7 +1399,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1485,7 +1497,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1588,7 +1600,7 @@ jobs:
           shared-key: unit-macos
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1768,7 +1780,7 @@ jobs:
           prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1888,7 +1900,7 @@ jobs:
           prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1980,7 +1992,7 @@ jobs:
           prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # The gate script checks for cargo-nextest before running any phase.
       - uses: ./.github/actions/setup-nextest
@@ -2160,7 +2172,7 @@ jobs:
         with:
           prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # Library and binaries as shipped (no test hooks), then every target
       # with the hooks the test suites need. pwsh doesn't stop on a failing
@@ -2260,7 +2272,7 @@ jobs:
         with:
           prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry

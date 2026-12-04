@@ -67,6 +67,8 @@ pub(super) struct DatabaseWaits {
     pending: HashMap<(RouteChannel, u64), (tokio::task::AbortHandle, AdmissionWait)>,
     confinement_reads: Arc<tokio::sync::Semaphore>,
     launch_restores: Arc<tokio::sync::Semaphore>,
+    stop_fences:
+        std::collections::BTreeMap<cortexkit_role_tool_provider::stop_session::SessionKey, u64>,
 }
 
 impl Default for DatabaseWaits {
@@ -76,11 +78,59 @@ impl Default for DatabaseWaits {
             pending: Default::default(),
             confinement_reads: Arc::new(tokio::sync::Semaphore::new(MAX_CONFINEMENT_READS)),
             launch_restores: Arc::new(tokio::sync::Semaphore::new(MAX_CONFINEMENT_READS)),
+            stop_fences: Default::default(),
         }
     }
 }
 
 impl DatabaseWaits {
+    fn oldest_unresolved_owner(&self) -> Option<u64> {
+        self.pending
+            .values()
+            .filter_map(|(_, wait)| wait.unresolved_owner_at)
+            .min()
+    }
+
+    pub(super) fn prune_stop_fences(&mut self) {
+        if self.stop_fences.is_empty() {
+            return;
+        }
+        let oldest = self.oldest_unresolved_owner();
+        self.stop_fences
+            .retain(|_, stop| oldest.is_some_and(|arrival| arrival < *stop));
+    }
+
+    pub(super) fn can_fence_owner(
+        &self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> bool {
+        self.stop_fences.len() < super::stop_session::MAX_PROVIDER_RECEIPTS
+            || self.stop_fences.contains_key(owner)
+    }
+
+    pub(super) fn fence_owner(
+        &mut self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+        order: u64,
+    ) {
+        if self
+            .oldest_unresolved_owner()
+            .is_some_and(|arrival| arrival < order)
+        {
+            self.stop_fences.insert(owner.clone(), order);
+        }
+    }
+
+    pub(super) fn owner_was_stopped(
+        &self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+        arrival: u64,
+    ) -> bool {
+        self.stop_fences
+            .get(owner)
+            .is_some_and(|order| arrival < *order)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
@@ -113,7 +163,8 @@ impl DatabaseWaits {
         };
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let key = (route, decoded.frame.header.corr);
-        let admission = AdmissionWait::from_decoded(&decoded, "tool.call");
+        let admission = AdmissionWait::from_decoded(&decoded, "tool.call")
+            .with_unresolved_owner(decoded.phase_trace.arrival_order());
         let run = run.clone();
         let handle = self.tasks.spawn(async move {
             let read = async move {
@@ -174,7 +225,8 @@ impl DatabaseWaits {
         };
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let key = (route, decoded.frame.header.corr);
-        let admission = AdmissionWait::from_decoded(&decoded, "tool.call");
+        let admission = AdmissionWait::from_decoded(&decoded, "tool.call")
+            .with_unresolved_owner(decoded.phase_trace.arrival_order());
         let launches_shell_task = codemode::launches_shell_task(decoded.body().ok());
         decoded.confinement = None;
         let handle = self.tasks.spawn(async move {
@@ -731,6 +783,22 @@ impl DatabaseWaits {
         Some(meta.meta)
     }
 
+    pub(super) fn stop_for_owner(
+        &mut self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        let keys: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&key, (_, wait))| {
+                (wait.stop_owner.as_ref() == Some(owner)).then_some(key)
+            })
+            .collect();
+        keys.into_iter()
+            .filter_map(|(route, corr)| self.cancel(route, corr).map(|meta| (route, corr, meta)))
+            .collect()
+    }
+
     pub(super) fn held_since(&self) -> Vec<Instant> {
         self.pending
             .values()
@@ -986,6 +1054,7 @@ mod tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             scope: Some(scope),

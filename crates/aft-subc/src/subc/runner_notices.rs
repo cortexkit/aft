@@ -10,6 +10,7 @@ use crate::bash_background::persistence::{RunnerCompletionDelivery, RunnerComple
 use crate::bash_background::runner_notice_scheduler::{
     retry_delay, scheduler, Follow, FollowReceipt, Next, Scheduler, SCHEDULER,
 };
+use crate::bash_background::TaskIdentityAuth;
 #[cfg(test)]
 use aft_engine::test_bridge::bash_remote::QUEUE_CAPACITY;
 use cortexkit_role_llm_runner::{
@@ -88,6 +89,43 @@ pub(super) fn retired(identity: &crate::bash_background::TaskIdentity) -> bool {
 
 pub(super) fn runner_route(route: &RouteIdentity) -> bool {
     is_runner(&route.task_identity())
+}
+
+/// AFT sends completion after a held release as a notice to the launching
+/// session. The releasing route must own the task, and the launching session
+/// must have a runner notice address.
+pub(super) fn can_send_held_completion(
+    route: &RouteIdentity,
+    task: &crate::bash_background::persistence::PersistedTask,
+) -> bool {
+    let Some(owner) = task.launching_identity.as_ref() else {
+        return false;
+    };
+    let raw = task
+        .launching_raw_harness
+        .as_ref()
+        .unwrap_or(&owner.harness);
+    let Some(scope) = task.scope.as_ref() else {
+        return false;
+    };
+    matches!(route.trust, super::BindTrust::FirstParty)
+        && task.session_id == route.session
+        && !owner.session.is_empty()
+        && route.task_identity().matches_owner(owner)
+        && owner
+            .principal
+            .as_deref()
+            .is_some_and(|id| RUNNER_CARRIERS.contains(&id))
+        && route.scope.as_ref().is_some_and(|stamp| {
+            super::tool_provider::ledger_scope(stamp) == super::tool_provider::ledger_scope(scope)
+        })
+        && CONNECTION.get().is_some()
+        && super::registration::module_consumer_allowed()
+        && scheduler().is_some()
+        && task_notice_scope(Some(scope))
+            .ok()
+            .and_then(|scope| Address::with_scope(owner, raw.clone(), scope, true))
+            .is_some_and(|address| !address.worker)
 }
 
 pub(super) fn warning(
@@ -528,7 +566,11 @@ async fn send_nudge(
     }
 }
 
-fn concrete_route_harness(principal: Option<&str>, session: &str) -> Option<String> {
+fn concrete_route_harness(
+    principal: Option<&str>,
+    session: &str,
+    matches_route: impl Fn(&RouteIdentityData) -> bool,
+) -> Option<String> {
     let mut routes = BOUND_ROUTES.get_or_init(Default::default).lock().unwrap();
     routes.retain(|_, route| route.strong_count() > 0);
     let mut harness = None;
@@ -542,7 +584,11 @@ fn concrete_route_harness(principal: Option<&str>, session: &str) -> Option<Stri
         else {
             continue;
         };
-        if principal_id.as_deref() != principal || session_id != session || raw == "runner" {
+        if principal_id.as_deref() != principal
+            || session_id != session
+            || raw == "runner"
+            || !matches_route(&route)
+        {
             continue;
         }
         if harness.as_ref().is_some_and(|previous| previous != raw) {
@@ -562,12 +608,21 @@ pub(super) fn concrete_runner_harness(
     session: &str,
     raw_harness: &str,
 ) -> Option<String> {
+    concrete_runner_harness_matching(principal, session, raw_harness, |_| true)
+}
+
+fn concrete_runner_harness_matching(
+    principal: Option<&str>,
+    session: &str,
+    raw_harness: &str,
+    matches_route: impl Fn(&RouteIdentityData) -> bool,
+) -> Option<String> {
     if raw_harness != "runner" {
         Some(raw_harness.to_owned())
     } else if principal == Some("reserved:broca") {
         Some("broca".into())
     } else {
-        concrete_route_harness(principal, session)
+        concrete_route_harness(principal, session, matches_route)
     }
 }
 
@@ -646,13 +701,14 @@ impl Address {
         raw_harness: String,
         stamp: Option<&ScopeStamp>,
     ) -> Option<Self> {
-        Self::with_scope(owner, raw_harness, stamp.map(route_notice_scope))
+        Self::with_scope(owner, raw_harness, stamp.map(route_notice_scope), false)
     }
 
     fn with_scope(
         owner: &crate::bash_background::TaskIdentity,
         raw_harness: String,
         scope: Option<NoticeScope>,
+        completion: bool,
     ) -> Option<Self> {
         if retired(owner) {
             return None;
@@ -662,8 +718,14 @@ impl Address {
             .as_deref()?
             .strip_prefix("reserved:")?
             .to_string();
-        let raw_harness =
-            concrete_runner_harness(owner.principal.as_deref(), &owner.session, &raw_harness)?;
+        // For a completion notice, recover the original harness label from
+        // a live bind only if that bind owns the task.
+        let raw_harness = concrete_runner_harness_matching(
+            owner.principal.as_deref(),
+            &owner.session,
+            &raw_harness,
+            |route| !completion || route.task_identity().matches_owner(owner),
+        )?;
         let (scope, kind) = scope.unzip();
         Some(Self {
             // Broca hosts heads as well as workers, and a head's completion
@@ -2044,7 +2106,7 @@ fn offer(
                         .launching_raw_harness
                         .clone()
                         .unwrap_or_else(|| owner.harness.clone());
-                    let Some(address) = Address::with_scope(&owner, raw, scope.expect("invalid scope was settled")) else {
+                    let Some(address) = Address::with_scope(&owner, raw, scope.expect("invalid scope was settled"), completion) else {
                         return retry(FailureClass::Address, "task has no runner notice address");
                     };
                     let runtime = match tokio::runtime::Builder::new_current_thread()

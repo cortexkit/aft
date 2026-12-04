@@ -2,6 +2,7 @@ use super::{assert_config_write_lock_not_held, pinned_config_for, AppContext};
 use crate::config::Config;
 use crate::lsp::manager::{self, DiagnosticsActivityGuard, LspManager, PostEditWaitOutcome};
 use crate::lsp::pending_changes::{queue_lsp_change, PendingLspChangeSlot};
+use crate::lsp::roots::ServerKey;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -171,6 +172,7 @@ impl AppContext {
                         config,
                         &file_path,
                         &content,
+                        &pending.pending_servers,
                         captured_at,
                         deadline,
                     )
@@ -255,12 +257,14 @@ fn prime_patch_files(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect(
     manager: &Arc<parking_lot::Mutex<LspManager>>,
     slot: &PendingLspChangeSlot,
     config: Arc<Config>,
     file_path: &Path,
     content: &str,
+    expected: &[ServerKey],
     captured_at: Instant,
     deadline: Instant,
 ) -> Option<PostEditWaitOutcome> {
@@ -293,20 +297,24 @@ fn collect(
             }
             Err(error) => (Default::default(), Some(error)),
         };
-    let failed = error.map(|err| {
+    if let Some(err) = error {
         crate::slog_warn!("sync error for {}: {err}", file_path.display());
-        let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
-        let unresponsive_servers = pending_servers
-            .iter()
-            .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
-            .cloned()
-            .collect();
-        PostEditWaitOutcome {
-            pending_servers,
-            unresponsive_servers,
-            ..Default::default()
-        }
-    });
+    }
+    // Startup and sync can fail independently for each producer. Only wait
+    // on producers with a target version; keep the others marked as missing.
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|key| {
+            !notification.versions.iter().any(|(sent, _)| sent == *key)
+                && !notification.superseded.contains(key)
+        })
+        .cloned()
+        .collect();
+    let unresponsive: Vec<_> = missing
+        .iter()
+        .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
+        .cloned()
+        .collect();
     drop(lsp);
 
     if !notification.superseded.is_empty() {
@@ -316,12 +324,10 @@ fn collect(
             pending.queue_document(file_path, true)
         });
     }
-    if failed.is_some() {
-        return failed;
-    }
     if notification.versions.is_empty() {
         return Some(PostEditWaitOutcome {
-            pending_servers: notification.superseded,
+            pending_servers: missing.into_iter().chain(notification.superseded).collect(),
+            unresponsive_servers: unresponsive,
             ..Default::default()
         });
     }
@@ -339,13 +345,74 @@ fn collect(
             file_path.display()
         );
     }
-    Some(
-        crate::lsp::fresh_wait::wait_for_post_edit_notification_unlocked(
-            || manager.lock(),
-            file_path,
-            notification,
-            pre_snapshot,
-            deadline,
-        ),
-    )
+    let mut outcome = crate::lsp::fresh_wait::wait_for_post_edit_notification_unlocked(
+        || manager.lock(),
+        file_path,
+        notification,
+        pre_snapshot,
+        deadline,
+    );
+    outcome.pending_servers.extend(missing);
+    outcome.unresponsive_servers.extend(unresponsive);
+    Some(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::UserServerDef;
+    use crate::lsp::registry::ServerKind;
+
+    fn assert_failed_start_is_reported(answering_server: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.aft-edit-test");
+        let marker = "lsp-test-root.toml";
+        std::fs::write(dir.path().join(marker), "").unwrap();
+        std::fs::write(&file, "edited text").unwrap();
+        let server = |id: &str, binary: PathBuf| UserServerDef {
+            id: id.into(),
+            binary: binary.to_str().unwrap().into(),
+            extensions: vec!["aft-edit-test".into()],
+            root_markers: vec![marker.into()],
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config
+            .lsp_servers
+            .push(server("missing", dir.path().join("missing-binary")));
+        if answering_server {
+            config.lsp_servers.push(server(
+                "answering",
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            ));
+        }
+        assert_eq!(
+            manager::expected_server_keys_for_file(&file, &config).len(),
+            1 + usize::from(answering_server)
+        );
+        let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        let outcome =
+            ctx.lsp_notify_and_collect_diagnostics(&file, "edited text", Duration::from_secs(5));
+
+        assert!(!outcome.complete(), "{outcome:?}");
+        assert_eq!(outcome.pending_servers.len(), 1, "{outcome:?}");
+        assert_eq!(
+            outcome.pending_servers[0].kind,
+            ServerKind::Custom("missing".into())
+        );
+        assert_eq!(
+            outcome.diagnostics.len(),
+            if answering_server { 2 } else { 0 }
+        );
+    }
+
+    #[test]
+    fn post_edit_diagnostics_names_the_only_failed_start() {
+        assert_failed_start_is_reported(false);
+    }
+
+    #[test]
+    fn post_edit_diagnostics_names_failed_start_and_keeps_fresh_results() {
+        assert_failed_start_is_reported(true);
+    }
 }

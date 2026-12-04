@@ -1,0 +1,576 @@
+//! The ledger edge in front of the socket: the proxy every outgoing frame
+//! passes through, connection close, and repeats that attach to a keyed call
+//! that is still running.
+
+use super::*;
+use crate::db::call_ledger::{self as ledger, Key, RecordedFrame, State};
+use crate::executor::Lane;
+use crate::subc::*;
+use std::sync::Arc;
+
+fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
+    let ctx = test_support::test_ctx();
+    ctx.set_db(Arc::new(std::sync::Mutex::new(
+        crate::db::open(&dir.path().join("aft.db")).unwrap(),
+    )));
+    ctx
+}
+
+fn ledger_call(root: &ProjectRootId, key: &Key, shell: bool, detached: bool) -> LedgerCall {
+    LedgerCall {
+        root: root.clone(),
+        key: key.clone(),
+        shell,
+        detached,
+        detach_ready: None,
+        withdrawn: None,
+        yieldable: None,
+        yielded: false,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    }
+}
+
+fn fixture_key(name: &str) -> Key {
+    Key {
+        carrier: "fixture".into(),
+        call_key: name.into(),
+    }
+}
+
+fn admit_running(ctx: &crate::context::AppContext, key: &Key) {
+    let db = ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    ledger::admit(&conn, key, "digest", None, State::DispatchStarted).unwrap();
+}
+
+fn row(ctx: &crate::context::AppContext, key: &Key) -> Option<ledger::Row> {
+    let db = ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    ledger::get(&conn, key).unwrap()
+}
+
+async fn wait_for_settled(ctx: &crate::context::AppContext, key: &Key) -> ledger::Row {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = row(ctx, key).filter(|row| row.state == State::Settled) {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the row must settle")
+}
+
+/// Occupies the root's `lane` until the returned sender is used or dropped.
+async fn hold_lane(
+    executor: &Arc<crate::context::Executor>,
+    root: &ProjectRootId,
+    lane: Lane,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<crate::protocol::Response>,
+) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let job = executor.submit_async(
+        root.clone(),
+        lane,
+        "held-lane".into(),
+        Box::new(move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            crate::protocol::Response::success("held-lane", json!({}))
+        }),
+    );
+    started_rx.await.unwrap();
+    (release_tx, job)
+}
+
+fn response(channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {
+    Frame::build(
+        FrameType::Response,
+        control_flags(),
+        channel,
+        epoch,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> WriterFrame {
+    tokio::time::timeout(Duration::from_secs(10), socket.recv())
+        .await
+        .expect("a frame must reach the socket")
+        .expect("the writer must stay open")
+}
+
+fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
+    DecodedFrame {
+        parsed_body: Default::default(),
+        confinement: None,
+        launch_restore: None,
+        codemode_policies: None,
+        frame: Frame::build(
+            FrameType::Request,
+            control_flags(),
+            42,
+            1,
+            corr,
+            serde_json::to_vec(
+                &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        phase_trace: PhaseTrace::new(Instant::now()),
+    }
+}
+
+struct Attaching {
+    _dir: tempfile::TempDir,
+    ctx: Arc<crate::context::AppContext>,
+    executor: Arc<crate::context::Executor>,
+    routes: HashMap<RouteChannel, RouteIdentity>,
+    edge: Arc<LedgerEdge>,
+    ready: tokio::sync::mpsc::UnboundedReceiver<DecodedFrame>,
+    writer: WriterSender,
+    replies: tokio::sync::mpsc::Receiver<WriterFrame>,
+    metrics: Arc<DispatchPathMetrics>,
+    key: Key,
+}
+
+/// Admits keyed call corr 7, so later requests with the same key attach to it.
+async fn admitted_call(name: &str) -> Attaching {
+    let (dir, root) = test_support::test_root(name);
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let mut identity = test_support::route_identity(&root, "session");
+    Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+    let routes = HashMap::from([(route_key(42, 1), identity)]);
+    let (edge, mut ready) = LedgerEdge::new();
+    let (writer, replies) = tokio::sync::mpsc::channel(64);
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    assert!(edge
+        .defer(keyed_read(7, name), &routes, &executor, &writer, &metrics)
+        .is_ok());
+    let admitted = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.frame.header.corr, 7);
+    let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), name);
+    Attaching {
+        _dir: dir,
+        ctx,
+        executor,
+        routes,
+        edge,
+        ready,
+        writer,
+        replies,
+        metrics,
+        key,
+    }
+}
+
+impl Attaching {
+    fn attach(&self, corr: u64) {
+        assert!(self
+            .edge
+            .defer(
+                keyed_read(corr, &self.key.call_key),
+                &self.routes,
+                &self.executor,
+                &self.writer,
+                &self.metrics
+            )
+            .is_ok());
+    }
+
+    fn with_conn(&self, change: impl FnOnce(&rusqlite::Connection)) {
+        let db = self.ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        change(&conn);
+    }
+}
+
+fn recorded(text: &str) -> RecordedFrame {
+    RecordedFrame {
+        ty: FrameType::Response,
+        body: serde_json::to_vec(&json!({"content":[{"type":"text","text":text}]})).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn connection_close_settles_admitted_undispatched_calls_not_started() {
+    let mut call = admitted_call("close-undispatched").await;
+    assert_eq!(
+        row(&call.ctx, &call.key).unwrap().state,
+        State::DispatchStarted
+    );
+    call.edge.close();
+    let settled = wait_for_settled(&call.ctx, &call.key).await;
+    assert_eq!(settled.outcome.as_deref(), Some("not_started"));
+    assert!(call.replies.try_recv().is_err(), "the connection is gone");
+    assert!(call.ready.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn detached_terminal_whose_projection_fails_still_settles_its_row() {
+    let (dir, root) = test_support::test_root("detached-projection-failure");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("detached-unprojectable");
+    admit_running(&ctx, &key);
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route_key(42, 3), 7), ledger_call(&root, &key, false, true));
+    let storage = tempfile::tempdir().unwrap();
+    let scope_ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            storage_dir: Some(storage.path().into()),
+            ..Default::default()
+        },
+    )
+    .with_test_checkpoint_store();
+    let mut policy = crate::subc::wire::ToolResponsePolicy::from(BindTrust::FirstParty);
+    policy.output_scope = Some(Arc::new(crate::output_store::OutputScope::new(
+        &scope_ctx,
+        "projection-session",
+        Some("opencode"),
+    )));
+    // Projection reparses an oversized text reply under an output scope; a
+    // body that is not JSON makes it fail.
+    let body = vec![b'x'; crate::tool_output::TEXT_LIMIT + 1];
+    let frame = Frame::build(FrameType::Response, control_flags(), 42, 3, 7, body).unwrap();
+    let outgoing = WriterFrame::retained_tool_response(frame, policy, None);
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    send_reliable_writer_frame(&writer, &metrics, outgoing, "test")
+        .await
+        .unwrap();
+    let settled = wait_for_settled(&ctx, &key).await;
+    let frame = settled.frame.unwrap();
+    let recorded: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.ty, FrameType::Response);
+    assert_eq!(recorded["errorCode"], "outcome_unknown", "{recorded}");
+    drop(writer);
+    proxy.await.unwrap();
+    assert!(
+        socket.recv().await.is_none(),
+        "a detached call's request was already answered"
+    );
+}
+
+#[tokio::test]
+async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
+    let (dir, root) = test_support::test_root("detach-behind-read");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("held-shell");
+    admit_running(&ctx, &key);
+    let (release, read) = hold_lane(&executor, &root, Lane::PureRead).await;
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route_key(42, 3), 7), ledger_call(&root, &key, true, false));
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    let detached = build_error_frame(
+        PROTOCOL_VERSION,
+        42,
+        3,
+        7,
+        control_flags(),
+        "detached",
+        "request detached",
+    )
+    .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, detached, "test")
+        .await
+        .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
+        .await
+        .unwrap();
+    // The detach job waits for the root's read; another route's frame must not.
+    let first = next_frame(&mut socket).await;
+    assert_eq!((first.header.channel, first.header.corr), (50, 9));
+    release.send(()).unwrap();
+    read.await.unwrap();
+    let second = next_frame(&mut socket).await;
+    assert_eq!(
+        (second.header.channel, second.header.corr, second.header.ty),
+        (42, 7, FrameType::Error)
+    );
+    drop(writer);
+    proxy.await.unwrap();
+}
+
+#[tokio::test]
+async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
+    let (dir, root) = test_support::test_root("goodbye-after-terminal");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("reclaimed");
+    admit_running(&ctx, &key);
+    let (edge, _) = LedgerEdge::new();
+    edge.calls.lock().unwrap().insert(
+        (route_key(42, 3), 7),
+        ledger_call(&root, &key, false, false),
+    );
+    // Hold the CallLedger lane so the terminal's settlement stays pending.
+    let (release, held) = hold_lane(&executor, &root, Lane::CallLedger).await;
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    let terminal = build_error_frame(
+        PROTOCOL_VERSION,
+        42,
+        3,
+        7,
+        control_flags(),
+        "outcome_unknown",
+        "root reclaimed",
+    )
+    .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, terminal, "test")
+        .await
+        .unwrap();
+    let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test")
+        .await
+        .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(42, 3, 8, json!({})), "test")
+        .await
+        .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
+        .await
+        .unwrap();
+    // Another route is not held behind this route's settlement.
+    let first = next_frame(&mut socket).await;
+    assert_eq!((first.header.channel, first.header.corr), (50, 9));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), socket.recv())
+            .await
+            .is_err(),
+        "the Goodbye must wait for the route's pending terminal"
+    );
+    release.send(()).unwrap();
+    held.await.unwrap();
+    let order: Vec<_> = [
+        next_frame(&mut socket).await,
+        next_frame(&mut socket).await,
+        next_frame(&mut socket).await,
+    ]
+    .iter()
+    .map(|frame| (frame.header.ty, frame.header.corr))
+    .collect();
+    assert_eq!(
+        order,
+        [
+            (FrameType::Error, 7),
+            (FrameType::Goodbye, 0),
+            (FrameType::Response, 8)
+        ]
+    );
+    drop(writer);
+    proxy.await.unwrap();
+}
+
+#[tokio::test]
+async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
+    for reuse in [false, true] {
+        let mut call = admitted_call(if reuse {
+            "attach-reused"
+        } else {
+            "attach-gone"
+        })
+        .await;
+        call.attach(8);
+        // Let the repeat read its running row once before the row changes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        call.with_conn(|conn| {
+            let now = ledger::now_ms();
+            ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap();
+            // An acknowledgement deletes the settled row and frees its key.
+            assert!(ledger::drop_entry(conn, &call.key).unwrap());
+            if reuse {
+                ledger::admit(conn, &call.key, "other", None, State::DispatchStarted).unwrap();
+                let other = recorded("ANOTHER CALL'S RESULT");
+                ledger::settle(conn, &call.key, &other, "ok", None, now).unwrap();
+            }
+        });
+        let reply = next_frame(&mut call.replies).await;
+        assert_eq!((reply.header.corr, reply.header.ty), (8, FrameType::Error));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "result_not_retained", "reuse={reuse}: {body}");
+        assert_eq!(
+            body["detail"]["outcome"], "unknown",
+            "reuse={reuse}: {body}"
+        );
+        assert!(call.replies.try_recv().is_err(), "one terminal per request");
+    }
+}
+
+#[tokio::test]
+async fn attached_repeat_wakes_on_settlement_instead_of_polling() {
+    let mut call = admitted_call("attach-wakes").await;
+    call.attach(8);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let settled_at = Instant::now();
+    call.with_conn(|conn| {
+        let now = ledger::now_ms();
+        ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap();
+    });
+    let reply = next_frame(&mut call.replies).await;
+    let waited = settled_at.elapsed();
+    assert_eq!(
+        (reply.header.corr, reply.header.ty),
+        (8, FrameType::Response)
+    );
+    assert!(String::from_utf8_lossy(&reply.body).contains("ORIGINAL"));
+    assert!(
+        waited < Duration::from_millis(150),
+        "a settlement must wake the attached repeat (waited {waited:?})"
+    );
+}
+
+#[tokio::test]
+async fn attached_repeats_per_key_are_capped_with_a_retryable_refusal() {
+    let mut call = admitted_call("attach-cap").await;
+    for corr in 8..8 + 16 {
+        call.attach(corr);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        call.replies.try_recv().is_err(),
+        "16 repeats may wait together"
+    );
+    call.attach(100);
+    let reply = next_frame(&mut call.replies).await;
+    assert_eq!(
+        (reply.header.corr, reply.header.ty),
+        (100, FrameType::Error)
+    );
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["code"], "database_unavailable", "{body}");
+    assert_eq!(body["detail"]["retryable"], true, "{body}");
+    assert!(call.replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn proxy_parses_each_body_at_most_once_and_never_a_flagged_hold() {
+    let (dir, root) = test_support::test_root("proxy-parses");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let held_key = fixture_key("held");
+    let done_key = fixture_key("done");
+    admit_running(&ctx, &done_key);
+    let (edge, _) = LedgerEdge::new();
+    {
+        let mut calls = edge.calls.lock().unwrap();
+        calls.insert(
+            (route_key(42, 3), 7),
+            ledger_call(&root, &held_key, false, false),
+        );
+        calls.insert(
+            (route_key(42, 3), 11),
+            ledger_call(&root, &done_key, false, false),
+        );
+    }
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    PROXY_BODY_PARSES.with(|parses| parses.set(0));
+    let hold = consent::held_frame(PROTOCOL_VERSION, route_key(42, 3), 7, control_flags()).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, hold, "test")
+        .await
+        .unwrap();
+    let forwarded = next_frame(&mut socket).await;
+    assert!(forwarded.held_reply);
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 0);
+    assert!(
+        edge.calls.lock().unwrap()[&(route_key(42, 3), 7)].detached,
+        "a permission hold still detaches its call"
+    );
+    let plain = response(
+        50,
+        1,
+        9,
+        json!({"content":[{"type":"text","text":"plain"}]}),
+    );
+    send_reliable_writer_frame(&writer, &metrics, plain, "test")
+        .await
+        .unwrap();
+    next_frame(&mut socket).await;
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 0);
+    let terminal = response(
+        42,
+        3,
+        11,
+        json!({"content":[{"type":"text","text":"done"}]}),
+    );
+    send_reliable_writer_frame(&writer, &metrics, terminal, "test")
+        .await
+        .unwrap();
+    assert_eq!(next_frame(&mut socket).await.header.corr, 11);
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 1);
+    drop(writer);
+    proxy.await.unwrap();
+}
+
+#[test]
+fn route_close_tells_attached_repeats_the_call_keeps_running() {
+    let (edge, _) = LedgerEdge::new();
+    let route = route_key(42, 1);
+    for (corr, attached) in [(7u64, false), (8u64, true)] {
+        let decoded = keyed_read(corr, "shared-call");
+        edge.waiting.lock().unwrap().insert(
+            (route, corr),
+            LedgerWait {
+                admission: crate::subc::AdmissionWait::from_decoded(&decoded, "read"),
+                cancel: crate::subc::PersistentCancelSignal::new(),
+                terminal_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                undispatched: None,
+                attached_repeat: attached,
+                stop_report: None,
+            },
+        );
+    }
+    let frames = edge.release_route_admissions(route).unwrap();
+    assert_eq!(frames.len(), 2, "each wait owes exactly one terminal");
+    let mut plain = None;
+    let mut attached = None;
+    for frame in &frames {
+        assert_eq!(frame.header.ty, FrameType::Error, "{frame:?}");
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "route_released", "{body}");
+        match frame.header.corr {
+            7 => plain = Some(body["message"].as_str().unwrap().to_owned()),
+            8 => attached = Some(body["message"].as_str().unwrap().to_owned()),
+            corr => panic!("unexpected terminal corr={corr}"),
+        }
+    }
+    assert_eq!(
+        plain.as_deref(),
+        Some("route released before execution; the tool did not run"),
+    );
+    assert_eq!(
+        attached.as_deref(),
+        Some("this request stopped waiting; the call itself was not affected"),
+    );
+    assert!(edge.waiting.lock().unwrap().is_empty());
+}

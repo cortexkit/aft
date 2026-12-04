@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -8,8 +10,66 @@ use super::blocks::{
     MAX_PUBLIC_TOP_K,
 };
 use super::blocks::{StabilityUnit, BLOCK_DEPTHS};
+use super::EvidenceTier;
 
 pub const DEFAULT_TOP_K: usize = 10;
+
+pub(super) fn apply_query_order(
+    reply: &mut BlockReply,
+    request: ValidatedPageRequest,
+    path_scope: Option<&HashSet<PathBuf>>,
+    qualified_content: bool,
+) {
+    if let Some(path_scope) = path_scope {
+        // A successful filename lookup keeps its existing path preference.
+        let in_scope = |entry: &super::blocks::BlockEntry| {
+            let path = &entry.result.path;
+            path_scope.contains(&std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        };
+        for block in &mut reply.canonical_list.blocks {
+            let (exact, non_exact): (Vec<_>, Vec<_>) = std::mem::take(&mut block.entries)
+                .into_iter()
+                .partition(|entry| entry.result.evidence.tier == EvidenceTier::Exact);
+            let (mut exact_in_scope, exact_outside): (Vec<_>, Vec<_>) =
+                exact.into_iter().partition(in_scope);
+            let (mut non_exact_in_scope, non_exact_outside): (Vec<_>, Vec<_>) =
+                non_exact.into_iter().partition(in_scope);
+            exact_in_scope.extend(exact_outside);
+            exact_in_scope.append(&mut non_exact_in_scope);
+            exact_in_scope.extend(non_exact_outside);
+            block.entries = exact_in_scope;
+        }
+    } else if qualified_content {
+        // Exact evidence always reaches the first block. Keep the existing
+        // order among full-name hits and among the remaining fallback hits.
+        if let Some(head) = reply.canonical_list.blocks.first_mut() {
+            head.entries
+                .sort_by_key(|row| !row.result.evidence.qualified_literal);
+        }
+    } else {
+        return;
+    }
+    for (index, row) in reply
+        .canonical_list
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.entries)
+        .enumerate()
+    {
+        row.r3_order_index = index;
+    }
+    recut_page(reply, request);
+}
+
+pub(super) fn recut_page(reply: &mut BlockReply, request: ValidatedPageRequest) {
+    reply.page = reply
+        .canonical_list
+        .entries()
+        .skip(request.offset())
+        .take(request.top_k())
+        .cloned()
+        .collect();
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedPageRequest {

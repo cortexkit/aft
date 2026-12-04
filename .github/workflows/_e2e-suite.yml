@@ -23,12 +23,22 @@ on:
         description: "Cargo profile for landing CI: stage is optimized without fat LTO"
         type: string
         default: stage
+      soak_lane:
+        description: Distinguish artifacts from parallel calls in the same run
+        type: string
+        default: ''
+      cache_write:
+        description: Allow saving shared CI caches
+        type: boolean
+        default: true
 
 env:
   # Preserve the compiler cache daemon and its statistics between build steps.
   SCCACHE_IDLE_TIMEOUT: "0"
-  # Branch-private writes compete with the shared main cache quota.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+  # Other refs and the soak can still read main's shared compiler cache.
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
+  AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
+  AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # cargo puts `stage`-profile output under target/stage/, `release` under
   # target/release/. Every path below derives from this pair.
@@ -70,7 +80,7 @@ jobs:
         with:
           shared-key: e2e-linux-${{ inputs.cargo_profile }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build shared AFT binary (Linux x64)
         run: cargo build --profile "$CARGO_PROFILE" -p agent-file-tools --features wasm-grammars
@@ -121,7 +131,7 @@ jobs:
           shared-key: linux-opencode2-${{ inputs.cargo_profile }}-wasm-hooks
           env-vars: ImageOS
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # The OpenCode 2 harness verifies the executable against producer-owned
       # metadata and requires the checkout SHA in `aft --version`, so this
@@ -260,7 +270,7 @@ jobs:
       contents: read
       checks: read
     env:
-      AFT_E2E_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+      AFT_E2E_RUN_ID: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}gha-${{ github.run_id }}-${{ github.run_attempt }}
       AFT_E2E_ARTIFACT_ROOT: /tmp/opencode2-e2e
       AFT_E2E_CONCURRENCY: "4"
     steps:
@@ -289,6 +299,7 @@ jobs:
           # On pull_request events GITHUB_SHA is the synthetic merge commit; the
           # check runs are attached to the PR head, so list that sha instead.
           OBSERVED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SOAK_LANE: ${{ inputs.soak_lane }}
         run: |
           run_root="$AFT_E2E_ARTIFACT_ROOT/$AFT_E2E_RUN_ID"
           mkdir -p "$run_root"
@@ -300,12 +311,14 @@ jobs:
             # so keep asking for up to two minutes. filter=all: the default
             # (latest) keeps one check run per name, so when another run has
             # already finished this job on the same commit (the merge-queue
-            # run whose commit main's push run retests), it hides this one.
+             # run whose commit main's push run retests), it hides this one.
+             # A soak run has one check per lane for this job; match ours.
             if checks=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${OBSERVED_SHA}/check-runs?per_page=100&filter=all" --jq '.check_runs[]'); then
               current=$(jq -c \
-                --arg run_id "$GITHUB_RUN_ID" \
-                --arg job "OpenCode 2 (Linux Docker)" \
-                'select(.details_url | contains("/actions/runs/" + $run_id + "/")) | select(.name | contains($job))' \
+                 --arg run_id "$GITHUB_RUN_ID" \
+                 --arg job "OpenCode 2 (Linux Docker)" \
+                 --arg lane "$SOAK_LANE" \
+                 'select(.details_url | contains("/actions/runs/" + $run_id + "/")) | select(.name | contains($job) and contains($lane))' \
                 <<<"$checks" | head -n 1)
             fi
             if [ -n "$current" ]; then
@@ -448,6 +461,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: ${{ inputs.cache_write }}
 
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry
@@ -535,7 +549,7 @@ jobs:
         with:
           shared-key: e2e-windows-${{ inputs.cargo_profile }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build AFT binary (Windows x64)
         run: python scripts/ci-stage-aft.py cargo rustc --profile $env:CARGO_PROFILE --bin aft --target x86_64-pc-windows-msvc -p agent-file-tools --timings --features wasm-grammars
@@ -652,7 +666,7 @@ jobs:
           shared-key: e2e-macos-${{ env.CARGO_PROFILE }}
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Build AFT binary (macOS native)
         run: python3 scripts/ci-stage-aft.py cargo rustc --profile "$CARGO_PROFILE" --bin aft -p agent-file-tools --timings --features wasm-grammars

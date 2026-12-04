@@ -19,15 +19,17 @@
 //! their checkpoints; a configure asks for them as it binds the root
 //! ([`root_bound`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use aft_store::ids::{Digest128, FamilyId};
+use aft_store::ids::{Digest128, FamilyId, Generation};
 
 use super::checkout::{
-    Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, Planes, WriteClass,
+    Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, PlaneStatus, Planes,
+    WriteClass,
 };
 use super::meaning::{Meaning, MeaningState, Round};
 use super::vectors::VectorPlane;
@@ -44,6 +46,24 @@ fn layer() -> Arc<DataLayer> {
         let layer = DataLayer::with_memory_profile(threads);
         Arc::new(layer)
     }))
+}
+
+pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
+    // The daemon owns the storage directory. A checkout in another process
+    // keeps serving and protecting its old generation until it refreshes.
+    for sibling in super::bound_checkouts::newest_bound_checkouts() {
+        let work = &sibling.work;
+        if !std::ptr::eq(publisher, sibling.checkout())
+            && publisher.family_dir() == sibling.checkout().family_dir()
+            && work.maintains_folds()
+            && !work.running()
+            && !work.filling.load(Ordering::Acquire)
+        {
+            // This is opportunistic. A busy sibling or failed read keeps its
+            // original lease and can advance on the next publication.
+            let _ = sibling.checkout().advance_idle_publication(generation);
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -67,6 +87,32 @@ fn family_of(root: &Path) -> Result<FamilyId, DataError> {
         .map_err(DataError::Identity)?
         .unwrap_or_else(|| format!("folder:{}", root.display()));
     Ok(FamilyId::from_digest(Digest128::of(identity.as_bytes())))
+}
+
+/// A family verified for one side-copy root, using the same identity as a normal bind.
+#[doc(hidden)]
+pub struct SideCopyFamily {
+    root: PathBuf,
+    id: FamilyId,
+}
+
+impl SideCopyFamily {
+    /// Both roots have already been resolved. Run on a bounded lane: Git may stall.
+    pub fn probe(session: &Path, side: &Path) -> Result<Option<Self>, DataError> {
+        let family = family_of(side)?;
+        Ok((family_of(session)? == family).then(|| Self {
+            root: side.to_path_buf(),
+            id: family,
+        }))
+    }
+
+    pub fn id(&self) -> FamilyId {
+        self.id
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// How long a checkout goes without a recorded change before its call
@@ -184,9 +230,9 @@ pub enum Fresh {
     /// The call graph is being built or refreshed and did not finish in
     /// time.
     Building,
-    /// No call graph can be served: the last build or refresh failed for
-    /// this reason, and nothing is running now. A build is retried later.
-    Failed(String),
+    /// No call graph can be served: the last build or refresh failed, and
+    /// nothing is running now. A build is retried later.
+    Failed(super::checkout::Failure),
 }
 
 /// How many changed paths warrant a publication after edits settle,
@@ -573,6 +619,7 @@ fn wake_paused_fills(lane: String) {
 struct Work {
     checkout: Arc<Checkout>,
     runner: Runner,
+    missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
     /// Worker-only routes leave changes pending until a bind or exact read.
     background_refresh: AtomicBool,
@@ -599,7 +646,7 @@ struct Work {
     /// Timer requests survive a refresh already running when they arrive.
     publish_requested: parking_lot::Mutex<Publish>,
     publish_waiting_for_space: AtomicBool,
-    settle: Arc<QuietTimer>,
+    settle: Option<Arc<QuietTimer>>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -608,6 +655,7 @@ struct Work {
     /// A rescan is queued or running.
     rescanning: Arc<AtomicBool>,
     retry: std::sync::Mutex<BuildRetry>,
+    gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
     /// Told when a build, refresh or fill round ends (see
     /// [`DataCheckout::on_status_change`]).
     status_listener: std::sync::Mutex<Option<StatusListener>>,
@@ -660,6 +708,11 @@ impl Drop for BuildHold {
 }
 
 impl Work {
+    #[cfg(any(test, feature = "test-support"))]
+    fn settle_for_test(&self) -> &Arc<QuietTimer> {
+        self.settle.as_ref().expect("fixture has a settle timer")
+    }
+
     /// Starts a build unless one is queued or running, or a failed one is
     /// waiting to be tried again. A build that fails is tried again after a
     /// wait that doubles each time, until one succeeds or the checkout is
@@ -793,19 +846,32 @@ impl Work {
         if !self.maintains_folds() || retry.timer.is_some() {
             return;
         }
+        retry.timer = self.checkout_retry_timer(at, |work| {
+            work.retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timer
+                .take();
+            work.start_build(false);
+        });
+    }
+
+    fn checkout_retry_timer(
+        self: &Arc<Self>,
+        at: Instant,
+        fire: impl Fn(&Arc<Self>) + Send + 'static,
+    ) -> Option<crate::shared_timer::Timer> {
         let weak = Arc::downgrade(self);
-        retry.timer = crate::shared_timer::Timer::at(at, move || {
-            if let Some(work) = weak.upgrade() {
-                work.retry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .timer
-                    .take();
-                work.start_build(false);
+        crate::shared_timer::Timer::at(at, move || {
+            if let Some(work) = weak
+                .upgrade()
+                .filter(|work| !work.stopped.load(Ordering::Acquire))
+            {
+                fire(&work);
             }
             None
         })
-        .ok();
+        .ok()
     }
 
     /// Resolves the call graph again until no recorded change is pending,
@@ -902,6 +968,7 @@ impl Work {
                 }
                 match &result {
                     Err(DataError::Cancelled) => return,
+                    Err(DataError::DiskFull | DataError::DiskFullWaiting) => {}
                     Err(error) => crate::slog_warn!(
                         "data layer call-graph refresh failed for {}: {error}",
                         work.checkout.root().display()
@@ -925,6 +992,10 @@ impl Work {
                 match result {
                     Err(DataError::Damaged(_)) => {
                         work.start_build(requested);
+                        return;
+                    }
+                    Err(error @ (DataError::DiskFull | DataError::DiskFullWaiting)) => {
+                        work.retry_build_later(&error);
                         return;
                     }
                     // The changes stay pending; the next change or query
@@ -963,14 +1034,16 @@ impl Work {
         if changed == 0 || (publish != Publish::Always && !many) {
             return true;
         }
-        if publish != Publish::Always
-            && !capped
-            && (publish == Publish::WhenMany || !self.settle.due())
-        {
-            if self.background_refresh.load(Ordering::Acquire) {
-                self.settle.arm();
+        if let Some(settle) = &self.settle {
+            if publish != Publish::Always
+                && !capped
+                && (publish == Publish::WhenMany || !settle.due())
+            {
+                if self.background_refresh.load(Ordering::Acquire) {
+                    settle.arm();
+                }
+                return true;
             }
-            return true;
         }
         // A change can arrive after the worker's final refresh, including
         // while a timer request is being handled. Never start with it pending.
@@ -1046,7 +1119,9 @@ impl Work {
                     self.notify_status_change();
                 } else {
                     *self.publish_requested.lock() = Publish::Always;
-                    self.settle.changed();
+                    if let Some(settle) = &self.settle {
+                        settle.changed();
+                    }
                 }
                 crate::slog_warn!(
                     "data layer could not publish changes for {}: {error}",
@@ -1062,7 +1137,9 @@ impl Work {
         self.publish_waiting_for_space
             .store(true, Ordering::Release);
         *self.publish_requested.lock() = Publish::Always;
-        self.settle.changed();
+        if let Some(settle) = &self.settle {
+            settle.changed();
+        }
     }
 
     fn publication_retry_ready(&self) -> bool {
@@ -1070,9 +1147,11 @@ impl Work {
             self.publish_waiting_for_space
                 .store(false, Ordering::Release);
         }
-        if self.publish_waiting_for_space.load(Ordering::Acquire) && !self.settle.due() {
-            self.settle.arm();
-            return false;
+        if self.publish_waiting_for_space.load(Ordering::Acquire) {
+            if let Some(settle) = self.settle.as_ref().filter(|settle| !settle.due()) {
+                settle.arm();
+                return false;
+            }
         }
         if !self.checkout.disk_retry_ready(WriteClass::Small) {
             self.defer_full_publication();
@@ -1097,7 +1176,7 @@ impl Work {
         }
         if report.wants_fold() {
             self.start_fold();
-        } else {
+        } else if self.settle.is_some() {
             self.start_fold_other();
         }
     }
@@ -1362,7 +1441,8 @@ impl Work {
     fn ensure_grammar_driver(self: &Arc<Self>) {
         #[cfg(feature = "wasm-grammars")]
         {
-            if self.stopped.load(Ordering::Acquire)
+            if self.settle.is_none()
+                || self.stopped.load(Ordering::Acquire)
                 || !self.checkout.planes().callgraph
                 || self.checkout.grammar_gap_languages().is_empty()
                 || self.grammar_driving.swap(true, Ordering::AcqRel)
@@ -1483,7 +1563,9 @@ impl Work {
                 }
             }
             drop(ended);
-            work.settle.note_change();
+            if let Some(settle) = &work.settle {
+                settle.note_change();
+            }
             work.catch_up(Publish::WhenMany, requested);
         });
     }
@@ -1769,7 +1851,7 @@ struct CachedMemoryFigure {
 
 pub struct DataCheckout {
     work: Arc<Work>,
-    quiet: Arc<QuietTimer>,
+    quiet: Option<Arc<QuietTimer>>,
     /// Set once a bind has used the scan that opening the checkout made;
     /// every later bind compares the files again (see [`root_bound`]).
     bound_once: AtomicBool,
@@ -1781,7 +1863,15 @@ pub struct DataCheckout {
     memory_figure: std::sync::Mutex<Option<CachedMemoryFigure>>,
     disk_measurement: Arc<super::surfaces::DiskMeasurement>,
     /// Kept so the edit-intent listener lives as long as the checkout.
-    _listener: Arc<dyn WriteIntentListener>,
+    _listener: Option<Arc<dyn WriteIntentListener>>,
+}
+
+enum OpenMode {
+    Normal {
+        quiet_period: Duration,
+        settle_period: Duration,
+    },
+    SideCopy(FamilyId),
 }
 
 impl Drop for DataCheckout {
@@ -1789,9 +1879,14 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
+        self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
-        self.quiet.stop();
-        self.work.settle.stop();
+        if let Some(quiet) = &self.quiet {
+            quiet.stop();
+        }
+        if let Some(settle) = &self.work.settle {
+            settle.stop();
+        }
         self.work
             .retry
             .lock()
@@ -1808,6 +1903,11 @@ impl Drop for DataCheckout {
 }
 
 impl DataCheckout {
+    #[cfg(any(test, feature = "test-support"))]
+    fn quiet_for_test(&self) -> &Arc<QuietTimer> {
+        self.quiet.as_ref().expect("fixture has a quiet timer")
+    }
+
     /// [`Self::open_planes`] with every plane.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -1846,6 +1946,27 @@ impl DataCheckout {
         )
     }
 
+    /// Only for call-graph side copies: bind under the family already verified
+    /// by the caller, without a second Git probe or unasked indexing.
+    #[doc(hidden)]
+    pub fn open_callgraph_side_copy(
+        storage: &Path,
+        executor: Option<RootMaintenanceExecutor>,
+        family: &SideCopyFamily,
+    ) -> Result<Arc<Self>, DataError> {
+        Self::open_on_layer(
+            family.root(),
+            storage,
+            executor,
+            Planes {
+                text: true,
+                callgraph: true,
+            },
+            OpenMode::SideCopy(family.id()),
+            layer(),
+        )
+    }
+
     fn open_with_periods(
         root: &Path,
         storage: &Path,
@@ -1859,8 +1980,10 @@ impl DataCheckout {
             storage,
             executor,
             planes,
-            quiet_period,
-            settle_period,
+            OpenMode::Normal {
+                quiet_period,
+                settle_period,
+            },
             layer(),
         )
     }
@@ -1870,8 +1993,7 @@ impl DataCheckout {
         storage: &Path,
         executor: Option<RootMaintenanceExecutor>,
         planes: Planes,
-        quiet_period: Duration,
-        settle_period: Duration,
+        mode: OpenMode,
         shared: Arc<DataLayer>,
     ) -> Result<Arc<Self>, DataError> {
         {
@@ -1884,7 +2006,14 @@ impl DataCheckout {
                 }
             }
         }
-        let bound = family_of(root).and_then(|family| {
+        let (family, timers) = match mode {
+            OpenMode::Normal {
+                quiet_period,
+                settle_period,
+            } => (family_of(root), Some((quiet_period, settle_period))),
+            OpenMode::SideCopy(family) => (Ok(family), None),
+        };
+        let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
             Checkout::bind_planes(shared, &family_dir, family, root, planes)
                 .map(|checkout| (checkout, family))
@@ -1915,7 +2044,7 @@ impl DataCheckout {
         };
         let work = Arc::new_cyclic(|weak: &Weak<Work>| Work {
             stopped: AtomicBool::new(false),
-            background_refresh: AtomicBool::new(true),
+            background_refresh: AtomicBool::new(timers.is_some()),
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
                 root: checkout.root().to_path_buf(),
@@ -1936,16 +2065,18 @@ impl DataCheckout {
             refresh_hold: Arc::new(AtomicBool::new(false)),
             publish_requested: parking_lot::Mutex::new(Publish::WhenMany),
             publish_waiting_for_space: AtomicBool::new(false),
-            settle: Arc::new(QuietTimer::new(settle_period, {
-                let work = weak.clone();
-                move || {
-                    if let Some(work) = work.upgrade() {
-                        if work.maintains_folds() && work.publication_retry_ready() {
-                            work.start_refresh(Publish::Settled, false);
+            settle: timers.map(|(_, settle_period)| {
+                Arc::new(QuietTimer::new(settle_period, {
+                    let work = weak.clone();
+                    move || {
+                        if let Some(work) = work.upgrade() {
+                            if work.maintains_folds() && work.publication_retry_ready() {
+                                work.start_refresh(Publish::Settled, false);
+                            }
                         }
                     }
-                }
-            })),
+                }))
+            }),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
@@ -1953,6 +2084,8 @@ impl DataCheckout {
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: Arc::new(AtomicBool::new(false)),
             retry: std::sync::Mutex::default(),
+            gap_retry: parking_lot::Mutex::default(),
+            missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             status_summary_paused: std::sync::Mutex::new(false),
@@ -1963,7 +2096,7 @@ impl DataCheckout {
             grammar_driving: Arc::new(AtomicBool::new(false)),
             fill_retry: std::sync::Mutex::default(),
         });
-        let quiet = {
+        let quiet = timers.map(|(quiet_period, _)| {
             let work = Arc::downgrade(&work);
             let timer = QuietTimer::new(quiet_period, move || {
                 if let Some(work) = work.upgrade() {
@@ -1975,16 +2108,22 @@ impl DataCheckout {
             #[cfg(feature = "test-timing-hooks")]
             let timer = timer.with_test_gate();
             Arc::new(timer)
-        };
-        let listener: Arc<dyn WriteIntentListener> = Arc::new(EditListener {
-            checkout: Arc::downgrade(&work.checkout),
-            root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-            quiet: Arc::clone(&quiet),
-            settle: Arc::clone(&work.settle),
         });
-        crate::write_intent::register_listener(&listener);
-        // A bind may have recorded what changed while nothing watched.
-        work.catch_up(Publish::WhenMany, true);
+        let listener = quiet
+            .as_ref()
+            .zip(work.settle.as_ref())
+            .map(|(quiet, settle)| {
+                let listener: Arc<dyn WriteIntentListener> = Arc::new(EditListener {
+                    checkout: Arc::downgrade(&work.checkout),
+                    root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+                    quiet: Arc::clone(quiet),
+                    settle: Arc::clone(settle),
+                });
+                crate::write_intent::register_listener(&listener);
+                // A bind may have recorded what changed while nothing watched.
+                work.catch_up(Publish::WhenMany, true);
+                listener
+            });
         let checkout = Arc::new(Self {
             disk_measurement: super::surfaces::DiskMeasurement::for_family(
                 work.checkout.family_dir(),
@@ -2082,33 +2221,21 @@ impl DataCheckout {
     /// lane before telling its caller the unobserved interval is covered.
     #[doc(hidden)]
     pub fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
-        let work = Arc::clone(&self.work);
-        self.work
-            .runner
-            .run("data-watcher-gap-rescan", Pool::Refresh, move || {
-                let scanned = work.checkout.rescan();
-                if scanned.is_ok() {
-                    work.settle.note_change();
-                    work.catch_up(Publish::WhenMany, false);
-                } else if let Err(error) = &scanned {
-                    crate::slog_warn!(
-                        "watcher gap rescan did not cover {}: {error}",
-                        work.checkout.root().display()
-                    );
-                }
-                done(scanned.is_ok());
-            });
+        self.work.request_gap_scan(Box::new(done));
     }
 
     /// Updates automatic maintenance when bound routes change. A non-worker
     /// route starts a quiet window for edits left pending by worker-only routes.
     #[doc(hidden)]
     pub fn set_background_refresh(&self, allowed: bool) {
+        let Some((quiet, settle)) = self.quiet.as_ref().zip(self.work.settle.as_ref()) else {
+            return;
+        };
         if self.work.background_refresh.swap(allowed, Ordering::AcqRel) == allowed {
             return;
         }
-        self.quiet.set_enabled(allowed);
-        self.work.settle.set_enabled(allowed);
+        quiet.set_enabled(allowed);
+        settle.set_enabled(allowed);
         if !allowed {
             self.work.fold_retry.lock().timer.take();
             self.work
@@ -2130,12 +2257,12 @@ impl DataCheckout {
             self.work.arm_build_retry();
             self.work.arm_fill_retry();
             if self.work.publish_waiting_for_space.load(Ordering::Acquire) {
-                self.work.settle.arm();
+                settle.arm();
             }
             self.work.arm_fold_retry();
             self.work.ensure_grammar_driver();
             if self.checkout().changed_paths() > 0 || pending(self.checkout()) {
-                self.quiet.changed();
+                quiet.changed();
             }
         }
     }
@@ -2145,8 +2272,16 @@ impl DataCheckout {
     pub fn note_paths(&self, paths: &[PathBuf]) {
         let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
         record(&self.work.checkout, &root, paths);
-        self.work.settle.note_change();
-        self.quiet.changed();
+        if let Some(settle) = &self.work.settle {
+            settle.note_change();
+        }
+        if let Some(quiet) = &self.quiet {
+            quiet.changed();
+        }
+    }
+
+    pub(crate) fn missing_source_repair(&self) -> MissingSourceRepair {
+        MissingSourceRepair(Arc::downgrade(&self.work))
     }
 
     /// Builds the checkout if it needs it, and otherwise makes sure a
@@ -2179,7 +2314,7 @@ impl DataCheckout {
                 return Fresh::Ready(view);
             }
             if !self.work.running() {
-                if let Some(failure) = checkout.failure() {
+                if let Some(failure) = checkout.last_failure() {
                     return Fresh::Failed(failure);
                 }
             }
@@ -2530,6 +2665,100 @@ fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
     relative_paths.len()
 }
 
+/// Indexed grep may discover a delete the watcher never reported. Only enqueue
+/// candidates here; probing disk and changing the view belong to maintenance.
+#[derive(Clone, Debug)]
+pub(crate) struct MissingSourceRepair(Weak<Work>);
+
+#[derive(Default)]
+struct MissingSources {
+    paths: BTreeSet<PathBuf>,
+    running: bool,
+}
+
+impl MissingSourceRepair {
+    pub(crate) fn enqueue(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(work) = self.0.upgrade() else { return };
+        {
+            let mut queue = work.missing_sources.lock();
+            queue.paths.extend(paths);
+            if queue.running {
+                return;
+            }
+            queue.running = true;
+        }
+        let job = MissingSourceJob {
+            work: Arc::clone(&work),
+            completed: false,
+        };
+        work.runner
+            .run_deferred("data-missing-text-sources", Pool::Refresh, move || {
+                job.run()
+            });
+    }
+}
+
+struct MissingSourceJob {
+    work: Arc<Work>,
+    completed: bool,
+}
+
+impl MissingSourceJob {
+    fn run(mut self) {
+        while !self.work.stopped.load(Ordering::Acquire)
+            && !crate::executor::current_job_cancelled()
+        {
+            let paths = {
+                let mut queue = self.work.missing_sources.lock();
+                if queue.paths.is_empty() {
+                    // Release the slot under the same lock as enqueue.
+                    queue.running = false;
+                    self.completed = true;
+                    return;
+                }
+                std::mem::take(&mut queue.paths)
+            };
+            let checkout = &self.work.checkout;
+            let missing = paths
+                .into_iter()
+                .filter_map(|path| {
+                    let relative = path.strip_prefix(checkout.root()).ok()?.to_str()?;
+                    // A delete and recreation can race the grep read. An error
+                    // other than missing is not proof of a delete either.
+                    crate::search_index::path_missing_on_disk(&path)
+                        .then(|| relative.replace('\\', "/").into_bytes())
+                })
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                continue;
+            }
+            if let Err(error) = checkout.record_paths(&missing) {
+                crate::slog_warn!(
+                    "could not reconcile missing text sources under {}: {error}",
+                    checkout.root().display()
+                );
+                continue;
+            }
+            if let Some(settle) = &self.work.settle {
+                settle.note_change();
+            }
+            self.work.catch_up(Publish::WhenMany, false);
+        }
+    }
+}
+
+impl Drop for MissingSourceJob {
+    fn drop(&mut self) {
+        if !self.completed {
+            // A refused or cancelled job must relinquish the slot too.
+            *self.work.missing_sources.lock() = MissingSources::default();
+        }
+    }
+}
+
 /// Hears AFT's own edits.
 struct EditListener {
     checkout: Weak<Checkout>,
@@ -2705,6 +2934,19 @@ impl DataCheckout {
             .meaning
             .state(self.view().as_ref())
             .with_disk_pause(self.work.checkout.disk_paused(WriteClass::Large))
+    }
+
+    /// Scheduling hint only. The handler samples readiness again when it runs.
+    #[doc(hidden)]
+    pub fn search_views_are_warm(&self, semantic_enabled: bool) -> bool {
+        let (status, view, failure) = self.work.checkout.try_status_view();
+        view.is_some_and(|view| {
+            status.text == PlaneStatus::Ready
+                && failure.is_none()
+                && (!semantic_enabled
+                    || (!self.work.checkout.disk_paused(WriteClass::Large)
+                        && self.work.meaning.search_view_is_warm(&view)))
+        })
     }
 
     pub(crate) fn cached_meaning_status(&self, view: Option<&CheckoutView>) -> MeaningState {
@@ -2927,6 +3169,8 @@ pub fn memory_figure_walks_for_test() -> usize {
 #[doc(hidden)]
 pub mod publication_fixture;
 
+mod gap_retry;
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -2937,6 +3181,85 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn missing_source_repair_leaves_a_file_recreated_before_the_stat_alone() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        fixture.add("removed", 1);
+        let checkout = &fixture.handle;
+        checkout.set_background_refresh(false);
+        let recreated = fixture.root().join("src/lib.rs");
+        let removed = fixture.root().join("src/removed0.rs");
+        let view = checkout.view().unwrap();
+        let original = view.current_state().get(b"src/lib.rs").unwrap().content;
+        assert!(view.current_state().get(b"src/removed0.rs").is_some());
+
+        std::fs::remove_file(&recreated).unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        {
+            let mut queue = checkout.work.missing_sources.lock();
+            queue.running = true;
+            queue.paths.extend([recreated.clone(), removed]);
+        }
+        std::fs::write(&recreated, "fn replacement() {}\n").unwrap();
+        MissingSourceJob {
+            work: Arc::clone(&checkout.work),
+            completed: false,
+        }
+        .run();
+
+        let view = checkout.view().unwrap();
+        assert!(view.current_state().get(b"src/removed0.rs").is_none());
+        assert_eq!(
+            view.current_state().get(b"src/lib.rs").unwrap().content,
+            original
+        );
+        assert!(!checkout.work.missing_sources.lock().running);
+    }
+
+    pub(super) static GAP_SCAN_FAILURES: parking_lot::Mutex<
+        std::collections::BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>,
+    > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    #[test]
+    fn watcher_review2_dropped_checkout_completes_pending_gap() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (failed_out, failed_in) = std::sync::mpsc::channel();
+        GAP_SCAN_FAILURES
+            .lock()
+            .insert(fixture.root().to_path_buf(), failed_out);
+        let (done_out, done_in) = std::sync::mpsc::channel();
+        fixture
+            .handle
+            .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
+        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(fixture);
+        assert_eq!(
+            done_in.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "the removed checkout still counted toward the open gap"
+        );
+    }
+
+    #[test]
+    fn watcher_review_failed_checkout_gap_scan_retries_without_new_events() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (failure_tx, failure_rx) = std::sync::mpsc::channel();
+        GAP_SCAN_FAILURES
+            .lock()
+            .insert(fixture.root().to_path_buf(), failure_tx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        fixture
+            .handle
+            .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
+        failure_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("the failed gap scan never retried"),
+            "the gap completed with a failure instead of retrying"
+        );
+    }
 
     #[test]
     fn disk_full_fold_backs_off_and_retries_only_with_a_bound_route() {
@@ -2998,12 +3321,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn disk_full_cold_refresh_arms_the_bound_build_retry() {
+        for already_paused in [false, true] {
+            let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+            fixture.handle.quiet_for_test().use_manual_clock_for_test();
+            fixture
+                .handle
+                .work
+                .settle_for_test()
+                .use_manual_clock_for_test();
+            let work = &fixture.handle.work;
+            let family = work.checkout.vector_parts().family;
+            let before = family.newest_generation().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+            let full = crate::disk_full::fail_write_for_test(fixture.storage(), "scratch");
+            if already_paused {
+                assert!(matches!(work.checkout.build(), Err(DataError::DiskFull)));
+            }
+            // More paths than the refresh budget admits for this two-file checkout.
+            fixture.add("cold", 1025);
+            assert!(fixture.pending());
+            work.start_refresh(Publish::Always, false);
+            wait_until(|| work.retry.lock().unwrap().timer.is_some());
+            assert_eq!(work.checkout.refresh_counts().precheck_fallbacks, 1);
+            assert_eq!(
+                work.retry.lock().unwrap().in_a_row,
+                u32::from(!already_paused)
+            );
+            assert_eq!(family.newest_generation().unwrap(), before);
+            assert!(!work.start_build(true), "a request cannot bypass the retry");
+
+            drop(full);
+            space.set(Some(100 + (1 << 30)));
+            // No edit, explicit build, or fresh query is needed to recover.
+            wait_until(|| !fixture.pending());
+            assert!(family.newest_generation().unwrap() > before);
+        }
+    }
+
+    #[test]
     fn disk_full_delta_timer_polls_without_writing_until_free_space_grows() {
         let settle = Duration::from_secs(3);
         let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("delta", 1);
         fixture.refresh();
         let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
@@ -3013,7 +3375,7 @@ pub(crate) mod tests {
         let failure = work.checkout.last_failure().unwrap();
         drop(full);
         for _ in 0..3 {
-            work.settle.advance_for_test(settle);
+            work.settle_for_test().advance_for_test(settle);
             assert!(!work.refreshing.load(Ordering::Acquire));
             assert_eq!(fixture.publications(), 1);
             assert_eq!(work.checkout.last_failure().unwrap().at_ms, failure.at_ms);
@@ -3023,7 +3385,7 @@ pub(crate) mod tests {
             !work.maybe_publish(Publish::Always, true),
             "growth cannot bypass the settle minimum"
         );
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| work.checkout.changed_paths() == 0);
         assert_eq!(fixture.publications(), 2);
         assert!(!work.checkout.disk_paused(WriteClass::Small));
@@ -3038,8 +3400,8 @@ pub(crate) mod tests {
         let settle = Duration::from_secs(3);
         let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("pending", 1);
         fixture.refresh();
         let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
@@ -3079,7 +3441,7 @@ pub(crate) mod tests {
         };
 
         space.set(Some(100 + (1 << 30)));
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| work.checkout.changed_paths() == 0);
         assert_eq!(
             family.newest_generation().unwrap(),
@@ -3087,6 +3449,121 @@ pub(crate) mod tests {
         );
         let view = fixture.handle.view().unwrap();
         assert!(view.state().get(b"src/pending0.rs").is_some());
+    }
+
+    #[test]
+    fn sibling_publications_release_idle_leases_but_keep_in_flight_views() {
+        use super::super::checkout::Folded;
+        use std::process::Command;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let busy = sandbox.path().join("busy");
+        let idle = sandbox.path().join("idle");
+        let storage = sandbox.path().join("store");
+        std::fs::create_dir(&busy).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&busy)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=AFT Test",
+            "-c",
+            "user.email=aft@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initial commit",
+        ]);
+        git(&["worktree", "add", "--detach", idle.to_str().unwrap()]);
+
+        let open = |root: &Path, content: &str| {
+            let root = root.canonicalize().unwrap();
+            std::fs::write(root.join("lib.rs"), content).unwrap();
+            let handle = DataCheckout::open_with_periods(
+                &root,
+                &storage,
+                None,
+                Planes::ALL,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            assert!(matches!(
+                handle.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !handle.work.running());
+            handle.quiet_for_test().use_manual_clock_for_test();
+            handle.work.settle_for_test().use_manual_clock_for_test();
+            handle
+        };
+        let busy = open(&busy, "pub fn publisher() {}\n");
+        let idle = open(&idle, "pub fn original() {}\n");
+        assert_eq!(busy.checkout().family_dir(), idle.checkout().family_dir());
+
+        std::fs::write(idle.root().join("overlay.rs"), "pub fn idle_edit() {}\n").unwrap();
+        idle.checkout()
+            .record_paths(&[b"overlay.rs".to_vec()])
+            .unwrap();
+        idle.checkout().refresh_callgraph().unwrap();
+        let held = idle.view().unwrap();
+        assert!(held.callgraph_has_file("overlay.rs"));
+
+        for revision in 0..5 {
+            std::fs::write(
+                busy.root().join("lib.rs"),
+                format!("pub fn publisher_{revision}() {{}}\n"),
+            )
+            .unwrap();
+            busy.checkout().record_paths(&[b"lib.rs".to_vec()]).unwrap();
+            busy.checkout().refresh_callgraph().unwrap();
+            assert!(busy.checkout().publish_changes().unwrap().is_some());
+            assert!(matches!(busy.checkout().fold().unwrap(), Folded::Done(_)));
+        }
+
+        let family = busy.checkout().vector_parts().family;
+        let latest = family.snapshot().unwrap().manifest().segments().len();
+        let count = || {
+            std::fs::read_dir(family.dir().join("segments"))
+                .unwrap()
+                .count()
+        };
+        let reclaim = || family.try_write().unwrap().unwrap().reclaim().unwrap();
+        reclaim();
+        let with_view = count();
+        assert!(
+            with_view > latest,
+            "the in-flight view still fences reclaim"
+        );
+        assert!(held.callgraph_has_file("lib.rs"));
+        assert!(held.callgraph_has_file("overlay.rs"));
+        drop(held);
+        reclaim();
+        let without_view = count();
+        eprintln!("retained segments with in-flight view: {with_view}; after dropping it: {without_view}; latest manifest: {latest}");
+        assert_eq!(
+            without_view, latest,
+            "the idle sibling must not pin old generations"
+        );
+
+        assert!(!pending(idle.checkout()));
+        let new_view = idle.view().unwrap();
+        assert!(new_view.callgraph_has_file("overlay.rs"));
+        let query = aft_store::text::plan_pattern("idle_edit", false).unwrap();
+        assert_eq!(
+            new_view
+                .text_candidates(&query, aft_store::text::Scope::All)
+                .unwrap(),
+            [b"overlay.rs".to_vec()]
+        );
     }
 
     #[test]
@@ -3147,8 +3624,8 @@ pub(crate) mod tests {
                 .work
                 .background_refresh
                 .store(false, Ordering::Release);
-            handle.quiet.use_manual_clock_for_test();
-            handle.work.settle.use_manual_clock_for_test();
+            handle.quiet_for_test().use_manual_clock_for_test();
+            handle.work.settle_for_test().use_manual_clock_for_test();
             handle
         };
         let first = open(&root);
@@ -3367,29 +3844,30 @@ pub(crate) mod tests {
         let settle = Duration::from_millis(400);
         let fixture = PublicationFixture::new(settle, QUIET);
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
         // Only the settle timer should publish in this test, not the quiet timer.
-        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("threshold", PUBLISH_AT);
         fixture.refresh();
         assert_eq!(fixture.publications(), 0);
         // Keep moving the deadline past its original due time, without
         // asking for another refresh. The timer must refresh this edit too.
         for i in 0..3 {
-            work.settle.advance_for_test(Duration::from_millis(150));
+            work.settle_for_test()
+                .advance_for_test(Duration::from_millis(150));
             wait_until(|| !work.running());
             fixture.add(&format!("later{i}"), 1);
             assert_eq!(fixture.publications(), 0);
         }
         let tick = Duration::from_millis(1);
-        work.settle.advance_for_test(settle - tick);
+        work.settle_for_test().advance_for_test(settle - tick);
         wait_until(|| !work.running());
         assert_eq!(
             fixture.publications(),
             0,
             "published before the last change settled"
         );
-        work.settle.advance_for_test(tick);
+        work.settle_for_test().advance_for_test(tick);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
         assert!(!pending(fixture.handle.checkout()));
@@ -3435,16 +3913,67 @@ pub(crate) mod tests {
     fn quiet_changes_still_refresh_and_publish_below_the_threshold() {
         let quiet = Duration::from_millis(200);
         let fixture = PublicationFixture::new(Duration::from_secs(60), quiet);
-        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("quiet_edit", 1);
         assert_eq!(fixture.publications(), 0);
-        fixture.handle.quiet.advance_for_test(quiet);
+        fixture.handle.quiet_for_test().advance_for_test(quiet);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
         assert!(matches!(
             fixture.handle.fresh_view(Duration::ZERO),
             Fresh::Ready(_)
         ));
+    }
+
+    #[test]
+    fn glob_listing_observes_ignore_edits_before_the_quiet_publication() {
+        use crate::data_layer::text_scope::ViewScope;
+        use crate::pattern_compile::{compile, CompileOpts, CompileResult};
+
+        let fixture = PublicationFixture::new(QUIET, QUIET);
+        let root = fixture.handle.root();
+        let ignore = root.join(".aftignore");
+        let keep = root.join("keep/a.txt");
+        let denied = root.join("denied/b.txt");
+        for path in [&keep, &denied] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "zzneedle\n").unwrap();
+        }
+        std::fs::write(&ignore, "keep/\n").unwrap();
+        fixture.handle.checkout().build().unwrap();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
+        let CompileResult::Ok(pattern) = compile("zzneedle", CompileOpts::default()) else {
+            panic!("needle did not compile");
+        };
+        let assert_listing = |view, expected: &Path| {
+            let scope = ViewScope::of(view, root).unwrap();
+            let (files, _, _) = scope
+                .candidates(&pattern)
+                .unwrap()
+                .glob_profiled("**/*.txt", root, false);
+            assert_eq!(files, [expected], "grep candidates");
+            let rows: Vec<_> = scope
+                .listing_rows()
+                .map(|(path, _)| path)
+                .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+                .collect();
+            assert_eq!(rows, [expected], "bounded glob input");
+            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, false);
+            assert_eq!(files, [expected], "unbounded glob listing");
+        };
+        assert_listing(fixture.handle.view().unwrap(), &denied);
+
+        std::fs::write(&ignore, "denied/\n").unwrap();
+        fixture.note_paths(&[ignore]);
+        fixture
+            .handle
+            .quiet_for_test()
+            .advance_for_test(QUIET - Duration::from_secs(1));
+        assert_eq!(fixture.publications(), 0);
+        let view = fixture.handle.view().unwrap();
+        assert!(view.state().get(b"denied/b.txt").is_some());
+        assert!(view.state().get(b"keep/a.txt").is_none());
+        assert_listing(view, &keep);
     }
 
     /// Every bound checkout hears every AFT edit. An edit outside a checkout's
@@ -3458,26 +3987,31 @@ pub(crate) mod tests {
             .unwrap()
             .join("edited.rs");
         std::fs::write(&outside, "pub fn elsewhere() {}\n").unwrap();
-        assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+        assert!(!fixture
+            .handle
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         // A sentinel no clock reading produces.
         let sentinel = u64::MAX;
         fixture
             .handle
             .work
-            .settle
+            .settle_for_test()
             .last_change_ms
             .store(sentinel, Ordering::Release);
 
-        fixture
+        fixture.record_change(&WriteIntent::Paths(vec![outside]), WritePhase::After);
+        assert!(!fixture
             .handle
-            ._listener
-            .record_change(&WriteIntent::Paths(vec![outside]), WritePhase::After);
-        assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         assert_eq!(
             fixture
                 .handle
                 .work
-                .settle
+                .settle_for_test()
                 .last_change_ms
                 .load(Ordering::Acquire),
             sentinel
@@ -3486,16 +4020,17 @@ pub(crate) mod tests {
         // The same listener still arms both for an edit under its own root.
         let inside = fixture.handle.root().join("src/lib.rs");
         std::fs::write(&inside, "pub fn edited() {}\n").unwrap();
-        fixture
+        fixture.record_change(&WriteIntent::Paths(vec![inside]), WritePhase::After);
+        assert!(fixture
             .handle
-            ._listener
-            .record_change(&WriteIntent::Paths(vec![inside]), WritePhase::After);
-        assert!(fixture.handle.quiet.armed.load(Ordering::Acquire));
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         assert_ne!(
             fixture
                 .handle
                 .work
-                .settle
+                .settle_for_test()
                 .last_change_ms
                 .load(Ordering::Acquire),
             sentinel
@@ -3556,8 +4091,10 @@ pub(crate) mod tests {
             storage.path(),
             None,
             Planes::ALL,
-            Duration::from_millis(100),
-            Duration::from_secs(60),
+            OpenMode::Normal {
+                quiet_period: Duration::from_millis(100),
+                settle_period: Duration::from_secs(60),
+            },
             Arc::new(DataLayer::new(64 << 10, 2)),
         )
         .unwrap();
@@ -3610,7 +4147,7 @@ pub(crate) mod tests {
             .work
             .refreshing
             .store(true, Ordering::Release);
-        fixture.handle.work.settle.arm();
+        fixture.handle.work.settle_for_test().arm();
         wait_until(|| *fixture.handle.work.publish_requested.lock() == Publish::Settled);
         fixture
             .handle
@@ -3627,12 +4164,12 @@ pub(crate) mod tests {
         let settle = Duration::from_millis(400);
         let fixture = PublicationFixture::new(settle, QUIET);
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("threshold", PUBLISH_AT);
         work.refreshing.store(true, Ordering::Release);
-        work.settle.arm();
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().arm();
+        work.settle_for_test().advance_for_test(settle);
         assert!(*work.publish_requested.lock() == Publish::Settled);
         fixture.add("after_timer", 1);
         work.refreshing.store(false, Ordering::Release);
@@ -3642,7 +4179,7 @@ pub(crate) mod tests {
             0,
             "a stale settle request published a new edit"
         );
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
     }
@@ -3931,7 +4468,7 @@ pub(crate) mod tests {
         let view = match handle.fresh_view(Duration::from_secs(60)) {
             Fresh::Ready(view) => view,
             Fresh::Building => panic!("the call graph was never built"),
-            Fresh::Failed(reason) => panic!("the build failed: {reason}"),
+            Fresh::Failed(failure) => panic!("the build failed: {}", failure.error),
         };
         assert!(view.status().callgraph_published);
         assert!(!handle.checkout().needs_build());

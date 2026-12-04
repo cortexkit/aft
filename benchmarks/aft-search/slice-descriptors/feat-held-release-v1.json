@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "held-release/v1: a person's message releases a bash call held across a runner restart. No search code or ranking input changes."
+}

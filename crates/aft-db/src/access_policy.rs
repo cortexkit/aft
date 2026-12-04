@@ -499,7 +499,7 @@ pub enum HeadPolicy {
     NotHeld,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloorRule {
     CredentialPath,
     CortexkitModuleData,
@@ -558,7 +558,7 @@ impl FloorRule {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyFloor {
     pub path: PathBuf,
     pub rule: FloorRule,
@@ -570,9 +570,23 @@ enum FloorView {
     Shell,
 }
 
+/// Whether the decision on this thread is being made by name alone (see
+/// [`AccessPolicy::decide_read_by_path`]), and whether it found it needs the
+/// file after all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathOnly {
+    Off,
+    On,
+    NeedsFile,
+}
+
+thread_local! {
+    static PATH_ONLY: std::cell::Cell<PathOnly> = const { std::cell::Cell::new(PathOnly::Off) };
+}
+
 pub(crate) use crate::error::aft_storage_denial_message;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPolicy {
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
@@ -850,6 +864,40 @@ impl AccessPolicy {
         )
     }
 
+    /// Check a link entry itself after resolving its parent directory. Scope
+    /// and ownership are decided at the target, but neither a grant nor an
+    /// allowed target lets a read reach into a protected directory for a link.
+    pub fn read_link_location_is_blocked(&self, location: &Path) -> bool {
+        self.floor_for_path_using(
+            AccessOperation::Read,
+            location,
+            false,
+            floor_contains_resolved,
+            FloorView::FileTools,
+        )
+        .is_some()
+    }
+
+    /// The read decision for `path`, a resolved location, judged by its name
+    /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
+    /// read that names no owned artifact, except that nothing is read from
+    /// disk. It does not ask whether the file is a live database by its file
+    /// identity, so the caller must check registered database names and files
+    /// with more than one name itself. `None` when the decision needs the
+    /// file itself (a file under a guarded temp folder).
+    pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PATH_ONLY.with(|state| state.set(PathOnly::Off));
+            }
+        }
+        PATH_ONLY.with(|state| state.set(PathOnly::On));
+        let _restore = Restore;
+        let decision = self.decide_resolved(AccessOperation::Read, path, false);
+        (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
+    }
+
     fn decide_inner(
         &self,
         operation: AccessOperation,
@@ -889,6 +937,11 @@ impl AccessPolicy {
                 .iter()
                 .any(|root| path.starts_with(root))
             {
+                if PATH_ONLY.with(std::cell::Cell::get) != PathOnly::Off {
+                    // Judging this file needs its type and link count.
+                    PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));
+                    return AccessDecision::Deny(AccessDenial::Floor);
+                }
                 let checked = crate::bounded_io::run(path, None, |path| Ok(temp::safe_file(&path)))
                     .unwrap_or_else(|_| {
                         Err(temp::TempDenial::new(path, temp::TempReason::Unreadable))
@@ -1062,7 +1115,9 @@ impl AccessPolicy {
             aft_base::policy_path::path_probe::Kind::SqliteFloor,
             path,
         );
-        if crate::db::file_identity::is_live_sqlite_file(path) {
+        if PATH_ONLY.with(std::cell::Cell::get) == PathOnly::Off
+            && crate::db::file_identity::is_live_sqlite_file(path)
+        {
             return Some(PolicyFloor {
                 path: path.to_path_buf(),
                 rule: FloorRule::AftStorage,

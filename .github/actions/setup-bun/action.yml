@@ -49,7 +49,7 @@ runs:
       with:
         bun-version: ${{ inputs.bun-version }}
         bun-version-file: ${{ inputs.bun-version-file }}
-        no-cache: ${{ inputs.no-cache }}
+        no-cache: ${{ env.AFT_CI_CACHE_READ_ONLY == 'true' && 'true' || inputs.no-cache }}
         token: ${{ inputs.token }}
 
     # No continue-on-error here: if the retry also fails, the job fails.
@@ -60,5 +60,5 @@ runs:
       with:
         bun-version: ${{ inputs.bun-version }}
         bun-version-file: ${{ inputs.bun-version-file }}
-        no-cache: ${{ inputs.no-cache }}
+        no-cache: ${{ env.AFT_CI_CACHE_READ_ONLY == 'true' && 'true' || inputs.no-cache }}
         token: ${{ inputs.token }}

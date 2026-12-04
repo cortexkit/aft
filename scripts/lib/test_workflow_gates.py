@@ -38,6 +38,8 @@ WINDOWS_UNIT_RUST_TARGET = "${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-ms
 NATIVE_STATE_SETUP = {"uses": "./.github/actions/native-ci-state"}
 WINDOWS_UNIT_NATIVE_STATE_SETUP = {**NATIVE_STATE_SETUP, "with": {"rust-target": WINDOWS_UNIT_RUST_TARGET}}
 SKIP_ON_ARM64 = "!inputs.windows_arm64_only && "
+ARTIFACT_PREFIX = "${{ env.AFT_CI_ARTIFACT_PREFIX }}"
+SOAK_BUN_CACHE = "${{ env.AFT_CI_CACHE_READ_ONLY == 'true' && 'true' || inputs.no-cache }}"
 
 
 ENGINE_SOURCE_AUDIT = re.compile(
@@ -237,7 +239,7 @@ class BunSetupWorkflowTests(unittest.TestCase):
                 self.assertEqual(step.get("with"), {
                     "bun-version": "${{ inputs.bun-version }}",
                     "bun-version-file": "${{ inputs.bun-version-file }}",
-                    "no-cache": "${{ inputs.no-cache }}",
+                    "no-cache": SOAK_BUN_CACHE,
                     "token": "${{ inputs.token }}",
                 })
         self.assertEqual(first.get("id"), "attempt-1")
@@ -548,6 +550,52 @@ class CacheSaveRefGateTests(unittest.TestCase):
         self.assertEqual(len(refs), 1, refs)
 
 
+class NightlySoakTests(unittest.TestCase):
+    def test_runs_three_parallel_calls_on_the_default_branch_at_0200_utc(self) -> None:
+        root = Path(__file__).resolve().parents[2] / ".github/workflows"
+        soak = workflow_gates.parse_workflow(str(root / "nightly-soak.yml"))
+        tests = workflow_gates.parse_workflow(str(root / "tests.yml"))
+        self.assertEqual(set(soak["on"]), {"schedule", "workflow_dispatch"})
+        self.assertEqual(soak["on"]["schedule"], [{"cron": "0 2 * * *"}])
+        self.assertEqual(set(soak["jobs"]), {"soak-1", "soak-2", "soak-3"})
+        for lane, job in soak["jobs"].items():
+            with self.subTest(lane=lane):
+                self.assertEqual(job["uses"], "./.github/workflows/tests.yml")
+                self.assertEqual(job["if"], "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}")
+                self.assertNotIn("needs", job)
+                self.assertNotIn("concurrency", job)
+                self.assertEqual(job["with"], {"soak_lane": lane, "cache_write": "false"})
+        inputs = tests["on"]["workflow_call"]["inputs"]
+        self.assertEqual(inputs["soak_lane"]["type"], "string")
+        self.assertEqual(inputs["soak_lane"]["default"], "")
+        # A run ID alone would still be identical across the three calls.
+        self.assertTrue(tests["concurrency"]["group"].endswith(
+            "${{ inputs.soak_lane && format('-{0}-{1}', github.run_id, inputs.soak_lane) || '' }}",
+        ))
+
+    def test_passes_lane_and_cache_policy_to_every_nested_suite(self) -> None:
+        root = Path(__file__).resolve().parents[2] / ".github/workflows"
+        tests = workflow_gates.parse_workflow(str(root / "tests.yml"))
+        for workflow_name in ("tests.yml", "_unit-suite.yml", "_e2e-suite.yml"):
+            with self.subTest(workflow=workflow_name):
+                workflow = workflow_gates.parse_workflow(str(root / workflow_name))
+                self.assertEqual(workflow["env"]["AFT_CI_ARTIFACT_PREFIX"],
+                                 "${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}")
+                if workflow_name != "tests.yml":
+                    self.assertEqual(workflow["env"]["AFT_CI_CACHE_READ_ONLY"], "${{ !inputs.cache_write }}")
+                cache_write = workflow["on"]["workflow_call"]["inputs"]["cache_write"]
+                self.assertEqual(cache_write["type"], "boolean")
+                self.assertEqual(cache_write["default"], "true")
+        for suite in ("unit", "unit-windows-arm64", "e2e"):
+            with self.subTest(suite=suite):
+                params = tests["jobs"][suite]["with"]
+                self.assertEqual(params["soak_lane"], "${{ inputs.soak_lane || '' }}")
+                self.assertEqual(params["cache_write"], "${{ toJSON(inputs.cache_write) != 'false' }}")
+        gate = tests["jobs"]["search-quality-gate"]["steps"]
+        download = next(step for step in gate if step.get("id") == "download-release-aft")
+        self.assertEqual(download["with"]["name"], ARTIFACT_PREFIX + "search-quality-aft-${{ github.sha }}")
+
+
 class BranchPatternTests(unittest.TestCase):
     def test_single_star_does_not_match_slash(self) -> None:
         self.assertTrue(workflow_gates.branch_patterns_include("train/fix", ["train/*"]))
@@ -785,8 +833,16 @@ class CISpeedWorkflowTests(unittest.TestCase):
         self.assertIn("cargo-nextest-${{ inputs.version }}-${{ runner.os }}", cache["with"]["key"])
         self.assertIn("${{ runner.arch }}", cache["with"]["key"])
 
+        restore = next(step for step in steps if step.get("id") == "nextest-read-only-cache")
+        self.assertEqual(restore["uses"], "actions/cache/restore@v4")
+        self.assertEqual(restore["with"], cache["with"])
+        hosted = "runner.environment == 'github-hosted'"
+        self.assertEqual(cache["if"], f"{hosted} && env.AFT_CI_CACHE_READ_ONLY != 'true'")
+        self.assertEqual(restore["if"], f"{hosted} && env.AFT_CI_CACHE_READ_ONLY == 'true'")
+
         install = next(step for step in steps if step.get("name") == "Download and install cargo-nextest")
-        self.assertEqual(install["if"], "steps.nextest-cache.outputs.cache-hit != 'true'")
+        self.assertEqual(install["if"],
+                         "steps.nextest-cache.outputs.cache-hit != 'true' && steps.nextest-read-only-cache.outputs.cache-hit != 'true'")
         script = install["run"]
         self.assertIn("--retry-all-errors", script)
         self.assertIn("--retry-max-time 180", script)
@@ -1455,7 +1511,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         caller = tests["jobs"]["unit-windows-arm64"]
         self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
         self.assertEqual(caller["uses"], "./.github/workflows/_unit-suite.yml")
-        self.assertEqual(caller["with"], {"windows_arm64_only": "true"})
+        self.assertEqual(caller["with"]["windows_arm64_only"], "true")
         self.assertNotIn("continue-on-error", caller)
         required = (REPO_ROOT / ".github/required-checks.txt").read_text().splitlines()
         self.assertFalse(any(check.startswith(f"{caller['name']} / ") for check in required))
@@ -2381,14 +2437,15 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                     continue
                 if action in ("oven-sh/setup-bun@v2", "./.github/actions/setup-bun"):
                     no_cache = step["with"].get("no-cache", "")
-                    if no_cache.startswith("${{ inputs."):
+                    if no_cache == SOAK_BUN_CACHE:
                         # Pass-through inside the retry wrapper: the wrapper's
                         # own inputs are checked where the wrapper is used.
-                        self.assertEqual(no_cache, "${{ inputs.no-cache }}")
-                    else:
-                        self.assertIn(no_cache, ("true", "${{ runner.environment == 'self-hosted' }}"))
+                        continue
+                    self.assertIn(no_cache, ("true", "${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}"))
                 if action == "actions/setup-node@v5":
-                    self.assertIn(step["with"]["package-manager-cache"], ("false", "${{ runner.environment == 'github-hosted' }}"))
+                    self.assertIn(step["with"]["package-manager-cache"], (
+                        "false", "${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}",
+                    ))
                 if action == "actions/setup-python@v6":
                     self.assertNotIn("cache", step.get("with", {}))
                 self.assertFalse(any(service in action for service in (
@@ -3468,7 +3525,8 @@ class ArtifactRetryTests(unittest.TestCase):
                     for name in inputs:
                         if name == "verify-zstd":
                             continue
-                        self.assertEqual(step["with"][name], f"${{{{ inputs.{name} }}}}")
+                        prefix = ARTIFACT_PREFIX if name == "name" else ""
+                        self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
                 if action == UPLOAD_RETRY:
                     self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
                     self.assertNotIn("overwrite", attempts[0]["with"])

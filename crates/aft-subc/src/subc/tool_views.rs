@@ -25,6 +25,8 @@ use super::tool_provider::versions;
 pub(crate) const BASH_SEMANTICS: u64 = 3;
 const BASH_REMOTE_REQUIRED_DESCRIPTION_PIN: &str =
     "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3";
+const BASH_LOCAL_REQUIRED_DESCRIPTION_PIN: &str =
+    "tp1:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:3";
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 pub(crate) struct Definition {
@@ -79,12 +81,15 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
         current::append_bash_neutral_stop(entry);
-        if pin == BASH_REMOTE_REQUIRED_DESCRIPTION_PIN {
-            // Revision 5 shipped with older `runon` help. The two versioned
-            // pins resolve this legacy entry after the table is built.
-            let manifest = entry.history.last_mut().unwrap();
-            manifest.template_revision = manifest.template_revision.max(6);
-        }
+        let revision = match pin.as_str() {
+            BASH_REMOTE_REQUIRED_DESCRIPTION_PIN => 7,
+            BASH_LOCAL_REQUIRED_DESCRIPTION_PIN => 6,
+            _ => continue,
+        };
+        // Current bash schemas share their pins with the older wait and timeout
+        // text. Move their view revision forward without changing historical views.
+        let manifest = entry.history.last_mut().unwrap();
+        manifest.template_revision = manifest.template_revision.max(revision);
     }
     // The new name uses the same file records and templates. Keep the old
     // view entry for OpenCode 1 and transcripts pinned before the rename.
@@ -457,10 +462,10 @@ mod tests {
             } else {
                 crate::subc::rich_ui::records::files_schema()
             };
-            let revision_step = if pin == BASH_REMOTE_REQUIRED_DESCRIPTION_PIN {
-                2
-            } else {
-                1
+            let revision_step = match pin.as_str() {
+                BASH_REMOTE_REQUIRED_DESCRIPTION_PIN => 3,
+                BASH_LOCAL_REQUIRED_DESCRIPTION_PIN => 2,
+                _ => 1,
             };
             if has_bash_tail(pin) {
                 assert_eq!(view.template_revision, 4 + revision_step);

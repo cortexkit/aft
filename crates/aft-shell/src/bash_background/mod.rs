@@ -6,12 +6,16 @@
 pub mod frames;
 
 pub mod buffer;
+pub mod capture_cut;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod held_release_hooks;
 mod host;
 pub use host::{SpawnHost, TaskRegistryAccess};
 mod memory_limit;
@@ -357,16 +361,22 @@ impl SpawnReceipt {
     /// for this to return `Refused` and for a commit to succeed afterwards.
     #[doc(hidden)]
     pub fn expire(&self) -> StartupOutcome {
+        self.expire_with_claim().0
+    }
+
+    #[doc(hidden)]
+    pub fn expire_with_claim(&self) -> (StartupOutcome, bool) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*state {
-            SpawnReceiptState::Committed(id) => StartupOutcome::Task(id.clone()),
-            SpawnReceiptState::CommittedInline => StartupOutcome::Inline,
-            SpawnReceiptState::Pending | SpawnReceiptState::Refused => {
+            SpawnReceiptState::Committed(id) => (StartupOutcome::Task(id.clone()), false),
+            SpawnReceiptState::CommittedInline => (StartupOutcome::Inline, false),
+            SpawnReceiptState::Refused => (StartupOutcome::Refused, false),
+            SpawnReceiptState::Pending => {
                 *state = SpawnReceiptState::Refused;
-                StartupOutcome::Refused
+                (StartupOutcome::Refused, true)
             }
         }
     }
@@ -646,6 +656,7 @@ pub fn task_identity_scope(identity: Option<TaskIdentity>) -> TaskIdentityScope 
 pub trait TaskIdentityAuth: Sized {
     fn current() -> Option<Self>;
     fn from_principal(principal: &crate::sandbox_spawn::AuthenticatedPrincipal) -> Option<Self>;
+    fn matches_owner(&self, owner: &Self) -> bool;
     fn allows_current(owner: Option<&Self>) -> bool;
 }
 
@@ -676,6 +687,10 @@ impl TaskIdentityAuth for TaskIdentity {
         }
     }
 
+    fn matches_owner(&self, owner: &Self) -> bool {
+        self == owner
+    }
+
     fn allows_current(owner: Option<&Self>) -> bool {
         // Records from before ownership was persisted keep session-only access for
         // tasks in flight across the upgrade. Standalone's single client and
@@ -683,7 +698,7 @@ impl TaskIdentityAuth for TaskIdentity {
         owner.is_none_or(|owner| {
             Self::current()
                 .as_ref()
-                .is_none_or(|caller| caller == owner)
+                .is_none_or(|caller| caller.matches_owner(owner))
         })
     }
 }

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use crate::config::SemanticBackendConfig;
 use crate::data_layer::checkout::{CheckoutView, PlaneStatus, Planes};
-use crate::data_layer::host::IndexHost;
+use crate::data_layer::host::{IndexHost, TextSource};
 use crate::data_layer::parent_session::Plane;
 use crate::data_layer::runtime::{DataCheckout, Fresh};
 use crate::executor::RootMaintenanceExecutor;
@@ -52,7 +52,24 @@ struct Children {
     slots: HashMap<PathBuf, Slot>,
 }
 
+/// Held while committing idle artifact release. Only the slot map moves out;
+/// rebinds still know which parent folder this context represents.
+#[doc(hidden)]
+pub struct ChildCheckoutRelease<'a>(parking_lot::MutexGuard<'a, Children>);
+
+impl ChildCheckoutRelease<'_> {
+    #[doc(hidden)]
+    pub fn take(mut self) -> impl Send + 'static + use<> {
+        std::mem::take(&mut self.0.slots)
+    }
+}
+
 impl ChildCheckouts {
+    #[doc(hidden)]
+    pub fn try_lock_for_idle_release(&self) -> Option<ChildCheckoutRelease<'_>> {
+        self.inner.try_lock().map(ChildCheckoutRelease)
+    }
+
     /// Drops every child checkout unless they belong to `parent`: the
     /// parent folder the context is bound to now, or `None` when it is
     /// bound to anything else.
@@ -207,11 +224,18 @@ pub(crate) fn text_planes(
     ctx: &impl IndexHost,
     parent: &Path,
     children: &[&Path],
-) -> Vec<Plane<CheckoutView>> {
+) -> Vec<Plane<TextSource>> {
     checkouts(ctx, parent, children)
         .into_iter()
         .map(|checkout| match checkout {
-            Ok(checkout) => text_plane(&checkout),
+            Ok(checkout) => match text_plane(&checkout) {
+                Plane::Ready(view) => Plane::Ready(Arc::new(TextSource {
+                    view: (*view).clone(),
+                    checkout,
+                })),
+                Plane::Loading => Plane::Loading,
+                Plane::Gap(error) => Plane::Gap(error),
+            },
             Err(error) => Plane::Gap(error),
         })
         .collect()
@@ -265,7 +289,7 @@ pub fn callgraph_plane(ctx: &impl IndexHost, parent: &Path, child: &Path) -> Pla
     match checkout.fresh_view(wait) {
         Fresh::Ready(view) => Plane::Ready(Arc::new(view)),
         Fresh::Building => Plane::Loading,
-        Fresh::Failed(reason) => Plane::Gap(reason),
+        Fresh::Failed(failure) => Plane::Gap(failure.error),
     }
 }
 

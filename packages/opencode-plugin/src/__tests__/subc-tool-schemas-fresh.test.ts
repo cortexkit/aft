@@ -19,7 +19,7 @@ const PRESETS_PATH = path.join(SUBC_ASSET_DIR, "subc_tool_presets.json");
 
 const REMOTE_PATH = path.join(SUBC_ASSET_DIR, "subc_tool_remote_schemas.json");
 const REMOTE_GUIDANCE =
-  'When remote runs are available, put `runon: "linux"` on build and test lines (cargo, bun test), including chains and pipes. A runon job\'s file changes are not copied back; only output, the exit code and return_paths files return. Edit locally first; name a file in return_paths to regenerate it remotely. Keep git, gh, interactive and file-editing commands local, and keep a line local if it needs this machine\'s own operating system or hardware (its sandbox, code signing, service manager, permission prompts or GUI frameworks) or runs a binary that already exists on this machine; a build or test that needs only macOS (its sandbox, code signing or file watching) can use runon: "macos" instead; building and testing still go remote, and a remote build leaves no binaries or target/ output in the local worktree. Add `,Nc` to request N vCPUs (`linux,4c`); without it the job gets 2 vCPUs. The job sees exactly the CPUs it gets, so ask for what the command uses: 2c (the default) for a single test binary or script, 4c for `cargo check`/clippy on one crate, 8c for a workspace test suite, and 16c for a large release build.';
+  "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.";
 
 const PLACEHOLDER = JSON.stringify({ type: "object" });
 
@@ -46,7 +46,7 @@ describe("subc tool schemas artifact", () => {
         description:
           'Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.',
       });
-      expect((bash.description as string).split(REMOTE_GUIDANCE)).toHaveLength(2);
+      expect((bash.description as string).split("\n\n")[2]).toBe(REMOTE_GUIDANCE);
     }
     for (const schemas of [head, worker]) {
       for (const [name, schema] of Object.entries(schemas)) {

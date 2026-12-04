@@ -52,7 +52,7 @@ mod build_report;
 #[doc(hidden)]
 pub mod composed_checks;
 mod conversion;
-mod disk_retry;
+pub mod disk_retry;
 pub(in crate::data_layer) use disk_retry::DiskWrite;
 pub(crate) use disk_retry::WriteClass;
 mod engines;
@@ -579,6 +579,7 @@ struct Live {
     rescanning: bool,
     /// Whether a build is running.
     building: bool,
+    build_waiters: Vec<Box<dyn FnOnce() + Send + Sync>>,
     /// Counts recorded changes; each changed path keeps the count of its
     /// latest change, so a build knows which changes its scan covered.
     sequence: u64,
@@ -593,7 +594,7 @@ struct Live {
     early: BTreeMap<Vec<u8>, u64>,
     /// The call graph with the files resolved since the publication laid
     /// over it; `None` until the first refresh.
-    graph: Option<Arc<dyn SliceSource + Send + Sync>>,
+    graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
     /// What the last refresh resolved, for readers that need whole
     /// resolutions rather than slices; `None` until a refresh.
     refreshed: Option<Arc<Refreshed>>,
@@ -605,23 +606,7 @@ struct Live {
     failure: Option<Failure>,
 }
 
-/// Why the last build or call-graph refresh of a checkout failed, kept until
-/// a later one succeeds, so status and health can say why a plane is not
-/// ready.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    /// `build` or `refresh`.
-    pub stage: &'static str,
-    pub error: String,
-    /// The family-store file a newer build wrote, when that made it fail;
-    /// `error` is then its refusal message.
-    pub refusal: Option<aft_store::family::NewerFormat>,
-    /// Another process held the family store's writer past the wait; the
-    /// next attempt may succeed without any change.
-    pub busy: bool,
-    /// When it failed, in milliseconds since the Unix epoch.
-    pub at_ms: u64,
-}
+pub use status_view::Failure;
 
 /// The files resolved again since a publication, with the paths they were
 /// resolved over.
@@ -1008,7 +993,7 @@ impl Checkout {
             layer,
             planes,
             root: root.to_path_buf(),
-            disk_retry: disk_retry::DiskRetry::for_family(&family),
+            disk_retry: disk_retry::DiskRetry::for_family(&family, root),
             family,
             checkout,
             live,
@@ -1090,6 +1075,7 @@ impl Checkout {
                     error: error.to_string(),
                     refusal: error.refusal().cloned(),
                     busy: matches!(error, DataError::Busy(_)),
+                    names_no_member: error.names_no_member(),
                     at_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |elapsed| {
@@ -1216,23 +1202,7 @@ impl Checkout {
         // built from the publication it started from, so it is applied only
         // if that publication is still served, and scanned again otherwise.
         loop {
-            let (base, generation) = {
-                let live = self.live.read().expect("no panics while holding it");
-                let base = live.state.clone().or_else(|| {
-                    live.published
-                        .as_ref()
-                        .map(|published| Arc::new(published.state.clone()))
-                });
-                (base, live.generation)
-            };
-            let Some(base) = base else {
-                let mut live = self.write_live();
-                live.sequence += 1;
-                let sequence = live.sequence;
-                for path in paths {
-                    live.early.insert(path.clone(), sequence);
-                }
-                self.touch_memory();
+            let Some((base, generation)) = self.recording_base(paths) else {
                 return Ok(());
             };
             let sink = ChangeSink::default();
@@ -1330,24 +1300,6 @@ impl Checkout {
             });
         };
         self.build_reserved(measure, reservation)
-    }
-
-    pub(crate) fn reserve_build(&self) -> Option<BuildReservation> {
-        let mut live = self.write_live();
-        if live.building {
-            return None;
-        }
-        live.building = true;
-        Some(BuildReservation {
-            live: Arc::clone(&self.live),
-        })
-    }
-
-    pub(crate) fn is_building(&self) -> bool {
-        self.live
-            .read()
-            .expect("no panics while holding it")
-            .building
     }
 
     pub(crate) fn build_reserved(
@@ -3954,10 +3906,7 @@ impl CheckoutView {
         ViewGraphFiles {
             published: &self.published.graph,
             refreshed: self.refreshed.as_deref(),
-            state: self
-                .refreshed
-                .as_deref()
-                .map_or(&self.published.state, |refreshed| &refreshed.state),
+            state: self.callgraph_state(),
         }
     }
 
@@ -6634,6 +6583,45 @@ pub fn other() { callee(); }
     }
 
     #[test]
+    fn swift_outline_revision_reextracts_only_swift_records_on_restart() {
+        use super::super::content::EXTRACTOR_VERSION;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(root.path(), "item.swift", "struct Item { init() {} }\n");
+        write(root.path(), "lib.rs", "pub fn keep() {}\n");
+        let old = Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            store.path(),
+            family(),
+            root.path(),
+        )
+        .unwrap();
+        publish_legacy_graph(&old, EXTRACTOR_VERSION, Some(EXTRACTOR_VERSION));
+        drop(old);
+
+        let checkout = Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            store.path(),
+            family(),
+            root.path(),
+        )
+        .unwrap();
+        assert!(checkout.needs_build());
+        let before = checkout.view().unwrap();
+        assert!(before.outline_symbols(b"lib.rs").unwrap().is_some());
+        assert!(before.outline_symbols(b"item.swift").unwrap().is_none());
+        drop(before);
+
+        let report = checkout.build().unwrap();
+        assert_eq!(report.parsed_files, 2, "two files participate in the graph");
+        assert_eq!(report.stored_records, 1, "reuse just the old Rust record");
+        let view = checkout.view().unwrap();
+        let outline = view.outline_symbols(b"item.swift").unwrap().unwrap();
+        assert!(outline.symbols.iter().any(|symbol| symbol.name == "init"));
+    }
+
+    #[test]
     fn a_legacy_publication_with_current_sibling_records_rebuilds_before_refresh() {
         legacy_restart(None);
     }
@@ -8878,10 +8866,38 @@ pub fn other() { callee(); }
         other.build().unwrap();
         drop(first);
         drop(sibling);
+        let mut expected = roots[..2]
+            .iter()
+            .map(|root| root.path().display().to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        let pause = disk_retry::paused_families()
+            .into_iter()
+            .find(|row| row.roots == expected)
+            .expect("the shared pause and its roots survive checkout eviction");
+        assert_eq!(pause.writes.len(), 1);
+        let write = &pause.writes[0];
+        assert_eq!(write.class, disk_retry::WriteClass::Large);
+        assert!(write.since_ms > 0);
+        match write.retry {
+            disk_retry::RetryCondition::FreeSpaceGrowth {
+                max_growth_bytes,
+                no_growth_after_ms,
+                no_sample_after_ms,
+            } => {
+                assert_eq!(max_growth_bytes, 1 << 30);
+                assert!(no_sample_after_ms > write.since_ms);
+                assert!(no_growth_after_ms > no_sample_after_ms);
+            }
+            ref retry => panic!("expected a sampled retry, got {retry:?}"),
+        }
         let rebound = disk_retry_checkout(store.path(), roots[0].path(), family());
         assert!(matches!(rebound.build(), Err(DataError::DiskFullWaiting)));
         space.set(Some(100 + (1 << 30)));
         rebound.build().unwrap();
+        assert!(!disk_retry::paused_families()
+            .iter()
+            .any(|row| row.roots == expected));
     }
 
     #[test]

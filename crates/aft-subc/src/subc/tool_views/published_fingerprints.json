@@ -45,19 +45,19 @@
     }
   },
   "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3": {
+    "template_revision": 7,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "21d39334acc44be7ddf2c6dd4c00279abe8bbdd708a4c14dd5c0dfcbdb65ad79"
+    }
+  },
+  "tp1:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:3": {
     "template_revision": 6,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
       "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "d5b25f9e5c97d8ed6ab91770495498b2da69f96e4903c8da0e7ff05d96c0caf0"
-    }
-  },
-  "tp1:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:3": {
-    "template_revision": 5,
-    "fields": {
-      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "c2094a2c031226b0b3091131de192338ee7aaf55e1dd49992dcf4389620a933d"
+      "tool": "990b5aacd77a651a13ab599156e91b2afb6840aeeb864992d3f5b683188295c3"
     }
   },
   "tp1:bash:da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a:2": {
@@ -117,35 +117,35 @@
     }
   },
   "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:1": {
-    "template_revision": 6,
+    "template_revision": 7,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
       "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "b8b3d76a08001619caae598d1a38ca72f2dce5deeb9fab7f2646738fb0a8145e"
+      "tool": "77adeb49d11858c6dbb2c00306755375b862857be6f2aba7f57f55883bd75352"
     }
   },
   "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:2": {
+    "template_revision": 7,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "c14009278e2b1860df8f6b0ef633ebd58ae3a74123c809ae4881bdb864304dd5"
+    }
+  },
+  "tp2:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:1": {
     "template_revision": 6,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
       "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "3b2cb9399a9fa896167776946d09bd2c87b06f3ff1e5a8e44e971c264ecafeb7"
-    }
-  },
-  "tp2:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:1": {
-    "template_revision": 5,
-    "fields": {
-      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "8c9c8d29fe726a7d41668196c1e4c93a232076a2de72da66dcd64e3a048b98ce"
+      "tool": "037b8bb61f4fa296f69029efc6430554637024e29618061b98922e6ac75eefb8"
     }
   },
   "tp2:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:2": {
-    "template_revision": 5,
+    "template_revision": 6,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
       "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
-      "tool": "e06e99ecb686384ebf4cdc88c208539c0117941832fbe06f126373a01b8fb6a1"
+      "tool": "49f5af97f09d06531f53e7c9c5cff13c3f169a68ec9e0b9a5a9e20cc3843764a"
     }
   },
   "tp2:bash:da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a:1": {

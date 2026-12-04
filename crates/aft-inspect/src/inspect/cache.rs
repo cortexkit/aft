@@ -268,12 +268,14 @@ pub fn aggregate_memory_walks_for_test() -> usize {
     AGGREGATE_MEMORY_WALKS.with(std::cell::Cell::get)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct MemoryAggregate {
     touched: u64,
-    payload: serde_json::Value,
+    payload: Arc<serde_json::Value>,
     generated_at: i64,
     contribution_set_hash: Option<String>,
+    /// Only a payload decoded from disk can stand in for another disk decode.
+    decoded_blob_hash: Option<blake3::Hash>,
 }
 
 /// Keep payload mutations and their byte memo under the same map lock. Only
@@ -924,14 +926,15 @@ impl InspectCache {
         payload: serde_json::Value,
     ) -> Result<(), InspectCacheError> {
         self.verify_writer_lease()?;
-        self.store_memory_aggregate(key, payload, None)
+        self.store_memory_aggregate(key, Arc::new(payload), None, None)
     }
 
     fn store_memory_aggregate(
         &self,
         key: JobKey,
-        payload: serde_json::Value,
+        payload: Arc<serde_json::Value>,
         contribution_set_hash: Option<String>,
+        decoded_blob_hash: Option<blake3::Hash>,
     ) -> Result<(), InspectCacheError> {
         let mut memory = self
             .memory
@@ -944,6 +947,7 @@ impl InspectCache {
                 payload,
                 generated_at: unix_seconds_now(),
                 contribution_set_hash,
+                decoded_blob_hash,
             },
         );
         // Project totals are reused by status views. Only ad-hoc scoped
@@ -970,7 +974,8 @@ impl InspectCache {
         &self,
         key: &JobKey,
     ) -> Result<Option<serde_json::Value>, InspectCacheError> {
-        self.get_aggregated_with_config(key, None)
+        self.get_aggregated_shared(key, None)
+            .map(|payload| payload.map(Arc::unwrap_or_clone))
     }
 
     pub fn get_aggregated_for_config(
@@ -978,14 +983,15 @@ impl InspectCache {
         key: &JobKey,
         config: &Config,
     ) -> Result<Option<serde_json::Value>, InspectCacheError> {
-        self.get_aggregated_with_config(key, Some(config))
+        self.get_aggregated_shared(key, Some(config))
+            .map(|payload| payload.map(Arc::unwrap_or_clone))
     }
 
-    fn get_aggregated_with_config(
+    pub(super) fn get_aggregated_shared(
         &self,
         key: &JobKey,
         config: Option<&Config>,
-    ) -> Result<Option<serde_json::Value>, InspectCacheError> {
+    ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
         self.refresh_read_marker()?;
         if !key.category.is_tier2() {
             return Ok(self
@@ -993,65 +999,44 @@ impl InspectCache {
                 .write()
                 .map_err(|_| InspectCacheError::LockPoisoned("memory"))?
                 .touch(key, &self.memory_clock)
-                .map(|entry| entry.payload.clone()));
+                .map(|entry| Arc::clone(&entry.payload)));
         }
 
-        let current_hash = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
-            if !cache_version_is_current(&conn, &self.project_key)? {
-                return Ok(None);
-            }
-            contribution_set_hash_with_conn(
-                &conn,
-                key.category,
-                &self.project_key,
-                &self.project_root,
-                config,
-            )?
-        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
+        if !cache_version_is_current(&conn, &self.project_key)? {
+            return Ok(None);
+        }
+        let current_hash = contribution_set_hash_with_conn(
+            &conn,
+            key.category,
+            &self.project_key,
+            &self.project_root,
+            config,
+        )?;
 
-        let memory_entry = {
-            self.memory
+        let had_entry = {
+            let memory = self
+                .memory
                 .read()
-                .map_err(|_| InspectCacheError::LockPoisoned("memory"))?
-                .get(key)
-                .cloned()
-        };
-        if let Some(entry) = memory_entry {
-            if entry.contribution_set_hash.as_deref() == Some(current_hash.as_str()) {
-                return Ok(Some(entry.payload));
+                .map_err(|_| InspectCacheError::LockPoisoned("memory"))?;
+            match memory.get(key) {
+                Some(entry) if entry.contribution_set_hash.as_deref() == Some(&current_hash) => {
+                    return Ok(Some(Arc::clone(&entry.payload)));
+                }
+                entry => entry.is_some(),
             }
+        };
+        if had_entry {
             self.memory
                 .write()
                 .map_err(|_| InspectCacheError::LockPoisoned("memory"))?
                 .remove(key);
         }
 
-        let payload = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
-            conn.query_row(
-                "SELECT aggregate FROM tier2_aggregates \
-                 WHERE category = ?1 AND project_key = ?2 AND contribution_set_hash = ?3",
-                params![key.category.as_str(), self.project_key, current_hash],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?
-        };
-
-        match payload {
-            Some(bytes) => {
-                let value = serde_json::from_slice::<serde_json::Value>(&bytes)?;
-                self.store_memory_aggregate(key.clone(), value.clone(), Some(current_hash))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        self.load_persisted_aggregate(&conn, key, &current_hash)
     }
 
     pub fn store_tier2_result(
@@ -1178,7 +1163,7 @@ impl InspectCache {
         tx.commit()?;
         sample_committed_writes(&conn);
 
-        self.store_memory_aggregate(key, aggregate, Some(contribution_set_hash))
+        self.store_memory_aggregate(key, Arc::new(aggregate), Some(contribution_set_hash), None)
     }
 
     pub(crate) fn apply_contribution_updates_for_config(
@@ -1290,37 +1275,65 @@ impl InspectCache {
         &self,
         category: InspectCategory,
         contribution_set_hash: &str,
-    ) -> Result<Option<serde_json::Value>, InspectCacheError> {
+    ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
         self.refresh_read_marker()?;
-        let payload = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
-            if !cache_version_is_current(&conn, &self.project_key)? {
-                return Ok(None);
-            }
-            conn.query_row(
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
+        if !cache_version_is_current(&conn, &self.project_key)? {
+            return Ok(None);
+        }
+        self.load_persisted_aggregate(
+            &conn,
+            &JobKey::for_project_category(category),
+            contribution_set_hash,
+        )
+    }
+
+    fn load_persisted_aggregate(
+        &self,
+        conn: &Connection,
+        key: &JobKey,
+        contribution_set_hash: &str,
+    ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
+        let Some(bytes) = conn
+            .query_row(
                 "SELECT aggregate FROM tier2_aggregates \
                  WHERE category = ?1 AND project_key = ?2 AND contribution_set_hash = ?3",
-                params![category.as_str(), self.project_key, contribution_set_hash],
+                params![
+                    key.category.as_str(),
+                    self.project_key,
+                    contribution_set_hash
+                ],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?
+        else {
+            return Ok(None);
         };
-
-        match payload {
-            Some(bytes) => {
-                let value = serde_json::from_slice::<serde_json::Value>(&bytes)?;
-                self.store_memory_aggregate(
-                    JobKey::for_project_category(category),
-                    value.clone(),
-                    Some(contribution_set_hash.to_string()),
-                )?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
+        // A writer can replace the aggregate without changing its contribution set.
+        let blob_hash = blake3::hash(&bytes);
+        if let Some(entry) = self
+            .memory
+            .read()
+            .map_err(|_| InspectCacheError::LockPoisoned("memory"))?
+            .get(key)
+            .filter(|entry| {
+                entry.contribution_set_hash.as_deref() == Some(contribution_set_hash)
+                    && entry.decoded_blob_hash == Some(blob_hash)
+            })
+        {
+            return Ok(Some(Arc::clone(&entry.payload)));
         }
+        let payload = Arc::new(serde_json::from_slice(&bytes)?);
+        self.store_memory_aggregate(
+            key.clone(),
+            Arc::clone(&payload),
+            Some(contribution_set_hash.to_string()),
+            Some(blob_hash),
+        )?;
+        Ok(Some(payload))
     }
 
     pub(crate) fn latest_aggregate_any_hash(
@@ -1386,16 +1399,16 @@ impl InspectCache {
         &self,
         key: JobKey,
         contribution_set_hash: &str,
-        aggregate: serde_json::Value,
+        aggregate: impl Into<Arc<serde_json::Value>>,
     ) -> Result<(), InspectCacheError> {
+        self.verify_writer_lease()?;
+        let aggregate = aggregate.into();
         if !key.category.is_tier2() {
-            self.store_aggregated(key, aggregate)?;
-            return Ok(());
+            return self.store_memory_aggregate(key, aggregate, None, None);
         }
 
-        self.verify_writer_lease()?;
         let now = unix_seconds_now();
-        let aggregate_blob = serde_json::to_vec(&aggregate)?;
+        let aggregate_blob = serde_json::to_vec(aggregate.as_ref())?;
         let mut conn = self
             .conn
             .lock()
@@ -1425,7 +1438,12 @@ impl InspectCache {
         tx.commit()?;
         sample_committed_writes(&conn);
 
-        self.store_memory_aggregate(key, aggregate, Some(contribution_set_hash.to_string()))
+        self.store_memory_aggregate(
+            key,
+            aggregate,
+            Some(contribution_set_hash.to_string()),
+            None,
+        )
     }
 
     pub fn load_tier2_contributions(
@@ -3002,6 +3020,48 @@ pub(crate) mod tests {
         drop(conn);
         drop(cache);
         (dir, root, inspect, key, hash)
+    }
+
+    #[test]
+    fn aggregate_reads_share_retained_storage_without_changing_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let inspect = dir.path().join("inspect");
+        fs::create_dir_all(&root).unwrap();
+        let category = InspectCategory::Complexity;
+        let key = JobKey::for_project_category(category);
+        let expected = br#"{"count":1,"items":[{"name":"example"}]}"#;
+        let cache = InspectCache::open(inspect.clone(), root.clone()).unwrap();
+        cache
+            .store_tier2_aggregate(
+                key,
+                "same-hash",
+                serde_json::from_slice::<serde_json::Value>(expected).unwrap(),
+            )
+            .unwrap();
+        drop(cache);
+
+        let cache = InspectCache::open(inspect, root).unwrap();
+        let load = || {
+            cache
+                .load_aggregate_if_hash_matches(category, "same-hash")
+                .unwrap()
+                .unwrap()
+        };
+        let first = load();
+        let second = load();
+        assert_eq!(serde_json::to_vec(first.as_ref()).unwrap(), expected);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // The contribution hash and row timestamp do not change when only the payload is replaced.
+        let replacement = br#"{"count":0,"items":[]}"#;
+        cache.conn.lock().unwrap().execute(
+            "UPDATE tier2_aggregates SET aggregate = ?1 WHERE category = ?2 AND project_key = ?3",
+            params![replacement.as_slice(), category.as_str(), cache.project_key],
+        ).unwrap();
+        let replaced = load();
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        assert_eq!(serde_json::to_vec(replaced.as_ref()).unwrap(), replacement);
     }
 
     #[test]

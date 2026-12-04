@@ -276,8 +276,8 @@ fn url_outline_deadline_response(id: &str) -> Response {
 }
 
 fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
-    let path = match resolve_file_or_url(req, ctx, file) {
-        Ok(path) => path,
+    let (path, redirect_to) = match resolve_file_or_url(req, ctx, file) {
+        Ok(resolved) => resolved,
         Err(resp) if resp.data["code"] == "path_not_found" => {
             return outline_file_not_found(&req.id, file);
         }
@@ -307,7 +307,7 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
             .as_str()
             .unwrap_or_default()
             .to_string();
-        text = format_url_outline(file, &text);
+        text = format_url_outline(file, redirect_to.as_deref(), &text, false);
         super::url_output::cap_text(
             &mut text,
             super::url_output::URL_OUTPUT_BYTES,
@@ -320,12 +320,18 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
         return response;
     }
 
-    outline_single_file(req, ctx, path, file)
+    outline_single_file(req, ctx, path, file, redirect_to.as_deref())
 }
 
 /// Outline one file already resolved to a readable local `path`; `file` is
 /// the caller's spelling (a URL for a downloaded document).
-fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: &str) -> Response {
+fn outline_single_file(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: PathBuf,
+    file: &str,
+    redirect_to: Option<&str>,
+) -> Response {
     if let Err(error) = crate::data_layer::grammar::prepare(ctx, &path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path);
     }
@@ -391,7 +397,13 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
         if notice.is_some() {
             complete = false;
         }
-        text = format_url_outline_with_header(file, &text, notice.as_deref());
+        text = format_url_outline_with_header(
+            file,
+            redirect_to,
+            &text,
+            notice.as_deref(),
+            entries.is_empty(),
+        );
         complete &= text.len() <= super::url_output::URL_OUTPUT_BYTES;
         super::url_output::cap_text(
             &mut text,
@@ -406,13 +418,36 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
     )
 }
 
-fn format_url_outline(url: &str, contents: &str) -> String {
-    format!(
-        "{url}\nSections are read with aft_zoom using the same url plus a heading.\n\n{contents}"
-    )
+fn format_url_outline(
+    url: &str,
+    redirect_to: Option<&str>,
+    contents: &str,
+    no_headings: bool,
+) -> String {
+    let mut text = redirect_to
+        .map(|target| format!("Followed the page's redirect to {target}.\n"))
+        .unwrap_or_default();
+    text.push_str(url);
+    text.push('\n');
+    if no_headings {
+        text.push_str("No headings found on this page.");
+    } else {
+        text.push_str("Sections are read with aft_zoom using the same url plus a heading.");
+    }
+    if !no_headings || !contents.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(contents);
+    }
+    text
 }
 
-fn format_url_outline_with_header(url: &str, text: &str, notice: Option<&str>) -> String {
+fn format_url_outline_with_header(
+    url: &str,
+    redirect_to: Option<&str>,
+    text: &str,
+    notice: Option<&str>,
+    no_headings: bool,
+) -> String {
     let body = text
         .strip_prefix(url)
         .and_then(|remainder| remainder.strip_prefix('\n'))
@@ -421,7 +456,7 @@ fn format_url_outline_with_header(url: &str, text: &str, notice: Option<&str>) -
         Some(notice) => format!("{notice}\n\n{body}"),
         None => body.to_string(),
     };
-    format_url_outline(url, &contents)
+    format_url_outline(url, redirect_to, &contents, no_headings)
 }
 
 /// Outline one file as it is at the git revision `reference`. Only a single
@@ -476,7 +511,7 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
         Ok(staged) => staged,
         Err(refusal) => return refusal,
     };
-    let mut response = outline_single_file(req, ctx, staged, file);
+    let mut response = outline_single_file(req, ctx, staged, file, None);
     // Host adapters authorize the files an outline drew from; name the
     // requested path, not the private staged copy.
     if let Some(data) = response.data.as_object_mut() {
@@ -566,6 +601,10 @@ fn outline_files_from_discovery(
 /// Symbols whose parent can't be found in the list are promoted to top level
 /// (defensive — shouldn't happen with well-formed parser output).
 pub(crate) fn build_outline_tree(symbols: &[Symbol]) -> Vec<OutlineEntry> {
+    build_outline_tree_from(symbols)
+}
+
+fn build_outline_tree_from<'a>(symbols: impl IntoIterator<Item = &'a Symbol>) -> Vec<OutlineEntry> {
     let mut top_level = Vec::new();
     let mut scope_index = OutlineScopeIndex::default();
     let mut children = Vec::new();
@@ -609,6 +648,16 @@ pub(crate) fn build_outline_tree(symbols: &[Symbol]) -> Vec<OutlineEntry> {
     }
 
     top_level
+}
+
+fn build_outline_tree_for_path(path: &Path, symbols: &[Symbol]) -> Vec<OutlineEntry> {
+    if detect_language(path) == Some(LangId::Swift) {
+        build_outline_tree_from(symbols.iter().filter(|symbol| {
+            symbol.kind != crate::symbols::SymbolKind::Variable || symbol.exported
+        }))
+    } else {
+        build_outline_tree(symbols)
+    }
 }
 
 // Small sibling lists are cheaper to scan than to allocate a map for. Once a
@@ -1002,7 +1051,7 @@ fn outline_structure_entries(
     parsed: Option<&ParsedFile>,
 ) -> Result<Vec<OutlineEntry>, AftError> {
     let Some(lang) = structure_language(path) else {
-        return Ok(build_outline_tree(symbols));
+        return Ok(build_outline_tree_for_path(path, symbols));
     };
     if !collapse_tests && lang != LangId::Rust {
         return Ok(build_outline_tree(symbols));
@@ -1063,7 +1112,7 @@ fn structure_entries_from_facts(
     session_id: &str,
 ) -> Result<Vec<OutlineEntry>, AftError> {
     let Some(lang) = structure_language(path) else {
-        return Ok(build_outline_tree(symbols));
+        return Ok(build_outline_tree_for_path(path, symbols));
     };
     if has_error {
         return Err(AftError::ParseError {
@@ -4682,6 +4731,69 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
     }
     use super::*;
     use crate::symbols::SymbolKind;
+
+    #[test]
+    fn reply_quality_swift_outline_lists_declarations_not_local_bindings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Counter.swift");
+        std::fs::write(
+            &path,
+            "@MainActor\nclass Counter {\n    var count: Int\n    init(count: Int) { self.count = count }\n    deinit {}\n    subscript(index: Int) -> Int { count + index }\n    @discardableResult\n    func bump() -> Int {\n        let localOnly = 1\n        var temporary = count\n        temporary += localOnly\n        return temporary\n    }\n}\n",
+        )
+        .unwrap();
+        let ctx = crate::test_context(
+            Box::new(TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        for (single_file, params) in [
+            (true, serde_json::json!({"file": &path})),
+            (false, serde_json::json!({"files": [&path]})),
+        ] {
+            let request = RawRequest {
+                id: "swift-outline".into(),
+                command: "outline".into(),
+                params,
+                lsp_hints: None,
+                session_id: None,
+            };
+            let outline = handle_outline(&request, &ctx);
+            assert!(outline.success, "{outline:?}");
+            let text = outline.data["text"].as_str().expect("outline text");
+            assert!(
+                !text.contains("localOnly") && !text.contains("temporary"),
+                "{text}"
+            );
+            for name in ["Counter", "init", "deinit", "subscript"] {
+                assert!(text.contains(name), "missing {name}: {text}");
+            }
+            if single_file {
+                assert!(text.contains("class Counter 1:14"), "{text}");
+                assert!(text.contains("var count: Int 3:3"), "{text}");
+                assert!(text.contains("func bump() -> Int 7:13"), "{text}");
+                assert!(!text.contains('@'), "{text}");
+            }
+        }
+
+        for (symbol, content) in [
+            ("Counter.init", "init(count: Int)"),
+            ("Counter.deinit", "deinit {}"),
+            ("Counter.subscript", "subscript(index: Int)"),
+            ("Counter.bump", "@discardableResult"),
+            ("localOnly", "let localOnly = 1"),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "swift-zoom", "command": "zoom", "file": path, "symbol": symbol,
+            }))
+            .unwrap();
+            let zoom = crate::commands::zoom::handle_zoom(&request, &ctx);
+            assert!(
+                zoom.data["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(content)),
+                "{symbol}: {zoom:?}"
+            );
+        }
+    }
 
     #[test]
     fn outline_files_mode_refuses_raw_url_array_targets() {

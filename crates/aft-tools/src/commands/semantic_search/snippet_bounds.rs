@@ -25,6 +25,18 @@ pub(crate) const SNIPPET_LINE_MAX_CHARS: usize = GREP_MAX_LINE_CHARS;
 /// and snippets). Result text past the budget is not rendered.
 pub(crate) const SEARCH_MAX_OUTPUT_BYTES: usize = GREP_MAX_OUTPUT_BYTES;
 
+pub(super) fn set_structured_snippet(row: &mut serde_json::Value, snippet: &str) {
+    // A snippet can contain multiple display lines; leave room for their context.
+    const STRUCTURED_SNIPPET_BYTES: usize = 16 * 1024;
+    crate::tool_output::bounded_record_field(
+        row,
+        "snippet",
+        "snippet",
+        snippet,
+        STRUCTURED_SNIPPET_BYTES,
+    );
+}
+
 /// Appended to a snippet line that was cut before its end.
 pub(crate) const SNIPPET_LINE_TRUNCATED_MARKER: &str = GREP_LINE_TRUNCATED_MARKER;
 
@@ -278,6 +290,25 @@ mod tests {
     fn short_lines_are_untouched() {
         assert_eq!(cap_snippet_line("fn main() {}"), "fn main() {}");
         assert_eq!(window_snippet_line("fn main() {}", 3), "fn main() {}");
+    }
+
+    #[test]
+    fn structured_snippet_bounds_utf8_and_only_marks_cuts() {
+        let mut row = serde_json::json!({"file": "example.rs", "start_line": 17});
+        set_structured_snippet(&mut row, "let sample = 42;");
+        assert_eq!(row["snippet"], "let sample = 42;");
+        assert!(row.get("snippet_truncated").is_none());
+
+        let snippet = format!("needle{}", "🦀".repeat(10_000));
+        set_structured_snippet(&mut row, &snippet);
+        let retained = row["snippet"].as_str().unwrap();
+        assert!(retained.starts_with("needle"));
+        assert!(retained.ends_with('…'));
+        assert!(retained.len() < snippet.len());
+        assert_eq!(row["snippet_original_bytes"], snippet.len());
+        assert_eq!(row["snippet_truncated"], true);
+        assert_eq!(row["file"], "example.rs");
+        assert_eq!(row["start_line"], 17);
     }
 
     #[test]

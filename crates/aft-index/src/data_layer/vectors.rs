@@ -25,6 +25,7 @@
 //! score bits. Its members are the view's files in path order and each
 //! file's chunks in chunk order, which is the order equal scores keep.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -32,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aft_store::cache::BlockCache;
-use aft_store::checkout::{CheckoutState, PathKind};
+use aft_store::checkout::{CheckoutState, PathKind, PathRecord};
 use aft_store::family::{Family, Publication, Snapshot, WriteSession};
 use aft_store::ids::{ContentKey, Digest128, Generation, SegmentId};
 use aft_store::segment::{KnownSection, Segment};
@@ -144,10 +145,24 @@ pub(super) fn native_path(path: &[u8]) -> Option<PathBuf> {
 
 /// Whether meaning search covers the file at `path`: today's semantic
 /// index embeds files with its name or extension.
+#[cfg(test)]
 fn is_semantic_path(path: &[u8]) -> bool {
-    native_path(path).is_some_and(|path| {
-        is_semantic_indexed_extension(&path) || super::grammar::downloaded_language(&path).is_some()
-    })
+    semantic_language(path).is_some()
+}
+
+/// Whether the file can be embedded and, if so, which downloaded grammar
+/// it needs. Classification only needs a borrowed path, even on Windows
+/// where `Path` also recognizes `/` as a separator.
+fn semantic_language(path: &[u8]) -> Option<Option<&'static str>> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt as _;
+        Path::new(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(path).ok()?);
+    let downloaded = super::grammar::downloaded_language(path);
+    (downloaded.is_some() || is_semantic_indexed_extension(path)).then_some(downloaded)
 }
 
 fn downloaded_language(path: &[u8]) -> Option<&'static str> {
@@ -391,16 +406,39 @@ struct Surveyed {
     map: Option<(u32, Vec<Chunk>)>,
 }
 
-impl Surveyed {
-    /// Whether every chunk of the stored map has a vector or a recorded
-    /// failure.
-    fn done(&self, index: Option<&VectorIndex<'_>>) -> bool {
-        self.map.as_ref().is_some_and(|(_, chunks)| {
-            chunks.iter().all(|chunk| {
-                chunk.failed || index.is_some_and(|index| index.locate(chunk.text).is_some())
-            })
-        })
+fn semantic_paths(
+    state: &CheckoutState,
+) -> impl Iterator<Item = (&PathRecord, Option<&'static str>)> {
+    state.paths().iter().filter_map(|record| {
+        if record.kind == PathKind::Symlink {
+            return None;
+        }
+        let downloaded = semantic_language(&record.path)?;
+        (!(record.kind == PathKind::Binary && downloaded.is_some())).then_some((record, downloaded))
+    })
+}
+
+fn meaning_gap<'a>(
+    state: &'a CheckoutState,
+    callgraph: bool,
+    record: &PathRecord,
+    downloaded: Option<&str>,
+) -> Option<Cow<'a, str>> {
+    if let Some(language) = downloaded.filter(|_| !callgraph) {
+        return Some(Cow::Owned(super::grammar::meaning_callgraph_off_reason(
+            language,
+        )));
     }
+    // Built-in languages are chunked straight from the file text, so they
+    // embed even when the call-graph parse was skipped. A language served by
+    // a downloaded grammar is chunked from the symbol outline its parse
+    // stored, so a file whose parse was skipped has nothing to embed.
+    state
+        .skipped_parses()
+        .get(&record.path)
+        .map(String::as_str)
+        .filter(|reason| downloaded.is_some() || *reason != super::grammar::INVALID_UTF8_REASON)
+        .map(Cow::Borrowed)
 }
 
 /// The member files of `state` meaning search applies to, in path order,
@@ -414,30 +452,8 @@ fn survey(
     let state = view.current_state();
     let mut files = Vec::new();
     let mut applicable = 0;
-    for record in state.paths() {
-        if record.kind == PathKind::Symlink
-            || (record.kind == PathKind::Binary && downloaded_language(&record.path).is_some())
-            || !is_semantic_path(&record.path)
-        {
-            continue;
-        }
-        let downloaded = downloaded_language(&record.path);
-        let gap = (!view.planes().callgraph)
-            .then_some(downloaded)
-            .flatten()
-            .map(super::grammar::meaning_callgraph_off_reason)
-            .or_else(|| {
-                // Built-in chunking can embed text without a call-graph parse;
-                // downloaded grammars need a valid stored outline instead.
-                state
-                    .skipped_parses()
-                    .get(&record.path)
-                    .filter(|reason| {
-                        downloaded.is_some()
-                            || reason.as_str() != super::grammar::INVALID_UTF8_REASON
-                    })
-                    .cloned()
-            });
+    for (record, downloaded) in semantic_paths(state) {
+        let gap = meaning_gap(state, view.planes().callgraph, record, downloaded);
         let admitted = gap.is_none() && applicable < max_files;
         if gap.is_none() {
             applicable += 1;
@@ -449,7 +465,7 @@ fn survey(
             _ => None,
         };
         files.push(Surveyed {
-            gap,
+            gap: gap.map(Cow::into_owned),
             path: record.path.clone(),
             kind: record.kind,
             content: record.content,
@@ -557,6 +573,8 @@ impl Loaded {
         let Some(&holder) = self.maps.get(&ChunkMapKey::new(content, path)) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        SURVEY_MAP_LOADS.with(|loads| loads.set(loads.get() + 1));
         let chunks = index.segments()[holder as usize]
             .chunk_map(content, path)
             .map_err(store_error)?
@@ -1663,33 +1681,47 @@ impl FillQueue {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
         let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
-        let surveyed = survey(view, loaded, index.as_ref(), max_files)?;
         let mut queue = Self {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
             segments: vector_membership(loaded),
-            files: surveyed.len(),
+            files: 0,
             admitted: 0,
             embedded: 0,
             awaiting_publication: 0,
             pending: Vec::new(),
         };
-        for file in surveyed {
-            if file.gap.is_some() || !file.admitted {
+        let state = view.current_state();
+        for (record, downloaded) in semantic_paths(state) {
+            queue.files += 1;
+            // Count all semantic paths for progress, but only inspect maps
+            // and keep paths that this fill can work on.
+            if queue.admitted == max_files
+                || meaning_gap(state, view.planes().callgraph, record, downloaded).is_some()
+            {
                 continue;
             }
             queue.admitted += 1;
-            if !file.kind.has_content() {
+            if !record.kind.has_content() {
                 continue;
             }
-            if file.done(index.as_ref()) {
+            let done = if let Some(index) = &index {
+                loaded
+                    .chunk_map(index, record.content, &record.path)?
+                    .is_some_and(|(_, chunks)| {
+                        chunks
+                            .iter()
+                            .all(|chunk| chunk.failed || index.locate(chunk.text).is_some())
+                    })
+            } else {
+                false
+            };
+            if done {
                 queue.embedded += 1;
-            } else if downloaded_language(&file.path).is_some()
-                && view.awaits_parse_publication(&file.path)
-            {
+            } else if downloaded.is_some() && view.awaits_parse_publication(&record.path) {
                 queue.awaiting_publication += 1;
             } else {
-                queue.pending.push((file.path, file.content));
+                queue.pending.push((record.path.clone(), record.content));
             }
         }
         queue.pending.reverse();
@@ -1700,6 +1732,7 @@ impl FillQueue {
 #[cfg(test)]
 thread_local! {
     static FILL_SURVEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SURVEY_MAP_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_cancelled() -> Result<(), DataError> {
@@ -4184,6 +4217,34 @@ mod tests {
         let coverage = plane.coverage(&view).unwrap();
         assert_eq!(coverage.files_embedded, 1);
         assert!(coverage.pending.is_empty());
+    }
+
+    #[test]
+    fn fill_survey_loads_only_admitted_maps_but_search_sees_all() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        write(&root, "a.rs", "pub fn alpha() {\n    one();\n}\n");
+        write(&root, "b.rs", "pub fn bravo() {\n    two();\n}\n");
+        let checkout = bind(store.path(), &root);
+        let uncapped = VectorPlane::new(Arc::clone(&checkout), producer(), 2);
+        let report = fill(&uncapped, &mut Recorder::default(), 10);
+        assert_eq!(report.error, None);
+
+        let capped = VectorPlane::new(Arc::clone(&checkout), producer(), 1);
+        let view = checkout.view().unwrap();
+        let loaded = capped.load().unwrap();
+        SURVEY_MAP_LOADS.with(|loads| loads.set(0));
+        let queue = FillQueue::survey(&view, &loaded, 1).unwrap();
+        assert_eq!((queue.files, queue.admitted, queue.embedded), (2, 1, 1));
+        assert!(queue.pending.is_empty());
+        assert_eq!(SURVEY_MAP_LOADS.with(std::cell::Cell::get), 1);
+
+        let results = capped
+            .search(&view, &vector_of_tie(), 10, &|_| true)
+            .unwrap()
+            .results;
+        assert!(results.iter().any(|result| result.file.ends_with("b.rs")));
     }
 
     #[test]

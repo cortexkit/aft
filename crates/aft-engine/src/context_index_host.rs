@@ -3,7 +3,7 @@
 use super::*;
 use crate::data_layer::callgraph_query_host::CallgraphQueryHost;
 use crate::data_layer::checkout::PlaneStatus;
-use crate::data_layer::host::{IndexHost, TextView};
+use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::read_policy::ReadPolicy;
 
 impl IndexHost for AppContext {
@@ -22,10 +22,13 @@ impl IndexHost for AppContext {
         };
         let (status, view) = checkout.checkout().status_view();
         match (status.text, view) {
-            (PlaneStatus::Ready, Some(view)) => TextView::Ready(view),
+            (PlaneStatus::Ready, Some(view)) => TextView::Ready(TextSource { view, checkout }),
             (PlaneStatus::Building { .. }, _) => TextView::Building,
             _ => TextView::Unavailable,
         }
+    }
+    fn watcher_gap_pending(&self) -> bool {
+        AppContext::watcher_gap_pending(self)
     }
     fn data_meaning_config(&self) -> Option<crate::config::SemanticBackendConfig> {
         self.data_meaning_config()

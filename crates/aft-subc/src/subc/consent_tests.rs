@@ -4,6 +4,9 @@ use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as 
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
 mod labels;
+#[cfg(unix)]
+#[path = "consent_scope_sweep_tests.rs"]
+mod scope_sweep;
 use labels::assert_read_tree_scope_label;
 #[cfg(unix)]
 mod program_approvals {
@@ -507,10 +510,6 @@ use crate::sandbox_spawn::{
     resolve_sandbox_spawn, with_worker_jail, RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
 };
 
-/// Serializes the consent tests: they share the process-wide test transport
-/// and test overrides for the answer-hold and directory-probe budgets.
-static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[cfg(unix)]
 struct DirectoryScopeProbeBudgetOverride(u64);
 
@@ -880,6 +879,7 @@ fn identity(root: &Path, scope: Option<subc_protocol::scope::ScopeStamp>) -> Rou
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         scope,
@@ -889,7 +889,6 @@ fn identity(root: &Path, scope: Option<subc_protocol::scope::ScopeStamp>) -> Rou
         run_owner: None,
     }))
 }
-
 struct Fixture {
     dir: tempfile::TempDir,
     head_root: PathBuf,
@@ -2491,45 +2490,6 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
         assert!(
             f.fake.calls("consent.withdraw").is_empty(),
             "no withdraw for write"
-        );
-    }
-    // Another session: same scope and path, different harness session.
-    {
-        let _probe = DirectoryScopeProbeBudgetOverride::generous();
-        let f = fixture(FakeCingulate::up());
-        set_hold_budget_for_test(Some(Duration::from_millis(600)));
-        let sub = f.head_root.join("sessdir");
-        std::fs::create_dir_all(&sub).unwrap();
-        let a = sub.join("a.txt");
-        let b = sub.join("b.txt");
-        std::fs::write(&a, "a contents\n").unwrap();
-        std::fs::write(&b, "b contents\n").unwrap();
-        let mut other = identity(&f.worker.project_root, f.worker.scope.clone());
-        let inner = Arc::get_mut(&mut other.0).unwrap();
-        inner.session = "other-session".into();
-        if let AuthenticatedPrincipal::RouteBind { session_id, .. } = &mut inner.spawn_principal {
-            *session_id = "other-session".into();
-        }
-        let rx1 = f.send_read(&f.worker, &a, 915).await;
-        let rx2 = f.send_read(&other, &b, 916).await;
-        let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
-        let key1 = call_key_for_file(&requests, "a.txt");
-        f.fake.answer(
-            &key1,
-            json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
-        );
-        let v1 = receive_tool_reply(rx1).await;
-        let v2 = receive_tool_reply(rx2).await;
-        let v1 = f.retry_answered_read(&f.worker, &a, v1, 1000).await;
-        assert!(text(&v1).contains("a contents"), "{v1}");
-        assert_eq!(
-            code(&v2),
-            "access_pending",
-            "other session stays pending {v2}"
-        );
-        assert!(
-            f.fake.calls("consent.withdraw").is_empty(),
-            "no withdraw across sessions"
         );
     }
     // Another epoch: same session and path shape, different scope epoch.
@@ -8085,7 +8045,7 @@ async fn consent_worker_glob_suggests_existing_checkout_path_without_asking() {
         format!(
             "path not found: {}; did you mean {}?",
             requested.display(),
-            counterpart.display()
+            crate::path_identity::canonicalize_normalized(&counterpart).display()
         )
     );
     assert!(f.fake.calls("consent.request").is_empty());

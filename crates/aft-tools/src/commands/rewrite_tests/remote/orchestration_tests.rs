@@ -444,7 +444,7 @@ async fn runon_refusal_detail_is_rendered_and_sanitized() {
     let message = response.data["message"].as_str().unwrap();
     assert!(message.starts_with("runon refused: remote refused: runner_draining (runner says: maintenance window) after retrying for "), "{message}");
     assert!(
-        message.ends_with("; command was not run; retry, or omit runon to run locally; remote job 0192a64a-1234-7000-8000-000000000001"),
+        message.ends_with("; command was not run; retry on the same platform; remote job 0192a64a-1234-7000-8000-000000000001"),
         "{message}"
     );
     assert!(

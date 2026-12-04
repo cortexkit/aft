@@ -290,6 +290,8 @@ mod db_unit_test_fence {
 }
 
 fn main() {
+    // Both providers can be linked; select AWS-LC before any client is built.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
     #[cfg(feature = "test-hooks")]
     aft::grammar::initialize_test_identity();
@@ -456,6 +458,27 @@ fn main() {
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(error.exit_code());
+            }
+        }
+    }
+
+    // Measure disk space without starting the app or opening any stores.
+    if std::env::args().nth(1).as_deref() == Some("doctor-disk-space") {
+        let roots = std::env::args_os().skip(2).map(std::path::PathBuf::from);
+        match cli::doctor_disk_space::run(roots) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if std::env::args().nth(1).as_deref() == Some("doctor-index-pauses") {
+        match cli::doctor_index_pauses::run() {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
             }
         }
     }
@@ -1599,12 +1622,16 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     dispatch_config_probe_for_test(ctx);
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
+    let requester = (req.id.clone(), req.session().to_owned());
     let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
     let mut response = dispatch_command(req, ctx);
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
-    aft::response_finalize::attach_callgraph_pending_gaps(
+    aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
         callgraph_pending.as_ref(),
+        ctx,
+        &requester.0,
+        &requester.1,
     );
     // Every mutation this request made is on disk now; record what it left so
     // a later undo can tell AFT's own result from a change made outside AFT.

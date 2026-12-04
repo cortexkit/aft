@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,8 @@ use crate::lsp::diagnostics::{
     from_lsp_diagnostics, DiagnosticEntry, DiagnosticsStore, StoredDiagnostic,
 };
 use crate::lsp::document::{
-    file_content_hash, read_file_content, DiskSnapshot, DocumentEntry, DocumentStore, FIRST_VERSION,
+    file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText,
+    FIRST_VERSION,
 };
 use crate::lsp::position::{uri_for_path, uri_to_path};
 use crate::lsp::pull_params::{
@@ -94,6 +96,7 @@ mod composition;
 mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
+mod capacity;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -105,12 +108,12 @@ mod event_drain;
 pub mod idle_fixture;
 mod memory;
 mod provider_pulls;
+mod push_authority;
 mod rust_compiler_retry;
 mod shutdown;
 mod watched_overflow;
 mod worker_analyzer;
 mod workspace_pulls;
-use memory::DiagnosticMergeCache;
 pub use worker_analyzer::start_applicable_server_unlocked;
 #[doc(hidden)]
 pub use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
@@ -476,7 +479,7 @@ pub fn post_edit_entry_is_fresh(
     target_version: i32,
     pre: PreEditSnapshot,
 ) -> bool {
-    if entry.stale || entry.epoch <= pre.epoch {
+    if entry.stale || entry.epoch <= pre.epoch || !entry.push_settled_by(Instant::now()) {
         return false;
     }
 
@@ -515,7 +518,7 @@ pub(crate) struct DocumentPull {
     key: ServerKey,
     canonical_path: PathBuf,
     document_version: Option<i32>,
-    document_snapshot: Option<DocumentEntry>,
+    document_snapshot: Option<SynchronizedText>,
     watched_epoch: Option<(ServerInstanceId, u64)>,
     previous_report: Option<DiagnosticEntry>,
     /// The pull itself opened the document in this server (it was not open
@@ -575,7 +578,21 @@ pub fn pull_file_diagnostics_unlocked<G>(
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
-    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false)
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, false)
+}
+
+/// File inspection recovers diagnostics the server's push notifications
+/// missed, without merging Cargo-check results.
+pub fn pull_file_diagnostics_recovering_unlocked<G>(
+    lock: impl Fn() -> G,
+    file_path: &Path,
+    config: &Config,
+    timeout: Option<Duration>,
+) -> Result<Vec<PullFileResult>, LspError>
+where
+    G: std::ops::DerefMut<Target = LspManager>,
+{
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, true)
 }
 
 /// [`pull_file_diagnostics_unlocked`], storing each rust-analyzer report
@@ -594,7 +611,7 @@ pub fn pull_file_diagnostics_with_cargo_check_unlocked<G>(
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
-    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, true)
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, true, true)
 }
 
 fn pull_file_diagnostics_unlocked_inner<G>(
@@ -603,6 +620,7 @@ fn pull_file_diagnostics_unlocked_inner<G>(
     config: &Config,
     timeout: Option<Duration>,
     with_cargo_check: bool,
+    recover_dropped_pushes: bool,
 ) -> Result<Vec<PullFileResult>, LspError>
 where
     G: std::ops::DerefMut<Target = LspManager>,
@@ -629,7 +647,13 @@ where
         {
             continue;
         }
-        pulls = Some(manager.begin_file_pulls(file_path, config, deadline)?);
+        // Standalone file diagnostics can resync dropped pushes. The post-edit
+        // pull must not advance the versions its waiter was given.
+        pulls = Some(if recover_dropped_pushes {
+            manager.begin_recovering_file_pulls(file_path, &outcomes.successful, deadline)?
+        } else {
+            manager.begin_file_pulls(file_path, config, deadline)?
+        });
         break;
     }
     let pulls = pulls.ok_or_else(|| LspError::ServerNotReady(START_IN_PROGRESS_REASON.into()))?;
@@ -644,6 +668,7 @@ where
         .map(|pull| {
             let server_key = pull.key.clone();
             let opened_for_pull = pull.opened_for_pull;
+            let watched_epoch = pull.watched_epoch;
             let outcome = lsp.finish_document_pull(pull);
             // Read the pulled report under the same lock that stored it: a
             // push drained in between would replace it. Until a check has
@@ -667,6 +692,7 @@ where
                 server_key,
                 outcome,
                 opened_for_pull,
+                watched_epoch,
             }
         })
         .collect())
@@ -823,6 +849,7 @@ pub struct PullFileResult {
     /// nobody edits do not stay open in the server for the rest of the
     /// session.
     opened_for_pull: Option<(ServerInstanceId, i32)>,
+    watched_epoch: Option<(ServerInstanceId, u64)>,
 }
 
 /// Result of `pull_workspace_diagnostics` for a single server.
@@ -894,12 +921,12 @@ pub(crate) struct PostEditDiagnosticsWait {
     expected_versions: Vec<(ServerKey, i32)>,
     pre_snapshot: HashMap<ServerKey, PreEditSnapshot>,
     pub(super) reused_content: HashMap<ServerKey, [u8; 32]>,
-    responses_at_start: HashMap<ServerKey, u64>,
     event_rx: EventReceiver,
     ingress_rx: Receiver<()>,
     wake_rx: Receiver<()>,
     waiter_id: u64,
     deadline: std::time::Instant,
+    next_push_settle: Option<Instant>,
     fresh: HashMap<ServerKey, Vec<StoredDiagnostic>>,
     exited: Vec<ServerKey>,
 }
@@ -912,6 +939,7 @@ impl PostEditDiagnosticsWait {
     pub(crate) fn next_event(&self) -> Option<ReceivedLspEvent> {
         let remaining = self
             .deadline
+            .min(self.next_push_settle.unwrap_or(self.deadline))
             .saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return None;
@@ -992,7 +1020,8 @@ pub struct LspManager {
     capacity: Arc<parking_lot::Mutex<ServerCapacity>>,
     worker_analyzer_root: super::client::WorkerAnalyzerRoot,
     pub(crate) diagnostics_activity: Arc<parking_lot::Mutex<DiagnosticsActivity>>,
-    capacity_slots: HashMap<ServerKey, Arc<()>>,
+    capacity_slots: HashMap<ServerKey, Arc<ServerCapacitySlot>>,
+    retiring_capacity_slots: Vec<Weak<ServerCapacitySlot>>,
     #[cfg(any(test, feature = "test-support"))]
     spawn_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -1018,6 +1047,7 @@ pub struct LspManager {
     >,
     /// Earliest publish-settle deadline that still needs an event drain.
     rust_publish_settle_at: Option<Instant>,
+    versionless_push_settle_at: Option<Instant>,
     /// Binary names for active server instances. Kept separate from
     /// `LspClient` so crash handling can report the installable binary name
     /// after a post-initialize process exit.
@@ -1136,20 +1166,6 @@ pub struct LspManager {
     close_answering_servers: HashSet<ServerKey>,
     /// Servers seen tagging a publish with the document version.
     versioned_publish_servers: HashSet<ServerKey>,
-    /// The latest pushed diagnostics per file from rust-analyzer instances
-    /// that also answer pull requests. In that mode rust-analyzer reports its
-    /// own analysis through pull and its `cargo check` results through push,
-    /// and both land in the same store entry, so whichever arrives last would
-    /// hide the other. A scoped inspect stores the union of the two. Other
-    /// servers that support both report one analysis either way, so for them
-    /// the pulled report stands alone as before.
-    latest_push_for_pull_servers: DiagnosticMergeCache,
-    /// Pulled diagnostics a scoped inspect recorded per rust-analyzer file,
-    /// kept so a later `cargo check` push for the file is stored beside them
-    /// instead of replacing them. Forgotten once AFT opens or edits the file
-    /// or the watcher sees it change, because they then describe an older
-    /// state of the file.
-    latest_pull_for_rust: DiagnosticMergeCache,
     /// Files whose latest `cargo check` push from a rust-analyzer that answers
     /// pull requests carried compiler diagnostics AFT could not match to known
     /// file content: the document was not open in the server, or the push named
@@ -1281,9 +1297,14 @@ struct StartFailure {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct ServerCapacity {
-    slots: Vec<std::sync::Weak<()>>,
+    slots: Vec<Weak<ServerCapacitySlot>>,
     managers: Vec<std::sync::Weak<parking_lot::Mutex<LspManager>>>,
     worker_reap: Weak<()>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ServerCapacitySlot {
+    retiring: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1355,6 +1376,7 @@ impl LspManager {
             worker_analyzer_root: Default::default(),
             diagnostics_activity: Arc::default(),
             capacity_slots: HashMap::new(),
+            retiring_capacity_slots: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             spawn_hook: None,
             #[cfg(test)]
@@ -1375,6 +1397,7 @@ impl LspManager {
             background_pull_idle_waiters: Vec::new(),
             inspect_rust_checks: HashMap::new(),
             rust_publish_settle_at: None,
+            versionless_push_settle_at: None,
             server_binaries: HashMap::new(),
             documents: HashMap::new(),
             diagnostics: DiagnosticsStore::new(),
@@ -1409,8 +1432,6 @@ impl LspManager {
             late_close_replies: HashMap::new(),
             close_answering_servers: HashSet::new(),
             versioned_publish_servers: HashSet::new(),
-            latest_push_for_pull_servers: DiagnosticMergeCache::default(),
-            latest_pull_for_rust: DiagnosticMergeCache::default(),
             unproven_rust_compiler_reports: HashMap::new(),
             retry_clock: RetryClock::system(),
             project_applicability: None,
@@ -1541,10 +1562,7 @@ impl LspManager {
             // Drop kills the old process group, including any check it started
             // before the worker arrived. The next request starts a safe instance.
             self.clients.remove(&key);
-            self.capacity_slots.remove(&key);
-            self.server_binaries.remove(&key);
-            self.documents.remove(&key);
-            self.diagnostics.clear_server_instance(&key);
+            self.forget_server_state(Some(&key));
         }
         self.inspect_rust_checks.clear();
         self.failed_spawns
@@ -1979,7 +1997,7 @@ impl LspManager {
             return;
         };
         if !self.clients.contains_key(key) {
-            self.capacity_slots.remove(key);
+            self.retire_capacity_slots(Some(key));
         }
         if reservation
             .signal
@@ -2069,7 +2087,8 @@ impl LspManager {
         self.reap_unreferenced_children_for(key);
         self.log_transient_retry(key);
         match self.prepare_spawn(def, &key.root, file_path, config) {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
+                prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
                 self.starting.insert(
                     key.clone(),
                     StartReservation {
@@ -2081,6 +2100,7 @@ impl LspManager {
                         signal: Arc::new(StartSignal::default()),
                         notification_versions: HashMap::new(),
                         pending_notifications: HashSet::new(),
+                        removed_during_replay: HashSet::new(),
                         replay_pid: None,
                     },
                 );
@@ -2366,51 +2386,6 @@ impl LspManager {
                 error: Some(error.into()),
             });
             signal.finish();
-        }
-    }
-
-    fn finish_notification_replay(&mut self, key: &ServerKey, result: StartupReplayResult) {
-        if !self
-            .clients
-            .get(key)
-            .is_some_and(|client| client.child_pid() == result.pid)
-        {
-            self.complete_startup_outcome(
-                key,
-                Some(ServerAttemptResult::SpawnFailed {
-                    binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
-                    reason: "server not found".into(),
-                }),
-            );
-            return;
-        }
-        for document in result.documents {
-            self.documents
-                .entry(key.clone())
-                .or_default()
-                .sync_at_version(document.path.clone(), document.version, &document.disk);
-            if let Ok(uri) = uri_for_path(&document.path) {
-                if let Some(client) = self.clients.get_mut(key) {
-                    client.record_startup_sync(&uri, document.opened, document.saved);
-                }
-            }
-        }
-        if let Some(error) = result.error {
-            self.complete_startup_outcome(
-                key,
-                Some(ServerAttemptResult::SpawnFailed {
-                    binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
-                    reason: error.to_string(),
-                }),
-            );
-        } else if self
-            .starting
-            .get(key)
-            .is_some_and(|r| !r.pending_notifications.is_empty())
-        {
-            self.start_notification_replay(key);
-        } else {
-            self.complete_startup_outcome(key, None);
         }
     }
 
@@ -2737,6 +2712,7 @@ impl LspManager {
                     &DiskSnapshot::for_content(&canonical_path, content, initial_capture)
                         .with_sync_order(sync_order),
                 );
+                self.track_reopened_document(key, &canonical_path);
                 newly_opened.push(key.clone());
                 continue;
             }
@@ -2803,6 +2779,7 @@ impl LspManager {
                             .with_sync_order(sync_order),
                     );
                 }
+                self.track_reopened_document(key, &canonical_path);
             }
         }
 
@@ -2855,10 +2832,9 @@ impl LspManager {
     /// Bring a document that is open in `server_keys` up to date with the file
     /// on disk when it changed there since AFT last sent its text: a write by
     /// another tool or a shell, which only the project watcher reports, and
-    /// nothing reports for a file outside the project. The current text goes
-    /// through the normal change notification, which also marks the
-    /// server's pulled report stale. Servers that do not have the document
-    /// open, or whose copy matches the disk, are left alone.
+    /// nothing reports for a file outside the project. Also resync open, push-only
+    /// documents whose diagnostics may have been dropped. The change notification
+    /// invalidates earlier reports and assigns a new document version.
     ///
     /// On failure (the file cannot be read as text, or the server rejects
     /// the change) the error is returned so the caller can report the file
@@ -2876,7 +2852,8 @@ impl LspManager {
                 self.clients.contains_key(*key)
                     && self.documents.get(*key).is_some_and(|store| {
                         store.is_open(&canonical_path)
-                            && store.is_stale_against(&canonical_path, &disk)
+                            && (store.needs_analysis_resync(&canonical_path)
+                                || store.is_stale_against(&canonical_path, &disk))
                     })
             })
             .cloned()
@@ -3680,6 +3657,7 @@ impl LspManager {
                 &DiskSnapshot::for_content(&canonical_path, &content, captured_at)
                     .with_sync_order(sync_order),
             );
+            self.track_reopened_document(&key, &canonical_path);
             self.reopen_inspect_closed_document(&key, &canonical_path);
             opened.push(key);
         }
@@ -3730,6 +3708,7 @@ impl LspManager {
     ) {
         let lookup_path = normalize_lookup_path(file_path);
         let pushed = self
+            .diagnostics
             .latest_push_for_pull_servers
             .get(&(server_key.clone(), lookup_path.clone()))
             .cloned()
@@ -3744,7 +3723,8 @@ impl LspManager {
             })
             .unwrap_or((None, None, None));
         let merged = union_of_diagnostics(pulled.clone(), pushed);
-        self.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .insert((server_key.clone(), lookup_path.clone()), pulled);
         let provisional = self
             .clients
@@ -3809,35 +3789,6 @@ impl LspManager {
         self.clients.get(server_key).is_some_and(|client| {
             client.rust_check_completed_current(Instant::now(), FLYCHECK_PUBLISH_SETTLE)
         })
-    }
-
-    pub fn saved_rust_checks(
-        &self,
-        deadline: Instant,
-    ) -> HashMap<ServerKey, super::completed_rust_check::SavedCheck> {
-        if self.rust_cargo_disabled_for_worker() {
-            return HashMap::new();
-        }
-        let mut saved: HashMap<_, _> = self
-            .clients
-            .iter()
-            .filter_map(|(key, client)| {
-                if key.kind != ServerKind::Rust
-                    || self.producer_failure(key).is_some()
-                    || self.rust_check_completed_current(key)
-                {
-                    return None;
-                }
-                let saved = client.completed_rust_check.as_ref()?.validated(deadline)?;
-                Some((key.clone(), saved))
-            })
-            .collect();
-        for (key, check) in &self.inspect_rust_checks {
-            if let Some(record) = check.try_lock().and_then(|check| check.validated(deadline)) {
-                saved.insert(key.clone(), record);
-            }
-        }
-        saved
     }
 
     /// Transfer completed-check records from clients with automatic checks off
@@ -4230,14 +4181,15 @@ impl LspManager {
     ///
     /// File-mode `lsp_diagnostics` uses this for push-only fallback after it
     /// has synced/opened the document. Versioned publishes are accepted when
-    /// they match the current document version. Unversioned pushes need the
-    /// reader-order and content-hash proof established at ingestion; store
-    /// epochs and wall-clock ordering alone are insufficient.
+    /// they match the current document version. A versionless push needs a
+    /// candidate tied to the synchronized content and a quiet window that
+    /// ended by the caller's deadline.
     pub fn diagnostic_entry_is_fresh_for_document(
         &self,
         file_path: &Path,
         server_key: &ServerKey,
         pre: PreEditSnapshot,
+        deadline: Instant,
     ) -> bool {
         let lookup_path = normalize_lookup_path(file_path);
         let Some(entry) = self
@@ -4249,7 +4201,9 @@ impl LspManager {
             return false;
         };
 
-        if !self.report_matches_current_content(server_key, &lookup_path, entry) {
+        if !entry.push_settled_by(deadline)
+            || !self.report_matches_current_content(server_key, &lookup_path, entry)
+        {
             return false;
         }
 
@@ -4278,6 +4232,9 @@ impl LspManager {
         // Events sent after didChange may already be queued. Handle them before
         // parking, while freshness checks still reject pre-edit publications.
         let _ = self.drain_events_for_file(&lookup_path);
+        for (key, _) in expected_versions {
+            self.ensure_document_reopen_barrier(key, &lookup_path);
+        }
 
         let waiter_id = self.next_post_edit_waiter_id;
         self.next_post_edit_waiter_id = self.next_post_edit_waiter_id.wrapping_add(1);
@@ -4289,19 +4246,12 @@ impl LspManager {
             expected_versions: expected_versions.to_vec(),
             pre_snapshot: pre_snapshot.clone(),
             reused_content: HashMap::new(),
-            responses_at_start: expected_versions
-                .iter()
-                .filter_map(|(key, _)| {
-                    self.clients
-                        .get(key)
-                        .map(|client| (key.clone(), client.received_message_count()))
-                })
-                .collect(),
             event_rx: self.event_rx.clone(),
             ingress_rx: self.ingress_rx.clone(),
             wake_rx,
             waiter_id,
             deadline: std::time::Instant::now() + timeout,
+            next_push_settle: None,
             fresh: HashMap::new(),
             exited: Vec::new(),
         }
@@ -4317,6 +4267,10 @@ impl LspManager {
         if let Some(event) = event {
             let _ = self.handle_event(&event);
         }
+        if wait.next_push_settle.is_some_and(|at| at <= Instant::now()) {
+            self.drain_events_for_file(&wait.lookup_path);
+        }
+        wait.next_push_settle = None;
 
         for (key, target_version) in &wait.expected_versions {
             if wait.exited.contains(key) {
@@ -4345,6 +4299,19 @@ impl LspManager {
                 .find_map(|(stored_key, entry)| (stored_key == key).then_some(entry))
             {
                 let pre = wait.pre_snapshot.get(key).copied().unwrap_or_default();
+                if !entry.push_settled_by(wait.deadline) {
+                    continue;
+                }
+                if let Some(at) = entry
+                    .push_settles_at
+                    .filter(|at| !entry.stale && *at > Instant::now())
+                {
+                    wait.next_push_settle = Some(
+                        wait.next_push_settle
+                            .map_or(at, |earliest| earliest.min(at)),
+                    );
+                    continue;
+                }
                 if !self.report_matches_current_content(key, &wait.lookup_path, entry)
                     || !reused_content_matches(&wait.reused_content, key, entry)
                 {
@@ -4388,39 +4355,14 @@ impl LspManager {
                 .into_iter()
                 .any(|(stored, entry)| {
                     stored == key
+                        && entry.push_settled_by(wait.deadline)
                         && self.report_matches_current_content(key, &wait.lookup_path, entry)
                         && reused_content_matches(&wait.reused_content, key, entry)
                         && entry.diagnostics == *diagnostics
                 })
         });
-        for (key, _) in &wait.expected_versions {
-            if wait.fresh.contains_key(key) || wait.exited.contains(key) {
-                continue;
-            }
-            // A provisional or unversioned report still proves the server
-            // answered. Do not quarantine it merely for lacking authority.
-            let answered = self
-                .diagnostics
-                .entries_for_file(&wait.lookup_path)
-                .into_iter()
-                .any(|(stored_key, entry)| {
-                    stored_key == key
-                        && entry.epoch
-                            > wait
-                                .pre_snapshot
-                                .get(key)
-                                .copied()
-                                .unwrap_or_default()
-                                .epoch
-                });
-            if !answered {
-                if let (Some(client), Some(observed)) =
-                    (self.clients.get(key), wait.responses_at_start.get(key))
-                {
-                    client.mark_unresponsive_if_silent(*observed);
-                }
-            }
-        }
+        // A notification requires no reply. Missing diagnostics leave a gap,
+        // but only transport or request failures can establish unresponsiveness.
         let unresponsive_servers = wait
             .expected_versions
             .iter()
@@ -4682,11 +4624,13 @@ impl LspManager {
             .map(|pull| {
                 let server_key = pull.key.clone();
                 let opened_for_pull = pull.opened_for_pull;
+                let watched_epoch = pull.watched_epoch;
                 let outcome = self.finish_document_pull(pull.wait());
                 PullFileResult {
                     server_key,
                     outcome,
                     opened_for_pull,
+                    watched_epoch,
                 }
             })
             .collect())
@@ -4817,7 +4761,8 @@ impl LspManager {
                 .documents
                 .get(&key)
                 .and_then(|store| store.entry(&canonical_path))
-                != document_snapshot.as_ref()
+                .map(|entry| entry.synchronized_text())
+                != document_snapshot
             || document_snapshot
                 .as_ref()
                 .and_then(|document| document.content_hash)
@@ -4843,8 +4788,9 @@ impl LspManager {
                 return self.finish_registered_document_pulls(
                     &key,
                     &canonical_path,
-                    document_snapshot.as_ref(),
+                    document_snapshot,
                     previous_report.as_ref(),
+                    watched_epoch,
                     pulls,
                 )
             }
@@ -5065,102 +5011,17 @@ impl LspManager {
         self.ready_startup_events.clear();
         self.pending_diagnostic_observations.clear();
         self.rust_publish_settle_at = None;
+        self.versionless_push_settle_at = None;
         let clients: Vec<_> = self.clients.drain().collect();
         self.clients_generation = self.clients_generation.wrapping_add(1);
         self.forget_server_state(None);
         clients
     }
 
-    /// The same eligibility as idle reaping, without an age threshold.
-    fn oldest_idle_client(&self) -> Option<(Instant, ServerKey)> {
-        self.clients
-            .iter()
-            .filter(|(key, client)| {
-                !self.starting.contains_key(*key) && !client.has_pending_requests()
-            })
-            .map(|(key, client)| (client.last_used_at(), key.clone()))
-            .min_by(|(left_time, left), (right_time, right)| {
-                left_time
-                    .cmp(right_time)
-                    .then_with(|| server_key_sort(left, right))
-            })
-    }
-
-    fn capacity_failure(max_servers: usize) -> StartFailure {
-        StartFailure {
-            error: LspError::ServerNotReady(format!("language server limit reached (lsp.max_servers={max_servers}); all running servers are starting or have pending requests")),
-            durability: FailureDurability::Capacity,
-        }
-    }
-
-    /// Requests for a file and inspect's scan for applicable servers both
-    /// reserve here under the manager lock, before spawning. The shared lock
-    /// serializes admission across roots.
-    fn make_server_capacity(
-        &mut self,
-        max_servers: usize,
-        process_limit: usize,
-    ) -> Result<Arc<()>, StartFailure> {
-        // A project's stricter budget applies only to that root, not its peers.
-        while self.server_count() >= max_servers {
-            let (_, key) = self
-                .oldest_idle_client()
-                .ok_or_else(|| Self::capacity_failure(max_servers))?;
-            let client = self.detach_idle_client(&key);
-            Self::spawn_idle_lsp_reap(vec![(key, client)]);
-        }
-        let shared = Arc::clone(&self.capacity);
-        let mut capacity = shared.lock();
-        capacity.slots.retain(|slot| slot.strong_count() > 0);
-        capacity
-            .managers
-            .retain(|manager| manager.strong_count() > 0);
-        while capacity.slots.len() >= process_limit {
-            let mut oldest = self
-                .oldest_idle_client()
-                .map(|(time, key)| (time, key, None));
-            // Never wait for another root while holding this root's lock. Two
-            // concurrent starts may refuse capacity, but cannot deadlock.
-            for owner in &capacity.managers {
-                let Some(owner) = owner.upgrade() else {
-                    continue;
-                };
-                let Some(manager) = owner.try_lock() else {
-                    continue;
-                };
-                if let Some((time, key)) = manager.oldest_idle_client() {
-                    let earlier = oldest.as_ref().is_none_or(|(best_time, best_key, _)| {
-                        time.cmp(best_time)
-                            .then_with(|| server_key_sort(&key, best_key))
-                            .is_lt()
-                    });
-                    if earlier {
-                        oldest = Some((time, key, Some(Arc::clone(&owner))));
-                    }
-                }
-            }
-            let (time, key, owner) = oldest.ok_or_else(|| Self::capacity_failure(process_limit))?;
-            let client = if let Some(owner) = owner {
-                let mut manager = owner
-                    .try_lock()
-                    .ok_or_else(|| Self::capacity_failure(process_limit))?;
-                if manager.oldest_idle_client().as_ref() != Some(&(time, key.clone())) {
-                    return Err(Self::capacity_failure(process_limit));
-                }
-                manager.detach_idle_client(&key)
-            } else {
-                self.detach_idle_client(&key)
-            };
-            Self::spawn_idle_lsp_reap(vec![(key, client)]);
-            capacity.slots.retain(|slot| slot.strong_count() > 0);
-        }
-        let slot = Arc::new(());
-        capacity.slots.push(Arc::downgrade(&slot));
-        Ok(slot)
-    }
-
     fn detach_idle_client(&mut self, key: &ServerKey) -> LspClient {
         let client = self.clients.remove(key).expect("selected idle client");
+        client.fail_pending_requests();
+        self.wake_post_edit_waiters();
         self.forget_server_state(Some(key));
         self.pending_diagnostic_observations
             .retain(|observation| &observation.server_key != key);
@@ -5218,12 +5079,7 @@ impl LspManager {
     /// Forget instance-owned state without changing start reservations or
     /// failure backoff. Those have their own generation and retry lifecycles.
     fn forget_server_state(&mut self, key: Option<&ServerKey>) {
-        match key {
-            Some(key) => {
-                self.capacity_slots.remove(key);
-            }
-            None => self.capacity_slots.clear(),
-        }
+        self.retire_capacity_slots(key);
         let keep = |server: &ServerKey| key.is_some_and(|key| key != server);
         self.closed_document_pulls.retain_servers(keep);
         self.background_pull_pending
@@ -5235,9 +5091,11 @@ impl LspManager {
         self.pending_watched_changes
             .retain(|server, _| keep(server));
         self.watched_lifecycle.retain(|server, _| keep(server));
-        self.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .retain(|(server, _), _| keep(server));
-        self.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .retain(|(server, _), _| keep(server));
         self.unproven_rust_compiler_reports
             .retain(|(server, _), _| keep(server));
@@ -5432,14 +5290,6 @@ impl LspManager {
         );
     }
 
-    pub fn clear_diagnostics_for_file(&mut self, file: &Path) -> bool {
-        diagnostic_path_candidates(file)
-            .into_iter()
-            .fold(false, |removed, candidate| {
-                removed | self.diagnostics.clear_for_file(&candidate)
-            })
-    }
-
     /// Mark cached diagnostics for this file stale after a watcher-observed
     /// external edit. The same path aliases as deletion are checked so canonical
     /// publish keys are found even when the watcher reports a symlinked path.
@@ -5493,30 +5343,15 @@ impl LspManager {
             .filter(|(key, file, entry)| self.report_matches_current_content(key, file, entry))
     }
 
-    fn report_matches_current_content(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        entry: &DiagnosticEntry,
-    ) -> bool {
-        !entry.stale
-            && (!entry.from_receive_order || !self.server_supports_pull_for_file(key, file))
-            && entry.content_hash.is_some()
-            && entry.content_hash == self.diagnostics.verified_content_hash(file)
-            && self
-                .documents
-                .get(key)
-                .and_then(|store| store.version(file))
-                .is_none_or(|version| entry.version == Some(version))
-    }
-
     fn invalidate_diagnostic_content(&mut self, key: &ServerKey, file: &Path) {
         self.diagnostics.mark_stale_for_server_file(key, file);
         // A later pull must not lend its content proof to cached rows from
         // before the change when Rust's pushed and pulled results are merged.
-        self.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .remove(&(key.clone(), file.to_path_buf()));
-        self.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .remove(&(key.clone(), file.to_path_buf()));
     }
 
@@ -5543,61 +5378,16 @@ impl LspManager {
                 });
         let pushed = keep_push
             .then(|| {
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.to_path_buf()))
             })
             .flatten();
         self.invalidate_diagnostic_content(key, file);
         if let Some(pushed) = pushed {
-            self.latest_push_for_pull_servers
+            self.diagnostics
+                .latest_push_for_pull_servers
                 .insert((key.clone(), file.to_path_buf()), pushed);
-        }
-    }
-
-    fn confirmed_document_hash(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        version: Option<i32>,
-    ) -> Option<[u8; 32]> {
-        self.documents
-            .get(key)
-            .and_then(|store| store.entry(file))
-            .filter(|document| Some(document.version) == version)
-            .and_then(|document| document.content_hash)
-    }
-
-    fn version_for_unversioned_push(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        receive_order: Option<u64>,
-    ) -> Option<i32> {
-        let client = self.clients.get(key)?;
-        // Pull-capable files retain the stronger diagnostic-request barrier.
-        // This is capability-based, including dynamic registrations and pull
-        // disabled by configuration, rather than a language-server allowlist.
-        if client
-            .diagnostic_capabilities_for_file(file)?
-            .pull_diagnostics
-        {
-            return None;
-        }
-        let document = self.documents.get(key)?.entry(file)?;
-        if receive_order? <= document.sync_order?
-            || document.content_hash.is_none()
-            || document.content_hash != file_content_hash(file)
-        {
-            return None;
-        }
-        Some(document.version)
-    }
-
-    fn certify_report_content(&mut self, key: &ServerKey, file: &Path, version: Option<i32>) {
-        let hash = self.confirmed_document_hash(key, file, version);
-        self.diagnostics.certify_content(key, file, hash);
-        if hash.is_none() {
-            self.diagnostics.mark_stale_for_server_file(key, file);
         }
     }
 
@@ -6257,8 +6047,8 @@ impl LspManager {
                 .unwrap_or_else(|| "none".to_string()),
             diagnostic_count
         );
-        let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
+        let stored = self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
         if self
             .clients
             .get(&key)
@@ -6272,24 +6062,28 @@ impl LspManager {
         let from_receive_order = version.is_none();
         let proven_version =
             version.or_else(|| self.version_for_unversioned_push(&key, &file, receive_order));
-        // Preserve the full compiler result independently of the working-set
-        // LRU and document-close exceptions, which must not turn errors clean.
-        if let Some(cache) = self
-            .clients
-            .get_mut(&key)
-            .and_then(|c| c.completed_rust_check.as_mut())
-        {
-            cache.reports.insert(file.clone(), stored.clone());
-        }
-        let mut stored = stored;
-        if version.is_some() {
+        if let Some(version) = version {
             self.versioned_publish_servers.insert(key.clone());
+            if let Some((open, versioned_lifetime)) = self
+                .documents
+                .get_mut(&key)
+                .and_then(|store| store.note_versioned_diagnostics(&file, version))
+            {
+                if version != open {
+                    return (versioned_lifetime
+                        && self
+                            .diagnostics
+                            .mark_versionless_push_provisional(&key, &file))
+                    .then_some(file);
+                }
+            }
         }
         if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             }
             slog_info!(
@@ -6304,7 +6098,8 @@ impl LspManager {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             }
             slog_info!(
@@ -6322,10 +6117,12 @@ impl LspManager {
             // Unversioned pushes cannot borrow a later pull's content proof.
             let confirmed = self.confirmed_document_hash(&key, &file, version).is_some();
             if stored.is_empty() || !confirmed {
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             } else {
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .insert((key.clone(), file.clone()), stored.clone());
             }
             // The newest push decides: compiler rows it dropped above leave the
@@ -6339,21 +6136,25 @@ impl LspManager {
                     .remove(&(key.clone(), file.clone()));
             }
         }
-        if let Some(pulled) = self.latest_pull_for_rust.get(&(key.clone(), file.clone())) {
-            // A rust-analyzer push in pull mode carries only `cargo check`
-            // results; store it together with the pulled diagnostics recorded
-            // for the file so storing it does not discard them.
-            stored = union_of_diagnostics(pulled.clone(), stored);
+        if from_receive_order && self.has_current_open_diagnostic_certificate(&key, &file) {
+            self.queue_publish_document_pull(&key, &file);
+            if self.server_supports_pull_for_file(&key, &file) {
+                self.diagnostics.require_pull_recertification(&key, &file);
+            }
+            return None;
         }
+        let (stored, merged_native_pull) = self.merge_push_with_native_pull(&key, &file, stored);
         // Store with the real ServerKey and the published document version
         // so observation sources can accept only reports that prove which
         // in-memory document state they describe. The earlier
         // `publish_with_kind` path silently dropped both facts.
-        let provisional = self.clients.get(&key).is_some_and(|client| {
-            client.diagnostics_are_provisional()
-                || client.has_analysis_progress()
-                || (client.uses_analysis_progress() && client.uses_document_pull(Some(&file)))
-        });
+        let provisional = (from_receive_order
+            && self.document_has_versioned_diagnostics(&key, &file))
+            || self.clients.get(&key).is_some_and(|client| {
+                client.diagnostics_are_provisional()
+                    || client.has_analysis_progress()
+                    || (client.uses_analysis_progress() && client.uses_document_pull(Some(&file)))
+            });
         self.diagnostics.publish_full_with_provisional(
             key.clone(),
             file.clone(),
@@ -6362,9 +6163,13 @@ impl LspManager {
             proven_version,
             provisional,
         );
+        self.note_accepted_push_receipt(&key, &file, receive_order);
         self.certify_report_content(&key, &file, proven_version);
+        if merged_native_pull && version.is_some() {
+            self.diagnostics.mark_document_pull(&key, &file);
+        }
         if from_receive_order && proven_version.is_some() {
-            self.diagnostics.mark_receive_order(&key, &file);
+            self.begin_versionless_push_settle(&key, &file);
         }
         let epoch = self.diagnostics.current_epoch();
         let published_at = self.diagnostics.publication_time(&key, &file);
@@ -6518,8 +6323,9 @@ impl LspManager {
             self.inspect_closed_documents
                 .retain(|(_, file), _| file != canonical_path);
         }
-        if !self.latest_pull_for_rust.is_empty() {
-            self.latest_pull_for_rust
+        if !self.diagnostics.latest_pull_for_rust.is_empty() {
+            self.diagnostics
+                .latest_pull_for_rust
                 .retain(|(_, file), _| file != canonical_path);
         }
     }
@@ -6646,9 +6452,11 @@ impl LspManager {
                 // Reports from the old load cannot certify files under the
                 // new manifests; the reloaded server republishes them.
                 self.diagnostics.clear_server_instance(key);
-                self.latest_pull_for_rust
+                self.diagnostics
+                    .latest_pull_for_rust
                     .retain(|(server, _), _| server != key);
-                self.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .retain(|(server, _), _| server != key);
                 self.unproven_rust_compiler_reports
                     .retain(|(server, _), _| server != key);
@@ -6812,6 +6620,7 @@ impl LspManager {
             .unwrap_or_else(|| root.to_path_buf());
 
         Ok(PreparedSpawn {
+            capacity_slot: None,
             start_signal: None,
             worker_permit: None,
             worker_admission: self.worker_analyzer_admission(config),
@@ -7748,6 +7557,7 @@ fn diagnostic_path_candidates(file: &Path) -> Vec<PathBuf> {
 /// Everything needed to spawn and initialize one language server, gathered
 /// from `LspManager` state so the slow part can run without the manager lock.
 struct PreparedSpawn {
+    capacity_slot: Option<Weak<ServerCapacitySlot>>,
     worker_permit: Option<super::client::RustAnalyzerPermit>,
     worker_admission: super::client::WorkerAnalyzerAdmission,
     start_signal: Option<Arc<StartSignal>>,
@@ -7838,6 +7648,13 @@ impl PreparedSpawn {
                 exit_log_line: String::new(),
             });
         }
+        let capacity_slot = match self.capacity_slot.as_ref() {
+            Some(slot) => Some(slot.upgrade().ok_or_else(|| SpawnFailure::NotStarted {
+                error: LspError::ProjectClosed,
+                exit_log_line: String::new(),
+            })?),
+            None => None,
+        };
         let initialize_timeout = initialize_timeout.or_else(|| self.test_initialize_timeout());
         let worker = self.kind == ServerKind::Rust
             && self
@@ -7920,6 +7737,9 @@ impl PreparedSpawn {
                 });
             }
         };
+        if let Some(slot) = capacity_slot {
+            client.retain_capacity_slot(slot);
+        }
         client._typescript_temp_dir =
             typescript_temp_dir.inspect(|dir| dir.record_server(client.child_pid()));
         #[cfg(test)]
@@ -8250,6 +8070,7 @@ struct StartReservation {
     /// Paths only: replay reads current disk text rather than retaining edits.
     /// New distinct paths are rejected at the cap, never silently evicted.
     pending_notifications: HashSet<PathBuf>,
+    removed_during_replay: HashSet<PathBuf>,
     /// The installed client instance whose writer is replaying these paths.
     replay_pid: Option<u32>,
 }
@@ -10510,6 +10331,7 @@ mod unlocked_start_tests {
                 source_file: None,
                 notification_versions: Default::default(),
                 pending_notifications: Default::default(),
+                removed_during_replay: Default::default(),
                 replay_pid: None,
                 instance: super::ServerInstanceId::next(),
                 deferred_events: Vec::new(),
@@ -12024,7 +11846,8 @@ mod current_content_diagnostics_tests {
         assert!(manager.diagnostic_entry_is_fresh_for_document(
             &file,
             &key,
-            PreEditSnapshot::default()
+            PreEditSnapshot::default(),
+            Instant::now(),
         ));
         let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
         std::fs::write(&file, "fixed!\n").unwrap();
@@ -12039,7 +11862,8 @@ mod current_content_diagnostics_tests {
         assert!(!manager.diagnostic_entry_is_fresh_for_document(
             &file,
             &key,
-            PreEditSnapshot::default()
+            PreEditSnapshot::default(),
+            Instant::now(),
         ));
     }
 
@@ -12076,9 +11900,11 @@ mod current_content_diagnostics_tests {
             source: None,
         }];
         manager
+            .diagnostics
             .latest_push_for_pull_servers
             .insert((key.clone(), file.clone()), old.clone());
         manager
+            .diagnostics
             .latest_pull_for_rust
             .insert((key.clone(), file.clone()), old);
         std::fs::write(&file, "fixed!\n").unwrap();
@@ -12086,9 +11912,11 @@ mod current_content_diagnostics_tests {
             .notify_file_changed_for_server_keys(file.clone(), "fixed!\n", vec![key.clone()])
             .unwrap();
         assert!(!manager
+            .diagnostics
             .latest_push_for_pull_servers
             .contains_key(&(key.clone(), file.clone())));
         assert!(!manager
+            .diagnostics
             .latest_pull_for_rust
             .contains_key(&(key.clone(), file.clone())));
         manager.ingest_document_report(

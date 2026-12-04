@@ -99,8 +99,12 @@ pub struct RootMemorySnapshot {
     pub pending_install: MemoryEstimate,
     pub exact_memo: MemoryEstimate,
     pub compression_filters: MemoryEstimate,
+    /// Allocated watcher ingress slots, excluding event-owned buffers and kernel watches.
+    /// `None` when the live runtime could not be sampled without waiting.
+    pub watch_runtime_bytes: Option<u64>,
     /// What the root's checkout in the data layer holds that its planes
     /// share: the checkout state lists, its open segments and its snapshot.
+    /// Also includes the root's cache of external search checkouts.
     /// The bytes each plane holds alone are in `trigram` (text), `callgraph`
     /// and `semantic` (meaning search), each as `data_layer_bytes`; the
     /// block cache every checkout shares is counted once per process.
@@ -149,6 +153,17 @@ impl RootMemoryRollup {
             standing: None,
             measured_age_ms: None,
         }
+    }
+
+    pub fn with_watch_runtime_bytes(mut self, bytes: Option<u64>) -> Self {
+        if let Some(bytes) = bytes {
+            self.attributed_bytes = self.attributed_bytes.saturating_add(bytes);
+        } else {
+            self.status = "busy";
+            self.busy_subsystems += 1;
+            self.not_estimated_subsystems += 1;
+        }
+        self
     }
 
     /// Record how old the index walks behind this row are.
@@ -202,6 +217,7 @@ impl RootMemorySnapshot {
             pending_install: MemoryEstimate::estimated(0),
             exact_memo: MemoryEstimate::estimated(0),
             compression_filters: MemoryEstimate::estimated(0),
+            watch_runtime_bytes: Some(0),
             data_layer: None,
         }
     }
@@ -239,6 +255,14 @@ impl RootMemorySnapshot {
         self
     }
 
+    pub fn with_watch_runtime_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.watch_runtime_bytes = bytes;
+        let rollup = self.rollup();
+        self.status = rollup.status;
+        self.attributed_bytes = rollup.attributed_bytes;
+        self
+    }
+
     pub fn rollup(&self) -> RootMemoryRollup {
         let mut estimates = vec![
             &self.semantic,
@@ -256,6 +280,7 @@ impl RootMemorySnapshot {
         ];
         estimates.extend(self.data_layer.as_ref());
         RootMemoryRollup::from_estimates(&estimates)
+            .with_watch_runtime_bytes(self.watch_runtime_bytes)
     }
 
     pub fn busy_subsystem_count(&self) -> usize {
@@ -692,21 +717,44 @@ pub fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+/// Approximate live JSON storage, including the root value, container slots,
+/// and backing string capacity. Does not include allocator headers or rounding.
 pub fn estimated_json_bytes(value: &Value) -> u64 {
+    (std::mem::size_of::<Value>() as u64).saturating_add(estimated_json_heap_bytes(value))
+}
+
+fn estimated_json_heap_bytes(value: &Value) -> u64 {
     match value {
-        Value::Null => 0,
-        Value::Bool(_) => std::mem::size_of::<bool>() as u64,
-        Value::Number(_) => std::mem::size_of::<serde_json::Number>() as u64,
-        Value::String(value) => usize_to_u64(value.len()),
-        Value::Array(values) => values
-            .iter()
-            .map(estimated_json_bytes)
-            .fold(0u64, u64::saturating_add),
-        Value::Object(values) => values.iter().fold(0u64, |bytes, (key, value)| {
-            bytes
-                .saturating_add(usize_to_u64(key.len()))
-                .saturating_add(estimated_json_bytes(value))
-        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(value) => usize_to_u64(value.capacity()),
+        Value::Array(values) => values.iter().map(estimated_json_heap_bytes).fold(
+            usize_to_u64(values.capacity()).saturating_mul(std::mem::size_of::<Value>() as u64),
+            u64::saturating_add,
+        ),
+        Value::Object(values) => {
+            let len = values.len();
+            if len == 0 {
+                return 0;
+            }
+            // serde_json does not expose map capacity. Model ordered maps as
+            // entry storage with geometric spare capacity plus hash index slots
+            // at roughly 7/8 load, including the index's control byte per slot.
+            let slots = |count: usize| {
+                usize_to_u64(count.checked_next_power_of_two().unwrap_or(usize::MAX))
+            };
+            let entry_bytes =
+                slots(len).saturating_mul(std::mem::size_of::<(String, Value, usize)>() as u64);
+            let index_bytes = slots(len.saturating_add(len.div_ceil(7)))
+                .saturating_mul((std::mem::size_of::<usize>() + 1) as u64);
+            values.iter().fold(
+                entry_bytes.saturating_add(index_bytes),
+                |bytes, (key, value)| {
+                    bytes
+                        .saturating_add(usize_to_u64(key.capacity()))
+                        .saturating_add(estimated_json_heap_bytes(value))
+                },
+            )
+        }
     }
 }
 
@@ -1753,11 +1801,24 @@ mod tests {
     }
 
     #[test]
-    fn json_estimator_scales_with_payload_content() {
-        let empty = estimated_json_bytes(&serde_json::json!({}));
-        let populated = estimated_json_bytes(&serde_json::json!({"message": "hello"}));
-        assert_eq!(empty, 0);
-        assert!(populated >= 12);
+    fn memory_census_json_estimate_includes_container_and_string_capacity() {
+        let value_size = std::mem::size_of::<Value>() as u64;
+        assert_eq!(estimated_json_bytes(&serde_json::json!({})), value_size);
+        let mut string = String::with_capacity(256);
+        string.push_str("text");
+        let string_capacity = usize_to_u64(string.capacity());
+        let mut array = Vec::with_capacity(16);
+        array.push(Value::String(string));
+        array.push(Value::Null);
+        let array_bytes = usize_to_u64(array.capacity()) * value_size + string_capacity;
+        assert_eq!(
+            estimated_json_bytes(&Value::Array(array)),
+            value_size + array_bytes
+        );
+
+        let object = serde_json::json!({"entry": null});
+        let entry_bytes = std::mem::size_of::<(String, Value)>() as u64;
+        assert!(estimated_json_bytes(&object) > value_size + entry_bytes + 5);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

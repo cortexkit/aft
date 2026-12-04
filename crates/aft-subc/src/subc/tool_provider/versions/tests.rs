@@ -134,7 +134,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 3, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 4, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -206,7 +206,9 @@ fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
     call.arguments["futureArgument"] = json!(true);
     let error = admit(&call).unwrap_err();
     assert_eq!(error.code, "invalid_request");
-    assert_eq!(error.message, "argument is absent from the served schema");
+    assert!(error
+        .message
+        .starts_with("Argument \"futureArgument\" is not in the served schema."));
     assert_eq!(error.detail, Some(json!({"field":"futureArgument"})));
 }
 

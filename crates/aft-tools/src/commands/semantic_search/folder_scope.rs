@@ -1,16 +1,72 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::GenerationToken;
 use crate::context::{AppContext, WorkerSearchTool};
+use crate::file_kind::{is_checksum_manifest, is_test_file, is_test_support_file};
 use crate::git_root_resolution::{self, GitRootResolutionError, SearchPath};
 use crate::grep_executor::{self, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::protocol::{RawRequest, Response};
-use crate::search_index::{GrepScanOrder, PathFilters};
+use crate::search_index::{GrepPathExclusion, GrepScanOrder, PathFilters};
 
-pub(super) fn resolve(
+pub(super) fn begin(
+    req: &RawRequest,
+    ctx: &AppContext,
+    project_root: &Path,
+) -> ControlFlow<Response, (Option<PathBuf>, Restore)> {
+    let requested_path = req.params["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let (external_root, scope) = match requested_path
+        .map(|raw| resolve(req, ctx, project_root, raw))
+        .transpose()
+    {
+        Ok(Some(SearchPath::Root(root))) if root != project_root => (Some(root), None),
+        Ok(Some(SearchPath::ProjectFolder(folder))) => (None, Some(Scope::Folder(folder.into()))),
+        Ok(Some(SearchPath::File { path, root })) => (
+            (root != project_root).then_some(root),
+            Some(Scope::File(path.into())),
+        ),
+        Ok(_) => (None, None),
+        Err(response) => return ControlFlow::Break(response),
+    };
+    crate::bounded_io::name_walk_root(
+        external_root.as_deref().unwrap_or(project_root),
+        requested_path.map(Path::new).unwrap_or(project_root),
+    );
+    let restore = enter(scope.clone(), requested_path.is_some());
+    if let Some(root) = external_root.as_deref() {
+        // The external search re-resolves the file relative to its own root.
+        // Pass an absolute path because the caller's relative path used a different root.
+        if let Some(external) = crate::commands::data_search::ExternalSearch::of(ctx, root) {
+            let mut scoped;
+            let request = if let Some(Scope::File(file)) = &scope {
+                scoped = req.clone();
+                scoped.params["path"] = serde_json::json!(file.as_ref());
+                &scoped
+            } else {
+                req
+            };
+            return ControlFlow::Break(super::external_data_layer_search(
+                request, ctx, root, &external,
+            ));
+        }
+        if matches!(scope, Some(Scope::File(_))) {
+            return ControlFlow::Break(Response::error(
+                &req.id,
+                "file_scope_unavailable",
+                "Search cannot scope to this file outside the project. Use grep with the same path.",
+            ));
+        }
+    }
+    ControlFlow::Continue((external_root, restore))
+}
+
+fn resolve(
     req: &RawRequest,
     ctx: &AppContext,
     project_root: &Path,
@@ -49,13 +105,24 @@ pub(super) fn resolve(
         return Err(response);
     }
     match git_root_resolution::resolve_search_path(project_root, raw, is_protected, true) {
-        Ok(SearchPath::Root(root)) if root != project_root => {
+        Ok(path @ SearchPath::Root(_) | path @ SearchPath::File { .. }) => {
+            let (root, file) = match &path {
+                SearchPath::Root(root) => (root, None),
+                SearchPath::File { root, path } => (root, Some(path)),
+                _ => unreachable!(),
+            };
+            if let Some(file) = file {
+                validate(file)?;
+            }
+            if root == project_root {
+                return Ok(path);
+            }
             if ctx.request_outside_roots(&req.id) == crate::access_policy::OutsideRoots::Deny {
-                return Err(outside_root(&root));
+                return Err(outside_root(root));
             }
             // Permission to read one path does not authorize reading its containing root.
-            validate(&root)?;
-            Ok(SearchPath::Root(root))
+            validate(root)?;
+            Ok(path)
         }
         Ok(path) => Ok(path),
         Err(error) => {
@@ -79,25 +146,82 @@ pub(super) fn resolve(
 }
 
 thread_local! {
-    static FOLDER: RefCell<Option<Arc<Path>>> = const { RefCell::new(None) };
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    static PATH_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) struct Restore(Option<Arc<Path>>);
+#[derive(Clone)]
+pub(super) enum Scope {
+    Folder(Arc<Path>),
+    File(Arc<Path>),
+}
+
+pub(super) struct Restore(Option<Scope>, bool);
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        FOLDER.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+        SCOPE.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+        PATH_REQUESTED.set(self.1);
     }
 }
 
-/// Search routing and candidate selection are synchronous. Capture the folder
-/// before handing work to another thread, rather than reading the slot there.
-pub(super) fn enter(folder: Option<PathBuf>) -> Restore {
-    Restore(FOLDER.with(|slot| slot.replace(folder.map(Arc::from))))
+/// Candidate workers must capture the request's scope on the search thread.
+pub(super) fn enter(scope: Option<Scope>, path_requested: bool) -> Restore {
+    Restore(
+        SCOPE.with(|slot| slot.replace(scope)),
+        PATH_REQUESTED.replace(path_requested),
+    )
+}
+
+pub(super) fn checksum_allowed(path: &Path) -> bool {
+    PATH_REQUESTED.get() || !is_checksum_manifest(path)
+}
+
+fn is_checksum_path(path: &Path, _: &Path) -> bool {
+    is_checksum_manifest(path)
+}
+
+fn is_test_or_checksum_path(path: &Path, root: &Path) -> bool {
+    is_checksum_manifest(path) || path_is_hidden_test_file(path, root)
+}
+
+pub(super) fn grep_path_exclusion(include_tests: bool) -> Option<GrepPathExclusion> {
+    // Choose the callback before crossing threads. includeTests controls
+    // fixtures, while only an explicit path makes checksum manifests eligible.
+    match (PATH_REQUESTED.get(), include_tests) {
+        (true, true) => None,
+        (true, false) => Some(path_is_hidden_test_file),
+        (false, true) => Some(is_checksum_path),
+        (false, false) => Some(is_test_or_checksum_path),
+    }
+}
+
+pub(super) fn project_relative_path<'a>(path: &'a Path, root: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+pub(super) fn path_is_test_support_file(path: &Path, root: &Path) -> bool {
+    let relative = project_relative_path(path, root);
+    is_test_support_file(relative.to_string_lossy().as_ref())
+}
+
+/// By default, search hides fixtures and other test support as well as tests.
+pub(super) fn path_is_hidden_test_file(path: &Path, root: &Path) -> bool {
+    let relative = project_relative_path(path, root);
+    let relative = relative.to_string_lossy();
+    is_test_support_file(&relative) || is_test_file(&relative)
+}
+
+pub(crate) fn path_allowed_by_include_tests(path: &Path, root: &Path, include_tests: bool) -> bool {
+    include_tests || !path_is_hidden_test_file(path, root)
 }
 
 pub(super) fn folder() -> Option<Arc<Path>> {
-    FOLDER.with_borrow(Clone::clone)
+    SCOPE.with_borrow(|scope| {
+        scope.as_ref().map(|scope| match scope {
+            Scope::Folder(path) | Scope::File(path) => Arc::clone(path),
+        })
+    })
 }
 
 pub(super) fn contains(folder: &Path, path: &Path) -> bool {
@@ -108,32 +232,55 @@ pub(super) fn contains(folder: &Path, path: &Path) -> bool {
 }
 
 pub(super) fn predicate() -> impl Fn(&Path) -> bool {
-    let folder = folder();
-    move |path| {
-        folder
-            .as_deref()
-            .is_none_or(|folder| contains(folder, path))
+    let scope = SCOPE.with_borrow(Clone::clone);
+    move |path| match &scope {
+        None => true,
+        Some(Scope::Folder(folder)) => contains(folder, path),
+        Some(Scope::File(file)) => {
+            #[cfg(windows)]
+            let path = &crate::path_identity::normalize_path(path);
+            path == file.as_ref()
+        }
     }
 }
 
 pub(super) fn filters() -> PathFilters {
-    PathFilters::default().with_directory(folder().as_deref())
+    SCOPE.with_borrow(|scope| match scope {
+        None => PathFilters::default(),
+        Some(Scope::Folder(folder)) => PathFilters::default().with_directory(Some(folder)),
+        Some(Scope::File(file)) => PathFilters::default().with_file(file),
+    })
 }
 
 pub(super) fn candidates(project_root: &Path, include_tests: bool) -> impl Fn(&Path) -> bool + '_ {
     let in_folder = predicate();
+    let allow_checksums = PATH_REQUESTED.get();
     move |path| {
-        in_folder(path) && super::path_allowed_by_include_tests(path, project_root, include_tests)
+        in_folder(path)
+            && (allow_checksums || !is_checksum_manifest(path))
+            && path_allowed_by_include_tests(path, project_root, include_tests)
     }
 }
 
 pub(super) fn memo_generation(generation: GenerationToken) -> GenerationToken {
-    match folder() {
-        Some(folder) => GenerationToken::new_with_str(&format!(
-            "{}|folder:{}",
-            generation.as_str(),
-            blake3::hash(folder.as_os_str().as_encoded_bytes()),
-        )),
+    let scope = SCOPE.with_borrow(Clone::clone);
+    match scope {
+        Some(scope) => {
+            let (kind, path) = match scope {
+                Scope::Folder(path) => ("folder", path),
+                Scope::File(path) => ("file", path),
+            };
+            GenerationToken::new_with_str(&format!(
+                "{}|{kind}:{}",
+                generation.as_str(),
+                blake3::hash(path.as_os_str().as_encoded_bytes()),
+            ))
+        }
+        // An explicitly named root has a different candidate set from the
+        // same root searched by default: its checksum manifests are eligible.
+        None if PATH_REQUESTED.get() => {
+            GenerationToken::new_with_str(&format!("{}|explicit-path", generation.as_str()))
+        }
         None => generation,
     }
 }

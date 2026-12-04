@@ -78,6 +78,36 @@ export interface WaitScheduler {
   clearTimeout(timer: unknown): void;
 }
 
+export function abortedRequestError(): Error {
+  const error = new Error("AFT request aborted by host cancellation");
+  error.name = "AbortError";
+  return error;
+}
+
+/** Time out or cancel a caller without cancelling the shared work it is waiting on. */
+export async function waitForSharedWork<T>(
+  pending: Promise<T>,
+  scheduler: WaitScheduler,
+  remaining: () => number,
+  timeoutError: () => Error,
+  signal?: AbortSignal,
+): Promise<T> {
+  let cancelTimer: (() => void) | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(abortedRequestError());
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      cancelTimer = deadlineTimer(scheduler, remaining, () => reject(timeoutError()));
+    });
+    return await Promise.race([pending, interrupted]);
+  } finally {
+    cancelTimer?.();
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 export function deadlineTimer(
   scheduler: WaitScheduler,
   remaining: () => number,

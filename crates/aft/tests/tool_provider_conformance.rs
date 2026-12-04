@@ -36,6 +36,10 @@ use tokio::{
 
 #[path = "helpers/aft_binary.rs"]
 mod aft_binary;
+#[path = "tool_provider_conformance/legacy_catalog.rs"]
+mod legacy_catalog;
+#[path = "tool_provider_conformance/stop_session.rs"]
+mod stop_session;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
 #[cfg(feature = "test-hooks")]
@@ -276,6 +280,19 @@ fn legacy_probe_key(tool: &str, arguments: &Value) -> String {
 
 /// Report the differing JSON pointer and bounded expected and actual values;
 /// keep the complete-reply comparison unchanged.
+fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project: &Path) -> Value {
+    // An unknown inspect section is an argument error, not a phase failure.
+    if tool == "inspect" && arguments == &json!({"sections": "__invalid_probe_section__"}) {
+        let message = "inspect: unknown inspect category '__invalid_probe_section__'. Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all. Omit sections for a summary.";
+        return json!({
+            "content": [{"type": "text", "text": message}], "isError": true,
+            "structuredContent": {"id": "conformance-result-probe", "success": false,
+                "code": "invalid_request", "message": message, "text": message}
+        });
+    }
+    expand_legacy_project_paths(frozen.clone(), project)
+}
+
 fn legacy_mismatch_diagnostic(expected: &Value, actual: &Value) -> Option<String> {
     fn difference(
         expected: Option<&Value>,
@@ -579,6 +596,7 @@ struct Process {
     wire: Arc<Wire>,
     reader: tokio::task::JoinHandle<()>,
     root: PathBuf,
+    stop_work: Mutex<HashMap<String, Route>>,
 }
 /// One module connection. A reader task demultiplexes the module's frames:
 /// a reply goes to the request waiting on its `(channel, corr)`, a question
@@ -1019,9 +1037,13 @@ impl Harness for Subject {
         if self.catalog_powershell {
             advertise_catalog_powershell(&mut command, root)?;
         }
+        // The kit compares the complete quick-call terminal replies. Freeze
+        // their request IDs just as for the exact tool-result probes.
+        let mut response_id_probes = result_probes();
+        response_id_probes.push(self.quick_call());
         command.env(
             "AFT_TEST_CONFORMANCE_RESPONSE_ID",
-            serde_json::to_string(&result_probes()).unwrap(),
+            serde_json::to_string(&response_id_probes).unwrap(),
         );
         command.env(
             "AFT_TEST_CONFORMANCE_TOOL_VERSIONS",
@@ -1115,6 +1137,7 @@ impl Harness for Subject {
         });
         let reader = spawn_reader(read, wire.clone(), unclaimed_tx, self.stand_in.clone());
         Ok(Process {
+            stop_work: Mutex::default(),
             child: Mutex::new(guard.0.take().unwrap()),
             wire,
             reader,
@@ -3428,10 +3451,16 @@ impl Route {
         .map_err(harness_error)?;
         #[cfg(feature = "test-hooks")]
         yield_fixture::track_bash_call(self, &body, &request);
+        #[cfg(feature = "test-hooks")]
+        let held_release = yield_fixture::prepare_held_call(self, &body, &request)?;
         // Registered before sending, so no reply can arrive unclaimed. Other
         // requests on the same connection proceed concurrently.
         let mut replies = self.wire.expect(self.channel, corr);
         self.wire.send(&request).await?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(ready) = held_release {
+            yield_fixture::make_hold(self, &body, &ready).await?;
+        }
         if cancel {
             tokio::time::sleep(Duration::from_millis(100)).await;
             self.wire
@@ -3486,6 +3515,7 @@ impl Route {
                     | "tool.catalog"
                     | "tool.withdraw"
                     | "tool.yield"
+                    | "tool.stop_session"
                     | "late_results"
                     | "late_results.ack"
             ) && body.get("name").is_some()
@@ -3586,6 +3616,24 @@ impl ToolRoute for Route {
 }
 #[async_trait]
 impl ToolProviderSubject for Subject {
+    async fn stop_session_fixture(
+        &self,
+        handle: &Process,
+    ) -> Result<
+        Option<cortexkit_role_tool_provider_conformance::StopSessionFixture<Route>>,
+        HarnessError,
+    > {
+        stop_session::fixture(handle).await
+    }
+
+    async fn stop_session_work_running(
+        &self,
+        handle: &Process,
+        id: &str,
+    ) -> Result<bool, HarnessError> {
+        stop_session::work_running(handle, id).await
+    }
+
     fn tool_version_fixture(
         &self,
     ) -> Option<cortexkit_role_tool_provider_conformance::ToolVersionFixture> {
@@ -3615,6 +3663,12 @@ impl ToolProviderSubject for Subject {
             ]);
             if cfg!(feature = "test-timing-hooks") {
                 declared.insert(Capability::ApprovalExecution);
+            }
+            if aft::subc::manifest::provided_capabilities()
+                .iter()
+                .any(|provided| provided == cortexkit_role_tool_provider::HELD_RELEASE_V1)
+            {
+                declared.insert(Capability::HeldReleaseV1);
             }
         }
         declared
@@ -3714,7 +3768,7 @@ impl ToolProviderSubject for Subject {
         let row = legacy_row_for_probe(&rows, preset, tool, arguments);
         let project = self.project.lock().unwrap();
         let project = project.as_ref()?;
-        let expected = expand_legacy_project_paths(row["reply"].clone(), project);
+        let expected = expected_legacy_reply(tool, arguments, &row["reply"], project);
         self.legacy_diagnostics
             .lock()
             .unwrap()
@@ -3745,7 +3799,7 @@ impl ToolProviderSubject for Subject {
             .any(|cap| cap == "call-yield/v1")
         {
             stamp.principal = if stamp.principal == "reserved:conformance-carrier" {
-                "direct".into()
+                "reserved:broca".into()
             } else {
                 // The daemon restricts Basal routes bound to a head session
                 // to exact file reads. Use a peer that can call ordinary tools.
@@ -3826,6 +3880,18 @@ impl ToolProviderSubject for Subject {
             let _ = key;
             Err(HarnessError::new("no call-yield fixture"))
         }
+    }
+    #[cfg(feature = "test-hooks")]
+    fn held_release_call(&self) -> Option<CallSpec> {
+        yield_fixture::held_release_call(self)
+    }
+    #[cfg(feature = "test-hooks")]
+    async fn settle_held_release_call(
+        &self,
+        handle: &Process,
+        key: &str,
+    ) -> Result<(), HarnessError> {
+        yield_fixture::settle_held_release_call(self, handle, key).await
     }
     fn slow_call(&self) -> Option<CallSpec> {
         self.serves_shell().then(|| {
@@ -4081,7 +4147,7 @@ async fn regenerate_pre_flip_legacy_replies() {
 #[tokio::test]
 #[ignore = "capture optional PowerShell replies from the pre-flip binary"]
 async fn regenerate_pre_flip_powershell_legacy_replies() {
-    legacy_probe_arguments_match_pinned_catalogs();
+    legacy_catalog::legacy_probe_arguments_match_pinned_catalogs();
     let mut fixtures = legacy_fixtures();
     assert_eq!(
         fixtures["source_commit"],
@@ -4214,81 +4280,6 @@ async fn regenerate_pre_flip_windows_native_error_replies() {
 }
 
 #[test]
-fn legacy_probe_arguments_match_pinned_catalogs() {
-    let head: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_catalog.json")).unwrap();
-    let presets: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_catalog_presets.json")).unwrap();
-    let probes = result_probes();
-    for preset in ["head", "worker", "reader"] {
-        let fixtures = if preset == "head" { &head } else { &presets };
-        let fixture = fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|fixture| {
-                fixture["request"]["preset"].as_str().unwrap_or("head") == preset
-                    && fixture["powershell_available"] == true
-            })
-            .unwrap();
-        for tool in fixture["reply"]["tools"].as_array().unwrap() {
-            let name = tool["name"].as_str().unwrap();
-            let (_, arguments) = probes
-                .iter()
-                .find(|(probe, _)| probe == name)
-                .unwrap_or_else(|| panic!("no probe for {preset}/{name}"));
-            assert_eq!(tool["result_format"], "tool-result/v1");
-            let validator = jsonschema::validator_for(&tool["input_schema"]).unwrap();
-            assert!(
-                validator.is_valid(arguments),
-                "invalid arguments for pinned {preset}/{name}: {arguments}"
-            );
-        }
-    }
-}
-
-#[test]
-fn legacy_baselines_cover_optional_powershell_catalog_shapes() {
-    let head: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_catalog.json")).unwrap();
-    let presets: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_catalog_presets.json")).unwrap();
-    for preset in ["head", "worker"] {
-        for available in [false, true] {
-            let fixtures = if preset == "head" { &head } else { &presets };
-            let fixture = fixtures
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|fixture| {
-                    fixture["request"]["preset"].as_str().unwrap_or("head") == preset
-                        && fixture["powershell_available"] == available
-                })
-                .unwrap();
-            let tools: BTreeSet<String> = fixture["reply"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(tools.contains("powershell"), available);
-            let subject = Subject::new(Some(preset));
-            *subject.project.lock().unwrap() = Some(PathBuf::from("/fixture/project"));
-            *subject.served_tools.lock().unwrap() = Some(tools);
-            let probes = subject.tool_result_v1_calls();
-            let powershell = probes.iter().find(|(tool, _)| tool == "powershell");
-            assert_eq!(powershell.is_some(), available);
-            if let Some((tool, arguments)) = powershell {
-                assert!(
-                    subject.legacy_reply(tool, arguments).is_some(),
-                    "{preset}: pwsh-present catalog has no matching pre-flip powershell baseline"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 #[should_panic(
     expected = "live head catalog advertises powershell, but no pre-flip powershell baseline is available"
 )]
@@ -4378,7 +4369,7 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
             expected["wire_body"].as_str().unwrap(),
             "pinned legacy JSON and bytes must describe the same reply"
         );
-        let expected_reply = expand_legacy_project_paths(expected["reply"].clone(), &project);
+        let expected_reply = expected_legacy_reply(&name, &arguments, &expected["reply"], &project);
         let expected_wire_body = serde_json::to_string(&expected_reply).unwrap();
         let diagnostic = serde_json::from_str::<Value>(&actual)
             .ok()
@@ -4386,11 +4377,11 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
             .unwrap_or_else(|| "JSON values match; serialized bytes differ".to_owned());
         assert_eq!(
             actual, expected_wire_body,
-            "pre-flip wire bytes: {preset}/{name}; {diagnostic}"
+            "probe wire bytes: {preset}/{name}; {diagnostic}"
         );
     }
     eprintln!(
-        "legacy wire {preset}: powershell={}, {} exact pre-flip replies",
+        "legacy wire {preset}: powershell={}, {} exact probe replies",
         tools.contains("powershell"),
         rows.len()
     );
@@ -4537,12 +4528,18 @@ async fn conformance_inventory(subject: Subject) {
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
-            .filter(|name| name.starts_with("call_yield_"))
+            .filter(|name| name.starts_with("call_yield_") || name.starts_with("held_release_"))
             .cloned()
             .collect();
         for name in unavailable {
             expected_enabled.remove(&name);
             expected_inapplicable.insert(name);
+        }
+    }
+    if cfg!(windows) {
+        for case in stop_session::CASES {
+            expected_enabled.remove(case);
+            expected_inapplicable.insert(case.to_owned());
         }
     }
     // Case IDs are pinned from the conformance crate: the inventory names
@@ -4621,6 +4618,15 @@ async fn conformance_inventory(subject: Subject) {
     assert_eq!(enabled, expected_enabled);
     assert_eq!(skipped, expected_skipped);
     assert_eq!(inapplicable, expected_inapplicable);
+    for case in std::iter::once("held_release_after_restart_yield").chain(stop_session::CASES) {
+        if expected_enabled.contains(case) {
+            assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
+            eprintln!(
+                "{} ({build}): {case} PASS",
+                subject.preset.unwrap_or("head")
+            );
+        }
+    }
     for case in [
         "tool_result_v1_valid",
         "tool_result_legacy_route_unchanged",
@@ -4722,6 +4728,7 @@ fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
             "tool.call",
             "tool.withdraw",
             "tool.yield",
+            "tool.stop_session",
             "late_results",
             "late_results.ack"
         ])

@@ -10,6 +10,8 @@ use crate::protocol::{RawRequest, Response};
 #[cfg(test)]
 mod backup_bookkeeping_tests;
 #[cfg(test)]
+mod concurrent_change_tests;
+#[cfg(test)]
 mod outline_wait_probe;
 #[cfg(test)]
 mod pipeline_path_tests;
@@ -70,6 +72,8 @@ pub(crate) fn take_edit_target_probes_for_test() -> Vec<String> {
 #[derive(Debug)]
 pub struct PhaseTrace {
     frame_decoded: Instant,
+    arrival_order: u64,
+    stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
     executor_submitted: Option<Instant>,
     job_admitted: Option<Instant>,
@@ -119,6 +123,26 @@ pub(crate) use aft_engine::read_trace;
 pub use crate::tool_progress::{ToolCallPhaseCpu, ToolCallPhaseDurations, WaitingOn};
 
 impl PhaseTrace {
+    pub fn with_arrival_order(mut self, order: u64) -> Self {
+        self.arrival_order = order;
+        self
+    }
+
+    pub fn arrival_order(&self) -> u64 {
+        self.arrival_order
+    }
+
+    pub fn set_stop_owner(
+        &mut self,
+        owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    ) {
+        self.stop_owner = owner;
+    }
+
+    pub fn stop_owner(&self) -> Option<&cortexkit_role_tool_provider::stop_session::SessionKey> {
+        self.stop_owner.as_ref()
+    }
+
     /// Return the time the tool call was received.
     pub fn received_at(&self) -> Instant {
         self.frame_decoded
@@ -137,6 +161,8 @@ impl PhaseTrace {
     pub fn new(frame_decoded: Instant) -> Self {
         Self {
             frame_decoded,
+            arrival_order: 0,
+            stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
             executor_submitted: None,
             job_admitted: None,
@@ -708,6 +734,7 @@ pub fn finish_tool_call_response(
     }
     let mut text =
         crate::subc_format::format_response_with_context(bare_name, &response, format_context);
+    crate::concurrent_change::prepend_note(&response, &mut text);
     if surface_downgraded {
         append_hashline_downgrade_text(&mut text);
     }
@@ -910,6 +937,7 @@ fn run_tool_call_with_origin(
     // The preflight below and the dispatched command share one config
     // snapshot, even if a live config reload publishes in between.
     let _config_pin = app_ctx.pin_config();
+    let mut write_scope = None;
     let session_id = ctx
         .session_id
         .as_deref()
@@ -939,6 +967,11 @@ fn run_tool_call_with_origin(
     ) {
         Err(result) => result,
         Ok(prepared) => {
+            let writer = (!ctx.preview)
+                .then(|| crate::concurrent_change::new_writer(&prepared.request, app_ctx))
+                .flatten();
+            write_scope = Some(crate::concurrent_change::WriteScope::enter(writer));
+            let read = crate::concurrent_change::begin_read(&prepared.request, app_ctx);
             // Only the shape of the arguments is kept, never their content.
             let arg_shape = phase_trace
                 .is_some()
@@ -959,6 +992,12 @@ fn run_tool_call_with_origin(
                 (prepared.request.command == "outline" && phase_trace.is_some()).then(Instant::now);
             let (watcher_pending, callgraph_pending) =
                 crate::response_finalize::query_pending(app_ctx, &prepared.request.command);
+            let requester = callgraph_pending.as_ref().map(|_| {
+                (
+                    prepared.request.id.clone(),
+                    prepared.request.session().to_owned(),
+                )
+            });
             // URL fetch times ride on the slow-call line of the commands that
             // can fetch a web page, so they are collected only when that line
             // can exist.
@@ -971,15 +1010,29 @@ fn run_tool_call_with_origin(
             } else {
                 dispatch(prepared.request, app_ctx)
             };
+            // Remove a refusal from readers still active; a reply already sent
+            // during the handler's checks cannot be changed. Keep real writes
+            // published through the finalizer because formatting may edit the file.
+            if let Some(scope) = &write_scope {
+                scope.handler_result(&response);
+            }
             let outline_handler = outline_handler_started.map(|at| at.elapsed());
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
-            crate::response_finalize::attach_callgraph_pending_gaps(
-                &mut response,
-                callgraph_pending.as_ref(),
-            );
+            if let Some((req_id, session)) = &requester {
+                crate::response_finalize::attach_request_callgraph_pending_gaps(
+                    &mut response,
+                    callgraph_pending.as_ref(),
+                    app_ctx,
+                    req_id,
+                    session,
+                );
+            }
+            if let Some(read) = read {
+                read.finish(&mut response);
+            }
             let outline_after = outline_after_started.map(|at| at.elapsed());
             let url_fetch_times = url_fetch_times.and_then(|scope| scope.finish());
             if let Some(trace) = phase_trace.as_mut() {
@@ -1039,6 +1092,7 @@ fn run_tool_call_with_origin(
         }
     }
 
+    drop(write_scope);
     ToolCallOutcome::Unary(result)
 }
 
@@ -2060,6 +2114,8 @@ mod tests {
         let t0 = Instant::now();
         let trace = PhaseTrace {
             frame_decoded: t0,
+            arrival_order: 0,
+            stop_owner: None,
             launch_restore_wait: Duration::ZERO,
             executor_submitted: Some(t0 + Duration::from_millis(1)),
             job_admitted: Some(t0 + Duration::from_millis(3)),

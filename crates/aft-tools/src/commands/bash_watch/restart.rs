@@ -17,6 +17,57 @@ pub(super) struct WatchRestart {
     unknown: bool,
     response: Option<Response>,
     resume: Option<(crate::commands::blocking_wait::ReplyBudget, u64)>,
+    release: Option<ReleaseWatch>,
+    release_observed: bool,
+}
+
+type ReleaseWatch = Box<dyn FnOnce(&WatchWait, &ledger::Key, bool, &Response) -> bool + Send>;
+
+/// Wake a durably held watch. Its existing reply builder supplies the
+/// current-state result; the callback commits it or loses to settlement.
+pub fn request_watch_release(signal: &YieldSignal, release: ReleaseWatch) -> bool {
+    let mut state = signal.restart.lock().unwrap();
+    if state.finished || state.held.is_none() || state.release.is_some() || !signal.request() {
+        return false;
+    }
+    state.release = Some(release);
+    true
+}
+
+pub(super) fn observe_watch_release(signal: &YieldSignal) {
+    let mut state = signal.restart.lock().unwrap();
+    state.release_observed = state.release.is_some();
+}
+
+/// Whether the wait just ended for a pending release rather than on its own.
+pub(super) fn release_observed(signal: &YieldSignal) -> bool {
+    signal.restart.lock().unwrap().release_observed
+}
+
+/// Offer the watch's current-state reply to the pending release. True when
+/// the release committed it, which ends the watch. False when the release
+/// failed or lost to another outcome: the watch is left exactly as it was and
+/// keeps waiting, with nothing settled.
+pub(super) fn offer_release(signal: &YieldSignal, response: &Response) -> bool {
+    let mut state = signal.restart.lock().unwrap();
+    state.release_observed = false;
+    let release = state.release.take();
+    let released = match (release, &state.held, &state.wait) {
+        (Some(release), Some((key, structured)), Some(wait)) if !state.finished => {
+            release(wait, key, *structured, response)
+        }
+        _ => false,
+    };
+    if released {
+        state.finished = true;
+        state.held = None;
+        state.wait = None;
+    } else {
+        signal
+            .requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    released
 }
 
 /// The original request, principal and timing of a watch that can survive a restart.
@@ -27,6 +78,7 @@ pub struct WatchWait {
     budget: crate::commands::blocking_wait::ReplyBudget,
     limit_ms: u64,
     principal: crate::sandbox_spawn::AuthenticatedPrincipal,
+    observation_only: bool,
 }
 
 impl WatchWait {
@@ -43,7 +95,13 @@ impl WatchWait {
             budget,
             limit_ms,
             principal: crate::sandbox_spawn::current_authenticated_principal(),
+            observation_only: false,
         }
+    }
+
+    pub fn with_observation_only(mut self, observation_only: bool) -> Self {
+        self.observation_only = observation_only;
+        self
     }
 
     /// Copy the context handle used by the original watch.
@@ -67,6 +125,7 @@ impl WatchWait {
             "deadline_ms": wall + self.budget.deadline.saturating_duration_since(now).as_millis() as i64,
             "limit_ms": self.limit_ms,
             "principal": self.principal,
+            "observation_only": self.observation_only,
             "worker_limit_ms": crate::commands::bash_orchestrate::worker_wait_max_ms(&self.ctx),
             "primary_cap_ms": self.ctx.config().bash.watch_sync_max_ms,
         })
@@ -115,13 +174,16 @@ pub fn recover_watch_hold(
 /// Persist a reserved watch, or settle it if the response won the race.
 /// Takes the restart lock first, then the call-ledger lock. The settlement
 /// callback runs under the restart lock, with the call-ledger lock released.
+/// A refused ownership transfer settles the hold as cancelled without
+/// sending a held reply: the stop path already owns the original reply.
 pub fn persist_watch_hold(
     signal: &YieldSignal,
     key: ledger::Key,
     structured: bool,
     retained: &[u8],
+    claim_reply: impl FnOnce(&ledger::Key) -> bool,
     settle: impl FnOnce(&WatchWait, &ledger::Key, bool, Response),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut state = signal.restart.lock().unwrap();
     let wait = state.wait.as_ref().ok_or("watch is no longer waiting")?;
     let db = wait.ctx.db().ok_or("Call ledger is unavailable")?;
@@ -133,6 +195,11 @@ pub fn persist_watch_hold(
         let conn = db.lock().map_err(|e| e.to_string())?;
         ledger::hold_watch(&conn, &key, &body.to_string().into_bytes())
             .map_err(|e| e.to_string())?;
+    }
+    if !claim_reply(&key) {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        settle_cancelled_watch(&conn, &key).map_err(|e| e.to_string())?;
+        return Ok(false);
     }
     if state.unknown {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -151,7 +218,19 @@ pub fn persist_watch_hold(
     } else {
         state.held = Some((key, structured));
     }
-    Ok(())
+    Ok(true)
+}
+
+pub fn settle_cancelled_watch(
+    conn: &rusqlite::Connection,
+    key: &ledger::Key,
+) -> rusqlite::Result<bool> {
+    let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
+    let frame = ledger::RecordedFrame {
+        ty: subc_protocol::FrameType::Error,
+        body: serde_json::to_vec(&error).expect("cancel error serializes"),
+    };
+    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
 }
 
 /// Report whether the restart path reserved the watch; takes only the restart lock.
@@ -187,12 +266,15 @@ pub fn watch_finished(
                     }
                 }
             } else {
+                // A release still pending here lost to the watch's own end;
+                // dropping it below answers that the watch is no longer waiting.
                 settle_watch(&wait, &key, structured, copy_watch_response(response));
             }
         }
     } else {
         state.response = Some(copy_watch_response(response));
     }
+    state.release = None;
     true
 }
 
@@ -211,6 +293,7 @@ pub fn watch_unknown(signal: &crate::commands::bash_watch::YieldSignal) {
     let mut state = signal.restart.lock().unwrap();
     state.finished = true;
     state.unknown = true;
+    state.release = None;
     if state.held.is_some() {
         if let (Some((key, _)), Some(wait)) = (state.held.take(), state.wait.take()) {
             if let Some(db) = wait.ctx.db() {
@@ -309,6 +392,7 @@ mod tests {
             key.clone(),
             true,
             br#"{"held":{"yielded":true}}"#,
+            |_| true,
             |wait, settled_key, structured, response| {
                 assert_eq!(settled_key, &key);
                 assert!(structured);
@@ -326,9 +410,133 @@ mod tests {
             response.data["output"],
             "finished while the hold was reserved"
         );
-        assert!(persist_watch_hold(&signal, key, true, b"{}", |_, _, _, _| {
-            panic!("the terminal reply was consumed by the first settlement");
-        })
+        assert!(persist_watch_hold(
+            &signal,
+            key,
+            true,
+            b"{}",
+            |_| true,
+            |_, _, _, _| {
+                panic!("the terminal reply was consumed by the first settlement");
+            }
+        )
         .is_err());
+    }
+
+    /// A held watch whose release does not commit keeps waiting untouched:
+    /// it is not stopped early and its interim state is not settled.
+    #[test]
+    fn failed_or_lost_watch_release_leaves_the_watch_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        ));
+        let db = Arc::new(std::sync::Mutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
+        ctx.set_db(db.clone());
+        let key = ledger::Key {
+            carrier: "reserved:broca".into(),
+            call_key: "held-watch".into(),
+        };
+        let scope = ledger::ScopeIdentity {
+            owner: "reserved:core".into(),
+            scope_ref: "scope".into(),
+            scope_epoch: 1,
+        };
+        ledger::admit(
+            &db.lock().unwrap(),
+            &key,
+            "digest",
+            Some(&scope),
+            ledger::State::DispatchStarted,
+        )
+        .unwrap();
+        let signal = YieldSignal::default();
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "held-watch", "command": "bash_watch", "task_id": "test-task"
+        }))
+        .unwrap();
+        watch_waiting(
+            &signal,
+            WatchWait::new(
+                ctx,
+                request,
+                crate::blocking_wait::ReplyBudget::new(std::time::Instant::now(), None),
+                3000,
+            ),
+        );
+        assert!(reserve_watch_hold(&signal));
+        persist_watch_hold(
+            &signal,
+            key.clone(),
+            true,
+            br#"{"held":{"reason":"running","yielded":true}}"#,
+            |_| true,
+            |_, _, _, _| panic!("nothing finished before the hold"),
+        )
+        .unwrap();
+        let interim = Response::success(
+            "held-watch",
+            serde_json::json!({"status": "running", "output": "interim"}),
+        );
+        let assert_still_waiting = |signal: &YieldSignal| {
+            assert!(!signal.requested(), "the watch must not stop early");
+            let state = signal.restart.lock().unwrap();
+            assert!(state.held.is_some() && state.wait.is_some() && !state.finished);
+            assert!(state.release.is_none() && !state.release_observed);
+            drop(state);
+            let row = ledger::get(&db.lock().unwrap(), &key).unwrap().unwrap();
+            assert_eq!(
+                row.state,
+                ledger::State::DispatchStarted,
+                "the interim state must not be settled"
+            );
+        };
+
+        // The release cannot reach the database.
+        assert!(request_watch_release(&signal, Box::new(|_, _, _, _| false)));
+        observe_watch_release(&signal);
+        assert!(release_observed(&signal));
+        assert!(!offer_release(&signal, &interim));
+        assert_still_waiting(&signal);
+
+        // The release loses to a withdrawal stored first.
+        ledger::withdraw(
+            &db.lock().unwrap(),
+            &key,
+            Some(&scope),
+            ledger::now_ms(),
+            usize::MAX,
+        )
+        .unwrap();
+        let release_db = db.clone();
+        let release_scope = scope.clone();
+        assert!(request_watch_release(
+            &signal,
+            Box::new(move |_, key, _, _| {
+                ledger::release_held(
+                    &release_db.lock().unwrap(),
+                    key,
+                    &release_scope,
+                    &ledger::HeldReleaseTarget::Watch("test-task".into()),
+                    &ledger::unknown_held_result(),
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap()
+            })
+        ));
+        observe_watch_release(&signal);
+        assert!(!offer_release(&signal, &interim));
+        assert_still_waiting(&signal);
+
+        // A release that commits ends the watch.
+        assert!(request_watch_release(&signal, Box::new(|_, _, _, _| true)));
+        observe_watch_release(&signal);
+        assert!(offer_release(&signal, &interim));
+        let state = signal.restart.lock().unwrap();
+        assert!(state.finished && state.held.is_none() && state.wait.is_none());
     }
 }

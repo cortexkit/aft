@@ -15,6 +15,15 @@ pub enum GitRootResolutionError {
 pub enum SearchPath {
     Root(PathBuf),
     ProjectFolder(PathBuf),
+    File { path: PathBuf, root: PathBuf },
+}
+
+impl SearchPath {
+    fn into_root(self) -> PathBuf {
+        match self {
+            Self::Root(root) | Self::ProjectFolder(root) | Self::File { root, .. } => root,
+        }
+    }
 }
 
 pub fn resolve_git_root_from_user_path(
@@ -22,16 +31,15 @@ pub fn resolve_git_root_from_user_path(
     raw_path: &str,
     scan_root_is_protected: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, GitRootResolutionError> {
-    match resolve_search_path(project_root, raw_path, scan_root_is_protected, false)? {
-        SearchPath::Root(root) | SearchPath::ProjectFolder(root) => Ok(root),
-    }
+    resolve_search_path(project_root, raw_path, scan_root_is_protected, false)
+        .map(SearchPath::into_root)
 }
 
 pub fn resolve_search_path(
     project_root: &Path,
     raw_path: &str,
     scan_root_is_protected: impl Fn(&Path) -> bool,
-    scope_project_folders: bool,
+    narrow_scope: bool,
 ) -> Result<SearchPath, GitRootResolutionError> {
     let account_home = crate::production_storage::resolve_account_home_dir();
     let environment_home = home_dir();
@@ -41,7 +49,7 @@ pub fn resolve_search_path(
         account_home.as_deref(),
         environment_home.as_deref(),
         scan_root_is_protected,
-        scope_project_folders,
+        narrow_scope,
     )
 }
 
@@ -53,16 +61,15 @@ fn resolve_git_root_from_user_path_with_homes(
     environment_home: Option<&Path>,
     scan_root_is_protected: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, GitRootResolutionError> {
-    match resolve_search_path_with_homes(
+    resolve_search_path_with_homes(
         project_root,
         raw_path,
         account_home,
         environment_home,
         scan_root_is_protected,
         false,
-    )? {
-        SearchPath::Root(root) | SearchPath::ProjectFolder(root) => Ok(root),
-    }
+    )
+    .map(SearchPath::into_root)
 }
 
 fn resolve_search_path_with_homes(
@@ -71,7 +78,7 @@ fn resolve_search_path_with_homes(
     account_home: Option<&Path>,
     environment_home: Option<&Path>,
     scan_root_is_protected: impl Fn(&Path) -> bool,
-    scope_project_folders: bool,
+    narrow_scope: bool,
 ) -> Result<SearchPath, GitRootResolutionError> {
     let expanded = expand_tilde_with_home(raw_path, environment_home);
     let requested = if expanded.is_absolute() {
@@ -96,25 +103,37 @@ fn resolve_search_path_with_homes(
         return Ok(SearchPath::Root(project_root.to_path_buf()));
     }
 
-    let project_folder =
-        scope_project_folders && existing.starts_with(&normalized_root) && existing.is_dir();
-    let git_base = if existing.is_file() {
+    let local = existing.starts_with(&normalized_root);
+    let is_file = existing.is_file();
+    let project_folder = narrow_scope && local && existing.is_dir();
+    let git_base = if is_file {
         existing.parent().unwrap_or(&existing).to_path_buf()
     } else {
-        existing
+        existing.clone()
     };
-    match git_toplevel(&git_base) {
-        Ok(root) => {
+    match git_toplevel_impl(&git_base, true) {
+        Ok(Some(root)) => {
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
             let normalized_git_root = crate::path_identity::normalize_path(&root);
             // A nested Git checkout is still a different project. A workspace
             // configured within a larger checkout still owns its subfolders.
-            if project_folder && normalized_root.starts_with(&normalized_git_root) {
+            let local_checkout = local && normalized_root.starts_with(&normalized_git_root);
+            if narrow_scope && is_file {
+                Ok(SearchPath::File {
+                    path: existing,
+                    root: if local_checkout {
+                        project_root.to_path_buf()
+                    } else {
+                        root
+                    },
+                })
+            } else if project_folder && local_checkout {
                 Ok(SearchPath::ProjectFolder(git_base))
             } else {
                 Ok(SearchPath::Root(root))
             }
         }
-        Err(error) if error == "not_a_git_root" => {
+        Ok(None) => {
             let account_home = account_home.or(environment_home);
             // A scan must use the same narrow-root policy as a watcher, even
             // though it never starts a watcher or builds an index. Exact-file
@@ -128,7 +147,16 @@ fn resolve_search_path_with_homes(
             {
                 return Err(GitRootResolutionError::NotAGitRoot);
             }
-            if project_folder {
+            if narrow_scope && is_file {
+                Ok(SearchPath::File {
+                    path: existing,
+                    root: if local {
+                        project_root.to_path_buf()
+                    } else {
+                        git_base
+                    },
+                })
+            } else if project_folder {
                 Ok(SearchPath::ProjectFolder(git_base))
             } else {
                 Ok(SearchPath::Root(git_base))
@@ -191,21 +219,28 @@ fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
+/// Return Git's reported top-level path. `None` means no checkout was found;
+/// a failed probe is an error, not evidence that the checkout is absent.
+pub fn git_toplevel(base_dir: &Path) -> Result<Option<PathBuf>, String> {
+    git_toplevel_impl(base_dir, false)
+}
+
+fn git_toplevel_impl(base_dir: &Path, allow_missing_git: bool) -> Result<Option<PathBuf>, String> {
     let stdout = match crate::git_probe::toplevel_in_directory(base_dir) {
         Ok(stdout) => stdout,
         Err(crate::git_probe::ProbeError::Spawn(error))
-            if error.kind() == std::io::ErrorKind::NotFound
+            if allow_missing_git
+                && error.kind() == std::io::ErrorKind::NotFound
                 && !crate::git_probe::repository_marker_or_uncertainty_in_directory(base_dir) =>
         {
-            return Err("not_a_git_root".to_string());
+            return Ok(None);
         }
         Err(crate::git_probe::ProbeError::Spawn(error)) => {
             return Err(format!("failed to run git: {error}"));
         }
         Err(crate::git_probe::ProbeError::Failed { kind, output }) => {
             if kind == crate::git_probe::FailureKind::NotRepository {
-                return Err("not_a_git_root".to_string());
+                return Ok(None);
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("git rev-parse failed: {}", stderr.trim()));
@@ -216,8 +251,7 @@ fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
     if toplevel.is_empty() {
         return Err("git rev-parse returned an empty toplevel".to_string());
     }
-    let toplevel = PathBuf::from(toplevel);
-    Ok(std::fs::canonicalize(&toplevel).unwrap_or(toplevel))
+    Ok(Some(PathBuf::from(toplevel)))
 }
 
 pub fn project_root_is_too_broad(
@@ -260,7 +294,7 @@ mod tests {
             git_toplevel(dir.path())
         })
         .unwrap();
-        assert_eq!(toplevel, PathBuf::from("/stub-toplevel"));
+        assert_eq!(toplevel, Some(PathBuf::from("/stub-toplevel")));
     }
 
     /// A repository with a corrupt HEAD makes Git print its ordinary "not a git
@@ -309,6 +343,15 @@ mod tests {
             root,
             crate::path_identity::canonicalize_normalized(folder.path())
         );
+        // The plain-folder fallback may look for a `.git` entry in parent
+        // folders instead, but a checkout probe must not treat a failed Git
+        // spawn as proof that the folder is not a checkout.
+        let error =
+            crate::git_probe::with_child_env_for_test(&[("PATH", bin.path().as_os_str())], || {
+                git_toplevel(folder.path())
+            })
+            .unwrap_err();
+        assert!(error.starts_with("failed to run git:"), "{error}");
     }
 
     #[cfg(unix)]

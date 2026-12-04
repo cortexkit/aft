@@ -2259,6 +2259,14 @@ fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, Tran
         "history" => "edit_history",
         "checkpoint" => "checkpoint",
         "restore" => "restore_checkpoint",
+        "list"
+            if map_in
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty()) =>
+        {
+            "checkpoint_paths"
+        }
         "list" => "list_checkpoints",
         "purge" => "safety_purge",
         other => {
@@ -2292,6 +2300,12 @@ fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, Tran
 
     let mut out = Map::new();
     insert_present_renamed(&mut out, &map_in, "name", "name");
+    if command == "checkpoint_paths" {
+        return Ok(Translated {
+            command: command.into(),
+            args: out,
+        });
+    }
     // A blank entry in `files` is a placeholder from hosts that fill every
     // declared property (`files: [""]`), not a path; it counts as absent.
     let files = map_in
@@ -2855,6 +2869,10 @@ fn translate_conflicts(args: Value, project_root: &Path) -> Result<Translated, T
     })
 }
 
+pub(crate) fn inspect_scope_is_stringified_array(scope: &str) -> bool {
+    scope.trim_start().starts_with('[') && serde_json::from_str::<Vec<Value>>(scope).is_ok()
+}
+
 fn translate_inspect(args: Value, project_root: &Path) -> Result<Translated, TranslateError> {
     let map_in = agent_args_map(args);
     let mut out = Map::new();
@@ -2884,7 +2902,9 @@ fn translate_inspect(args: Value, project_root: &Path) -> Result<Translated, Tra
     if let Some(scope) = map_in.get("scope") {
         if !is_empty_param(scope) {
             match scope {
-                Value::String(s) if !s.is_empty() => {
+                // Leave the malformed input unchanged so inspect can explain
+                // why it is not a path rather than looking it up on disk.
+                Value::String(s) if !s.is_empty() && !inspect_scope_is_stringified_array(s) => {
                     let resolved = resolve_path_from_project_root(project_root, s);
                     out.insert(
                         "scope".to_string(),

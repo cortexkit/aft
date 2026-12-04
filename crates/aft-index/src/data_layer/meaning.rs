@@ -410,6 +410,28 @@ impl Meaning {
         self.state_inner(view, Some(&on_cache_miss))
     }
 
+    /// Admission only trusts resident members of this exact view. Never
+    /// wait for a fill or request a coverage rebuild to answer this probe.
+    pub(super) fn search_view_is_warm(&self, view: &CheckoutView) -> bool {
+        if !self.config.try_lock().is_ok_and(|config| {
+            config
+                .as_ref()
+                .is_some_and(|config| config.backend.is_some())
+        }) || !self
+            .failure
+            .try_lock()
+            .is_ok_and(|failure| failure.is_none())
+        {
+            return false;
+        }
+        self.plane
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|current| Arc::clone(&current.plane)))
+            .and_then(|plane| plane.cached_snapshot(view))
+            .is_some_and(|snapshot| snapshot.coverage().pending.is_empty())
+    }
+
     pub(super) fn is_current_plane(&self, plane: &Arc<VectorPlane>) -> bool {
         lock(&self.plane)
             .as_ref()

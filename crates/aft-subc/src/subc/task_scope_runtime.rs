@@ -185,24 +185,28 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    run_module_loop_with_task_scopes(
-        read,
-        write,
-        connection_file_path,
-        shared_app,
-        executor,
-        dispatch,
-        user_config_path,
-        allow_native_passthrough,
-        tool_response_body_limit,
-        lifecycle_probe,
-        storage_dir,
-        None,
-        connection_end_lsp,
-        runtime_metrics,
-        false,
-        standing_actor_override,
-        watchdog_test,
-    )
+    // Like the native entry point, keep the frame loop on the heap. Wire tests
+    // hold it alongside the daemon-side future on the test thread's stack.
+    heap_module_future(|| {
+        run_module_loop_with_task_scopes(
+            read,
+            write,
+            connection_file_path,
+            shared_app,
+            executor,
+            dispatch,
+            user_config_path,
+            allow_native_passthrough,
+            tool_response_body_limit,
+            lifecycle_probe,
+            storage_dir,
+            None,
+            connection_end_lsp,
+            runtime_metrics,
+            false,
+            standing_actor_override,
+            watchdog_test,
+        )
+    })
     .await
 }

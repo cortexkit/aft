@@ -49,6 +49,10 @@ const REGEX_SCAN_CONTEXT_BYTES: usize = 4;
 /// older output from its window, so the non-match is not a complete answer.
 /// Literal patterns never set it: their kept tail is exact.
 const REGEX_WINDOW_SCAN_INCOMPLETE: &str = "No match found, but the scan is incomplete: a regex match longer than 64 KiB may have been missed. Literal patterns are always scanned in full.";
+/// Added to an exited task's no-match result when the terminal cap removed
+/// output the watch had not read, so a match there was not checked. It is
+/// distinct from the regex-window sentence above.
+const OUTPUT_DROPPED_SCAN_INCOMPLETE: &str = "Some output was dropped before this watch read it (the 100 MiB output limit); a match there was not checked.";
 /// Most lines of a still-running command's output shown to a worker.
 const WORKER_OUTPUT_TAIL_LINES: usize = 20;
 const WORKER_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -149,6 +153,11 @@ struct Waited {
     matched: Option<(String, u64, Option<&'static str>)>,
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
+    /// The terminal cap removed output from the front of a capture before
+    /// the watch had read it. Reported through `scan_incomplete` (for
+    /// completeness) and `scan_incomplete_reason: "output_dropped"` in the
+    /// JSON reply, with its own sentence in the text.
+    output_skipped: bool,
 }
 
 fn wait_limit_outcome(
@@ -188,6 +197,43 @@ struct StreamScan {
     /// The search starts after them, so the trimmed start never looks like
     /// the start of the output to `^`, `\b` or `\B`.
     search_from: usize,
+    /// Bytes the terminal cap had removed from the front of the capture when
+    /// `base` and `next` were set; they are offsets into that file. `None`
+    /// until the first page is read.
+    removed_prefix: Option<u64>,
+    /// The cap removed bytes this scan had not read yet.
+    skipped: bool,
+}
+
+impl StreamScan {
+    /// Move the scan's offsets from a capture with `known` bytes cut from its
+    /// front to the same capture with `now` bytes cut. Bytes the scan already
+    /// holds stay in its window unless the cut removed them; if the cut also
+    /// removed bytes it had not read, it starts over at the start of the file
+    /// and records that output was skipped.
+    fn rebase_after_cut(&mut self, known: u64, now: u64) {
+        self.removed_prefix = Some(now);
+        let next = self.next.saturating_add(known);
+        if next < now {
+            self.skipped = true;
+            self.buffer.clear();
+            self.search_from = 0;
+            self.deferred = false;
+            self.base = 0;
+            self.next = 0;
+            return;
+        }
+        let base = self.base.saturating_add(known);
+        // Held bytes from before the new start of the file can no longer be
+        // given an offset in it.
+        let gone = usize::try_from(now.saturating_sub(base))
+            .unwrap_or(usize::MAX)
+            .min(self.buffer.len());
+        self.buffer.drain(..gone);
+        self.search_from = self.search_from.saturating_sub(gone);
+        self.base = (base + gone as u64) - now;
+        self.next = next - now;
+    }
 }
 
 fn parse_params(req: &RawRequest) -> Result<BashWatchParams, String> {
@@ -345,6 +391,20 @@ pub struct YieldSignal {
     requested: AtomicBool,
     waiter: std::sync::Mutex<YieldWaiter>,
     restart: std::sync::Mutex<restart::WatchRestart>,
+    stop_state: std::sync::atomic::AtomicU8,
+    finished: tokio::sync::Notify,
+}
+
+const WATCH_ACTIVE: u8 = 0;
+const WATCH_STOPPING: u8 = 1;
+const WATCH_ENDED: u8 = 2;
+
+struct WatchExit(Arc<YieldSignal>);
+
+impl Drop for WatchExit {
+    fn drop(&mut self) {
+        self.0.mark_finished();
+    }
 }
 
 #[derive(Default)]
@@ -369,6 +429,48 @@ impl Drop for YieldWaitRegistration<'_> {
 }
 
 impl YieldSignal {
+    pub fn stop_for_session(&self) -> bool {
+        if self
+            .stop_state
+            .compare_exchange(
+                WATCH_ACTIVE,
+                WATCH_STOPPING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.request();
+        if let Some(cancellation) = &self.waiter.lock().unwrap().cancellation {
+            cancellation.request_cancel();
+        }
+        true
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_state.load(Ordering::SeqCst) == WATCH_STOPPING
+    }
+
+    pub fn mark_finished(&self) {
+        self.stop_state.store(WATCH_ENDED, Ordering::SeqCst);
+        self.finished.notify_waiters();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.stop_state.load(Ordering::SeqCst) == WATCH_ENDED
+    }
+
+    pub async fn wait_until_finished(&self) {
+        let finished = self.finished.notified();
+        tokio::pin!(finished);
+        finished.as_mut().enable();
+        if !self.is_finished() {
+            finished.await;
+        }
+    }
+
     /// Ask the watch to end. False when it was already asked.
     pub fn request(&self) -> bool {
         if self.requested.swap(true, Ordering::SeqCst) {
@@ -392,6 +494,9 @@ impl YieldSignal {
         let mut waiter = self.waiter.lock().unwrap();
         waiter.generation = waiter.generation.wrapping_add(1);
         waiter.cancellation = Some(cancellation.clone());
+        if self.stop_requested() {
+            cancellation.request_cancel();
+        }
         YieldWaitRegistration {
             signal: self,
             generation: waiter.generation,
@@ -409,6 +514,9 @@ pub fn handle_deferred_yieldable(
     yield_signal: Option<Arc<YieldSignal>>,
     timing_sink: Option<WatchReplyTimingSink>,
 ) -> DispatchOutcome {
+    let watch_exit = yield_signal
+        .as_ref()
+        .map(|signal| WatchExit(signal.clone()));
     let id = req.id.clone();
     let params = match parse_params(req) {
         Ok(params) => params,
@@ -481,12 +589,14 @@ pub fn handle_deferred_yieldable(
     let thread_id = id.clone();
     let ask_route = crate::access_policy::capture_ask_route();
     let grant_scope = crate::access_policy::current_scope();
-    let restart_wait = yield_signal
-        .as_ref()
-        .map(|_| restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms));
+    let restart_wait = yield_signal.as_ref().map(|_| {
+        restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms)
+            .with_observation_only(observation_only)
+    });
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
+            let _watch_exit = watch_exit;
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             crate::sandbox_spawn::with_authenticated_principal(principal, || {
@@ -495,7 +605,13 @@ pub fn handle_deferred_yieldable(
                 // Configure acknowledges the route before its replay tail finishes.
                 // Resolve the durable record before starting the wait, off executor
                 // slots, and without replaying unrelated tasks or relaxing the session.
-                if !observation_only && registry.observed_status(&task_id, &session, 0).is_none() {
+                let stopping = yield_signal
+                    .as_ref()
+                    .is_some_and(|signal| signal.stop_requested());
+                if !stopping
+                    && !observation_only
+                    && registry.observed_status(&task_id, &session, 0).is_none()
+                {
                     registry.set_worker_wait_window(Duration::from_millis(worker_limit_ms));
                     if let Err(error) = registry.recover_watch_task(
                         &storage_dir,
@@ -530,7 +646,7 @@ pub fn handle_deferred_yieldable(
                     project_root,
                     yield_signal,
                 };
-                if measure(&mut timing.status, || watch.observed_status(0)).is_none() {
+                if !stopping && measure(&mut timing.status, || watch.observed_status(0)).is_none() {
                     let response = Response::error(
                         &thread_id,
                         "task_not_found",
@@ -548,15 +664,39 @@ pub fn handle_deferred_yieldable(
                 if let (Some(signal), Some(wait)) = (&watch.yield_signal, restart_wait) {
                     restart::watch_waiting(signal, wait);
                 }
-                let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing) else {
-                    // Cancelled: the transport already answered the call.
-                    return;
+                let (waited, snapshot) = loop {
+                    let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing)
+                    else {
+                        // Cancelled: the transport already answered the call.
+                        return;
+                    };
+                    // The task was already resolved under this route's identity. Do not
+                    // re-adopt another session's task through status's relaxed fallback if
+                    // the record disappears while the watch is waiting.
+                    let snapshot =
+                        measure(&mut timing.preview, || watch.observed_status(PREVIEW_BYTES));
+                    // A person's message released this held watch: its current state
+                    // becomes the call's result. If that release does not commit, the
+                    // watch keeps waiting as if it had never been asked.
+                    let release = watch
+                        .yield_signal
+                        .as_ref()
+                        .filter(|signal| restart::release_observed(signal));
+                    match (release, snapshot) {
+                        (Some(signal), Some(snapshot))
+                            if snapshot.info.status != BgTaskStatus::FateUnknown =>
+                        {
+                            let response = measure(&mut timing.format, || {
+                                watch.reply(&thread_id, snapshot, &waited)
+                            });
+                            if restart::offer_release(signal, &response) {
+                                let _ = tx.send(response);
+                                return;
+                            }
+                        }
+                        (_, snapshot) => break (waited, snapshot),
+                    }
                 };
-                // The task was already resolved under this route's identity. Do not
-                // re-adopt another session's task through status's relaxed fallback if
-                // the record disappears while the watch is waiting.
-                let snapshot =
-                    measure(&mut timing.preview, || watch.observed_status(PREVIEW_BYTES));
                 let response = match snapshot {
                     Some(snapshot)
                         if snapshot.info.status == BgTaskStatus::FateUnknown
@@ -694,8 +834,16 @@ impl WatchJob {
             limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
             scan_incomplete: false,
+            output_skipped: false,
         };
         loop {
+            if self
+                .yield_signal
+                .as_ref()
+                .is_some_and(|signal| signal.stop_requested())
+            {
+                return Some(waited(WaitReason::Timeout, None));
+            }
             let held = self
                 .yield_signal
                 .as_ref()
@@ -758,6 +906,11 @@ impl WatchJob {
                     .as_ref()
                     .is_some_and(|signal| signal.requested())
             {
+                if !terminal && now < deadline {
+                    if let Some(signal) = &self.yield_signal {
+                        restart::observe_watch_release(signal);
+                    }
+                }
                 let mut result = waited(
                     if terminal {
                         WaitReason::Exited
@@ -767,6 +920,7 @@ impl WatchJob {
                     None,
                 );
                 result.scan_incomplete = terminal && window_dropped;
+                result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
             let kill_remaining = if self.worker {
@@ -782,6 +936,7 @@ impl WatchJob {
             {
                 let mut result = waited(reason, None);
                 result.scan_incomplete = reason == WaitReason::Exited && window_dropped;
+                result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
             if stdout.has_more || stderr.has_more {
@@ -820,7 +975,7 @@ impl WatchJob {
                 && !self
                     .yield_signal
                     .as_ref()
-                    .is_some_and(|signal| restart::watch_is_held(signal))
+                    .is_some_and(|signal| restart::watch_is_held(signal) || signal.stop_requested())
             {
                 return None;
             }
@@ -898,6 +1053,15 @@ impl WatchJob {
                 }
             };
             scan.has_more = page.has_more;
+            // The terminal cap can cut the front off a capture between two
+            // pages, which shifts every offset in it. Move this scan's offsets
+            // to the file as it is now, and read again from there.
+            let known = *scan.removed_prefix.get_or_insert(page.removed_prefix);
+            if page.removed_prefix != known {
+                scan.rebase_after_cut(known, page.removed_prefix);
+                scan.has_more = true;
+                continue;
+            }
             let bytes = page.bytes;
             let next = page.next_offset;
             if bytes.is_empty() {
@@ -963,8 +1127,11 @@ impl WatchJob {
             "elapsed_ms": waited.elapsed_ms,
             "limit_ms": waited.limit_ms,
         });
-        if waited.scan_incomplete {
+        if waited.scan_incomplete || waited.output_skipped {
             data["waited"]["scan_incomplete"] = json!(true);
+        }
+        if waited.output_skipped {
+            data["waited"]["scan_incomplete_reason"] = json!("output_dropped");
         }
         if let Some((text, offset, stream)) = &waited.matched {
             data["waited"]["match"] = json!(text);
@@ -1012,6 +1179,31 @@ impl WatchJob {
                     Value::String(matched.clone())
                 ));
             }
+            WaitReason::Timeout if self.pattern.is_none() && !running => {
+                text.push_str(&format!("\n{waited_text}; task already exited."));
+            }
+            WaitReason::Timeout if self.pattern.is_none() => {
+                let elapsed = waited.elapsed_ms;
+                let limit = waited.limit_ms;
+                if snapshot.phase == Some("submitting") {
+                    text.push_str(&format!("\nStill submitting after {elapsed}ms of waiting (limit {limit}ms{cap_note}); the runner has not confirmed input capture."));
+                } else {
+                    text.push_str(&format!(
+                        "\nStill running after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
+                    ));
+                }
+                if self.worker {
+                    if let Some(ms) = snapshot.info.duration_ms {
+                        text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
+                    }
+                    text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
+                    text.push_str(&worker_output(snapshot));
+                } else {
+                    text.push_str(
+                        " Do other work or end your turn; the completion reminder wakes you.",
+                    );
+                }
+            }
             WaitReason::Timeout if snapshot.phase == Some("submitting") => {
                 text.push_str(&format!(
                     "\n{waited_text}; timeout reached without match. The task is still submitting; the runner has not confirmed input capture. Call bash_watch again to keep waiting."
@@ -1021,6 +1213,10 @@ impl WatchJob {
             // time while scanning output pages captured before the task exited.
             WaitReason::Timeout if !running => {
                 text.push_str(&format!("\n{waited_text}; watch limit reached while scanning captured output. The task already exited; the pattern scan is incomplete. Use a longer watch or paged raw output to inspect the remaining bytes."));
+                if waited.output_skipped {
+                    text.push(' ');
+                    text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
+                }
             }
             WaitReason::Timeout if self.worker => {
                 text.push_str(&format!(
@@ -1039,6 +1235,10 @@ impl WatchJob {
                     .map(|code| format!(", exit {code}"))
                     .unwrap_or_default();
                 text.push_str(&format!("\n{waited_text}; task exited ({status}{exit})."));
+                if waited.output_skipped {
+                    text.push(' ');
+                    text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
+                }
                 if waited.scan_incomplete {
                     text.push(' ');
                     text.push_str(REGEX_WINDOW_SCAN_INCOMPLETE);
@@ -1068,12 +1268,7 @@ impl WatchJob {
             .duration_ms
             .map(|ms| format!(" It has run for {}.", format_wait_limit(ms)))
             .unwrap_or_default();
-        let tail = output_tail(&snapshot.output_preview);
-        let output = if tail.is_empty() {
-            "No output yet.".to_string()
-        } else {
-            format!("Recent output:\n{tail}")
-        };
+        let output = worker_output(snapshot);
         format!(
             "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ taskId: \"{task_id}\" }}) again to keep waiting (without timeoutMs a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
@@ -1128,6 +1323,15 @@ fn status_name(status: &BgTaskStatus) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn worker_output(snapshot: &BgTaskSnapshot) -> String {
+    let tail = output_tail(&snapshot.output_preview);
+    if tail.is_empty() {
+        "No output yet.".to_string()
+    } else {
+        format!("Recent output:\n{tail}")
+    }
+}
+
 /// The last lines of `output`, so a worker can judge whether a command is stuck.
 fn output_tail(output: &str) -> String {
     let trimmed = output.trim_end();
@@ -1156,6 +1360,24 @@ mod tests {
     #[cfg(unix)]
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
+
+    #[test]
+    fn stop_session_requests_yield_and_cancels_the_watch_executor_token() {
+        for already_waiting in [false, true] {
+            let signal = super::YieldSignal::default();
+            let token = crate::executor::JobCancellation::new();
+            let waiter = already_waiting.then(|| signal.register_waiter(&token));
+            assert!(signal.stop_for_session());
+            let _waiter = waiter.unwrap_or_else(|| signal.register_waiter(&token));
+            assert!(signal.requested());
+            assert!(token.cancel_already_requested());
+            assert!(!signal.is_finished());
+            signal.mark_finished();
+            assert!(signal.is_finished());
+            assert!(!signal.stop_for_session());
+        }
+    }
+
     #[test]
     fn remote_progress_sentences_keep_the_approved_final_period() {
         assert_eq!(
@@ -1344,6 +1566,36 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
+    async fn completion_only_watch_preserves_remote_phase_without_match_language() {
+        let (_dir, mut job, mut snapshot) = approved_terminal_watch_fixture();
+        job.pattern = None;
+        snapshot.info.status = BgTaskStatus::Running;
+        snapshot.exit_code = None;
+        snapshot.remote_phase_note =
+            Some("The remote job is waiting for a free build host (2m 3s so far).".into());
+        let waited = Waited {
+            reason: WaitReason::Timeout,
+            elapsed_ms: 120_009,
+            limit_ms: 120_000,
+            matched: None,
+            scan_incomplete: false,
+            output_skipped: false,
+        };
+        let text = job.render(&snapshot, &waited);
+        assert!(
+            text.contains("Still running after 120009ms of waiting"),
+            "{text}"
+        );
+        assert!(text.contains("the bash.watch_sync_max_ms cap"), "{text}");
+        assert!(!text.contains("without match"), "{text}");
+        assert!(
+            text.ends_with(snapshot.remote_phase_note.as_deref().unwrap()),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
     async fn remote_timeout_metadata_cannot_extend_the_worker_watch_limit() {
         use crate::commands::blocking_wait::ReplyBudget;
         use aft_engine::test_bridge::bash_remote::remote_support::accepted_task_past_runner_timeout_for_test;
@@ -1474,6 +1726,136 @@ mod tests {
         });
         std::fs::write(&layout.paths.stdout, output).unwrap();
         (dir, job)
+    }
+
+    /// Cut the front off the fixture's stdout the way the terminal cap does,
+    /// keeping its last `retain` bytes.
+    fn cut_fixture_stdout(dir: &tempfile::TempDir, retain: u64) -> u64 {
+        let ctx = context(dir.path(), dir.path());
+        with_authenticated_principal(principal(dir.path()), || {
+            let storage = crate::bash_background::task_storage_dir(&ctx);
+            let session = crate::bash_background::persistence::session_tasks_dir(&storage, SESSION);
+            let layout =
+                crate::bash_background::persistence::resolve_task_layout(&session, TASK).unwrap();
+            crate::bash_background::persistence::replace_artifact_with_tail(
+                &layout.paths,
+                TaskArtifact::Stdout,
+                retain,
+            )
+            .unwrap()
+        })
+    }
+
+    /// Scan `job`'s output page by page until it matches or runs out.
+    fn scan_to_end(
+        job: &WatchJob,
+        stdout: &mut StreamScan,
+        stderr: &mut StreamScan,
+    ) -> Option<(String, u64, Option<&'static str>)> {
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        for _ in 0..16 {
+            let found = job.scan(job.pattern.as_ref().unwrap(), &snapshot, stdout, stderr);
+            if found.is_some() || !(stdout.has_more || stderr.has_more) {
+                return found;
+            }
+        }
+        panic!("the scan never finished");
+    }
+
+    #[test]
+    fn approved_watch_follows_a_capture_whose_front_is_cut_mid_scan() {
+        // The match sits in output the watch has not read yet when the cap
+        // removes the front of the file; the removed part is all output the
+        // watch already read.
+        let mut output = vec![b'x'; 4 * PAGE];
+        output[3 * PAGE..3 * PAGE + 11].copy_from_slice(b"FINAL-MATCH");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        let mut stdout = StreamScan::default();
+        let mut stderr = StreamScan::default();
+        for _ in 0..2 {
+            let found = job.scan(
+                job.pattern.as_ref().unwrap(),
+                &snapshot,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert!(found.is_none(), "{found:?}");
+        }
+        assert_eq!(stdout.next, 2 * PAGE as u64);
+
+        let removed = cut_fixture_stdout(&dir, (PAGE + PAGE + PAGE / 2) as u64);
+        assert_eq!(removed, (PAGE + PAGE / 2) as u64);
+        let found = scan_to_end(&job, &mut stdout, &mut stderr);
+        assert_eq!(
+            found,
+            Some((
+                "FINAL-MATCH".into(),
+                (3 * PAGE) as u64 - removed,
+                Some("stdout")
+            )),
+            "the watch must keep reading where it was, at its offset in the cut file"
+        );
+        assert!(!stdout.skipped);
+    }
+
+    #[test]
+    fn approved_watch_reports_output_the_cap_removed_before_it_was_read() {
+        let mut output = vec![b'x'; 4 * PAGE];
+        // Read by nobody: the cap removes it while the watch is on page 2.
+        output[2 * PAGE + 100..2 * PAGE + 111].copy_from_slice(b"FINAL-MATCH");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        let mut stdout = StreamScan::default();
+        let mut stderr = StreamScan::default();
+        for _ in 0..2 {
+            assert!(job
+                .scan(
+                    job.pattern.as_ref().unwrap(),
+                    &snapshot,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .is_none());
+        }
+        cut_fixture_stdout(&dir, PAGE as u64);
+        assert_eq!(scan_to_end(&job, &mut stdout, &mut stderr), None);
+        assert!(stdout.skipped, "the skipped output must be recorded");
+
+        let waited = Waited {
+            reason: WaitReason::Exited,
+            elapsed_ms: 0,
+            limit_ms: 1_000,
+            matched: None,
+            scan_incomplete: false,
+            output_skipped: true,
+        };
+        let response = job.reply("cut", snapshot.clone(), &waited);
+        assert_eq!(response.data["waited"]["scan_incomplete"], json!(true));
+        assert_eq!(
+            response.data["waited"]["scan_incomplete_reason"],
+            json!("output_dropped")
+        );
+        let text = job.render(&snapshot, &waited);
+        assert!(
+            text.contains(OUTPUT_DROPPED_SCAN_INCOMPLETE),
+            "a cut needs its own sentence: {text}"
+        );
+        assert!(
+            !text.contains(REGEX_WINDOW_SCAN_INCOMPLETE),
+            "the regex window sentence does not describe a cut: {text}"
+        );
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {
@@ -1664,7 +2046,12 @@ mod tests {
             waited.scan_incomplete,
             "a 200 KiB match was ruled out by a 64 KiB window"
         );
+        assert!(!waited.output_skipped, "{text}");
         assert!(text.contains(REGEX_WINDOW_SCAN_INCOMPLETE), "{text}");
+        assert!(
+            !text.contains(OUTPUT_DROPPED_SCAN_INCOMPLETE),
+            "the cut sentence does not describe a window drop: {text}"
+        );
     }
 
     #[test]
@@ -1988,6 +2375,7 @@ mod tests {
         assert!(response.data["output"]
             .as_str()
             .unwrap()
+            .to_ascii_lowercase()
             .contains("still running"));
     }
 

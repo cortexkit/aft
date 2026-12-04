@@ -1614,6 +1614,7 @@ mod tests {
             kill_reached: 0,
             kill_state_warning: None,
             remote_cancel: None,
+            stop_evidence: None,
             hard_kill: None,
             elapsed_ms: None,
             remote_job_id: None,

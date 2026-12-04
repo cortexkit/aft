@@ -56,6 +56,56 @@ fn impact(
 }
 
 #[test]
+fn callgraph_formatter_shows_a_count_without_denied_paths() {
+    use crate::protocol::Response;
+    use crate::subc_format::{format_response_with_context, FormatContext};
+    use serde_json::json;
+
+    let ctx = FormatContext {
+        callgraph_op: Some("callers".into()),
+        ..FormatContext::default()
+    };
+    let replies = [
+        Response::success(
+            "cg",
+            json!({"file":"public.rs","symbol":"callee","callers":[],"total_callers":0}),
+        ),
+        Response::error("cg", "target_symbol_not_found", "target symbol not found"),
+    ];
+    for mut reply in replies {
+        let baseline = format_response_with_context("callgraph", &reply, &ctx);
+        reply.data["complete"] = false.into();
+        reply.data["skipped_denied"] = 2.into();
+        let text = format_response_with_context("callgraph", &reply, &ctx);
+        let (notice, body) = text
+            .split_once("\n\n")
+            .expect("count followed by graph reply");
+        assert_eq!(notice, "Incomplete: skipped 2 file(s)");
+        assert!(body.starts_with(&baseline), "{text}");
+    }
+}
+
+#[test]
+fn callgraph_building_reply_suggests_unresolved_alternatives() {
+    let response = building_response("cold-graph");
+    let ctx = super::FormatContext {
+        callgraph_op: Some("callers".into()),
+        ..Default::default()
+    };
+    let rendered = super::format_response_with_context("callgraph", &response, &ctx);
+    assert_eq!(
+        rendered.lines().next(),
+        Some("callers: callgraph_building — Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.")
+    );
+    assert!(!response.success);
+    assert_eq!(
+        response.data["index"],
+        serde_json::json!({"callgraph":{"status":"building","reason":null}})
+    );
+    assert_eq!(response.data.get("results"), Some(&serde_json::Value::Null));
+}
+
+#[test]
 fn rust_smart_pointer_fields_reach_callers_and_impact_without_internal_hints() {
     let (_temp, store) = fixture(&[
         ("Cargo.toml", "[package]\nname = \"pointer-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -215,12 +265,12 @@ fn callgraph_python_import_forms_and_unrelated_names() {
         ("invalid_relative.py", "from .mod import f\n\ndef invalid():\n    f()\n"),
     ]);
     let root = callers(&store, "mod.py", "f", true);
-    assert!(root.contains("3 callers ·"), "{root}");
+    assert!(root.starts_with("3 resolved callers ·"), "{root}");
     for name in ["root_named", "root_module", "local_module"] {
         assert!(root.contains(name), "{root}");
     }
     let package = callers(&store, "pkg/mod.py", "f", true);
-    assert!(package.contains("5 callers ·"), "{package}");
+    assert!(package.starts_with("5 resolved callers ·"), "{package}");
     for name in ["absolute", "relative", "dotted", "local", "parent"] {
         assert!(package.contains(&format!("↳ {name}:")), "{package}");
     }
@@ -228,16 +278,19 @@ fn callgraph_python_import_forms_and_unrelated_names() {
         assert!(!package.contains(&format!("↳ {name}:")), "{package}");
     }
     let unrelated = callers(&store, "unrelated.py", "f", true);
-    assert!(unrelated.starts_with("Incomplete:"), "{unrelated}");
-    assert!(unrelated.contains("analyzed Python code"), "{unrelated}");
-    assert!(unrelated.contains("No resolved callers;"), "{unrelated}");
+    assert!(
+        unrelated.starts_with("No resolved callers.\nProject-wide limit:"),
+        "{unrelated}"
+    );
     assert!(
         unrelated.contains("possible callers, targets not confirmed"),
         "{unrelated}"
     );
     let method = callers(&store, "method_only.py", "Only::f", true);
-    assert!(method.starts_with("Incomplete:"), "{method}");
-    assert!(method.contains("No resolved callers;"), "{method}");
+    assert!(
+        method.starts_with("No resolved callers.\nProject-wide limit:"),
+        "{method}"
+    );
 }
 
 #[test]
@@ -269,7 +322,8 @@ fn callgraph_nonzero_callers_disclose_only_matching_unresolved_names() {
         assert_eq!(note.incomplete_reason, expected);
         let result = impact_result(&store.callgraph(), Path::new("mod.py"), "target", 1, tests).unwrap();
         assert_eq!(result.incomplete.unwrap().incomplete_reason, expected);
-        assert!(callers(&store, "mod.py", "target", tests).starts_with(expected));
+        let rendered = callers(&store, "mod.py", "target", tests);
+        assert!(rendered.starts_with(&format!("1 resolved caller · 1 file group\n{expected}")), "{rendered}");
     }
     let (_temp, store) = fixture(&[(
         "mod.py",
@@ -423,9 +477,9 @@ fn callgraph_zero_callers_discloses_unresolved_sites_but_clean_zero_stays_clean(
         "main.ts",
         "function onlyB() {}\nconst m = { b: onlyB };\nfunction dynamic() { m['b'](); }\n",
     )]);
-    assert_eq!(callers(&store, "main.ts", "onlyB", false), "Incomplete: 1 call site in the analyzed TypeScript code could not be resolved, so a dynamic or indirect call may still reach `onlyB`.\n0 callers · 0 file groups");
+    assert_eq!(callers(&store, "main.ts", "onlyB", false), "0 resolved callers · 0 file groups\nProject-wide limit: 1 call site in the analyzed TypeScript code could not be resolved, so a dynamic or indirect call may still reach `onlyB`.");
     let (_temp, store) = fixture(&[("main.ts", "function onlyB() {}\nconst m = { b: onlyB, c: onlyB };\nfunction dynamic() { m['b'](); m['c'](); }\n")]);
-    assert_eq!(callers(&store, "main.ts", "onlyB", false), "Incomplete: 2 call sites in the analyzed TypeScript code could not be resolved, so a dynamic or indirect call may still reach `onlyB`.\n0 callers · 0 file groups");
+    assert_eq!(callers(&store, "main.ts", "onlyB", false), "0 resolved callers · 0 file groups\nProject-wide limit: 2 call sites in the analyzed TypeScript code could not be resolved, so a dynamic or indirect call may still reach `onlyB`.");
     let (_temp, store) = fixture(&[("main.ts", "function unused() {}\n")]);
     assert_eq!(
         callers(&store, "main.ts", "unused", false),
@@ -436,9 +490,9 @@ fn callgraph_zero_callers_discloses_unresolved_sites_but_clean_zero_stays_clean(
 #[test]
 fn callgraph_zero_callers_lists_same_name_candidates_with_exact_text() {
     for (a_calls, z_calls, expected) in [
-        (0, 1, "No resolved callers; 1 unresolved call site names `target` (possible callers, targets not confirmed).\n  z.py:4 — late"),
-        (2, 1, "No resolved callers; 3 unresolved call sites name `target` (possible callers, targets not confirmed).\n  a.py:4 — early\n  a.py:5 — early\n  z.py:4 — late"),
-        (4, 3, "No resolved callers; 7 unresolved call sites name `target` (possible callers, targets not confirmed).\n  a.py:4 — early\n  a.py:5 — early\n  a.py:6 — early\n  a.py:7 — early\n  z.py:4 — late\nshown 5 of 7 sites (cap) · narrow: includeTests"),
+        (0, 1, "1 unresolved call site names `target` (possible callers, targets not confirmed).\n  z.py:4 — late"),
+        (2, 1, "3 unresolved call sites name `target` (possible callers, targets not confirmed).\n  a.py:4 — early\n  a.py:5 — early\n  z.py:4 — late"),
+        (4, 3, "7 unresolved call sites name `target` (possible callers, targets not confirmed).\n  a.py:4 — early\n  a.py:5 — early\n  a.py:6 — early\n  a.py:7 — early\n  z.py:4 — late\nshown 5 of 7 sites (cap) · narrow: includeTests"),
     ] {
         let a = format!("from missing import target\n\ndef early():\n{}", "    target()\n".repeat(a_calls));
         let z = format!("from missing import target\n\ndef late():\n{}    unrelated()\n", "    target()\n".repeat(z_calls));
@@ -449,8 +503,8 @@ fn callgraph_zero_callers_lists_same_name_candidates_with_exact_text() {
             ("tests/test_calls.py", "from missing import target\n\ndef test_hidden():\n    target()\n"),
             ("other.ts", "function other() { target(); }\n"),
         ]);
-        let general = format!("Incomplete: {} call sites in the analyzed Python code could not be resolved, so a dynamic or indirect call may still reach `target`.", a_calls + z_calls + 1);
-        assert_eq!(callers(&store, "target.py", "target", false), format!("{general}\n{expected}"));
+        let general = format!("Project-wide limit: {} call sites in the analyzed Python code could not be resolved, so a dynamic or indirect call may still reach `target`.", a_calls + z_calls + 1);
+        assert_eq!(callers(&store, "target.py", "target", false), format!("No resolved callers.\n{general}\n{expected}"));
         let with_tests = callers_result(&store.callgraph(), Path::new("target.py"), "target", 1, true).unwrap();
         assert_eq!(with_tests.unresolved_callers.unwrap().total, a_calls + z_calls + 1);
     }
@@ -511,7 +565,7 @@ fn callgraph_unknown_rust_test_status_is_disclosed_not_guessed() {
         "lib.rs",
         "fn target() {}\nfn caller() { target(); }\nfn broken(\n",
     )]);
-    assert_eq!(callers(&store, "lib.rs", "target", false), "Test filtering incomplete: AFT could not tell whether 1 caller site is test code, so it is still shown.\n1 caller · 1 file group\nlib.rs\n  ↳ caller:2");
+    assert_eq!(callers(&store, "lib.rs", "target", false), "1 caller · 1 file group\nTest filtering incomplete: AFT could not tell whether 1 caller site is test code, so it is still shown.\nlib.rs\n  ↳ caller:2");
     assert_eq!(impact(&store, "lib.rs", "target", false), "Test filtering incomplete: AFT could not tell whether 1 caller site is test code, so it is still shown.\n1 affected call site · 1 file\nReaches 1 function with no caller found\nlib.rs:2\n  ↳ caller [root: no caller found]\n  fn caller() { target(); }");
 }
 

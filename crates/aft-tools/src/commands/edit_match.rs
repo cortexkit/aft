@@ -944,6 +944,7 @@ fn handle_glob_edit_match_inner(
         return edit::no_change_response(&req.id);
     }
     pending.retain(|edit| edit.original_source != edit.new_source);
+    crate::concurrent_change::add_write_paths(pending.iter().map(|edit| edit.path.as_path()));
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
 
     let _mutation = crate::runtime_drain::record_leaf_file_mutation(

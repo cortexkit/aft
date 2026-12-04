@@ -1,3 +1,52 @@
+#[tokio::test]
+async fn stop_session_withdraws_only_the_owner_program_shell_approval() {
+    use crate::subc::stop_session;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:stop-shell-approval");
+    let marker = f.head_root.join("late-approval-ran");
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command":format!("printf ran > '{}'", marker.display()), "sandbox":"host"
+            }),
+            9070,
+            escalation_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let request = controlled.request(0).await;
+    let metrics = f.metrics.lock().unwrap()[&9070].clone();
+    let owner = stop_session::key_for_route(&run).unwrap();
+    let carrier =
+        stop_session::key_for_principal(&run.run_owner.as_ref().unwrap().run_principal)
+            .unwrap();
+    assert_ne!(carrier, owner);
+    assert!(metrics.held_bash_calls.stop_approvals(&carrier).is_empty());
+    assert_eq!(
+        metrics.held_bash_calls.stop_approvals(&owner).len(),
+        1,
+        "the owning session can stop its held shell"
+    );
+    wait_for(|| !f.fake.calls("consent.withdraw").is_empty()).await;
+    controlled.answer(&request, "allow_scope");
+    wait_for(|| f.asks().is_empty()).await;
+    assert!(
+        !marker.exists(),
+        "a late approval must not launch the command"
+    );
+    assert!(
+        f.ctx.bash_background().list(0).is_empty(),
+        "no shell was launched"
+    );
+}
+
+
 fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     // The lib-test executable cannot act as the external sandbox launcher.
     // Exercise real process output delivered to scripted calls as late results,
@@ -430,4 +479,28 @@ async fn approved_running_command_does_not_spend_the_permission_allowance() {
     );
     std::fs::write(release, "go").unwrap();
     assert_ne!(late(&f, &run, 9130).await["isError"], true);
+}
+#[tokio::test]
+async fn stop_session_owns_the_terminal_when_program_denial_is_ready_to_send() {
+    use crate::subc::bash::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:denial-stop");
+    let gate = Arc::new(DenialHandoffGate::default());
+    let mut replies = TEST_DENIAL_HANDOFF.scope(gate.clone(), f.send_tool(
+        &run, "bash", json!({"command":"printf not-executed", "sandbox":"host"}), 9072, escalation_dispatch,
+    )).await;
+    held(&mut replies).await;
+    let ask = controlled.request(0).await;
+    controlled.answer(&ask, "deny");
+    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
+    let metrics = f.metrics.lock().unwrap()[&9072].clone();
+    let owner = crate::subc::stop_session::key_for_route(&run).unwrap();
+    let terminals = metrics.held_bash_calls.stop_approvals(&owner);
+    assert_eq!(terminals.len(), 1, "stop owns exactly one terminal");
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), gate.done.notified()).await.unwrap();
+    assert_eq!(*gate.terminal.lock().unwrap(), Some(false), "the denial must not send a second terminal");
 }

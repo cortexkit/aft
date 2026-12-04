@@ -32,8 +32,12 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod watcher_changes;
+mod watcher_drain_phase;
+mod watcher_slice;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
+pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
+pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
@@ -203,6 +207,7 @@ mod cache_recovery;
 mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
+pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
 
@@ -1028,30 +1033,6 @@ impl Default for ConfigurePhaseTiming {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WatcherDrainApplyPhase {
-    #[default]
-    PendingTier2,
-    PendingIndexes,
-    SymbolCache,
-    SearchIndex,
-    SemanticIndex,
-    LspDiagnostics,
-    Complete,
-}
-
-#[derive(Debug, Default)]
-pub(crate) enum WatcherDrainPhase {
-    #[default]
-    Collect,
-    Apply {
-        stage: WatcherDrainApplyPhase,
-        paths: VecDeque<PathBuf>,
-        remaining: usize,
-        oversized_inline_batch: bool,
-    },
-}
-
 #[derive(Debug)]
 enum DeletedRootCleanup {
     Pending(u64),
@@ -1076,34 +1057,6 @@ pub(crate) struct IgnoreRescanGate {
 pub(crate) static IGNORE_RESCAN_GATE: std::sync::OnceLock<
     parking_lot::Mutex<Option<IgnoreRescanGate>>,
 > = std::sync::OnceLock::new();
-
-#[derive(Debug)]
-pub(crate) struct WatcherDrainSliceState {
-    pub(crate) configure_generation: u64,
-    /// Content identity of the configuration this continuation was built
-    /// under. A lifecycle-only generation change (route unbind/rebind with an
-    /// equivalent config) preserves the continuation by REBASING it onto the
-    /// new generation; a content change discards it (the new configuration
-    /// rebuilds artifacts wholesale).
-    pub(crate) configure_content_generation: u64,
-    pub(crate) phase: WatcherDrainPhase,
-    /// Distinguishes a failed LSP lock attempt from entering that phase after
-    /// an earlier phase used up the slice budget.
-    pub(crate) lsp_diagnostics_lock_contended: bool,
-    pub(crate) pending_paths: VecDeque<PathBuf>,
-    pub(crate) ignore_changed: bool,
-    pub(crate) ignore_refresh_due: Option<Instant>,
-    pub(crate) ignore_changed_paths: Vec<PathBuf>,
-    pub(crate) ignore_changed_path_count: usize,
-    pub(crate) rescan_required: bool,
-    pub(crate) rescan_ignore_checked: bool,
-    pub(crate) ignore_scan: Option<crossbeam_channel::Receiver<PreparedGitignoreRebuild>>,
-    pub(crate) rescan_reason: crate::watcher_filter::RescanReason,
-    pub(crate) status_changed: bool,
-    pub(crate) scheduler_changed_path_count: usize,
-    pub(crate) semantic_refresh_paths: Vec<PathBuf>,
-    pub(crate) path_slice_count: usize,
-}
 
 /// File changes the call graph has not taken yet, as root-relative paths with
 /// `/` separators. See [`AppContext::pending_changes_for_query`].
@@ -1313,67 +1266,6 @@ fn wait_on_unbound_teardown_persist_gate_for_test(root: Option<&Path>) {
     if let Some((reached, release)) = gate {
         let _ = reached.send(());
         let _ = release.recv_timeout(Duration::from_secs(30));
-    }
-}
-
-impl WatcherDrainSliceState {
-    pub(crate) fn new(configure_generation: u64, configure_content_generation: u64) -> Self {
-        Self {
-            configure_generation,
-            configure_content_generation,
-            phase: WatcherDrainPhase::Collect,
-            lsp_diagnostics_lock_contended: false,
-            pending_paths: VecDeque::new(),
-            ignore_changed: false,
-            ignore_refresh_due: None,
-            ignore_changed_paths: Vec::new(),
-            ignore_changed_path_count: 0,
-            rescan_required: false,
-            rescan_ignore_checked: false,
-            ignore_scan: None,
-            rescan_reason: crate::watcher_filter::RescanReason::Unknown,
-            status_changed: false,
-            scheduler_changed_path_count: 0,
-            semantic_refresh_paths: Vec::new(),
-            path_slice_count: 0,
-        }
-    }
-
-    pub(crate) fn retire_ignored_paths(&mut self, keep: &impl Fn(&PathBuf) -> bool) -> usize {
-        let mut dropped = 0;
-        let before = self.pending_paths.len();
-        self.pending_paths.retain(keep);
-        dropped += before - self.pending_paths.len();
-        if let WatcherDrainPhase::Apply {
-            paths, remaining, ..
-        } = &mut self.phase
-        {
-            // The deque rotates processed paths behind the unprocessed prefix.
-            // Preserve that boundary when retiring a continuation between slices.
-            let mut position = 0;
-            let mut remaining_kept = 0;
-            let before = paths.len();
-            paths.retain(|path| {
-                let retain = keep(path);
-                if position < *remaining && retain {
-                    remaining_kept += 1;
-                }
-                position += 1;
-                retain
-            });
-            *remaining = remaining_kept;
-            dropped += before - paths.len();
-        }
-        let before = self.semantic_refresh_paths.len();
-        self.semantic_refresh_paths.retain(keep);
-        dropped + before - self.semantic_refresh_paths.len()
-    }
-
-    pub(crate) fn has_pending_work(&self) -> bool {
-        !matches!(self.phase, WatcherDrainPhase::Collect)
-            || !self.pending_paths.is_empty()
-            || self.ignore_changed
-            || self.rescan_required
     }
 }
 
@@ -1891,7 +1783,8 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
-use checkout_suggestion::checkout_counterpart;
+mod path_access;
+use path_access::resolve_with_existing_ancestors;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -1929,31 +1822,6 @@ fn relative_components_under_root(path: &Path) -> Option<PathBuf> {
         relative.push(component.as_os_str());
     }
     Some(relative)
-}
-
-fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail_segments = Vec::new();
-
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail_segments.push(name.to_owned());
-        } else {
-            break;
-        }
-
-        existing = match existing.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => break,
-        };
-    }
-
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
-    for segment in tail_segments.into_iter().rev() {
-        resolved.push(segment);
-    }
-
-    resolved
 }
 
 fn path_error_response(
@@ -2670,12 +2538,8 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    /// Repositories outside this root that `aft_search` was asked about,
-    /// each answered from its own checkout in the data layer, by root (see
-    /// `commands::data_search::ExternalSearch`). Released when idle.
-    data_external: parking_lot::Mutex<
-        std::collections::HashMap<PathBuf, Arc<crate::parent_search::external::ExternalSearch>>,
-    >,
+    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3216,7 +3080,8 @@ impl AppContext {
             data_layer_followed_configure: AtomicU64::new(0),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
-            data_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            data_external: Default::default(),
+            side_callgraphs: Default::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),
@@ -4483,38 +4348,6 @@ impl AppContext {
     /// The frame-loop scheduler keeps its fully nonblocking probe above.
     pub(crate) fn watcher_drain_has_work_snapshot(&self) -> bool {
         self.watcher_drain_has_work_inner(true)
-    }
-
-    fn watcher_drain_has_work_inner(&self, wait_for_metadata: bool) -> bool {
-        let cleanup_pending = watcher_metadata_probe(&self.deleted_root_cleanup, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterCleanupProbe);
-        }).is_none_or(|cleanup| {
-            matches!(
-                *cleanup,
-                Some(DeletedRootCleanup::Pending(generation) | DeletedRootCleanup::Inconclusive(generation))
-                    if generation == self.configure_generation()
-            )
-        });
-        let receiver_pending = watcher_metadata_probe(&self.watcher_rx, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterReceiverProbe);
-        })
-        .is_none_or(|slot| slot.as_ref().is_some_and(|rx| !rx.is_empty()));
-        cleanup_pending || receiver_pending || {
-            let slot = watcher_metadata_probe(&self.watcher_drain_slice, wait_for_metadata, || {
-                #[cfg(any(test, feature = "test-support"))]
-                pending_capture_boundary_for_test(PendingCaptureBoundary::AfterContinuationProbe);
-            });
-            slot.is_none_or(|slot| {
-                slot.as_ref().is_some_and(|state| {
-                    state.has_pending_work()
-                        || state.ignore_refresh_due.is_some_and(|due| {
-                            crate::runtime_drain::ignore_rule_refresh_now() >= due
-                        })
-                })
-            })
-        }
     }
 
     pub fn lsp_drain_has_work(&self) -> bool {
@@ -6451,24 +6284,6 @@ impl AppContext {
         slot.clone()
     }
 
-    /// The search of the repository at `root`, outside this context's root,
-    /// on the data layer: the one this context holds, or `bind()`'s, kept
-    /// until the context's idle handles are released. A `None` from `bind`
-    /// is not kept, so the next query looks again.
-    pub(crate) fn external_data_search(
-        &self,
-        root: &Path,
-        bind: impl FnOnce() -> Option<crate::parent_search::external::ExternalSearch>,
-    ) -> Option<Arc<crate::parent_search::external::ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.get(root) {
-            return Some(Arc::clone(search));
-        }
-        let search = Arc::new(bind()?);
-        external.insert(root.to_path_buf(), Arc::clone(&search));
-        Some(search)
-    }
-
     /// Makes `checkout` this context's checkout in the data layer, kept
     /// until another is pinned: for the search engine a parent folder's
     /// session runs for one child repository, which answers from the
@@ -7926,63 +7741,7 @@ impl AppContext {
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
         runtime: WatcherThreadHandle,
     ) {
-        self.install_watcher_runtime_inner(rx, runtime, None);
-    }
-
-    pub fn install_watcher_runtime_with_thread_id(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        thread_id: std::thread::ThreadId,
-    ) {
-        self.install_watcher_runtime_inner(rx, runtime, Some(thread_id));
-    }
-
-    fn install_watcher_runtime_inner(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        _thread_id: Option<std::thread::ThreadId>,
-    ) {
-        let root = self.watcher_root_path();
-        // Changes made while no watcher was installed were not observable.
-        crate::lsp::manager::invalidate_applicability_walk(
-            &root,
-            crate::lsp::manager::InvalidationCause::WatcherInstalled,
-        );
-        let gitignore_generation = self.gitignore_generation.load(Ordering::SeqCst);
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let replaced = self.watcher_thread.lock().replace(runtime);
-        self.app.watcher_started();
-        if let Some(runtime) = replaced {
-            Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
-        }
-        *self.watcher_rx.lock() = Some(rx);
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
-            root,
-            gitignore_generation,
-            #[cfg(any(test, feature = "test-support"))]
-            thread_id: _thread_id,
-        });
-    }
-
-    pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live
-            && self.watcher_rx.lock().is_some()
-            && self
-                .watcher_runtime_identity
-                .lock()
-                .as_ref()
-                .is_some_and(|identity| {
-                    identity.root == root && identity.gitignore_generation == gitignore_generation
-                })
+        self.install_watcher_runtime_inner(rx, runtime, None, None, None);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -8040,21 +7799,6 @@ impl AppContext {
         });
     }
 
-    fn take_watcher_runtime(&self) -> Option<WatcherThreadHandle> {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let runtime = self.watcher_thread.lock().take();
-        *self.watcher_rx.lock() = None;
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher.lock() = None;
-        if let Some(identity) = self.watcher_runtime_identity.lock().take() {
-            crate::lsp::manager::invalidate_applicability_walk(
-                &identity.root,
-                crate::lsp::manager::InvalidationCause::WatcherRemoved,
-            );
-        }
-        runtime
-    }
-
     /// Stop the watcher runtime without waiting on its OS thread. Shutdown and
     /// the bounded join run on a detached reaper so configure and transport
     /// loops never wait on FSEvents or inotify teardown.
@@ -8080,7 +7824,11 @@ impl AppContext {
             *rx = None;
             *slice = None;
             *watcher = None;
-            Some((thread.take(), identity.take()))
+            let runtime = thread.take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
+            Some((runtime, identity.take()))
         })();
         let Some((runtime, identity)) = taken else {
             return false;
@@ -8113,6 +7861,9 @@ impl AppContext {
                 return false;
             }
             let runtime = self.watcher_thread.lock().take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
             *self.watcher_rx.lock() = None;
             *self.watcher_drain_slice.lock() = None;
             *self.watcher.lock() = None;
@@ -8390,85 +8141,6 @@ impl AppContext {
         root: &crate::path_identity::ProjectRootId,
     ) -> bool {
         self.try_evict_idle_artifacts_for_root(Some(root), false)
-    }
-
-    fn try_evict_idle_artifacts_for_root(
-        &self,
-        deleted_root: Option<&crate::path_identity::ProjectRootId>,
-        allow_standing: bool,
-    ) -> bool {
-        if self
-            .try_artifact_eviction_blocker_for_root(true, deleted_root, allow_standing)
-            .is_some()
-        {
-            return false;
-        }
-        let Some(mut semantic_index) = try_write_unpoisoned(&self.semantic_index) else {
-            return false;
-        };
-        let Some(mut backup) = self.backup.try_lock() else {
-            return false;
-        };
-        let Some(mut embedding_model) = self.semantic_embedding_model.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_events) = self.semantic_refresh_event_rx.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_requests) = self.semantic_refresh_tx.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_worker) = self.semantic_refresh_worker.try_lock() else {
-            return false;
-        };
-        // The checkout rebuilds its in-memory state from disk on the next use.
-        let Some(mut data_checkout) = self.data_checkout.try_lock() else {
-            return false;
-        };
-        let Some(mut data_external) = self.data_external.try_lock() else {
-            return false;
-        };
-        if !self.search_exact_memo.try_clear_idle() {
-            return false;
-        }
-        if !allow_standing
-            && !self.canonical_cache_root.try_lock().is_some_and(|root| {
-                root.as_deref()
-                    .is_none_or(crate::semantic_index::try_retire_root_embedding_state)
-            })
-        {
-            return false;
-        }
-        semantic_index.take();
-        backup.release_memory();
-        let released = (
-            embedding_model.take(),
-            refresh_events.take(),
-            refresh_requests.take(),
-            refresh_worker.take(),
-            data_checkout.take(),
-            std::mem::take(&mut *data_external),
-        );
-        self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
-        self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
-        self.invalidate_semantic_refresh_probe();
-        drop((
-            embedding_model,
-            refresh_events,
-            refresh_requests,
-            refresh_worker,
-            data_checkout,
-            data_external,
-        ));
-        // Native session and worker teardown may block; keep both off the frame loop.
-        let _ = std::thread::Builder::new()
-            .name("aft-embedding-release".into())
-            .spawn(move || drop(released));
-        drop((semantic_index, backup));
-        self.inspect_manager.evict_idle_caches();
-        self.reset_symbol_cache();
-        self.clear_tsconfig_membership_cache();
-        true
     }
 
     /// Test seam for the serialized real-watcher integration suite. Production
@@ -9255,6 +8927,7 @@ impl AppContext {
                 ReadPathPurpose::File,
                 true,
                 true,
+                None,
             )?;
             return Ok((rooted, identity));
         };
@@ -9294,6 +8967,7 @@ impl AppContext {
             ReadPathPurpose::File,
             true,
             true,
+            None,
         )?;
         Ok((resolved, identity))
     }
@@ -9469,6 +9143,7 @@ impl AppContext {
                         purpose,
                         false,
                         allow_approval,
+                        Some(path_access::checked_read_path(req_id, path, &rooted)?),
                     )?;
                     return Ok(resolved);
                 }
@@ -9481,43 +9156,18 @@ impl AppContext {
                 purpose,
                 false,
                 allow_approval,
+                None,
             )?;
             return Ok(rooted);
         };
 
-        // Resolve the path (follow symlinks, normalize ..). If canonicalization
-        // fails, inspect existing components without following symlinks first.
-        // Then resolve the nearest existing ancestor without letting a broken
-        // symlink escape the project root.
-        let resolve = |req_id: &str, path: &Path, resolved_root: &Path, raw_root: &Path| {
-            match std::fs::canonicalize(path) {
-                Ok(resolved) => Ok(resolved),
-                Err(_) => {
-                    reject_escaping_symlink(req_id, path, path, resolved_root, raw_root)?;
-                    Ok(resolve_with_existing_ancestors(path))
-                }
-            }
-        };
-        let resolved = if crate::bounded_io::current().is_some() {
-            // Even authorization's symlink/ancestor probes can block on a
-            // remote volume. Keep the work owned and fail closed on timeout;
-            // never fall back to a lexical authorization after a timed-out stat.
-            let id = req_id.to_string();
-            let owned_resolved_root = resolved_root.clone();
-            let owned_raw_root = raw_root.clone();
-            crate::bounded_io::run(&path_for_resolution, None, move |path| {
-                Ok(resolve(&id, &path, &owned_resolved_root, &owned_raw_root))
-            })
-            .map_err(|error| {
-                crate::protocol::Response::error(
-                    req_id,
-                    crate::bounded_io::timeout_code(&error),
-                    error.to_string(),
-                )
-            })??
-        } else {
-            resolve(req_id, &path_for_resolution, &resolved_root, &raw_root)?
-        };
+        let (resolved, read_resolution) = path_access::resolve_restricted(
+            req_id,
+            &path_for_resolution,
+            resolved_root,
+            raw_root,
+            artifact_session_id.is_some(),
+        )?;
 
         self.check_path_access(
             req_id,
@@ -9527,6 +9177,7 @@ impl AppContext {
             purpose,
             false,
             allow_approval,
+            read_resolution,
         )?;
         Ok(resolved)
     }
@@ -9857,29 +9508,6 @@ impl AppContext {
         ))
     }
 
-    fn checkout_path_suggestion(
-        &self,
-        original: &Path,
-        operation: crate::access_policy::AccessOperation,
-    ) -> Option<PathBuf> {
-        if !original.has_root() || !self.current_call_is_worker() {
-            return None;
-        }
-        let checkout = self.checkout_root_for_message()?;
-        let indexed = (operation == crate::access_policy::AccessOperation::Read)
-            .then(|| self.data_checkout.lock().clone())
-            .flatten();
-        if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(original, None, move |path| {
-                Ok(checkout_counterpart(&path, &checkout, indexed.as_deref()))
-            })
-            .ok()
-            .flatten()
-        } else {
-            checkout_counterpart(original, &checkout, indexed.as_deref())
-        }
-    }
-
     /// Authorize the repository location of a historical read without resolving
     /// today's symlinks. The current target's permission cannot authorize the
     /// different content stored under the original name in a commit.
@@ -9960,6 +9588,7 @@ impl AppContext {
         purpose: ReadPathPurpose,
         preserve_final: bool,
         allow_approval: bool,
+        read_resolution: Option<crate::policy_path::ReadPathResolution>,
     ) -> Result<PathBuf, crate::protocol::Response> {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
@@ -9971,9 +9600,7 @@ impl AppContext {
             return Err(response);
         }
         // A relative path names a file under the project root, which is where
-        // the tools resolve it. Judge that location, not one under the
-        // daemon's working directory: when root restriction is off the path
-        // arrives here exactly as the caller spelled it.
+        // the tools resolve it. Judge that location, not the daemon's cwd.
         let rooted;
         let resolved = if resolved.is_relative() {
             rooted = self.resolve_relative_path(resolved);
@@ -9990,31 +9617,14 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let identify = move |resolved: PathBuf| {
-            if preserve_final {
-                // Resolve the parent before removing dot components: link/.. can
-                // name the target's parent, not the link's containing directory.
-                match (resolved.parent(), resolved.file_name()) {
-                    (Some(parent), Some(name)) => policy_path(parent).join(name),
-                    _ => policy_path(&resolved),
-                }
-            } else {
-                policy_path(&resolved)
-            }
-        };
-        let identity = if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(resolved, None, move |path| Ok(identify(path))).map_err(
-                |error| {
-                    crate::protocol::Response::error(
-                        req_id,
-                        crate::bounded_io::timeout_code(&error),
-                        error.to_string(),
-                    )
-                },
-            )?
-        } else {
-            identify(resolved.to_path_buf())
-        };
+        let (identity, links) = path_access::checked_access_paths(
+            req_id,
+            original,
+            resolved,
+            preserve_final,
+            operation,
+            read_resolution,
+        )?;
         let owned_tool_output = artifact_session.is_some_and(|session| {
             self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
         });
@@ -10059,6 +9669,7 @@ impl AppContext {
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
         let mut policy = self.shared_access_policy(req_id)?;
+        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
         // A lost thread-local route must not turn a known plugin host into the
         // legacy CLI allow path, even if that root's config has no harness yet.
         // It is reported after the policy decision so a path the policy denies
@@ -10141,21 +9752,13 @@ impl AppContext {
                 scope.log_retry_refusal(operation, &identity, reason);
             }
         }
-        // Preserve the existing path_outside_root response when root restriction
-        // already denied this path. The protected path is still rejected; changing
-        // the error spelling must never turn a floor denial into a consent request.
         if decision == AccessDecision::Deny(AccessDenial::Floor)
-            && self.request_outside_roots(req_id) == crate::access_policy::OutsideRoots::Deny
-            && !policy.roots.iter().any(|root| identity.starts_with(root))
             && !(operation == AccessOperation::Read && owned_artifact)
         {
-            let root = self
-                .config()
-                .project_root
-                .as_ref()
-                .map(|root| self.resolved_path_restriction_root(root));
-            if let Some(root) = root {
-                return Err(path_error_response(req_id, original, &root));
+            if let Some(response) =
+                path_access::floor_outside_root(self, req_id, original, &identity, &policy)
+            {
+                return Err(response);
             }
         }
         match decision {
@@ -10434,7 +10037,10 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate(self),
         );
-        Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer)
+        let data_layer = self.with_external_checkout_memory(data_layer, false);
+        Self::memory_root_snapshot_from(estimates)
+            .with_data_layer(data_layer)
+            .with_watch_runtime_bytes(self.watch_runtime_bytes())
     }
 
     /// Adds the data layer's text, call-graph and meaning bytes to this
@@ -10567,6 +10173,7 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate_for_rollup(self),
         );
+        let data_layer = self.with_external_checkout_memory(data_layer, true);
         let measured_age_ms = measured_age_ms.max(
             data_layer
                 .as_ref()
@@ -10574,10 +10181,14 @@ impl AppContext {
                 .copied()
                 .unwrap_or(0),
         );
+        let watch_runtime_bytes = self.watch_runtime_bytes();
         let rollup = Self::memory_root_rollup_from(&estimates, data_layer.as_ref())
+            .with_watch_runtime_bytes(watch_runtime_bytes)
             .with_measured_age_ms(measured_age_ms);
         (
-            Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer),
+            Self::memory_root_snapshot_from(estimates)
+                .with_data_layer(data_layer)
+                .with_watch_runtime_bytes(watch_runtime_bytes),
             rollup,
         )
     }
@@ -10855,6 +10466,65 @@ mod health_snapshot_test_support {
 #[cfg(test)]
 mod memory_estimate_tests {
     use super::*;
+
+    #[test]
+    fn memory_retention_parent_idle_release_drops_children_and_keeps_watcher_gap() {
+        use crate::data_layer::{checkout::Planes, parent::search_children, surfaces::index_root};
+
+        let parent = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let child = parent.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let child = child.canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&child)
+            .status()
+            .unwrap()
+            .success());
+        index_root(&child, storage.path(), Planes::ALL).unwrap();
+        let parent = parent.path().canonicalize().unwrap();
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        let open = || {
+            let mut searches = search_children(&ctx, &parent, &[&child], None);
+            let search = searches.pop().unwrap();
+            assert!(matches!(
+                search.text,
+                crate::data_layer::parent_session::Plane::Ready(_)
+            ));
+            search.checkout.unwrap()
+        };
+        let old = Arc::downgrade(&open());
+        assert!(old.upgrade().is_some());
+        ctx.mark_watcher_gap_pending();
+        let gap = ctx.watcher_gap_epoch();
+
+        assert!(ctx.try_evict_idle_artifacts());
+        assert!(
+            ctx.data_children().bound().is_empty(),
+            "child slot survived idle release"
+        );
+        assert_eq!(ctx.watcher_gap_epoch(), gap);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "old checkout survived background teardown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        ctx.rescan_after_watcher_gap(ctx.configure_generation(), gap);
+        assert!(!ctx.watcher_gap_pending());
+        assert!(!std::ptr::eq(open().as_ref(), old.as_ptr()));
+    }
 
     #[test]
     fn query_cache_memory_is_attributed_and_released_by_idle_eviction() {
@@ -14290,6 +13960,60 @@ mod watcher_runtime_state_tests {
 
     fn test_context() -> AppContext {
         AppContext::new(Box::new(StubProvider), Config::default())
+    }
+
+    #[test]
+    fn memory_census_reports_installed_watcher_inbox_slots() {
+        use crate::watcher_filter::{self, WatcherFilterConfig, RAW_INBOX_CAPACITY};
+        use std::sync::mpsc;
+
+        let ctx = test_context();
+        assert_eq!(ctx.memory_root_snapshot().watch_runtime_bytes, Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let config = WatcherFilterConfig::new(root.path().to_path_buf(), None);
+        let matcher = ctx.shared_gitignore();
+        let (dispatch_tx, dispatch_rx) = watcher_filter::watcher_dispatch_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let (queued, ready) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            watcher_filter::run_watcher_thread(
+                config,
+                Vec::new(),
+                matcher,
+                Arc::new(AtomicU64::new(0)),
+                dispatch_tx,
+                thread_shutdown,
+                move |_root, _extra_paths, sender| {
+                    // The filter cannot drain until attachment finishes.
+                    for _ in 0..RAW_INBOX_CAPACITY {
+                        sender
+                            .send(Ok(notify::Event::new(notify::EventKind::Any)))
+                            .unwrap();
+                    }
+                    queued.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(30)).unwrap();
+                    Ok::<_, std::io::Error>(sender)
+                },
+            );
+        });
+        ctx.install_watcher_runtime(dispatch_rx, WatcherThreadHandle::new(shutdown, join));
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (snapshot, rollup) = ctx.memory_root_snapshot_and_rollup();
+        let expected =
+            (RAW_INBOX_CAPACITY * std::mem::size_of::<notify::Result<notify::Event>>()) as u64;
+        assert_eq!(snapshot.watch_runtime_bytes, Some(expected));
+        assert_eq!(rollup.attributed_bytes, snapshot.attributed_bytes);
+        assert_eq!(
+            rollup.attributed_bytes,
+            snapshot.with_watch_runtime_bytes(Some(0)).attributed_bytes + expected
+        );
+
+        ctx.stop_watcher_runtime();
+        release.send(()).unwrap();
+        assert_eq!(ctx.memory_root_snapshot().watch_runtime_bytes, Some(0));
     }
 
     #[test]

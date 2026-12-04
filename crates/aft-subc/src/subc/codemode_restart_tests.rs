@@ -121,7 +121,8 @@ impl Restart {
             .unwrap(),
             // Admission arms a Tokio timer from this timestamp. Keep it on
             // the runtime clock even after a test advances and resumes time.
-            phase_trace: PhaseTrace::new(tokio::time::Instant::now().into_std()),
+            phase_trace: PhaseTrace::new(tokio::time::Instant::now().into_std())
+                .with_arrival_order(self.corr),
             parsed_body: Default::default(),
             confinement: None,
             launch_restore: None,
@@ -277,6 +278,56 @@ fn rebind(runner: &RouteIdentity, session: &str, disabled: &str) -> RouteIdentit
     }
     data.disabled_tools = Arc::new(vec![disabled.into()]);
     updated
+}
+
+#[tokio::test]
+async fn stop_session_fences_an_unresolved_program_only_when_its_owner_matches() {
+    let mut matching = Restart::new(false, true, |_, _| {});
+    let owner = crate::subc::stop_session::key_for_route(&matching.runner).unwrap();
+    let pending = matching.start();
+    assert!(matches!(pending, FrameAdmission::Deferred));
+    let lookup = matching.request().await;
+    let stop_order = matching.corr;
+    matching.waits.fence_owner(&owner, stop_order);
+    matching.corr += 1;
+    matching.answer(
+        lookup,
+        ScopeStatus::Live,
+        Some(matching.runner.scope.as_ref().unwrap().scope_epoch),
+    );
+    let refusal = error(matching.finish(pending).await);
+    assert_eq!(refusal.code, "not_started");
+    assert_eq!(refusal.detail.unwrap()["reason"], "cancelled");
+
+    let later = matching.start();
+    let admitted = effective(matching.finish(later).await);
+    assert_eq!(
+        crate::subc::stop_session::key_for_route(&admitted).unwrap(),
+        owner
+    );
+    matching.waits.prune_stop_fences();
+    assert!(!matching.waits.owner_was_stopped(&owner, stop_order - 1));
+
+    let mut foreign = Restart::new(false, true, |_, _| {});
+    let pending = foreign.start();
+    assert!(matches!(pending, FrameAdmission::Deferred));
+    let lookup = foreign.request().await;
+    let other = cortexkit_role_tool_provider::stop_session::SessionKey::new(
+        &owner.principal,
+        &owner.harness,
+        "different-session",
+    );
+    foreign.waits.fence_owner(&other, foreign.corr);
+    foreign.answer(
+        lookup,
+        ScopeStatus::Live,
+        Some(foreign.runner.scope.as_ref().unwrap().scope_epoch),
+    );
+    let admitted = effective(foreign.finish(pending).await);
+    assert_eq!(
+        crate::subc::stop_session::key_for_route(&admitted).unwrap(),
+        owner
+    );
 }
 
 #[tokio::test]

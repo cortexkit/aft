@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import type { BridgePool, ToolCallOptions } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { astTools } from "../packages/opencode-plugin/src/tools/ast.ts";
-import { createBashStatusTool, createBashTool } from "../packages/opencode-plugin/src/tools/bash.ts";
+import { createBashKillTool, createBashStatusTool, createBashTool } from "../packages/opencode-plugin/src/tools/bash.ts";
 import { conflictTools } from "../packages/opencode-plugin/src/tools/conflicts.ts";
 import { createReadTool, hoistedTools } from "../packages/opencode-plugin/src/tools/hoisted.ts";
 import { inspectTools } from "../packages/opencode-plugin/src/tools/inspect.ts";
@@ -40,6 +40,7 @@ const HOME_ROOT_TOKEN = "<HOME>";
 type BareToolName =
   | "status"
   | "bash"
+  | "bash_kill"
   | "bash_status"
   | "read"
   | "write"
@@ -314,6 +315,7 @@ function tools(ctx: PluginContext): Record<BareToolName, ToolDefinition | undefi
     status: undefined,
     bash: createBashTool(ctx),
     bash_status: createBashStatusTool(ctx),
+    bash_kill: createBashKillTool(ctx),
     read: createReadTool(ctx),
     write: hoisted.write,
     edit: hoisted.edit,
@@ -585,7 +587,19 @@ const BASH_OUTCOMES = [
   ["local", "the command started locally; AFT lost track of it: injected running-metadata failure after spawn; never rerun"],
 ] as const;
 
+const ZOOM_AMBIGUITY_MENU = [
+  "symbol 'run' is ambiguous (2 candidates) and cannot choose a body. Retrying this exact zoom call will fail again. Pick one of these qualified names and pass the backticked name as `symbols`:",
+  "- `run` — function run(): void (lines 3-5)",
+  "- `Worker.run` — run(): Promise<void> (lines 9-11)",
+].join("\n");
+
 const FORMAT_CASES: FormatCase[] = [
+  {
+    name: "bash_kill_unknown_outcome",
+    tool_name: "bash_kill",
+    agent_args: { taskId: "bash-unknown" },
+    native_response_json: { id: "1", success: true, task_id: "bash-unknown", status: "fate_unknown" },
+  },
   {
     name: "bash_running_remote_job_status",
     tool_name: "bash_status",
@@ -732,7 +746,7 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "zoom_multitarget_partial_format", tool_name: "zoom", agent_args: { targets: [{ path: "src/main.ts", symbol: "run" }, { path: "docs/guide.md", symbol: "missing" }] }, content_files: [`${PROJECT_ROOT}/src/main.ts`, `${PROJECT_ROOT}/docs/guide.md`], native_response_json: { id: "1", success: true, text: `Incomplete zoom results: one or more symbols failed.\n\nsrc/main.ts:1-3 [function run]\n\n1: function run() {\n2:   return 1;\n3: }\n\nSymbol "missing" not found in docs/guide.md: symbol 'missing' not found`, targets: [{ targetLabel: "src/main.ts", name: "run", response: { id: "run", success: true, name: "run", kind: "function", range: { start_line: 1, end_line: 3 }, content: "function run() {\n  return 1;\n}", context_before: [], context_after: [], annotations: { calls_out: [], called_by: [] } } }, { targetLabel: "docs/guide.md", name: "missing", response: { id: "missing", success: false, code: "symbol_not_found", message: "symbol 'missing' not found" } }] } },
   { name: "zoom_multitarget_file_error_format", tool_name: "zoom", agent_args: { targets: [{ path: "src/main.ts", symbol: "run" }, { path: "missing.ts", symbol: "run" }] }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, text: `Incomplete zoom results: one or more symbols failed.\n\nsrc/main.ts:1-3 [function run]\n\n1: function run() {\n2:   return 1;\n3: }\n\nSymbol "run" not found in missing.ts: file not found: <PROJECT_ROOT>/missing.ts`, targets: [{ targetLabel: "src/main.ts", name: "run", response: { id: "run", success: true, name: "run", kind: "function", range: { start_line: 1, end_line: 3 }, content: "function run() {\n  return 1;\n}", context_before: [], context_after: [], annotations: { calls_out: [], called_by: [] } } }, { targetLabel: "missing.ts", name: "run", response: { id: "missing-file", success: false, code: "file_not_found", message: "file not found: <PROJECT_ROOT>/missing.ts" } }] } },
   { name: "zoom_large_container_member_menu_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "BigContainer" }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, text: `src/main.ts:1-200 [class BigContainer]\n\n  1: class BigContainer (2 members) — member-signature menu; zoom a member for its body\n  2: BigContainer\n  3:   .BigContainer.methodOne(): number\n  4:   .BigContainer.methodTwo(): void`, name: "BigContainer", kind: "class", range: { start_line: 1, end_line: 200 }, content: "class BigContainer (2 members) — member-signature menu; zoom a member for its body\nBigContainer\n  .BigContainer.methodOne(): number\n  .BigContainer.methodTwo(): void", context_before: [], context_after: [], annotations: { calls_out: [], called_by: [] } } },
-  { name: "zoom_ambiguous_name_candidates_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "run" }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, text: `src/main.ts:1-1 [ambiguous_symbol run]\n\n1: symbol 'run' is ambiguous (2 candidates) — zoom a qualified name for its body\n2: - run() — function run(): void\n3: - Worker.run() — method run(): Promise<void>`, name: "run", kind: "ambiguous_symbol", content: "symbol 'run' is ambiguous (2 candidates) — zoom a qualified name for its body\n- run() — function run(): void\n- Worker.run() — method run(): Promise<void>", context_before: [], context_after: [], annotations: { calls_out: [], called_by: [] }, candidates: [{ name: "run", qualified_name: "run", kind: "function", signature: "run(): void" }, { name: "run", qualified_name: "Worker.run", kind: "method", signature: "run(): Promise<void>" }] } },
+  { name: "zoom_ambiguous_name_candidates_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "run" }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, text: "src/main.ts\n\n" + ZOOM_AMBIGUITY_MENU, name: "run", kind: "ambiguous_symbol", content: ZOOM_AMBIGUITY_MENU, context_before: [], context_after: [], annotations: { calls_out: [], called_by: [] }, candidates: [{ name: "run", qualified_name: "run", kind: "function", signature: "function run(): void", range: { start_line: 3, end_line: 5 } }, { name: "run", qualified_name: "Worker.run", kind: "method", signature: "run(): Promise<void>", range: { start_line: 9, end_line: 11 } }] } },
   { name: "zoom_single_symbol_not_found_error", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "missing" }, native_response_json: { id: "1", success: false, code: "symbol_not_found", message: "symbol 'missing' not found, did you mean: [run]" } },
   { name: "callgraph_callers_format", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "leaf" }, native_response_json: { id: "1", success: true, total_callers: 3, depth_limited: true, truncated: 2, hub_summary: { message: "Showing first 20 callers; 7 omitted high-fan-in callers." }, callers: [{ file: `${PROJECT_ROOT}/src/main.ts`, callers: [{ symbol: "run", line: 12 }, { symbol: "run", line: 9 }, { symbol: "fallback", line: 30, resolved_by: "name_match" }] }, { file: `${HOME_ROOT}/aft-callgraph-home.ts`, callers: [{ symbol: "homeCaller", line: 5 }] }] } },
   { name: "callgraph_call_tree_format", tool_name: "callgraph", agent_args: { op: "call_tree", filePath: "src/main.ts", symbol: "run", includeUnresolved: true }, native_response_json: { id: "1", success: true, name: "run", file: `${PROJECT_ROOT}/src/main.ts`, line: 1, depth_limited: true, truncated: 1, children: [{ name: "helper", file: `${PROJECT_ROOT}/src/helper.ts`, line: 4, resolved_by: "name_match", children: [{ name: "external", file: `${PROJECT_ROOT}/src/helper.ts`, line: 5, resolved: false, children: [] }] }] } },
@@ -744,7 +758,7 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "callgraph_trace_data_format", tool_name: "callgraph", agent_args: { op: "trace_data", filePath: "src/main.ts", symbol: "run", expression: "value" }, native_response_json: { id: "1", success: true, depth_limited: true, hops: [{ variable: "value", flow_type: "origin", symbol: "run", file: `${PROJECT_ROOT}/src/main.ts`, line: 2 }, { variable: "input", flow_type: "param", symbol: "helper", file: `${PROJECT_ROOT}/src/helper.ts`, line: 7, approximate: true, resolved_by: "name_match" }] } },
   { name: "callgraph_symbol_not_found_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "missing" }, native_response_json: { id: "1", success: false, code: "symbol_not_found", message: "callers: symbol 'missing' not found" } },
   { name: "callgraph_ambiguous_target_error", tool_name: "callgraph", agent_args: { op: "trace_to_symbol", filePath: "src/main.ts", symbol: "run", toSymbol: "leaf" }, native_response_json: { id: "1", success: false, code: "ambiguous_target", message: "trace_to_symbol: target symbol 'leaf' exists in multiple files; pass 'toPath' to disambiguate", candidates: [{ file: `${PROJECT_ROOT}/src/leaf.ts`, line: 3, symbol: "leaf" }, { file: `${PROJECT_ROOT}/src/other_leaf.ts`, line: 9, symbol: "leaf" }] } },
-  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: "callers: call graph is still building" } },
+  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph." } },
   { name: "inspect_phase_failed_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "phase_failed", completed_phases: [{ id: "stat_verification" }], failure_reason: "inspect_not_fresh", failure_detail: "metrics did not complete", text: "request failed" } },
   { name: "inspect_interrupted_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "interrupted", completed_phases: [{ id: "lsp_quiescence" }], text: "request failed" } },
 ];

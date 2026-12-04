@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 
 use crate::lang_id::language_by_extension;
 
+#[path = "url_html_refresh.rs"]
+mod html_refresh;
 #[path = "url_fetch_sensitive.rs"]
 #[cfg(not(any(test, feature = "test-support")))]
 mod sensitive;
@@ -44,6 +46,7 @@ pub mod sensitive;
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const URL_CACHE_FORMAT: u32 = 1;
 /// Longest a request may take to set up its connection (name lookup, TCP
 /// and TLS), within the fetch deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(10_000);
@@ -264,8 +267,8 @@ impl FetchDeadline {
         let ceiling = now + URL_FETCH_CEILING;
         let at = match crate::bounded_io::current() {
             Some(budget) => budget
-                .deadline
-                .checked_sub(URL_REPLY_MARGIN + URL_READ_BACK_RESERVE)
+                .deadline_before_reply(URL_REPLY_MARGIN)
+                .checked_sub(URL_READ_BACK_RESERVE)
                 .unwrap_or(now)
                 .clamp(now, ceiling),
             None => ceiling,
@@ -316,6 +319,8 @@ impl std::error::Error for UrlFetchError {}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheMeta {
+    #[serde(default)]
+    format_version: u32,
     url: String,
     #[serde(rename = "contentType")]
     content_type: String,
@@ -330,6 +335,8 @@ struct CacheMeta {
     // Missing on entries from before the cache recorded whether it converted HTML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     html_converted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html_refresh_target: Option<String>,
     #[serde(rename = "fetchedAt")]
     fetched_at: u64,
     #[serde(default)]
@@ -369,11 +376,11 @@ pub fn fetch_url_to_cache(
     let result = download_to_cache(url, storage_dir, options, &key);
     record_fetch(&result);
     match &result {
-        Ok(_) => forget_failure(&key),
+        Ok(cached) if !cached.needs_html_upgrade => forget_failure(&key),
         Err(error) if error.worth_remembering() => remember_failure(key, error),
-        Err(_) => {}
+        _ => {}
     }
-    result
+    result.map(|document| document.path)
 }
 
 /// Count one document asked for in the call's fetch times, with its error.
@@ -543,7 +550,13 @@ struct CacheCheckInput {
     url: Url,
 }
 
-type CacheCheckResult = Result<Option<PathBuf>, UrlFetchError>;
+#[derive(Clone)]
+struct CachedDocument {
+    path: PathBuf,
+    needs_html_upgrade: bool,
+}
+
+type CacheCheckResult = Result<Option<CachedDocument>, UrlFetchError>;
 
 /// A document-cache check running on a helper thread. Calls that find one
 /// running for their URL wait for it instead of starting another, so a cache
@@ -567,9 +580,7 @@ fn cache_check_deadline() -> Instant {
     let ceiling = now + URL_FETCH_CEILING;
     match crate::bounded_io::current() {
         Some(budget) => budget
-            .deadline
-            .checked_sub(URL_REPLY_MARGIN)
-            .unwrap_or(now)
+            .deadline_before_reply(URL_REPLY_MARGIN)
             .clamp(now, ceiling),
         None => ceiling,
     }
@@ -595,7 +606,7 @@ fn bounded_cache_check(
                 let worker = Arc::clone(&check);
                 let worker_key = key.clone();
                 thread::spawn(move || {
-                    let result = fresh_cached_path(
+                    let result = fresh_cached_document(
                         &input.storage_dir,
                         &input.hash,
                         &input.meta_file,
@@ -645,7 +656,7 @@ fn download_to_cache(
     storage_dir: &Path,
     options: UrlFetchOptions,
     failure_key: &FailureKey,
-) -> Result<PathBuf, UrlFetchError> {
+) -> Result<CachedDocument, UrlFetchError> {
     let parsed = Url::parse(url).map_err(|_| UrlFetchError::new(format!("Invalid URL: {url}")))?;
     let deadline = FetchDeadline::for_current_call();
     let fetch_url = rewrite_url_for_fetch(&parsed);
@@ -681,16 +692,55 @@ fn download_to_cache(
         ))
     })?;
 
-    let cached = fresh_cached_path(storage_dir, &hash, &meta_file, &fetch_url)?;
+    let cached = fresh_cached_document(storage_dir, &hash, &meta_file, &fetch_url)?;
     // A cache hit is checked too: the request may refuse private addresses
     // that the call which filled the cache allowed.
     validate_public_url(&fetch_url, &options, &deadline, &approved)?;
-    if let Some(cached) = cached {
-        timing::record(|times| times.cache_hits += 1);
-        return Ok(cached);
-    }
+    let legacy = match cached {
+        Some(cached) if !cached.needs_html_upgrade => {
+            timing::record(|times| times.cache_hits += 1);
+            return Ok(cached);
+        }
+        legacy => legacy,
+    };
 
-    let response = fetch_with_redirects(&fetch_url, url, &options, &deadline, approved)?;
+    let (body, meta) = match download_for_cache(url, &fetch_url, &options, &deadline, approved) {
+        Ok(downloaded) => downloaded,
+        Err(error) => {
+            // Older cache entries stored the page as Markdown without its
+            // HTML meta tags. If the download fails, serve the still-fresh
+            // copy and remember the failure as for any other download.
+            let Some(cached) = legacy else {
+                return Err(error);
+            };
+            if error.worth_remembering() {
+                remember_failure(failure_key.clone(), &error);
+            }
+            timing::record(|times| times.cache_hits += 1);
+            return Ok(cached);
+        }
+    };
+
+    let content_file = content_path(storage_dir, &hash, &meta.extension);
+    atomic_write(&content_file, &body, &options)?;
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|error| {
+        UrlFetchError::new(format!("Failed to encode URL cache metadata: {error}"))
+    })?;
+    atomic_write(&meta_file, &meta_bytes, &options)?;
+    Ok(CachedDocument {
+        path: content_file,
+        needs_html_upgrade: false,
+    })
+}
+
+fn download_for_cache(
+    url: &str,
+    fetch_url: &Url,
+    options: &UrlFetchOptions,
+    deadline: &FetchDeadline,
+    approved: Arc<ApprovedHosts>,
+) -> Result<(Vec<u8>, CacheMeta), UrlFetchError> {
+    let response = fetch_with_redirects(fetch_url, url, options, deadline, approved)?;
     if !response.status().is_success() {
         return Err(UrlFetchError::http_status(
             response.status().as_u16(),
@@ -707,7 +757,7 @@ fn download_to_cache(
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     let (extension, from_source_path) =
-        resolve_fetch_extension(&fetch_url, content_type).ok_or_else(|| {
+        resolve_fetch_extension(fetch_url, content_type).ok_or_else(|| {
             let content_type = content_type.unwrap_or("text/plain");
             UrlFetchError::new(format!(
                 "Unsupported content type '{content_type}' for {url}. Supported: text/html, text/markdown, application/json, text/plain; source files via URL path extension (e.g. .rs, .ts, .mjs)"
@@ -715,8 +765,9 @@ fn download_to_cache(
         })?;
     let content_type = content_type.unwrap_or("text/plain").to_owned();
 
+    let response_url = response.url().clone();
     let total_bytes = response.content_length();
-    let (mut body, download_truncated) = read_response_body(response, url, &deadline)?;
+    let (mut body, download_truncated) = read_response_body(response, url, deadline)?;
     check_document_work_deadline()?;
     let downloaded_bytes = body.len();
     // A byte ceiling can bisect the final UTF-8 character. Do not turn an
@@ -734,37 +785,34 @@ fn download_to_cache(
         )));
     }
     let html_converted = extension == ".html";
-    let (body, content_type, response_content_type, extension) = if html_converted {
-        (
-            convert_html_body_to_markdown(&body, url)?,
-            CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
-            Some(content_type),
-            ".md",
-        )
-    } else {
-        (body, content_type, None, extension)
-    };
-
-    let content_file = content_path(storage_dir, &hash, extension);
-    atomic_write(&content_file, &body, &options)?;
+    let (body, content_type, response_content_type, extension, html_refresh_target) =
+        if html_converted {
+            let (markdown, target) = convert_html_body_to_markdown(&body, url, &response_url)?;
+            (
+                markdown,
+                CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
+                Some(content_type),
+                ".md",
+                target.map(String::from),
+            )
+        } else {
+            (body, content_type, None, extension, None)
+        };
 
     let meta = CacheMeta {
+        format_version: URL_CACHE_FORMAT,
         url: url.to_string(),
         content_type,
         response_content_type,
         extension: extension.to_string(),
         html_converted: Some(html_converted),
+        html_refresh_target,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
         total_bytes,
     };
-    let meta_bytes = serde_json::to_vec(&meta).map_err(|error| {
-        UrlFetchError::new(format!("Failed to encode URL cache metadata: {error}"))
-    })?;
-    atomic_write(&meta_file, &meta_bytes, &options)?;
-
-    Ok(content_file)
+    Ok((body, meta))
 }
 
 /// The fresh cached copy of `url` under `storage_dir`, if there is one. Reads
@@ -772,6 +820,7 @@ fn download_to_cache(
 /// check is bounded by the call's deadline like a remembered failure's (a
 /// stalled cache drive counts as a miss), and a cached copy passes the same
 /// scheme and private-address checks as a download before it is served.
+/// A fresh pre-upgrade HTML copy is still readable when downloads are unavailable.
 pub fn cached_url_document(
     url: &str,
     storage_dir: &Path,
@@ -793,7 +842,7 @@ pub fn cached_url_document(
     };
     validate_public_url(&fetch_url, options, &deadline, &ApprovedHosts::default())?;
     timing::record(|times| times.cache_hits += 1);
-    Ok(Some(cached))
+    Ok(Some(cached.path))
 }
 
 /// Folder, under the cache root, that holds the private per-call folders of
@@ -1279,17 +1328,18 @@ fn fetch_with_secrets(
             "Binary content detected for source URL {logical_url}"
         )));
     }
-    let (body, content_type, extension) = if is_html {
+    let (body, content_type, extension, html_refresh_target) = if is_html {
         // Converting HTML can decode entities into new text, so the converted
         // document is scrubbed again before it is written.
-        let markdown = convert_html_body_to_markdown(&body, logical_url)?;
+        let (markdown, target) = convert_html_body_to_markdown(&body, logical_url, &current)?;
         (
             held.scrub(&markdown).map_err(scrub_refusal(logical_url))?,
             CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
             ".md",
+            target.map(String::from),
         )
     } else {
-        (body, content_type, extension)
+        (body, content_type, extension, None)
     };
 
     // The scrub replaced every spelling it recognised, but conversion and
@@ -1310,16 +1360,27 @@ fn fetch_with_secrets(
         "document_discloses_key",
         logical_url,
     )?;
+    if let Some(target) = &html_refresh_target {
+        // Entity decoding and URL normalization can reassemble a held key.
+        // Never expose or follow a target that has not passed the same scan.
+        refuse_unless_clean(
+            held.reveal(target.as_bytes(), scan_deadline),
+            "redirect_discloses_key",
+            logical_url,
+        )?;
+    }
     let content_file = document_dir.join(format!("document{extension}"));
     write_secret_document(&content_file, &body)?;
     // The metadata sits where `download_notice` looks for it, so a truncated
     // download is disclosed exactly as a cached one is.
     let meta = CacheMeta {
+        format_version: URL_CACHE_FORMAT,
         url: logical_url.to_string(),
         content_type,
         response_content_type: None,
         extension: extension.to_string(),
         html_converted: Some(is_html),
+        html_refresh_target,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -2017,6 +2078,21 @@ pub fn cache_meta_path_for_url(storage_dir: &Path, url: &str) -> PathBuf {
     meta_path(storage_dir, &hash_url(url))
 }
 
+/// A checked HTML redirect target recorded before conversion removed the tag.
+/// The metadata travels with both cached and private downloaded documents.
+pub fn html_refresh_target(path: &Path) -> Option<String> {
+    // Read the sidecar through the isolated bounded helper. A read that marks
+    // the folder as safe for direct reads would let the document read that
+    // follows skip its own protection against a stalled filesystem.
+    let contents = crate::bounded_io::run(&path.with_extension("meta.json"), None, |meta| {
+        fs::read(meta)
+    })
+    .ok()?;
+    serde_json::from_slice::<CacheMeta>(&contents)
+        .ok()?
+        .html_refresh_target
+}
+
 /// Disclose a partial download separately from any later rendering cut. Keys
 /// or headings after this prefix have not been inspected.
 pub fn download_notice(path: &Path) -> Option<String> {
@@ -2121,12 +2197,12 @@ fn content_path(storage_dir: &Path, hash: &str, extension: &str) -> PathBuf {
     cache_dir(storage_dir).join(format!("{hash}{extension}"))
 }
 
-fn fresh_cached_path(
+fn fresh_cached_document(
     storage_dir: &Path,
     hash: &str,
     meta_file: &Path,
     url: &Url,
-) -> Result<Option<PathBuf>, UrlFetchError> {
+) -> CacheCheckResult {
     #[cfg(any(test, feature = "test-support"))]
     stall_cache_read_if_requested(storage_dir);
     if !meta_file.exists() {
@@ -2172,7 +2248,10 @@ fn fresh_cached_path(
     let legacy_oversized = meta.downloaded_bytes == 0
         && fs::metadata(&cached).is_ok_and(|m| m.len() > MAX_RESPONSE_BYTES);
     if age < CACHE_TTL_MS && cached.exists() && !legacy_oversized {
-        return Ok(Some(cached));
+        return Ok(Some(CachedDocument {
+            path: cached,
+            needs_html_upgrade: should_convert && meta.format_version < URL_CACHE_FORMAT,
+        }));
     }
     Ok(None)
 }
@@ -3056,15 +3135,34 @@ fn extension_for_media_type(media_type: &str) -> Option<&'static str> {
     }
 }
 
-fn convert_html_body_to_markdown(body: &[u8], url: &str) -> Result<Vec<u8>, UrlFetchError> {
+fn convert_html_body_to_markdown(
+    body: &[u8],
+    url: &str,
+    base: &Url,
+) -> Result<(Vec<u8>, Option<Url>), UrlFetchError> {
     check_document_work_deadline()?;
     // htmd cannot be interrupted during convert. The download has an 8 MiB
     // ceiling; on Linux, converting a 3,890,543-byte source viewer took 604 ms.
     // Check again before writing or parsing a result that arrived too late.
     let started = Instant::now();
-    let result = html_body_to_markdown(body, url);
-    let elapsed = started.elapsed();
-    timing::record(|times| times.convert += elapsed);
+    let html = String::from_utf8_lossy(body);
+    let converter = html_to_markdown_converter();
+    let result = converter
+        .html_to_tree(&html)
+        .map(|tree| {
+            let target = html_refresh::find_target(&tree, base);
+            let mut markdown = converter.tree_to_markdown(&tree);
+            if !markdown.ends_with('\n') {
+                markdown.push('\n');
+            }
+            (markdown.into_bytes(), target)
+        })
+        .map_err(|error| {
+            UrlFetchError::new(format!(
+                "Failed to convert HTML from {url} to Markdown: {error}"
+            ))
+        });
+    timing::record(|times| times.convert += started.elapsed());
     check_document_work_deadline()?;
     result
 }
@@ -3076,22 +3174,6 @@ fn check_document_work_deadline() -> Result<(), UrlFetchError> {
         ));
     }
     Ok(())
-}
-
-/// [`convert_html_body_to_markdown`] without its timing.
-fn html_body_to_markdown(body: &[u8], url: &str) -> Result<Vec<u8>, UrlFetchError> {
-    let html = String::from_utf8_lossy(body);
-    let mut markdown = html_to_markdown_converter()
-        .convert(&html)
-        .map_err(|error| {
-            UrlFetchError::new(format!(
-                "Failed to convert HTML from {url} to Markdown: {error}"
-            ))
-        })?;
-    if !markdown.ends_with('\n') {
-        markdown.push('\n');
-    }
-    Ok(markdown.into_bytes())
 }
 
 /// Page chrome dropped from the converted Markdown. The `<pre>` text walker
@@ -3820,11 +3902,13 @@ mod tests {
         let dir = cache_dir(storage);
         fs::create_dir_all(&dir).unwrap();
         let meta = CacheMeta {
+            format_version: URL_CACHE_FORMAT,
             url: url.to_string(),
             content_type: "text/markdown".to_string(),
             response_content_type: None,
             extension: ".md".to_string(),
             html_converted: None,
+            html_refresh_target: None,
             fetched_at,
             download_truncated: false,
             downloaded_bytes: 4,
@@ -4019,11 +4103,13 @@ mod tests {
                 (media_type, None)
             };
             let meta = CacheMeta {
+                format_version: URL_CACHE_FORMAT,
                 url: target,
                 content_type: content_type.into(),
                 response_content_type,
                 extension: format.into(),
                 html_converted: converted,
+                html_refresh_target: None,
                 fetched_at: now_ms(),
                 download_truncated: false,
                 downloaded_bytes: 3,
@@ -4033,7 +4119,9 @@ mod tests {
             fs::write(&cached, "doc").unwrap();
             fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
             assert_eq!(
-                fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
+                fresh_cached_document(storage.path(), &hash, &meta_file, &url)
+                    .unwrap()
+                    .map(|document| document.path),
                 expected_hit.then_some(cached),
                 "{url}, {media_type}, {format}, converted={converted:?}",
             );
@@ -4298,8 +4386,9 @@ mod tests {
     /// the byte matchers alone do not recognise.
     #[test]
     fn html_conversion_markdown_escapes_an_entity_decoded_character() {
-        let markdown =
-            convert_html_body_to_markdown(b"<p>abcdef&#42;1234567890</p>", "https://example.test/")
+        let url = Url::parse("https://example.test/").unwrap();
+        let (markdown, _) =
+            convert_html_body_to_markdown(b"<p>abcdef&#42;1234567890</p>", url.as_str(), &url)
                 .unwrap();
         let text = String::from_utf8(markdown).unwrap();
         assert!(text.contains("abcdef\\*1234567890"), "{text}");
@@ -4343,6 +4432,7 @@ mod tests {
             drop(accepted);
         });
         let url = format!("http://{addr}/v1?key=fetch-secret-key%2F0123456789%2Babc");
+        crate::platform_tls::install_default_provider();
         let error = Client::builder()
             .timeout(Duration::from_millis(300))
             .build()

@@ -289,13 +289,16 @@ fn resolve_zoom_file(
             ctx.validate_revision_read_path(&req.id, req.session(), Path::new(file))?;
             revision.materialize(req, ctx, Path::new(file), file)?
         }
-        None => resolve_file_or_url(req, ctx, file).map_err(|response| {
-            if response.data["code"] == "path_not_found" {
-                zoom_file_not_found(&req.id, file)
-            } else {
-                response
-            }
-        })?,
+        None => {
+            let (path, _) = resolve_file_or_url(req, ctx, file).map_err(|response| {
+                if response.data["code"] == "path_not_found" {
+                    zoom_file_not_found(&req.id, file)
+                } else {
+                    response
+                }
+            })?;
+            path
+        }
     };
     if !path.exists() {
         return Err(zoom_file_not_found(&req.id, file));
@@ -601,14 +604,19 @@ fn handle_zoom_targets(
         }
     }
 
+    let has_ambiguity = entries
+        .iter()
+        .any(|entry| entry["response"]["kind"] == AMBIGUOUS_SYMBOL_KIND);
     let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "targets": entries,
         }),
     );
-    if !gaps.is_empty() {
+    if has_ambiguity || !gaps.is_empty() {
         response.data["complete"] = false.into();
+    }
+    if !gaps.is_empty() {
         response.data["text"] = gaps
             .iter()
             .filter_map(|gap| gap["message"].as_str())
@@ -1141,6 +1149,7 @@ fn is_heading_zoom_language(lang: Option<LangId>) -> bool {
 }
 
 const RETRY_UNCHANGED_ZOOM_MESSAGE: &str = "Retrying this exact zoom call will fail again.";
+pub(crate) const AMBIGUOUS_SYMBOL_KIND: &str = "ambiguous_symbol";
 const MAX_ZOOM_SYMBOL_SUGGESTIONS: usize = 5;
 
 fn deterministic_zoom_refusal(reason: impl AsRef<str>, action: &str) -> String {
@@ -1475,7 +1484,7 @@ fn zoom_batch_symbols(
                 );
             }
         };
-        if json.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        if !resp.success || resp.data["kind"] == AMBIGUOUS_SYMBOL_KIND {
             all_ok = false;
         }
         entries.push(serde_json::json!({
@@ -1529,19 +1538,7 @@ fn zoom_one_symbol(
             && is_heading_zoom_language(detect_language(path))
         {
             if let Ok(symbols) = ctx.provider().list_symbols(path) {
-                let mut message = format!("Requested heading {symbol_name:?} not found. Available headings in downloaded prefix:\n");
-                if symbols.is_empty() {
-                    message.push_str("No headings available. Narrow with a Markdown or HTML URL containing headings.");
-                }
-                for symbol in symbols {
-                    message.push_str(&format!(
-                        "- {} (lines {}-{})\n",
-                        symbol.name,
-                        symbol.range.start_line + 1,
-                        symbol.range.end_line + 1
-                    ));
-                }
-                response.data["message"] = message.into();
+                response.data["message"] = url_heading_miss(symbol_name, &symbols).into();
             }
         }
         super::url_output::disclose_download(path, &mut response);
@@ -1549,6 +1546,37 @@ fn zoom_one_symbol(
     }
     response.data["content_files"] = serde_json::json!(content_files);
     response
+}
+
+fn url_heading_miss(requested: &str, symbols: &[Symbol]) -> String {
+    let mut message =
+        format!("Heading {requested:?} not found. URL zoom looks up HTML/Markdown headings.");
+    if symbols.is_empty() {
+        message.push_str(" No headings available. Use a Markdown or HTML URL with headings.");
+        return message;
+    }
+
+    let mut counts = HashMap::new();
+    for symbol in symbols {
+        *counts.entry(symbol.name.clone()).or_insert(0usize) += 1;
+        if !symbol.scope_chain.is_empty() {
+            // A literal heading can also collide with another heading's qualified name.
+            *counts.entry(qualified_heading_name(symbol)).or_insert(0) += 1;
+        }
+    }
+    message.push_str(" Use the same URL with one of these values for `symbols`:\n");
+    for symbol in symbols {
+        let start = symbol.range.start_line + 1;
+        let end = symbol.range.end_line + 1;
+        let name = &symbol.name;
+        let selector = if counts[name.as_str()] > 1 {
+            format!("{name}#L{start}")
+        } else {
+            name.clone()
+        };
+        message.push_str(&format!("- {selector} (lines {start}-{end})\n"));
+    }
+    message
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1637,7 +1665,7 @@ fn zoom_one_symbol_inner(
             &req.id,
             serde_json::json!({
                 "name": symbol_name,
-                "kind": "ambiguous_symbol",
+                "kind": AMBIGUOUS_SYMBOL_KIND,
                 "content": content,
                 "context_before": [],
                 "context_after": [],
@@ -3191,6 +3219,112 @@ mod tests {
 
     fn make_ctx() -> AppContext {
         crate::test_context(Box::new(TreeSitterProvider::new()), Config::default())
+    }
+
+    #[test]
+    fn reply_quality_zoom_counts_ambiguity_without_numbering_the_menu() {
+        let ctx = make_ctx();
+        let file = fixture_path("zoom_ambiguous_publish.ts");
+        for request in [
+            serde_json::json!({
+                "id": "same-file", "command": "zoom", "file": &file,
+                "symbols": ["publish", "Runtime.publish"],
+            }),
+            serde_json::json!({
+                "id": "multi-target", "command": "zoom", "targets": [
+                    {"file": &file, "symbols": "publish"},
+                    {"file": &file, "symbols": "Runtime.publish"},
+                ],
+            }),
+        ] {
+            let response = handle_zoom(&serde_json::from_value(request).unwrap(), &ctx);
+            let text = crate::subc_format::format_response("zoom", &response, false);
+            assert!(
+                text.starts_with("Incomplete zoom results: 1 of 2 symbols unresolved."),
+                "{text}"
+            );
+            assert!(text.contains("- `Runtime.publish` — publish(receipt: string, rawPatch: string): string (lines 2-4)"), "{text}");
+            assert!(text.contains("- `SnapshotStore.publish` — publish(receipt: string, rawPatch: string): string (lines 8-10)"), "{text}");
+            assert!(
+                !text.contains(":1-1 [ambiguous_symbol") && !text.contains("1: symbol"),
+                "{text}"
+            );
+            assert!(text.contains("3:     return `runtime:"), "{text}");
+            assert_eq!(response.data["complete"], false);
+            let entries = response.data["symbols"]
+                .as_array()
+                .or_else(|| response.data["targets"].as_array())
+                .unwrap();
+            assert_eq!(entries[0]["response"]["success"], true);
+            assert_eq!(
+                entries[0]["response"]["candidates"][0]["qualified_name"],
+                "Runtime.publish"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_quality_url_zoom_heading_miss_offers_a_working_heading() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/src/source.rs.html";
+        let source = "# crate\\_name/\n\nsource.rs\n\n# crate\\_name/\n\nsecond section\n";
+        let lines = source.lines().collect::<Vec<_>>();
+        std::fs::write(&path, source).unwrap();
+        let req = make_zoom_request("heading-miss", url, "source.rs", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        for truncated in [false, true] {
+            std::fs::write(
+                path.with_extension("meta.json"),
+                serde_json::json!({
+                    "url": url, "contentType": "text/markdown", "extension": ".md", "fetchedAt": 0,
+                    "download_truncated": truncated, "downloaded_bytes": 64, "total_bytes": 128,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let miss = ask("source.rs");
+            assert!(!miss.success);
+            let text = miss.data["message"].as_str().unwrap();
+            assert!(
+                text.contains("URL zoom looks up HTML/Markdown headings."),
+                "{text}"
+            );
+            assert_eq!(text.contains("downloaded prefix"), truncated, "{text}");
+            let selector = text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("- ")?
+                        .rsplit_once(" (lines ")
+                        .map(|(selector, _)| selector)
+                })
+                .unwrap();
+            assert_eq!(selector, "crate\\_name/#L1");
+            let found = ask(selector);
+            assert!(
+                found.success && found.data["kind"] == "heading",
+                "{found:?}"
+            );
+            assert!(found.data["content"]
+                .as_str()
+                .unwrap()
+                .contains("source.rs"));
+        }
     }
 
     #[test]

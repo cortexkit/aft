@@ -1,1 +1,1 @@
-callers: callgraph_building — callers: call graph is still building
+callers: callgraph_building — Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.

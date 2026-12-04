@@ -64,7 +64,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
         "- 'history': List all edit snapshots for a file. Requires 'path'.\n" +
         "- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n" +
         "- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n" +
-        "- 'list': List all available named checkpoints. No extra params needed.\n" +
+        "- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n" +
         "- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\n" +
         "Each op requires specific parameters — see parameter descriptions for requirements.\n\n" +
         "Use checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
@@ -80,7 +80,12 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
           .describe(
             "File path (required for history, optional for undo, optional for checkpoint — snapshots only that file when files is omitted, optional for restore — restores only that file, required for purge — a file or directory). Absolute or relative to project root",
           ),
-        name: z.string().optional().describe("Checkpoint name (required for checkpoint, restore)"),
+        name: z
+          .string()
+          .optional()
+          .describe(
+            "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
+          ),
         files: z
           .array(z.string())
           .optional()

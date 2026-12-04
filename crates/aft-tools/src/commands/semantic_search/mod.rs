@@ -14,6 +14,10 @@ mod external_pattern;
 mod first_text_wait;
 mod folder_scope;
 pub use crate::search_state::generation_token;
+pub(crate) use folder_scope::path_allowed_by_include_tests;
+use folder_scope::{
+    grep_path_exclusion, path_is_hidden_test_file, path_is_test_support_file, project_relative_path,
+};
 pub mod lexical_lane;
 pub use crate::search_state::memo;
 mod nearest_names;
@@ -128,14 +132,13 @@ use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
 use crate::grep_executor::{self, GrepParams};
-use crate::inspect::job::{is_test_file, is_test_support_file};
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use crate::pattern_compile::{self, CompileOpts, CompileResult};
 use crate::protocol::{RawRequest, Response};
 use crate::query_shape::{self, QueryKind, QueryShape};
 use crate::search_index::{
-    sort_grep_matches_by_mtime_desc, GrepMatch, GrepPathExclusion, GrepResult, IndexStatus,
-    PathFilters, SearchIndex, INTERACTIVE_ARTIFACT_READ_BUDGET,
+    sort_grep_matches_by_mtime_desc, GrepMatch, GrepResult, IndexStatus, PathFilters, SearchIndex,
+    INTERACTIVE_ARTIFACT_READ_BUDGET,
 };
 use crate::semantic_index::{
     query_embedding_is_busy, query_embedding_timeout_budget, strip_query_embedding_busy_marker,
@@ -671,34 +674,10 @@ fn handle_semantic_search_with_disk_fallback(
     };
     let raw_query = RawQuery::new(query);
     let project_root = grep_executor::project_root(ctx);
-    let requested_path = req
-        .params
-        .get("path")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    use crate::git_root_resolution::SearchPath;
-    let (external_root, folder) = match requested_path
-        .map(|raw| folder_scope::resolve(req, ctx, &project_root, raw))
-        .transpose()
-    {
-        Ok(Some(SearchPath::Root(root))) if root != project_root => (Some(root), None),
-        Ok(Some(SearchPath::ProjectFolder(folder))) => (None, Some(folder)),
-        Ok(_) => (None, None),
-        Err(response) => return response,
+    let (external_root, _folder_scope) = match folder_scope::begin(req, ctx, &project_root) {
+        std::ops::ControlFlow::Continue(scope) => scope,
+        std::ops::ControlFlow::Break(response) => return response,
     };
-    let _folder_scope = folder_scope::enter(folder);
-    crate::bounded_io::name_walk_root(
-        external_root.as_deref().unwrap_or(&project_root),
-        requested_path.map(Path::new).unwrap_or(&project_root),
-    );
-    // With the data layer, a repository whose checkout `aft index` or another
-    // AFT published is answered from that checkout, as its own root would be.
-    if let Some(root) = external_root.as_deref() {
-        if let Some(external) = crate::commands::data_search::ExternalSearch::of(ctx, root) {
-            return external_data_layer_search(req, ctx, root, &external);
-        }
-    }
     // Compose routing, plans, variants and readiness at the command boundary.
     let extensions = crate::commands::semantic_search::planner::install_defaults();
     let import_building = false;
@@ -2533,37 +2512,6 @@ fn default_top_k() -> usize {
     DEFAULT_TOP_K
 }
 
-fn project_relative_path<'a>(path: &'a Path, project_root: &'a Path) -> &'a Path {
-    path.strip_prefix(project_root).unwrap_or(path)
-}
-
-fn path_is_test_support_file(path: &Path, project_root: &Path) -> bool {
-    let relative = project_relative_path(path, project_root);
-    is_test_support_file(relative.to_string_lossy().as_ref())
-}
-
-/// Whether `path` is something `aft_search` hides unless `include_tests` is set:
-/// a test-support file (fixtures/mocks/snapshots) OR an actual test file
-/// (`*.test.ts`, `__tests__/`, `*_test.rs`, …). Search is a code-discovery tool,
-/// so test code is noise by default; `include_tests: true` shows both classes.
-fn path_is_hidden_test_file(path: &Path, project_root: &Path) -> bool {
-    let relative = project_relative_path(path, project_root);
-    let rel = relative.to_string_lossy();
-    is_test_support_file(rel.as_ref()) || is_test_file(rel.as_ref())
-}
-
-pub(crate) fn path_allowed_by_include_tests(
-    path: &Path,
-    project_root: &Path,
-    include_tests: bool,
-) -> bool {
-    include_tests || !path_is_hidden_test_file(path, project_root)
-}
-
-fn grep_path_exclusion(include_tests: bool) -> Option<GrepPathExclusion> {
-    (!include_tests).then_some(path_is_hidden_test_file)
-}
-
 fn lexical_candidate_exactness(
     file: &Path,
     query: &str,
@@ -3064,7 +3012,7 @@ fn regex_route_collection(
     let collection = waits::timed(waits::SearchWait::Rayon, || {
         snapshot.collect_grep_matches_by_file(
             compiled,
-            &PathFilters::default(),
+            &folder_scope::filters(),
             &scope.root,
             grep_path_exclusion(include_tests),
             regex_route::limits(),
@@ -4756,11 +4704,6 @@ mod code_references {
     }
 }
 
-fn path_scope_contains(path_scope: &HashSet<PathBuf>, path: &Path) -> bool {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    path_scope.contains(&path)
-}
-
 /// The query exactly as the caller sent it. Routes may rewrite the query they
 /// rank (the code-literal route strips its quotes, and a zero-result
 /// escalation reruns a regex or literal query as natural language); the
@@ -4899,6 +4842,9 @@ fn run_engine_ranking(
     // exact lane accepts may promote a lexical candidate to exact evidence; a
     // hyphenated literal has none, so only a file holding the whole string can.
     let exactness_tokens = exact_lane::exact_verification_tokens(query);
+    let qualified_content = split.is_none()
+        && public_query.trim() == query.trim()
+        && exact_lane::is_qualified_name(query);
     let candidate_filter = folder_scope::candidates(project_root, include_tests);
     let mut index_disclosures = split
         .map(|split| split.patterns.index_read_gaps.clone())
@@ -4941,7 +4887,9 @@ fn run_engine_ranking(
                 return None;
             }
             let evidence = if occurrences > 0 {
-                EvidenceDescriptor::for_e1(occurrences, true, false)
+                let mut phrase = EvidenceDescriptor::for_e1(occurrences, true, false);
+                phrase.qualified_literal = qualified_content;
+                phrase
             } else {
                 EvidenceDescriptor::for_e2(window_lines?, true, false)
             };
@@ -5203,8 +5151,9 @@ fn run_engine_ranking(
             &|path| {
                 let allowed = candidate_filter(path);
                 // A stale indexed path would not be admitted even with tests enabled.
-                if !allowed
-                    && !excluded_test_name_match.get()
+                if !excluded_test_name_match.get()
+                    && !path_allowed_by_include_tests(path, project_root, include_tests)
+                    && folder_scope::checksum_allowed(path)
                     && path
                         .symlink_metadata()
                         .is_ok_and(|metadata| metadata.is_file())
@@ -5577,37 +5526,12 @@ fn run_engine_ranking(
     let builder = BlockBuilder::new(key, policy, lanes).map_err(|error| error.to_string())?;
     let mut page =
         paging::serve_public_page(&builder, page_request).map_err(|error| error.to_string())?;
-    if let Some(path_scope) = &path_scope {
-        let mut order_index = 0;
-        for block in &mut page.reply.canonical_list.blocks {
-            let entries = std::mem::take(&mut block.entries);
-            let (exact, non_exact): (Vec<_>, Vec<_>) = entries
-                .into_iter()
-                .partition(|entry| entry.result.evidence.tier == EvidenceTier::Exact);
-            let (mut exact_in_scope, exact_outside): (Vec<_>, Vec<_>) = exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            let (mut non_exact_in_scope, non_exact_outside): (Vec<_>, Vec<_>) = non_exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            exact_in_scope.extend(exact_outside);
-            exact_in_scope.append(&mut non_exact_in_scope);
-            exact_in_scope.extend(non_exact_outside);
-            for entry in &mut exact_in_scope {
-                entry.r3_order_index = order_index;
-                order_index += 1;
-            }
-            block.entries = exact_in_scope;
-        }
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
-    }
+    paging::apply_query_order(
+        &mut page.reply,
+        page_request,
+        path_scope.as_ref(),
+        qualified_content,
+    );
     // A split request takes the entries only its admission lane carried out
     // of the first block before the optional rerank, so the rerank sees the
     // same head as the query alone; the pattern places them afterwards.
@@ -5678,33 +5602,18 @@ fn run_engine_ranking(
                 exact: candidate.result.evidence.tier == EvidenceTier::Exact,
             })
             .collect::<Vec<_>>();
-        let placements = split_query::query_primary_order(
+        let mut placements = split_query::query_primary_order(
             &candidates,
             &split.patterns.alternatives,
             &qualified_definitions,
             semantic_absent,
         );
-        let entries = std::mem::take(&mut block.entries);
-        // Entries the placement left out (carried definitions it did not
-        // admit) are dropped from the list.
-        block.entries = placements
-            .iter()
-            .enumerate()
-            .map(|(order_index, placement)| {
-                let mut entry = entries[placement.entry].clone();
-                // The first block starts the list, so its order indices start at 0.
-                entry.r3_order_index = order_index;
-                entry
-            })
-            .collect();
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
+        split_query::apply_placements(
+            &mut page.reply.canonical_list,
+            &mut placements,
+            split.patterns.definition_sites(),
+        );
+        paging::recut_page(&mut page.reply, page_request);
         Some(placements)
     });
     // Backstop against a stale index (for example a borrowed snapshot that
@@ -5821,6 +5730,7 @@ fn run_engine_ranking(
 
     drop(fusion_cost);
     let _snippet_cost = telemetry::CostPhase::start("snippet");
+    let pattern_sites = split.map(|split| split.patterns.definition_lines());
     let mut results = Vec::with_capacity(page.reply.page.len());
     for entry in &page.reply.page {
         let ranked = &entry.result;
@@ -5878,10 +5788,18 @@ fn run_engine_ranking(
                 _ => "hybrid",
             },
         };
-        // Ranking admits a file's highest-scoring chunk, which may be its
-        // summary. A textual winner can still have a useful lower-scoring
-        // symbol: show that symbol instead of replacing it with a comment
-        // line. Keep the winning path and every ranking/score field intact.
+        let pattern_file = split.and_then(|split| split.patterns.file(&ranked.path));
+        let definition_line = pattern_sites
+            .as_ref()
+            .and_then(|sites| sites.get(&ranked.path))
+            .copied();
+        if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
+        {
+            results.push(result);
+            continue;
+        }
+        // A textual winner backed by a semantic summary can still have a
+        // useful lower-scoring symbol preview.
         if matches!(result.kind, SymbolKind::FileSummary)
             && (result.exact || result.source == "lexical")
         {
@@ -5895,13 +5813,9 @@ fn run_engine_ranking(
                 result.snippet = symbol.snippet;
             }
         }
-        let pattern_file = split
-            .filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
-            .and_then(|split| split.patterns.file(&ranked.path));
-        if let Some(pattern_file) = pattern_file {
-            // Show the line the pattern matched (its declaration when it has
-            // one): the agent named that text, so it explains the result
-            // better than a line picked by the prose's tokens.
+        if let Some(pattern_file) =
+            pattern_file.filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
+        {
             let leading = pattern_file.leading_line();
             let anchor = leading.line_text.find(&leading.match_text).unwrap_or(0);
             result.start_line = leading.line.saturating_sub(1);
@@ -7916,7 +7830,9 @@ fn collect_degraded_grep_files(
             continue;
         }
         let path = entry.into_path();
-        if !include_tests && path_is_hidden_test_file(&path, project_root) {
+        if !folder_scope::checksum_allowed(&path)
+            || !path_allowed_by_include_tests(&path, project_root, include_tests)
+        {
             continue;
         }
         if files.len() >= DEGRADED_GREP_FILE_LIMIT {
@@ -10178,7 +10094,7 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         )
     };
 
-    serde_json::json!({
+    let mut row = serde_json::json!({
         "file": result.file.display().to_string(),
         "name": result.name,
         "kind": result.kind,
@@ -10191,8 +10107,9 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         "lexical_score": result.lexical_score,
         "hybrid_boosted": result.hybrid_boosted,
         "exact": result.exact,
-        "snippet": result.snippet,
-    })
+    });
+    snippet_bounds::set_structured_snippet(&mut row, &result.snippet);
+    row
 }
 
 /// One ranked file as a search result: its first listed line in the
@@ -10205,14 +10122,7 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
             serde_json::Value::Array(
                 file.lines
                     .iter()
-                    .map(|line| {
-                        serde_json::json!({
-                            "line": line.line,
-                            "column": line.column,
-                            "line_text": line.line_text,
-                            "match_text": line.match_text,
-                        })
-                    })
+                    .map(crate::commands::grep::match_fields)
                     .collect(),
             ),
         );
@@ -10225,15 +10135,10 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
 }
 
 fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "GrepLine",
-        "source": source,
-        "file": grep_match.file.display().to_string(),
-        "line": grep_match.line,
-        "column": grep_match.column,
-        "line_text": grep_match.line_text,
-        "match_text": grep_match.match_text,
-    })
+    let mut row = crate::commands::grep::match_to_json(grep_match);
+    row["kind"] = serde_json::json!("GrepLine");
+    row["source"] = serde_json::json!(source);
+    row
 }
 
 fn display_line_number(line: u32) -> u32 {
@@ -12315,7 +12220,10 @@ mod tests {
         let text = crate::commands::data_search::DataText::ready(&ctx)
             .expect("the checkout's text plane serves");
         let folder = crate::path_identity::normalize_path(&root.join("src/a"));
-        let _scope = folder_scope::enter(Some(folder.clone()));
+        let _scope = folder_scope::enter(
+            Some(folder_scope::Scope::Folder(folder.clone().into())),
+            true,
+        );
         let filename = "after_publication.rs";
         let lookup = |live| {
             with_watcher_live_for_test(live, || {
@@ -12706,6 +12614,49 @@ mod tests {
     }
 
     #[test]
+    fn file_scope_keeps_only_the_requested_file() {
+        for git in [true, false] {
+            let project = tempfile::tempdir().unwrap();
+            let root = subfolder_scope_fixture(project.path(), git);
+            let ctx = test_context(&root);
+            let file = Path::new("scope/one/scope_fixture.rs");
+            for indexed in [false, true] {
+                if indexed {
+                    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(
+                        &ctx,
+                    );
+                }
+                for mut params in [
+                    serde_json::json!({"pattern": "scope_marker"}),
+                    serde_json::json!({"query": "scope_marker"}),
+                    serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+                    serde_json::json!({"query": "scope_fixture.rs"}),
+                ] {
+                    // The explicit pattern route has a bounded scan without an index.
+                    if !indexed && params.get("query").is_some() {
+                        continue;
+                    }
+                    params["path"] = serde_json::json!(if indexed {
+                        root.join(file)
+                    } else {
+                        file.into()
+                    });
+                    let reply = subfolder_scope_search(&ctx, params);
+                    let paths = subfolder_scope_paths(&reply);
+                    let expected = crate::path_identity::normalize_path(&root.join(file));
+                    assert!(
+                        !paths.is_empty()
+                            && paths.iter().all(|path| {
+                                crate::path_identity::normalize_path(path) == expected
+                            }),
+                        "git={git}, indexed={indexed}: expected only {expected:?}; got {paths:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn subfolder_scope_plain_workspace_pages_and_empty_results() {
         let project = tempfile::tempdir().unwrap();
         let root = subfolder_scope_fixture(project.path(), false);
@@ -12743,7 +12694,7 @@ mod tests {
     }
 
     #[test]
-    fn subfolder_scope_leaves_project_root_files_and_external_roots_unchanged() {
+    fn subfolder_scope_leaves_project_root_and_external_roots_unchanged() {
         let project = tempfile::tempdir().unwrap();
         let root = subfolder_scope_fixture(project.path(), true);
         let external = tempfile::tempdir().unwrap();
@@ -12753,15 +12704,11 @@ mod tests {
         let baseline = subfolder_scope_search(&ctx, serde_json::json!({"pattern": "scope_marker"}));
         let paths = subfolder_scope_paths(&baseline);
         assert_eq!(paths.len(), 7, "{baseline}");
-        for path in [root.clone(), root.join("scope/one/scope_fixture.rs")] {
-            let reply = subfolder_scope_search(
-                &ctx,
-                serde_json::json!({
-                    "pattern": "scope_marker", "path": path,
-                }),
-            );
-            assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
-        }
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({"pattern": "scope_marker", "path": root}),
+        );
+        assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
         let external_scope = external.join("scope");
         let reply = subfolder_scope_search(
             &ctx,
@@ -12777,6 +12724,13 @@ mod tests {
             "{reply}"
         );
         assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": external_scope.join("one/scope_fixture.rs"),
+            }),
+        );
+        assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
     }
 
     #[test]
@@ -16380,6 +16334,155 @@ mod split_request_tests {
             .collect()
     }
 
+    #[test]
+    fn split_header_definitions_take_first_page_slots_before_paging() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        let query = "scheduler drains the work queue";
+        for i in 0..12 {
+            std::fs::write(root.join(format!("builder{i:02}.md")), query).expect("query fixture");
+        }
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let query_order = file_names(&search(
+            &ctx,
+            serde_json::json!({"query": query, "topK": 20}),
+        ));
+        assert_eq!(query_order.len(), 12, "{query_order:?}");
+
+        let page1 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config"}),
+        );
+        let text = page1["text"].as_str().expect("text");
+        let header = text.lines().next().expect("pattern header");
+        assert!(header.contains("loader.rs:1, secondary.rs:1"), "{text}");
+        let mut expected = query_order;
+        expected.splice(3..3, ["loader.rs".to_string(), "secondary.rs".to_string()]);
+        assert_eq!(file_names(&page1), expected[..10], "{text}");
+
+        let narrow = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "topK": 3}),
+        );
+        assert_eq!(file_names(&narrow), expected[..3]);
+        assert_eq!(
+            narrow["text"].as_str().unwrap().lines().next(),
+            Some(header)
+        );
+
+        let page2 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "offset": 10}),
+        );
+        assert_eq!(file_names(&page2), expected[10..], "{page2}");
+    }
+
+    #[test]
+    fn split_header_keeps_regex_count_and_definition_without_query_overlap() {
+        let (_dir, root) = project();
+        let ctx = context(&root);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "scheduler drains the work queue", "pattern": "load_config" }),
+        );
+        let text = response["text"].as_str().expect("text");
+        let site = Path::new("src").join("loader.rs");
+        assert_eq!(
+            text.lines().next().expect("pattern header"),
+            format!(
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
+                site.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn split_header_definitions_can_fill_an_empty_query_page() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let reply = search(
+            &ctx,
+            serde_json::json!({"query": "quartz hexagonal beacons", "pattern": "load_config"}),
+        );
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(file_names(&reply), ["loader.rs", "secondary.rs"]);
+    }
+
+    #[test]
+    fn qualified_content_precedes_part_declarations_and_keeps_fallback() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}\npub fn perform_action() {}"),
+            ("painted.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            ("window.rs", "fn nearby() { let _ = (MotionIntent, STEP); }"),
+            ("dotted.rs", "fn act() { canvas.perform_action(); }"),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        for (query, expected) in [
+            (
+                "MotionIntent::STEP",
+                &["painted.rs", "bare.rs", "window.rs"][..],
+            ),
+            ("canvas.perform_action", &["dotted.rs", "bare.rs"][..]),
+        ] {
+            let first = search(&ctx, serde_json::json!({"query": query, "topK": 1}));
+            assert_eq!(file_names(&first), expected[..1], "{query}: {first}");
+            let rest = search(
+                &ctx,
+                serde_json::json!({"query": query, "topK": 2, "offset": 1}),
+            );
+            assert_eq!(file_names(&rest), expected[1..], "{query}: {rest}");
+        }
+    }
+
+    #[test]
+    fn qualified_content_keeps_declaration_evidence_in_a_literal_holding_file() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}"),
+            ("uses.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            (
+                "with_literal.rs",
+                "pub fn step() { let _ = MotionIntent::STEP; }",
+            ),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        let reply = search(&ctx, serde_json::json!({"query": "MotionIntent::STEP"}));
+        assert_eq!(
+            file_names(&reply)[..3],
+            ["with_literal.rs", "uses.rs", "bare.rs"]
+        );
+        assert_eq!(
+            reply["structuredContent"]["results"][0]["evidence_descriptor"]["kind"],
+            "definition"
+        );
+    }
+
+    #[test]
+    fn qualified_shape_requires_a_whole_unquoted_chain_of_identifiers() {
+        for name in ["A::B", "a.b", " A::b::C ", "A.b::STEP", "_a.a_2"] {
+            assert!(exact_lane::is_qualified_name(name), "{name}");
+        }
+        for other in [
+            "A", "a/b.c", "a::2b", ".x", "a::", "a..b", "'a.b'", "find a.b", "a:b",
+        ] {
+            assert!(!exact_lane::is_qualified_name(other), "{other}");
+        }
+    }
+
     /// A project where `load` is defined once, used in a few source files and
     /// described in prose files that never name it.
     fn project() -> (tempfile::TempDir, PathBuf) {
@@ -16819,7 +16922,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
                 site.display()
             )),
             "{text}"
@@ -16830,6 +16933,114 @@ mod split_request_tests {
         assert_eq!(response["complete"], false);
         assert_eq!(response["pattern_summary"]["files_matched"], 3);
         assert_eq!(response["pattern_summary"]["definition_files"], 1);
+    }
+
+    #[test]
+    fn reply_quality_split_row_uses_the_header_definition_and_first_mention() {
+        let (_dir, root) = project();
+        std::fs::write(
+            root.join("src/loader.rs"),
+            "fn apply() {\n    load_config();\n}\n\npub fn load_config() {\n    load_from_disk();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/cli.rs"),
+            "fn run() {\n    load_config();\n}\n\nfn schedule() {\n    // scheduler drains the work queue\n    load_config();\n}\n",
+        )
+        .unwrap();
+        let ctx = context(&root);
+        let response = search(
+            &ctx,
+            serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config"}),
+        );
+        let text = response["text"].as_str().expect("text");
+        let site = Path::new("src").join("loader.rs");
+        assert!(
+            text.contains(&format!("defined in {}:5", site.display())),
+            "{text}"
+        );
+        let rows = response["results"].as_array().expect("results");
+        for (file, symbol, start, end) in
+            [("loader.rs", "load_config", 5, 7), ("cli.rs", "run", 1, 3)]
+        {
+            let row = rows
+                .iter()
+                .find(|row| row["file"].as_str().unwrap().ends_with(file))
+                .expect(file);
+            assert_eq!(row["name"], symbol, "{row}");
+            assert_eq!(row["start_line"], start, "{row}");
+            assert_eq!(row["end_line"], end, "{row}");
+        }
+    }
+
+    #[test]
+    fn reply_quality_search_hides_test_vectors_unless_requested() {
+        let (_dir, root) = project();
+        let vectors = root.join("test-vectors/load-samples");
+        std::fs::create_dir_all(&vectors).unwrap();
+        std::fs::write(vectors.join("README.md"), "Example for load_config\n").unwrap();
+        let ctx = context(&root);
+        for include_tests in [true, false] {
+            let response = search(
+                &ctx,
+                serde_json::json!({"pattern": "load_config", "includeTests": include_tests}),
+            );
+            let names = file_names(&response);
+            assert!(names.iter().any(|name| name == "loader.rs"), "{response}");
+            assert_eq!(
+                names.iter().any(|name| name == "README.md"),
+                include_tests,
+                "{response}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_quality_search_hides_untargeted_checksum_manifests() {
+        let (_dir, root) = project();
+        let releases = root.join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+        let checksums = [
+            "SHA256SUMS",
+            "SHA512SUMS",
+            "MD5SUMS",
+            "release.sha256",
+            "release.sha512",
+        ];
+        for name in checksums {
+            std::fs::write(releases.join(name), "1b466  load_config\n").unwrap();
+        }
+        std::fs::write(root.join("Cargo.lock"), "1b466  load_config\n").unwrap();
+        let ctx = context(&root);
+        for field in ["pattern", "query"] {
+            let response = search(
+                &ctx,
+                serde_json::json!({(field): "load_config", "includeTests": true}),
+            );
+            let names = file_names(&response);
+            assert!(names.iter().any(|name| name == "loader.rs"), "{response}");
+            if field == "pattern" {
+                assert!(names.iter().any(|name| name == "Cargo.lock"), "{response}");
+            }
+            for name in checksums {
+                assert!(
+                    !names.iter().any(|found| found == name),
+                    "{name}: {response}"
+                );
+            }
+        }
+        for target in ["releases", "releases/SHA256SUMS"] {
+            let response = search(
+                &ctx,
+                serde_json::json!({"pattern": "load_config", "path": target}),
+            );
+            assert!(
+                file_names(&response)
+                    .iter()
+                    .any(|name| name == "SHA256SUMS"),
+                "{target}: {response}"
+            );
+        }
     }
 
     /// A split reply describes a semantic lane that is not ready in the same

@@ -181,6 +181,7 @@ impl Snapshot {
                 held_update: false,
                 call_keepalive: false,
                 call_yield: false,
+                held_release: false,
                 tool_result_body: false,
                 disabled_tools: Arc::new(self.disabled_tools),
                 scope: Some(self.scope),
@@ -314,7 +315,22 @@ pub(super) fn admit_frame(
     };
     match admission {
         codemode::Admission::Unchanged => FrameAdmission::Ready(decoded, None),
-        codemode::Admission::Owner(effective) => FrameAdmission::Ready(decoded, Some(effective)),
+        codemode::Admission::Owner(effective) => {
+            if super::stop_session::key_for_route(&effective).is_some_and(|owner| {
+                waits.owner_was_stopped(&owner, decoded.phase_trace.arrival_order())
+            }) {
+                let call_key = decoded
+                    .body()
+                    .ok()
+                    .and_then(|body| body.get("call_key"))
+                    .cloned();
+                let error = subc_protocol::ErrorBody::new("not_started", "call was not started")
+                    .with_detail(json!({"reason":"cancelled", "call_key":call_key}));
+                FrameAdmission::Refused(decoded, error)
+            } else {
+                FrameAdmission::Ready(decoded, Some(effective))
+            }
+        }
         codemode::Admission::Refused(error) => FrameAdmission::Refused(decoded, error),
         codemode::Admission::AwaitPolicies(owners) => match waits
             .read_codemode_policies(decoded, owners, executor)

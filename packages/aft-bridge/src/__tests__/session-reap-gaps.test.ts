@@ -42,6 +42,41 @@ test("control: an observed task-free session is reaped after the idle TTL", asyn
   }
 });
 
+for (const code of ["task_not_found", "task_erased"]) {
+  test(`subc ${code} status misses do not pin idle sessions or discard known work`, async () => {
+    const task_id = "known-task";
+    const pool = makePool((name) => {
+      if (name === "bash") return { success: true, task_id, status: "running" };
+      if (name === "bash_watch") return { success: true, task_id, status: "completed" };
+      return { success: false, code };
+    });
+    try {
+      observeFreshSessionStart(pool, TEST_PROJECT_ROOT, "misses", "new");
+      observeFreshSessionStart(pool, TEST_PROJECT_ROOT, "tracked", "new");
+      for (let i = 0; i < 128; i++) {
+        const reply = await pool.toolCall(
+          TEST_PROJECT_ROOT,
+          { sessionID: "misses" },
+          "bash_status",
+          { task_id: `missing-${i}` },
+        );
+        expect(reply.code).toBe(code);
+      }
+      const tracked = (name: string, args: Record<string, unknown>) =>
+        pool.toolCall(TEST_PROJECT_ROOT, { sessionID: "tracked" }, name, args);
+      await tracked("bash", { command: "echo fake", background: true });
+      await tracked("bash_status", { task_id });
+      await pool.reapIdleSessions(Date.now() + 24 * 60 * 60_000);
+      expect(pool.__retainedSessionCountsForTests()).toMatchObject({ sessions: 1, routes: 1 });
+      await tracked("bash_watch", { task_id });
+      await pool.reapIdleSessions(Date.now() + 24 * 60 * 60_000);
+      expect(pool.__retainedSessionCountsForTests()).toMatchObject({ sessions: 0, routes: 0 });
+    } finally {
+      await pool.shutdown();
+    }
+  });
+}
+
 test("a delivered foreground bash result does not pin an observed idle session", async () => {
   const pool = makePool({
     success: true,

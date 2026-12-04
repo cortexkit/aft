@@ -11,26 +11,26 @@
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Storage-wide settings from the user config base only. Project values and every harness override are ignored.",
+      "description": "Set where AFT keeps its data on this machine.",
       "properties": {
         "cache_dir": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Existing absolute cache parent (~ is expanded); AFT creates only its marked aft/ namespace. A path through symlinks is resolved once when first used and pinned by device and inode; if it later names a different directory, or is missing, unwritable or identity-changed, all disk caches turn off with cache_dir_unavailable and never fall back to storage. Rechecked on binds and at most once a minute. First enrollment requires a different device from durable storage; cache_dir_on_storage_device refuses main-disk mount stubs on every platform. Once a storage root has used a cache directory, removing this key keeps caches off; set it to null to move caches back to the storage root. Only the user config base may set this; harness/project overrides are dropped. Old caches are not migrated; doctor --fix reclaims only identity- and ownership-verified inactive cache domains."
+          "description": "Choose where AFT keeps its disk caches."
         }
       }
     },
     "durability": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Process-wide file flush policy from the user config base only. Project values and all harness overrides have no effect.",
+      "description": "Set how AFT makes sure its own files reach the disk.",
       "properties": {
         "macos_full_sync": {
           "type": "boolean",
           "default": false,
-          "description": "On macOS, restore F_FULLFSYNC drive-cache flushes instead of faster plain fsync. Plain fsync can lose recent writes on power loss, but adds no loss on daemon kill or OS crash. Applies to AFT files and directories, not SQLite; ignored on Linux and Windows. Takes effect on the next sync."
+          "description": "Make AFT's file writes survive a power loss, at some cost in speed, when this machine's operating system supports it."
         }
       }
     },
@@ -41,24 +41,24 @@
         "hashline"
       ],
       "default": "default",
-      "description": "Select the edit/read surface. Hashline mode renders tagged reads and changes edit arguments to exactly { patch }."
+      "description": "Choose how agents read and edit files."
     },
     "format_on_edit": {
       "type": "boolean",
       "default": false,
-      "description": "Auto-format files after edits with the language's configured formatter. Default false: formatting can reflow the file under the agent and stale the next edit's context."
+      "description": "Format each file with its language's formatter after an agent edits it; off by default."
     },
     "revision_reads": {
       "type": "boolean",
       "default": false,
-      "description": "Let read, aft_outline and aft_zoom take a `ref` argument that reads a file as it is at a git revision (branch, tag, SHA, or forms like HEAD~2) from the repository's object store, without touching the working tree. Default false: the argument is not offered and a call that passes it is refused."
+      "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit."
     },
     "formatter_timeout_secs": {
       "type": "integer",
       "minimum": 1,
       "maximum": 600,
       "default": 10,
-      "description": "Maximum seconds an external formatter is allowed to run before AFT kills it and reports `format_skipped_reason: \"timeout\"`. Raise for slow formatters in large projects."
+      "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped."
     },
     "validate_on_edit": {
       "type": "string",
@@ -85,7 +85,7 @@
           "none"
         ]
       },
-      "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+      "description": "Choose a formatter for each language, instead of AFT's default."
     },
     "checker": {
       "type": "object",
@@ -103,7 +103,7 @@
           "none"
         ]
       },
-      "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+      "description": "Choose a type checker for each language, instead of AFT's default."
     },
     "configure_warnings_delivery": {
       "type": "string",
@@ -113,19 +113,19 @@
         "chat"
       ],
       "default": "toast",
-      "description": "How missing formatter/checker/LSP binary warnings are shown after configure. 'toast' (default) uses a 10s TUI or HTTP toast without adding session chat messages. 'log' writes to the plugin log only. 'chat' uses legacy ignored user messages in the session transcript. Warnings for formatters/checkers are only emitted when format_on_edit is true or a per-language formatter is set; checker warnings require validate_on_edit 'syntax' or 'full' or an explicit checker. There is no top-level 'formatters' key — use format_on_edit, formatter, and checker instead."
+      "description": "Choose how AFT tells you that a formatter, type checker or language server is missing."
     },
     "disabled_tools": {
       "type": "array",
       "items": {
         "type": "string"
       },
-      "description": "Tool names that are not registered; every other AFT tool is registered. When absent from the user config it defaults to [\"aft_move\", \"aft_delete\"]; an explicit list (including []) replaces that default. Host tool names ('read', 'grep', 'bash', ...) leave the host's own tool in place. Project config may only add names and cannot disable aft_safety or a host tool slot."
+      "description": "List the AFT tools to turn off; by default, the move and delete tools are off."
     },
     "restrict_to_project_root": {
       "type": "boolean",
       "default": false,
-      "description": "Restrict file operations to within project root. When true, write-capable commands reject paths outside project_root. Default: false (matches OpenCode built-in behavior)."
+      "description": "Refuse file changes outside the project folder; off by default."
     },
     "indexes": {
       "type": "object",
@@ -133,12 +133,12 @@
         "trigram": {
           "type": "boolean",
           "default": true,
-          "description": "Trigram index for indexed grep/glob and the lexical aft_search lane. With false, no text index is built, and grep and glob walk the folder."
+          "description": "Build a text index that makes grep, glob and search faster; when off, they scan the folder."
         },
         "semantic": {
           "type": "boolean",
           "default": true,
-          "description": "Semantic (embedding) index for the semantic aft_search lane. The default local backend may download an ONNX runtime and model and use CPU."
+          "description": "Build an index that lets search find code by meaning; it can download a model and use CPU."
         },
         "callgraph": {
           "type": "boolean",
@@ -147,7 +147,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Background indexes. Each defaults on and builds independently of which tools are registered. Project config can only turn an index off."
+      "description": "Choose which search indexes AFT builds in the background."
     },
     "memory": {
       "type": "string",
@@ -155,7 +155,7 @@
         "lean",
         "balanced"
       ],
-      "description": "Machine-local resource profile, user config base only. lean uses less memory and can build more slowly: it uses a smaller shared block cache, four call-graph resolver threads on Linux and macOS, and immediate freed-memory return on Linux. Windows keeps all CPUs. balanced keeps the previous limits. When unset, total physical RAM selects lean below 8 GiB, otherwise balanced; unreadable RAM selects balanced. Changes apply to subsequent builds and shared block cache sizing without a restart. Other limits and meaning-search settings stay unchanged."
+      "description": "Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM."
     },
     "inspect": {
       "type": "object",
@@ -163,20 +163,20 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Runtime switch for aft_inspect. Defaults to true. When false the registered tool reports inspect_disabled; use disabled_tools to unregister it."
+          "description": "Let agents run code health checks."
         },
         "diagnostics_timeout_ms": {
           "type": "integer",
           "minimum": 10000,
           "maximum": 600000,
           "default": 120000,
-          "description": "Blocking LSP diagnostics deadline in milliseconds. Values are clamped to 10000..600000. User config sets the baseline; project config may only raise the effective deadline so a repository cannot silently reduce diagnostic completeness for another consumer."
+          "description": "Wait up to this many milliseconds for language servers to report errors during a health check."
         },
         "tier2_pass_timeout_ms": {
           "type": "integer",
           "minimum": 1,
           "default": 600000,
-          "description": "Hard deadline for one Tier-2 pass, including projection and scanning. On expiry AFT cooperatively cancels the pass and releases its cold-build slot."
+          "description": "Stop one deep code scan after this many milliseconds."
         },
         "categories": {
           "type": "object",
@@ -211,7 +211,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Per-category computation switches, all true by default. Off categories run no scans or refreshes and render as off, never incomplete. Project config may only turn a category off."
+          "description": "Choose which kinds of code health checks run."
         },
         "duplicates": {
           "type": "object",
@@ -242,7 +242,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Codebase health inspection config. Enabled by default; set inspect.enabled=false to hide aft_inspect."
+      "description": "Set up code health checks for the project."
     },
     "idle": {
       "type": "object",
@@ -250,16 +250,16 @@
         "root_ttl_minutes": {
           "type": "integer",
           "default": 30,
-          "description": "Minutes without tool traffic before an unbound root's indexes are evicted. Default 30; values outside 5..=30 are clamped. Reclaimed state rebuilds on the next request. User and project tiers."
+          "description": "Free a folder's search indexes from memory after this many minutes without tool use."
         },
         "checkout_hours": {
           "type": "integer",
           "default": 168,
-          "description": "Hours without use after which a checkout counts as idle and drops its in-memory index state; its state on disk stays. Default 168 (one week); values outside 1..=8760 are clamped. Replaces views.idle_checkout_hours. User and project tiers. Applies live."
+          "description": "Free a checkout's memory after it goes unused for this many hours; the default is one week."
         }
       },
       "additionalProperties": false,
-      "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state."
+      "description": "Set how long AFT keeps index data for folders and checkouts that no session is using."
     },
     "backup": {
       "type": "object",
@@ -267,22 +267,23 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Master switch for agent-facing undo backups. When false aft_safety stays registered and reports that backups are disabled. User-only; project config is ignored."
+          "description": "Keep backups of the files agents edit, so you can undo their changes."
         },
         "max_depth": {
           "type": "integer",
           "minimum": 1,
           "default": 20,
-          "description": "Per-file undo stack depth. User-only; project config is ignored."
+          "description": "Set how many undo steps AFT keeps for each file."
         },
         "max_file_size": {
           "type": "integer",
           "minimum": 0,
           "default": 67108864,
-          "description": "Maximum existing-file size captured for undo, in bytes. Defaults to 64 MiB. User and project tiers may set it; explicit larger values are honored. Zero disables automatic snapshots. Mutations still proceed when capture is skipped."
+          "description": "Set the largest file, in bytes, that AFT backs up before an edit; zero turns automatic backups off."
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "description": "Set how AFT keeps undo backups of the files that agents change."
     },
     "sandbox": {
       "type": "object",
@@ -310,7 +311,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "User-selected sandbox profiles by role. Projects may only select a stricter profile (off < relaxed < strict)."
+          "description": "Choose the sandbox level for each kind of session."
         },
         "write_allow": {
           "type": "array",
@@ -318,7 +319,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional absolute writable directories. User-scoped only; project config cannot add write access."
+          "description": "List more absolute folders that sandboxed commands may write to."
         },
         "read_deny": {
           "type": "array",
@@ -326,16 +327,16 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries."
+          "description": "List more absolute paths that sandboxed commands may not read."
         }
       },
       "additionalProperties": false,
-      "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict."
+      "description": "Choose how strictly AFT limits what agent shell commands can read and write."
     },
     "shell": {
       "type": "object",
       "additionalProperties": false,
-      "description": "User-only shell environment settings. Project configuration cannot select an environment provider.",
+      "description": "Set up the environment that shell commands start with.",
       "properties": {
         "env_provider": {
           "type": "object",
@@ -343,7 +344,7 @@
           "required": [
             "kind"
           ],
-          "description": "Opt-in per-project environment export, run in the command workdir under its sandbox. Omit to preserve AFT's default environment. direnv is unsupported on Windows.",
+          "description": "Load each project's environment variables before shell commands run; off by default.",
           "properties": {
             "kind": {
               "type": "string",
@@ -359,7 +360,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Provider argv. Defaults to mise env --json or direnv export json; required for custom."
+              "description": "Set the command that prints the project's environment; a custom loader needs one."
             },
             "timeout_ms": {
               "type": "integer",
@@ -373,7 +374,7 @@
                 "type": "string"
               },
               "default": [],
-              "description": "Custom provider watch files, checked at every ancestor. A custom provider with no watches runs on every call."
+              "description": "List the files whose changes make a custom loader run again."
             }
           },
           "allOf": [
@@ -414,7 +415,7 @@
             "enabled": {
               "type": "boolean",
               "default": true,
-              "description": "Runtime gate for every bash operation, including bash_status/bash_write/bash_watch/bash_kill. When false they report bash_disabled; registration is controlled by disabled_tools."
+              "description": "Let agents run shell commands; when off, AFT refuses every shell command."
             },
             "rewrite": {
               "type": "boolean",
@@ -424,27 +425,27 @@
             "compress": {
               "type": "boolean",
               "default": true,
-              "description": "Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytest, tsc, eslint, biome, vitest, prettier, ruff, mypy, go, golangci-lint, playwright, next) plus TOML filter pipeline. Adds `[cmpaft]` marker."
+              "description": "Shorten the output of common build, test and Git commands so agents read less noise."
             },
             "background": {
               "type": "boolean",
               "default": true,
-              "description": "Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 8s) regardless of this flag."
+              "description": "Let agents run long shell commands in the background."
             },
             "host_fallback": {
               "type": "boolean",
               "default": false,
-              "description": "Break-glass host execution when AFT's module transport is unavailable. Project-settable. Every fallback command requires a fresh host permission prompt and runs without AFT rewrites, compression, or background support."
+              "description": "When AFT's command service is down, run shell commands directly on this machine after you approve each one."
             },
             "subagent_background": {
               "type": "boolean",
               "default": true,
-              "description": "Allow subagents to run background bash. Default true because workers are multi-turn and wait with bash_watch; when false, subagent `background: true` requests are converted to foreground calls that block up to the hard cap."
+              "description": "Let subagents run shell commands in the background."
             },
             "detach_on_user_message": {
               "type": "boolean",
               "default": true,
-              "description": "Detach a `wait: true` bash call when a new user message arrives. Default true. Set false to keep the wait blocking; a message containing the literal `&detach` still forces detachment, the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Project-safe."
+              "description": "Stop waiting on a long shell command when you send a new message."
             },
             "changed_files": {
               "type": "string",
@@ -454,53 +455,53 @@
                 "diff"
               ],
               "default": "off",
-              "description": "Report watcher-observed project changes after bash commands. User opt-in; projects may only set off. Diff mode uses clean git before-images and bounded output."
+              "description": "After each shell command, report the project files that the command changed."
             },
             "db_schema_hints": {
               "type": "boolean",
               "default": true,
-              "description": "Append AFT read-only database schema hints after missing-table or missing-column errors. SQLite on Unix only; supported literal database paths only. Project-safe."
+              "description": "Add a database schema hint when a command fails on a missing SQLite table or column."
             },
             "watch_sync_max_ms": {
               "type": "integer",
               "minimum": 1000,
               "maximum": 1800000,
               "default": 120000,
-              "description": "Maximum synchronous bash_watch wait in milliseconds. Defaults to 120 seconds for short remaining waits; set to 1800000 to restore the old 30-minute cap."
+              "description": "Set the longest time, in milliseconds, that one wait on a background command can block the agent."
             },
             "worker_wait_max_ms": {
               "type": "integer",
               "minimum": 60000,
               "default": 1800000,
-              "description": "Longest a delegated worker (subagent) waits on one command before control returns to it, in milliseconds: a bash_watch without a timeout, or a bash call that blocks until the command finishes (wait: true, or every foreground call when subagent_background is false). The command keeps running in the background; the worker is told it is still running and can wait again or kill it. While a worker keeps waiting, the command's default 30-minute hard kill is pushed back by this much. Default 1800000 (30 minutes); values below 60000 are a config error. Project-safe."
+              "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back."
             },
             "memory_limit_mib": {
               "type": "integer",
               "minimum": 1,
               "maximum": 4294967295,
-              "description": "Optional aggregate local-command memory cap in MiB. Off by default; projects may only lower a user cap. Remote runon jobs use server limits."
+              "description": "Limit the total memory, in MiB, that local shell commands can use; off by default."
             },
             "linux_scope": {
               "type": "boolean",
               "default": true,
-              "description": "Linux daemon scopes are on by default (user config only). User config can disable them. Standalone mode, PTY tasks, and native-sandbox launches use the usual spawn path. If systemd-run, the user manager, or cgroup access is unavailable, AFT uses the usual path."
+              "description": "On Linux, group each shell command's processes so AFT can limit and stop them together."
             },
             "linux_scope_max_runtime_secs": {
               "type": "integer",
               "minimum": 1,
               "maximum": 4294967295,
               "default": 86400,
-              "description": "User-only Linux daemon scope ceiling in seconds. Worker waits do not extend it. An explicit timeout uses its own limit plus 60 seconds."
+              "description": "On Linux, stop a shell command that runs longer than this many seconds unless it sets its own time limit."
             },
             "disclaim_privacy": {
               "type": "boolean",
               "default": false,
-              "description": "On macOS, agent shells and governed gh commands do not inherit the supervisor's privacy grants. Default false. Live for future commands; user tier controls it and projects may only enable it. Protected folders such as ~/Downloads should be read with AFT's read tool. Accepted but inert on other platforms; unavailable spawn attributes refuse the command instead of inheriting grants."
+              "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting."
             },
             "long_running_reminder_enabled": {
               "type": "boolean",
               "default": true,
-              "description": "Periodically remind the agent that a background bash task is still running. When false, completion is delivered but mid-flight reminders are suppressed."
+              "description": "Remind the agent from time to time that a background shell command is still running."
             },
             "long_running_reminder_interval_ms": {
               "type": "integer",
@@ -512,19 +513,19 @@
               "type": "integer",
               "minimum": 5000,
               "default": 8000,
-              "description": "How long foreground bash blocks before auto-promoting the task to background, in milliseconds. Minimum 5000; values below the floor are clamped up."
+              "description": "Move a shell command to the background after it runs for this many milliseconds."
             },
             "powershell_tool": {
               "type": "boolean",
               "default": false,
-              "description": "Pi-only fallback for manually mirroring Pi's optional PowerShell default tool when the host does not expose its enabled-tool registry. OpenCode never registers this tool."
+              "description": "In Pi, add the PowerShell tool when Pi does not report which of its tools are on."
             },
             "env": {
               "type": "object",
               "additionalProperties": {
                 "type": "string"
               },
-              "description": "Fixed environment variables for local shell commands, at either tier. A project's names apply only while the project is trusted (aft doctor filters trust; a linked worktree inherits its main checkout); a user value wins when both tiers set the same name, and the first bash reply in a session names each applied variable with its tier, never its value. Per-call env values and the command's own export both override these. Names that hijack startup, redirect lookup roots, inject into interpreters or Git, or drive AFT, the sandbox, or a build worker are rejected at every tier; credentials, identity, proxy, and TLS-trust names are rejected at the project tier. These values never reach a runon build-server job unless a user name is listed in bash.runon_env."
+              "description": "Set environment variables for every local shell command that agents run."
             },
             "runon_env": {
               "type": "array",
@@ -532,13 +533,13 @@
                 "type": "string",
                 "minLength": 1
               },
-              "description": "User-only list of bash.env names that are also sent to a runon build-server job. Every other bash.env value applies to local commands only; a project's values are never sent, even when their name is listed. Unlisted names appear in the job's \"does not receive\" disclosure."
+              "description": "Choose which variables set in bash.env also go to commands on the remote build server."
             }
           },
           "additionalProperties": false
         }
       ],
-      "description": "Bash runtime configuration (runtime gate + rewrite + compress + background execution and user-only environment defaults). Registration of bash and its companions is controlled by disabled_tools. Replaces `experimental.bash.*`."
+      "description": "Control how agents run shell commands and how AFT handles their output."
     },
     "experimental": {
       "type": "object",
@@ -546,11 +547,11 @@
         "lsp_ty": {
           "type": "boolean",
           "default": false,
-          "description": "Run the experimental Python `ty` type checker alongside Pyright. Use lsp.python = 'ty' to select ty exclusively."
+          "description": "Check Python types with the experimental ty checker as well as Pyright."
         }
       },
       "additionalProperties": false,
-      "description": "Experimental opt-in features. May change between releases."
+      "description": "Turn on features that are still experimental and may change between releases."
     },
     "lsp": {
       "type": "object",
@@ -559,7 +560,7 @@
           "type": "integer",
           "minimum": 0,
           "default": 8,
-          "description": "Maximum live language servers process-wide, including starts in progress. Evicts the least recently used client with no pending requests before refusing a start. Project config may only lower the user value. Zero prevents new starts."
+          "description": "Set the most language servers that can run at once; AFT stops the least recently used one first."
         },
         "idle_minutes": {
           "anyOf": [
@@ -640,7 +641,7 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "Built-in LSP server ids to disable (e.g. ['python', 'biome']). See README for the full list."
+          "description": "List the built-in language servers that AFT must not start."
         },
         "python": {
           "type": "string",
@@ -655,18 +656,18 @@
         "diagnostics_on_edit": {
           "type": "boolean",
           "default": false,
-          "description": "Wait for inline LSP diagnostics on every edit/write/apply_patch call. Default: false."
+          "description": "After each edit, wait for language servers to report errors in the file; off by default."
         },
         "auto_install": {
           "type": "boolean",
           "default": true,
-          "description": "Auto-install npm-distributed and GitHub-release LSP servers when the project needs them. Set false to require manual install on PATH."
+          "description": "Install the language servers a project needs automatically; when off, you install them yourself."
         },
         "grace_days": {
           "type": "integer",
           "minimum": 1,
           "default": 7,
-          "description": "Supply-chain grace window. AFT only installs versions that have been on the registry / GitHub releases for at least this many days. User pins via `lsp.versions` bypass this."
+          "description": "Install only language server versions that were released at least this many days ago."
         },
         "versions": {
           "type": "object",
@@ -674,16 +675,16 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "Per-package version pin map keyed by npm package or GitHub repo. Pins bypass the grace filter and any weekly version recheck (e.g. { 'typescript-language-server': '5.0.0', 'clangd/clangd': '21.1.0' })."
+          "description": "Pin language servers to exact versions."
         }
       },
       "additionalProperties": false,
-      "description": "User-defined and built-in LSP server configuration."
+      "description": "Set up the language servers that check code for errors."
     },
     "url_fetch_allow_private": {
       "type": "boolean",
       "default": false,
-      "description": "Allow `aft_outline`/`aft_zoom` URL fetches to request private/link-local hosts. Default: false (rejects RFC1918, loopback, and link-local)."
+      "description": "Let agents fetch web pages from private network, loopback and link-local addresses."
     },
     "semantic": {
       "type": "object",
@@ -697,60 +698,60 @@
             "synapse"
           ],
           "default": "fastembed",
-          "description": "Embedding backend. 'fastembed' uses local ONNX runtime, 'openai_compatible' calls a configured OpenAI-style API, 'ollama' calls a local Ollama embedding endpoint, and 'synapse' dials CortexKit Synapse over SubC."
+          "description": "Choose the provider that turns code into embeddings for meaning search."
         },
         "model": {
           "type": "string",
           "minLength": 1,
-          "description": "Model identifier passed to the backend. Required for synapse; fastembed defaults to all-MiniLM-L6-v2."
+          "description": "Choose the embedding model; the Synapse provider needs one."
         },
         "base_url": {
           "type": "string",
           "minLength": 1,
-          "description": "Base URL of the backend API endpoint. Required for openai_compatible. Default for ollama: http://localhost:11434."
+          "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one."
         },
         "api_key_env": {
           "type": "string",
           "minLength": 1,
-          "description": "Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Project-scoped configs cannot set this field — only user-scoped configs can."
+          "description": "Name the environment variable that holds the API key for the embedding provider."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1,
           "default": 25000,
-          "description": "Background build embedding request timeout in milliseconds."
+          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches."
         },
         "query_timeout_ms": {
           "type": "integer",
           "minimum": 500,
           "maximum": 30000,
           "default": 3000,
-          "description": "Interactive query embedding deadline in milliseconds. Project-scoped configs cannot set this field; values are clamped to 500..30000."
+          "description": "Wait up to this many milliseconds for the embedding of a search query."
         },
         "query_instruction": {
           "type": "string",
           "default": "auto",
-          "description": "Query-only task instruction sent to the embedding backend: \"auto\" applies the model family's documented recipe (Qwen3-Embedding: the model-card retrieval task; fastembed and other families stay bare), \"off\" sends bare queries, any other value is used as literal task text. Never changes document vectors or the index fingerprint."
+          "description": "Choose the instruction that AFT sends to the embedding model with each search query."
         },
         "max_input_tokens": {
           "type": "integer",
           "minimum": 1,
-          "description": "Whole-row input token budget for remote embedding backends. Absent keeps the MiniLM-era chunk caps. Fingerprinted: changing it rebuilds the semantic index."
+          "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index."
         },
         "max_batch_size": {
           "type": "integer",
           "minimum": 1,
-          "description": "Maximum batch size used by the semantic embedding pipeline."
+          "description": "Set the most items that AFT sends to the embedding provider in one batch."
         },
         "max_files": {
           "type": "integer",
           "minimum": 1,
           "default": 20000,
-          "description": "Most project files to embed for semantic search (default 20000): a limit on embedding cost and time; files past it are not embedded. Raise it for remote backends that embed server-side."
+          "description": "Set the most project files that meaning search indexes."
         }
       },
       "additionalProperties": false,
-      "description": "External semantic backend configuration for embedding and retrieval."
+      "description": "Choose the service that powers meaning search, and how AFT connects to it."
     },
     "search": {
       "type": "object",
@@ -767,42 +768,42 @@
                 "synapse"
               ],
               "default": "off",
-              "description": "Cross-encoder reranker for the head of aft_search results. Only prose questions are reranked, and exact matches keep their order. 'off' keeps fused order, 'onnx' runs a local model through ONNX Runtime (downloaded in the background on first use), 'remote' calls a Cohere-style /rerank endpoint, 'synapse' uses CortexKit Synapse. A project config may only set 'off'."
+              "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse."
             },
             "model": {
               "type": "string",
               "minLength": 1,
-              "description": "Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-reranker-v1-turbo or gte-reranker-modernbert-base. Required for remote and synapse. User config only."
+              "description": "Choose the reranking model; the remote and Synapse providers need one."
             },
             "endpoint": {
               "type": "string",
               "minLength": 1,
-              "description": "Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ for a TEI server. User config only."
+              "description": "Set the base address of the remote reranking server."
             },
             "api_key_env": {
               "type": "string",
               "minLength": 1,
-              "description": "Environment variable holding the remote rerank endpoint's API key. User config only."
+              "description": "Name the environment variable that holds the API key for the remote reranking server."
             },
             "top_n": {
               "type": "integer",
               "minimum": 1,
               "default": 20,
-              "description": "How many leading results are reranked (default 20, at most 200). User config only."
+              "description": "Set how many of the top search results get reordered."
             },
             "timeout_ms": {
               "type": "integer",
               "minimum": 1,
               "default": 1500,
-              "description": "Reranking budget per search in milliseconds (default 1500, clamped to 50..15000). On timeout the fused order is kept. User config only."
+              "description": "Keep the original result order when reranking takes longer than this many milliseconds."
             }
           },
           "additionalProperties": false,
-          "description": "Optional cross-encoder reranking of aft_search results. Default off."
+          "description": "Reorder the top search results with a ranking model; off by default."
         }
       },
       "additionalProperties": false,
-      "description": "aft_search settings."
+      "description": "Settings for AFT's code search."
     },
     "bridge": {
       "type": "object",
@@ -811,22 +812,22 @@
           "type": "integer",
           "minimum": 1000,
           "default": 30000,
-          "description": "Per-request bridge transport timeout in milliseconds. Default 30000. Raise on slow filesystems (WSL/DrvFs/NFS) where cold aft operations exceed the default."
+          "description": "Fail a request from the plugin to AFT after this many milliseconds; raise it on slow file systems."
         }
       },
       "additionalProperties": false,
-      "description": "Shared NDJSON bridge transport tuning (OpenCode and Pi). User-scoped only — project configs cannot set this block (bridge safety and per-machine transport budget)."
+      "description": "Tune the connection between the agent plugin and AFT."
     },
     "subc": {
       "type": "object",
       "properties": {
         "connection_file": {
           "type": "string",
-          "description": "Absolute path to the Subconscious (subc) daemon connection file. When present (non-empty), the plugin talks to AFT as a daemon-supervised module over subc instead of spawning the aft binary; absent/empty means standalone NDJSON (the default). macOS default: ~/.local/share/cortexkit/run/subc-connection.json."
+          "description": "Set the daemon connection file, so the plugin reaches AFT through the daemon instead of starting AFT itself."
         }
       },
       "additionalProperties": false,
-      "description": "Subconscious (subc) daemon transport selection. User-scoped only — a project config cannot redirect transport. Presence of connection_file switches AFT from a spawned child process to a daemon-supervised module."
+      "description": "Choose how the agent plugin connects to AFT."
     },
     "github": {
       "type": "object",
@@ -844,22 +845,22 @@
         "write": {
           "type": "boolean",
           "default": false,
-          "description": "Enable creating and editing issue and pull-request conversation comments. Implies github.read."
+          "description": "Let agents post and edit comments on issues and pull requests, which also lets them read these."
         }
       },
       "additionalProperties": false,
-      "description": "User-scoped GitHub integration gates. Project config cannot change capabilities or host-wide tool descriptions."
+      "description": "Choose what agents can do on GitHub."
     },
     "gh_shim": {
       "type": "object",
       "properties": {
         "binary_path": {
           "type": "string",
-          "description": "Absolute deployed or development AFT binary used by the managed gh entry. Defaults to the running AFT image. User-scoped only."
+          "description": "Set the absolute path of the AFT program that runs the managed gh command; by default, the running one."
         }
       },
       "additionalProperties": false,
-      "description": "Managed gh shim binary override. Whether the shim is used is github.shim; binary_path is the advanced AFT-image override."
+      "description": "Choose which program runs AFT's managed gh command."
     },
     "remote_exec": {
       "type": "object",
@@ -867,15 +868,15 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Offer bash's runon argument, which runs a command line on the remote Linux build server (subc mode only). User-scoped: a project config may set false to turn remote runs off for itself, never true."
+          "description": "Let agents run commands on the remote Linux build server."
         },
         "default_demand": {
           "type": "string",
-          "description": "The runner demand a runon call without specifics runs under (today only \"linux\"). Never makes a call remote by itself. User-scoped only."
+          "description": "Choose the runner that a remote run uses when the agent names none."
         }
       },
       "additionalProperties": false,
-      "description": "Remote runs requested per bash call with runon. See docs/tools.md (bash: running on the remote build server)."
+      "description": "Run commands on a remote build server when an agent asks for it."
     },
     "git": {
       "type": "object",
@@ -883,11 +884,11 @@
         "co_author": {
           "type": "string",
           "default": "off",
-          "description": "Git co-author attribution for AFT-spawned agent children: 'off', 'auto', or an explicit 'Name <email>' identity. User and project tiers are accepted with project precedence."
+          "description": "Add a co-author to commits that agents make: off, auto, or a Name <email> that you choose."
         }
       },
       "additionalProperties": false,
-      "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration."
+      "description": "Choose how commits that agents make name a co-author."
     },
     "pi": {
       "type": "object",
@@ -899,25 +900,25 @@
             "host_default"
           ],
           "default": "top_level",
-          "description": "Pi and OMP tool presentation mode. 'top_level' registers tools with loadMode: essential on OMP so they appear at top level (default). 'host_default' uses host default loadMode (mounting tools under xd:// on OMP). User and project tiers are accepted with project precedence."
+          "description": "In Pi and OMP, choose whether AFT tools show at the top level or where the host puts them."
         },
         "external_access_ask": {
           "type": "boolean",
           "default": true,
-          "description": "Plain Pi only: ask before an AFT tool reaches a path outside the project. On (default), Pi's own terminal UI asks; print, JSON and RPC sessions have no screen to ask on and allow it without asking. Off, outside access is allowed without asking. Credentials, AFT's data folder, sandbox.read_deny and restrict_to_project_root: true refuse either way. Does not apply on OMP, where OMP's approval mode (tools.approvalMode) decides through the tools' declared approval tiers. A project config may turn it on, never off."
+          "description": "In Pi, ask before an AFT tool reaches a path outside the project."
         }
       },
       "additionalProperties": false,
-      "description": "Pi and OMP harness-specific configuration."
+      "description": "Settings that apply only to the Pi and OMP agent apps."
     },
     "auto_update": {
       "type": "boolean",
       "default": true,
-      "description": "OpenCode only: auto-refresh the cached @cortexkit/aft-opencode package when a newer channel version is published. User-scoped only — project configs cannot disable updates silently."
+      "description": "In OpenCode, update the AFT plugin automatically when a newer version is published."
     },
     "harnesses": {
       "type": "object",
-      "description": "Per-harness overrides. The active harness applies its override after the base config within each tier: user base, user override, project base, project override. storage.cache_dir, durability.macos_full_sync and memory apply to the whole process; none can be overridden here. Nested harnesses are ignored; unknown harness names are reserved for forward compatibility.",
+      "description": "Override settings for one agent app only, such as OpenCode or Pi.",
       "additionalProperties": {
         "type": "object",
         "properties": {
@@ -927,26 +928,26 @@
           "storage": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Storage-wide settings from the user config base only. Project values and every harness override are ignored.",
+            "description": "Set where AFT keeps its data on this machine.",
             "properties": {
               "cache_dir": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "Existing absolute cache parent (~ is expanded); AFT creates only its marked aft/ namespace. A path through symlinks is resolved once when first used and pinned by device and inode; if it later names a different directory, or is missing, unwritable or identity-changed, all disk caches turn off with cache_dir_unavailable and never fall back to storage. Rechecked on binds and at most once a minute. First enrollment requires a different device from durable storage; cache_dir_on_storage_device refuses main-disk mount stubs on every platform. Once a storage root has used a cache directory, removing this key keeps caches off; set it to null to move caches back to the storage root. Only the user config base may set this; harness/project overrides are dropped. Old caches are not migrated; doctor --fix reclaims only identity- and ownership-verified inactive cache domains."
+                "description": "Choose where AFT keeps its disk caches."
               }
             }
           },
           "durability": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Process-wide file flush policy from the user config base only. Project values and all harness overrides have no effect.",
+            "description": "Set how AFT makes sure its own files reach the disk.",
             "properties": {
               "macos_full_sync": {
                 "type": "boolean",
                 "default": false,
-                "description": "On macOS, restore F_FULLFSYNC drive-cache flushes instead of faster plain fsync. Plain fsync can lose recent writes on power loss, but adds no loss on daemon kill or OS crash. Applies to AFT files and directories, not SQLite; ignored on Linux and Windows. Takes effect on the next sync."
+                "description": "Make AFT's file writes survive a power loss, at some cost in speed, when this machine's operating system supports it."
               }
             }
           },
@@ -957,24 +958,24 @@
               "hashline"
             ],
             "default": "default",
-            "description": "Select the edit/read surface. Hashline mode renders tagged reads and changes edit arguments to exactly { patch }."
+            "description": "Choose how agents read and edit files."
           },
           "format_on_edit": {
             "type": "boolean",
             "default": false,
-            "description": "Auto-format files after edits with the language's configured formatter. Default false: formatting can reflow the file under the agent and stale the next edit's context."
+            "description": "Format each file with its language's formatter after an agent edits it; off by default."
           },
           "revision_reads": {
             "type": "boolean",
             "default": false,
-            "description": "Let read, aft_outline and aft_zoom take a `ref` argument that reads a file as it is at a git revision (branch, tag, SHA, or forms like HEAD~2) from the repository's object store, without touching the working tree. Default false: the argument is not offered and a call that passes it is refused."
+            "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit."
           },
           "formatter_timeout_secs": {
             "type": "integer",
             "minimum": 1,
             "maximum": 600,
             "default": 10,
-            "description": "Maximum seconds an external formatter is allowed to run before AFT kills it and reports `format_skipped_reason: \"timeout\"`. Raise for slow formatters in large projects."
+            "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped."
           },
           "validate_on_edit": {
             "type": "string",
@@ -1001,7 +1002,7 @@
                 "none"
               ]
             },
-            "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+            "description": "Choose a formatter for each language, instead of AFT's default."
           },
           "checker": {
             "type": "object",
@@ -1019,7 +1020,7 @@
                 "none"
               ]
             },
-            "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+            "description": "Choose a type checker for each language, instead of AFT's default."
           },
           "configure_warnings_delivery": {
             "type": "string",
@@ -1029,19 +1030,19 @@
               "chat"
             ],
             "default": "toast",
-            "description": "How missing formatter/checker/LSP binary warnings are shown after configure. 'toast' (default) uses a 10s TUI or HTTP toast without adding session chat messages. 'log' writes to the plugin log only. 'chat' uses legacy ignored user messages in the session transcript. Warnings for formatters/checkers are only emitted when format_on_edit is true or a per-language formatter is set; checker warnings require validate_on_edit 'syntax' or 'full' or an explicit checker. There is no top-level 'formatters' key — use format_on_edit, formatter, and checker instead."
+            "description": "Choose how AFT tells you that a formatter, type checker or language server is missing."
           },
           "disabled_tools": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Tool names that are not registered; every other AFT tool is registered. When absent from the user config it defaults to [\"aft_move\", \"aft_delete\"]; an explicit list (including []) replaces that default. Host tool names ('read', 'grep', 'bash', ...) leave the host's own tool in place. Project config may only add names and cannot disable aft_safety or a host tool slot."
+            "description": "List the AFT tools to turn off; by default, the move and delete tools are off."
           },
           "restrict_to_project_root": {
             "type": "boolean",
             "default": false,
-            "description": "Restrict file operations to within project root. When true, write-capable commands reject paths outside project_root. Default: false (matches OpenCode built-in behavior)."
+            "description": "Refuse file changes outside the project folder; off by default."
           },
           "indexes": {
             "type": "object",
@@ -1049,12 +1050,12 @@
               "trigram": {
                 "type": "boolean",
                 "default": true,
-                "description": "Trigram index for indexed grep/glob and the lexical aft_search lane. With false, no text index is built, and grep and glob walk the folder."
+                "description": "Build a text index that makes grep, glob and search faster; when off, they scan the folder."
               },
               "semantic": {
                 "type": "boolean",
                 "default": true,
-                "description": "Semantic (embedding) index for the semantic aft_search lane. The default local backend may download an ONNX runtime and model and use CPU."
+                "description": "Build an index that lets search find code by meaning; it can download a model and use CPU."
               },
               "callgraph": {
                 "type": "boolean",
@@ -1063,7 +1064,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Background indexes. Each defaults on and builds independently of which tools are registered. Project config can only turn an index off."
+            "description": "Choose which search indexes AFT builds in the background."
           },
           "memory": {
             "type": "string",
@@ -1071,7 +1072,7 @@
               "lean",
               "balanced"
             ],
-            "description": "Machine-local resource profile, user config base only. lean uses less memory and can build more slowly: it uses a smaller shared block cache, four call-graph resolver threads on Linux and macOS, and immediate freed-memory return on Linux. Windows keeps all CPUs. balanced keeps the previous limits. When unset, total physical RAM selects lean below 8 GiB, otherwise balanced; unreadable RAM selects balanced. Changes apply to subsequent builds and shared block cache sizing without a restart. Other limits and meaning-search settings stay unchanged."
+            "description": "Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM."
           },
           "inspect": {
             "type": "object",
@@ -1079,20 +1080,20 @@
               "enabled": {
                 "type": "boolean",
                 "default": true,
-                "description": "Runtime switch for aft_inspect. Defaults to true. When false the registered tool reports inspect_disabled; use disabled_tools to unregister it."
+                "description": "Let agents run code health checks."
               },
               "diagnostics_timeout_ms": {
                 "type": "integer",
                 "minimum": 10000,
                 "maximum": 600000,
                 "default": 120000,
-                "description": "Blocking LSP diagnostics deadline in milliseconds. Values are clamped to 10000..600000. User config sets the baseline; project config may only raise the effective deadline so a repository cannot silently reduce diagnostic completeness for another consumer."
+                "description": "Wait up to this many milliseconds for language servers to report errors during a health check."
               },
               "tier2_pass_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 600000,
-                "description": "Hard deadline for one Tier-2 pass, including projection and scanning. On expiry AFT cooperatively cancels the pass and releases its cold-build slot."
+                "description": "Stop one deep code scan after this many milliseconds."
               },
               "categories": {
                 "type": "object",
@@ -1127,7 +1128,7 @@
                   }
                 },
                 "additionalProperties": false,
-                "description": "Per-category computation switches, all true by default. Off categories run no scans or refreshes and render as off, never incomplete. Project config may only turn a category off."
+                "description": "Choose which kinds of code health checks run."
               },
               "duplicates": {
                 "type": "object",
@@ -1158,7 +1159,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Codebase health inspection config. Enabled by default; set inspect.enabled=false to hide aft_inspect."
+            "description": "Set up code health checks for the project."
           },
           "idle": {
             "type": "object",
@@ -1166,16 +1167,16 @@
               "root_ttl_minutes": {
                 "type": "integer",
                 "default": 30,
-                "description": "Minutes without tool traffic before an unbound root's indexes are evicted. Default 30; values outside 5..=30 are clamped. Reclaimed state rebuilds on the next request. User and project tiers."
+                "description": "Free a folder's search indexes from memory after this many minutes without tool use."
               },
               "checkout_hours": {
                 "type": "integer",
                 "default": 168,
-                "description": "Hours without use after which a checkout counts as idle and drops its in-memory index state; its state on disk stays. Default 168 (one week); values outside 1..=8760 are clamped. Replaces views.idle_checkout_hours. User and project tiers. Applies live."
+                "description": "Free a checkout's memory after it goes unused for this many hours; the default is one week."
               }
             },
             "additionalProperties": false,
-            "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state."
+            "description": "Set how long AFT keeps index data for folders and checkouts that no session is using."
           },
           "backup": {
             "type": "object",
@@ -1183,22 +1184,23 @@
               "enabled": {
                 "type": "boolean",
                 "default": true,
-                "description": "Master switch for agent-facing undo backups. When false aft_safety stays registered and reports that backups are disabled. User-only; project config is ignored."
+                "description": "Keep backups of the files agents edit, so you can undo their changes."
               },
               "max_depth": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 20,
-                "description": "Per-file undo stack depth. User-only; project config is ignored."
+                "description": "Set how many undo steps AFT keeps for each file."
               },
               "max_file_size": {
                 "type": "integer",
                 "minimum": 0,
                 "default": 67108864,
-                "description": "Maximum existing-file size captured for undo, in bytes. Defaults to 64 MiB. User and project tiers may set it; explicit larger values are honored. Zero disables automatic snapshots. Mutations still proceed when capture is skipped."
+                "description": "Set the largest file, in bytes, that AFT backs up before an edit; zero turns automatic backups off."
               }
             },
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "Set how AFT keeps undo backups of the files that agents change."
           },
           "sandbox": {
             "type": "object",
@@ -1226,7 +1228,7 @@
                   }
                 },
                 "additionalProperties": false,
-                "description": "User-selected sandbox profiles by role. Projects may only select a stricter profile (off < relaxed < strict)."
+                "description": "Choose the sandbox level for each kind of session."
               },
               "write_allow": {
                 "type": "array",
@@ -1234,7 +1236,7 @@
                   "type": "string"
                 },
                 "default": [],
-                "description": "Additional absolute writable directories. User-scoped only; project config cannot add write access."
+                "description": "List more absolute folders that sandboxed commands may write to."
               },
               "read_deny": {
                 "type": "array",
@@ -1242,16 +1244,16 @@
                   "type": "string"
                 },
                 "default": [],
-                "description": "Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries."
+                "description": "List more absolute paths that sandboxed commands may not read."
               }
             },
             "additionalProperties": false,
-            "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict."
+            "description": "Choose how strictly AFT limits what agent shell commands can read and write."
           },
           "shell": {
             "type": "object",
             "additionalProperties": false,
-            "description": "User-only shell environment settings. Project configuration cannot select an environment provider.",
+            "description": "Set up the environment that shell commands start with.",
             "properties": {
               "env_provider": {
                 "type": "object",
@@ -1259,7 +1261,7 @@
                 "required": [
                   "kind"
                 ],
-                "description": "Opt-in per-project environment export, run in the command workdir under its sandbox. Omit to preserve AFT's default environment. direnv is unsupported on Windows.",
+                "description": "Load each project's environment variables before shell commands run; off by default.",
                 "properties": {
                   "kind": {
                     "type": "string",
@@ -1275,7 +1277,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Provider argv. Defaults to mise env --json or direnv export json; required for custom."
+                    "description": "Set the command that prints the project's environment; a custom loader needs one."
                   },
                   "timeout_ms": {
                     "type": "integer",
@@ -1289,7 +1291,7 @@
                       "type": "string"
                     },
                     "default": [],
-                    "description": "Custom provider watch files, checked at every ancestor. A custom provider with no watches runs on every call."
+                    "description": "List the files whose changes make a custom loader run again."
                   }
                 },
                 "allOf": [
@@ -1330,7 +1332,7 @@
                   "enabled": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Runtime gate for every bash operation, including bash_status/bash_write/bash_watch/bash_kill. When false they report bash_disabled; registration is controlled by disabled_tools."
+                    "description": "Let agents run shell commands; when off, AFT refuses every shell command."
                   },
                   "rewrite": {
                     "type": "boolean",
@@ -1340,27 +1342,27 @@
                   "compress": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytest, tsc, eslint, biome, vitest, prettier, ruff, mypy, go, golangci-lint, playwright, next) plus TOML filter pipeline. Adds `[cmpaft]` marker."
+                    "description": "Shorten the output of common build, test and Git commands so agents read less noise."
                   },
                   "background": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 8s) regardless of this flag."
+                    "description": "Let agents run long shell commands in the background."
                   },
                   "host_fallback": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Break-glass host execution when AFT's module transport is unavailable. Project-settable. Every fallback command requires a fresh host permission prompt and runs without AFT rewrites, compression, or background support."
+                    "description": "When AFT's command service is down, run shell commands directly on this machine after you approve each one."
                   },
                   "subagent_background": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Allow subagents to run background bash. Default true because workers are multi-turn and wait with bash_watch; when false, subagent `background: true` requests are converted to foreground calls that block up to the hard cap."
+                    "description": "Let subagents run shell commands in the background."
                   },
                   "detach_on_user_message": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Detach a `wait: true` bash call when a new user message arrives. Default true. Set false to keep the wait blocking; a message containing the literal `&detach` still forces detachment, the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Project-safe."
+                    "description": "Stop waiting on a long shell command when you send a new message."
                   },
                   "changed_files": {
                     "type": "string",
@@ -1370,53 +1372,53 @@
                       "diff"
                     ],
                     "default": "off",
-                    "description": "Report watcher-observed project changes after bash commands. User opt-in; projects may only set off. Diff mode uses clean git before-images and bounded output."
+                    "description": "After each shell command, report the project files that the command changed."
                   },
                   "db_schema_hints": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Append AFT read-only database schema hints after missing-table or missing-column errors. SQLite on Unix only; supported literal database paths only. Project-safe."
+                    "description": "Add a database schema hint when a command fails on a missing SQLite table or column."
                   },
                   "watch_sync_max_ms": {
                     "type": "integer",
                     "minimum": 1000,
                     "maximum": 1800000,
                     "default": 120000,
-                    "description": "Maximum synchronous bash_watch wait in milliseconds. Defaults to 120 seconds for short remaining waits; set to 1800000 to restore the old 30-minute cap."
+                    "description": "Set the longest time, in milliseconds, that one wait on a background command can block the agent."
                   },
                   "worker_wait_max_ms": {
                     "type": "integer",
                     "minimum": 60000,
                     "default": 1800000,
-                    "description": "Longest a delegated worker (subagent) waits on one command before control returns to it, in milliseconds: a bash_watch without a timeout, or a bash call that blocks until the command finishes (wait: true, or every foreground call when subagent_background is false). The command keeps running in the background; the worker is told it is still running and can wait again or kill it. While a worker keeps waiting, the command's default 30-minute hard kill is pushed back by this much. Default 1800000 (30 minutes); values below 60000 are a config error. Project-safe."
+                    "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back."
                   },
                   "memory_limit_mib": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 4294967295,
-                    "description": "Optional aggregate local-command memory cap in MiB. Off by default; projects may only lower a user cap. Remote runon jobs use server limits."
+                    "description": "Limit the total memory, in MiB, that local shell commands can use; off by default."
                   },
                   "linux_scope": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Linux daemon scopes are on by default (user config only). User config can disable them. Standalone mode, PTY tasks, and native-sandbox launches use the usual spawn path. If systemd-run, the user manager, or cgroup access is unavailable, AFT uses the usual path."
+                    "description": "On Linux, group each shell command's processes so AFT can limit and stop them together."
                   },
                   "linux_scope_max_runtime_secs": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 4294967295,
                     "default": 86400,
-                    "description": "User-only Linux daemon scope ceiling in seconds. Worker waits do not extend it. An explicit timeout uses its own limit plus 60 seconds."
+                    "description": "On Linux, stop a shell command that runs longer than this many seconds unless it sets its own time limit."
                   },
                   "disclaim_privacy": {
                     "type": "boolean",
                     "default": false,
-                    "description": "On macOS, agent shells and governed gh commands do not inherit the supervisor's privacy grants. Default false. Live for future commands; user tier controls it and projects may only enable it. Protected folders such as ~/Downloads should be read with AFT's read tool. Accepted but inert on other platforms; unavailable spawn attributes refuse the command instead of inheriting grants."
+                    "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting."
                   },
                   "long_running_reminder_enabled": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Periodically remind the agent that a background bash task is still running. When false, completion is delivered but mid-flight reminders are suppressed."
+                    "description": "Remind the agent from time to time that a background shell command is still running."
                   },
                   "long_running_reminder_interval_ms": {
                     "type": "integer",
@@ -1428,19 +1430,19 @@
                     "type": "integer",
                     "minimum": 5000,
                     "default": 8000,
-                    "description": "How long foreground bash blocks before auto-promoting the task to background, in milliseconds. Minimum 5000; values below the floor are clamped up."
+                    "description": "Move a shell command to the background after it runs for this many milliseconds."
                   },
                   "powershell_tool": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Pi-only fallback for manually mirroring Pi's optional PowerShell default tool when the host does not expose its enabled-tool registry. OpenCode never registers this tool."
+                    "description": "In Pi, add the PowerShell tool when Pi does not report which of its tools are on."
                   },
                   "env": {
                     "type": "object",
                     "additionalProperties": {
                       "type": "string"
                     },
-                    "description": "Fixed environment variables for local shell commands, at either tier. A project's names apply only while the project is trusted (aft doctor filters trust; a linked worktree inherits its main checkout); a user value wins when both tiers set the same name, and the first bash reply in a session names each applied variable with its tier, never its value. Per-call env values and the command's own export both override these. Names that hijack startup, redirect lookup roots, inject into interpreters or Git, or drive AFT, the sandbox, or a build worker are rejected at every tier; credentials, identity, proxy, and TLS-trust names are rejected at the project tier. These values never reach a runon build-server job unless a user name is listed in bash.runon_env."
+                    "description": "Set environment variables for every local shell command that agents run."
                   },
                   "runon_env": {
                     "type": "array",
@@ -1448,13 +1450,13 @@
                       "type": "string",
                       "minLength": 1
                     },
-                    "description": "User-only list of bash.env names that are also sent to a runon build-server job. Every other bash.env value applies to local commands only; a project's values are never sent, even when their name is listed. Unlisted names appear in the job's \"does not receive\" disclosure."
+                    "description": "Choose which variables set in bash.env also go to commands on the remote build server."
                   }
                 },
                 "additionalProperties": false
               }
             ],
-            "description": "Bash runtime configuration (runtime gate + rewrite + compress + background execution and user-only environment defaults). Registration of bash and its companions is controlled by disabled_tools. Replaces `experimental.bash.*`."
+            "description": "Control how agents run shell commands and how AFT handles their output."
           },
           "experimental": {
             "type": "object",
@@ -1462,11 +1464,11 @@
               "lsp_ty": {
                 "type": "boolean",
                 "default": false,
-                "description": "Run the experimental Python `ty` type checker alongside Pyright. Use lsp.python = 'ty' to select ty exclusively."
+                "description": "Check Python types with the experimental ty checker as well as Pyright."
               }
             },
             "additionalProperties": false,
-            "description": "Experimental opt-in features. May change between releases."
+            "description": "Turn on features that are still experimental and may change between releases."
           },
           "lsp": {
             "type": "object",
@@ -1475,7 +1477,7 @@
                 "type": "integer",
                 "minimum": 0,
                 "default": 8,
-                "description": "Maximum live language servers process-wide, including starts in progress. Evicts the least recently used client with no pending requests before refusing a start. Project config may only lower the user value. Zero prevents new starts."
+                "description": "Set the most language servers that can run at once; AFT stops the least recently used one first."
               },
               "idle_minutes": {
                 "anyOf": [
@@ -1556,7 +1558,7 @@
                   "type": "string",
                   "minLength": 1
                 },
-                "description": "Built-in LSP server ids to disable (e.g. ['python', 'biome']). See README for the full list."
+                "description": "List the built-in language servers that AFT must not start."
               },
               "python": {
                 "type": "string",
@@ -1571,18 +1573,18 @@
               "diagnostics_on_edit": {
                 "type": "boolean",
                 "default": false,
-                "description": "Wait for inline LSP diagnostics on every edit/write/apply_patch call. Default: false."
+                "description": "After each edit, wait for language servers to report errors in the file; off by default."
               },
               "auto_install": {
                 "type": "boolean",
                 "default": true,
-                "description": "Auto-install npm-distributed and GitHub-release LSP servers when the project needs them. Set false to require manual install on PATH."
+                "description": "Install the language servers a project needs automatically; when off, you install them yourself."
               },
               "grace_days": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 7,
-                "description": "Supply-chain grace window. AFT only installs versions that have been on the registry / GitHub releases for at least this many days. User pins via `lsp.versions` bypass this."
+                "description": "Install only language server versions that were released at least this many days ago."
               },
               "versions": {
                 "type": "object",
@@ -1590,16 +1592,16 @@
                   "type": "string",
                   "minLength": 1
                 },
-                "description": "Per-package version pin map keyed by npm package or GitHub repo. Pins bypass the grace filter and any weekly version recheck (e.g. { 'typescript-language-server': '5.0.0', 'clangd/clangd': '21.1.0' })."
+                "description": "Pin language servers to exact versions."
               }
             },
             "additionalProperties": false,
-            "description": "User-defined and built-in LSP server configuration."
+            "description": "Set up the language servers that check code for errors."
           },
           "url_fetch_allow_private": {
             "type": "boolean",
             "default": false,
-            "description": "Allow `aft_outline`/`aft_zoom` URL fetches to request private/link-local hosts. Default: false (rejects RFC1918, loopback, and link-local)."
+            "description": "Let agents fetch web pages from private network, loopback and link-local addresses."
           },
           "semantic": {
             "type": "object",
@@ -1613,60 +1615,60 @@
                   "synapse"
                 ],
                 "default": "fastembed",
-                "description": "Embedding backend. 'fastembed' uses local ONNX runtime, 'openai_compatible' calls a configured OpenAI-style API, 'ollama' calls a local Ollama embedding endpoint, and 'synapse' dials CortexKit Synapse over SubC."
+                "description": "Choose the provider that turns code into embeddings for meaning search."
               },
               "model": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Model identifier passed to the backend. Required for synapse; fastembed defaults to all-MiniLM-L6-v2."
+                "description": "Choose the embedding model; the Synapse provider needs one."
               },
               "base_url": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Base URL of the backend API endpoint. Required for openai_compatible. Default for ollama: http://localhost:11434."
+                "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one."
               },
               "api_key_env": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Project-scoped configs cannot set this field — only user-scoped configs can."
+                "description": "Name the environment variable that holds the API key for the embedding provider."
               },
               "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 25000,
-                "description": "Background build embedding request timeout in milliseconds."
+                "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches."
               },
               "query_timeout_ms": {
                 "type": "integer",
                 "minimum": 500,
                 "maximum": 30000,
                 "default": 3000,
-                "description": "Interactive query embedding deadline in milliseconds. Project-scoped configs cannot set this field; values are clamped to 500..30000."
+                "description": "Wait up to this many milliseconds for the embedding of a search query."
               },
               "query_instruction": {
                 "type": "string",
                 "default": "auto",
-                "description": "Query-only task instruction sent to the embedding backend: \"auto\" applies the model family's documented recipe (Qwen3-Embedding: the model-card retrieval task; fastembed and other families stay bare), \"off\" sends bare queries, any other value is used as literal task text. Never changes document vectors or the index fingerprint."
+                "description": "Choose the instruction that AFT sends to the embedding model with each search query."
               },
               "max_input_tokens": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Whole-row input token budget for remote embedding backends. Absent keeps the MiniLM-era chunk caps. Fingerprinted: changing it rebuilds the semantic index."
+                "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index."
               },
               "max_batch_size": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Maximum batch size used by the semantic embedding pipeline."
+                "description": "Set the most items that AFT sends to the embedding provider in one batch."
               },
               "max_files": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 20000,
-                "description": "Most project files to embed for semantic search (default 20000): a limit on embedding cost and time; files past it are not embedded. Raise it for remote backends that embed server-side."
+                "description": "Set the most project files that meaning search indexes."
               }
             },
             "additionalProperties": false,
-            "description": "External semantic backend configuration for embedding and retrieval."
+            "description": "Choose the service that powers meaning search, and how AFT connects to it."
           },
           "search": {
             "type": "object",
@@ -1683,42 +1685,42 @@
                       "synapse"
                     ],
                     "default": "off",
-                    "description": "Cross-encoder reranker for the head of aft_search results. Only prose questions are reranked, and exact matches keep their order. 'off' keeps fused order, 'onnx' runs a local model through ONNX Runtime (downloaded in the background on first use), 'remote' calls a Cohere-style /rerank endpoint, 'synapse' uses CortexKit Synapse. A project config may only set 'off'."
+                    "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse."
                   },
                   "model": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-reranker-v1-turbo or gte-reranker-modernbert-base. Required for remote and synapse. User config only."
+                    "description": "Choose the reranking model; the remote and Synapse providers need one."
                   },
                   "endpoint": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ for a TEI server. User config only."
+                    "description": "Set the base address of the remote reranking server."
                   },
                   "api_key_env": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Environment variable holding the remote rerank endpoint's API key. User config only."
+                    "description": "Name the environment variable that holds the API key for the remote reranking server."
                   },
                   "top_n": {
                     "type": "integer",
                     "minimum": 1,
                     "default": 20,
-                    "description": "How many leading results are reranked (default 20, at most 200). User config only."
+                    "description": "Set how many of the top search results get reordered."
                   },
                   "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
                     "default": 1500,
-                    "description": "Reranking budget per search in milliseconds (default 1500, clamped to 50..15000). On timeout the fused order is kept. User config only."
+                    "description": "Keep the original result order when reranking takes longer than this many milliseconds."
                   }
                 },
                 "additionalProperties": false,
-                "description": "Optional cross-encoder reranking of aft_search results. Default off."
+                "description": "Reorder the top search results with a ranking model; off by default."
               }
             },
             "additionalProperties": false,
-            "description": "aft_search settings."
+            "description": "Settings for AFT's code search."
           },
           "bridge": {
             "type": "object",
@@ -1727,22 +1729,22 @@
                 "type": "integer",
                 "minimum": 1000,
                 "default": 30000,
-                "description": "Per-request bridge transport timeout in milliseconds. Default 30000. Raise on slow filesystems (WSL/DrvFs/NFS) where cold aft operations exceed the default."
+                "description": "Fail a request from the plugin to AFT after this many milliseconds; raise it on slow file systems."
               }
             },
             "additionalProperties": false,
-            "description": "Shared NDJSON bridge transport tuning (OpenCode and Pi). User-scoped only — project configs cannot set this block (bridge safety and per-machine transport budget)."
+            "description": "Tune the connection between the agent plugin and AFT."
           },
           "subc": {
             "type": "object",
             "properties": {
               "connection_file": {
                 "type": "string",
-                "description": "Absolute path to the Subconscious (subc) daemon connection file. When present (non-empty), the plugin talks to AFT as a daemon-supervised module over subc instead of spawning the aft binary; absent/empty means standalone NDJSON (the default). macOS default: ~/.local/share/cortexkit/run/subc-connection.json."
+                "description": "Set the daemon connection file, so the plugin reaches AFT through the daemon instead of starting AFT itself."
               }
             },
             "additionalProperties": false,
-            "description": "Subconscious (subc) daemon transport selection. User-scoped only — a project config cannot redirect transport. Presence of connection_file switches AFT from a spawned child process to a daemon-supervised module."
+            "description": "Choose how the agent plugin connects to AFT."
           },
           "github": {
             "type": "object",
@@ -1760,22 +1762,22 @@
               "write": {
                 "type": "boolean",
                 "default": false,
-                "description": "Enable creating and editing issue and pull-request conversation comments. Implies github.read."
+                "description": "Let agents post and edit comments on issues and pull requests, which also lets them read these."
               }
             },
             "additionalProperties": false,
-            "description": "User-scoped GitHub integration gates. Project config cannot change capabilities or host-wide tool descriptions."
+            "description": "Choose what agents can do on GitHub."
           },
           "gh_shim": {
             "type": "object",
             "properties": {
               "binary_path": {
                 "type": "string",
-                "description": "Absolute deployed or development AFT binary used by the managed gh entry. Defaults to the running AFT image. User-scoped only."
+                "description": "Set the absolute path of the AFT program that runs the managed gh command; by default, the running one."
               }
             },
             "additionalProperties": false,
-            "description": "Managed gh shim binary override. Whether the shim is used is github.shim; binary_path is the advanced AFT-image override."
+            "description": "Choose which program runs AFT's managed gh command."
           },
           "remote_exec": {
             "type": "object",
@@ -1783,15 +1785,15 @@
               "enabled": {
                 "type": "boolean",
                 "default": false,
-                "description": "Offer bash's runon argument, which runs a command line on the remote Linux build server (subc mode only). User-scoped: a project config may set false to turn remote runs off for itself, never true."
+                "description": "Let agents run commands on the remote Linux build server."
               },
               "default_demand": {
                 "type": "string",
-                "description": "The runner demand a runon call without specifics runs under (today only \"linux\"). Never makes a call remote by itself. User-scoped only."
+                "description": "Choose the runner that a remote run uses when the agent names none."
               }
             },
             "additionalProperties": false,
-            "description": "Remote runs requested per bash call with runon. See docs/tools.md (bash: running on the remote build server)."
+            "description": "Run commands on a remote build server when an agent asks for it."
           },
           "git": {
             "type": "object",
@@ -1799,11 +1801,11 @@
               "co_author": {
                 "type": "string",
                 "default": "off",
-                "description": "Git co-author attribution for AFT-spawned agent children: 'off', 'auto', or an explicit 'Name <email>' identity. User and project tiers are accepted with project precedence."
+                "description": "Add a co-author to commits that agents make: off, auto, or a Name <email> that you choose."
               }
             },
             "additionalProperties": false,
-            "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration."
+            "description": "Choose how commits that agents make name a co-author."
           },
           "pi": {
             "type": "object",
@@ -1815,21 +1817,21 @@
                   "host_default"
                 ],
                 "default": "top_level",
-                "description": "Pi and OMP tool presentation mode. 'top_level' registers tools with loadMode: essential on OMP so they appear at top level (default). 'host_default' uses host default loadMode (mounting tools under xd:// on OMP). User and project tiers are accepted with project precedence."
+                "description": "In Pi and OMP, choose whether AFT tools show at the top level or where the host puts them."
               },
               "external_access_ask": {
                 "type": "boolean",
                 "default": true,
-                "description": "Plain Pi only: ask before an AFT tool reaches a path outside the project. On (default), Pi's own terminal UI asks; print, JSON and RPC sessions have no screen to ask on and allow it without asking. Off, outside access is allowed without asking. Credentials, AFT's data folder, sandbox.read_deny and restrict_to_project_root: true refuse either way. Does not apply on OMP, where OMP's approval mode (tools.approvalMode) decides through the tools' declared approval tiers. A project config may turn it on, never off."
+                "description": "In Pi, ask before an AFT tool reaches a path outside the project."
               }
             },
             "additionalProperties": false,
-            "description": "Pi and OMP harness-specific configuration."
+            "description": "Settings that apply only to the Pi and OMP agent apps."
           },
           "auto_update": {
             "type": "boolean",
             "default": true,
-            "description": "OpenCode only: auto-refresh the cached @cortexkit/aft-opencode package when a newer channel version is published. User-scoped only — project configs cannot disable updates silently."
+            "description": "In OpenCode, update the AFT plugin automatically when a newer version is published."
           }
         },
         "additionalProperties": false

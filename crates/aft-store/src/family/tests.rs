@@ -744,6 +744,33 @@ fn disk_full_or_unreadable_spare_preparation_does_not_refuse_the_writer() {
 }
 
 #[test]
+fn disk_full_retry_syncs_the_existing_checkout_directory_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let checkout = checkout("main");
+    let checkout_dir = family.layout.checkout_dir(checkout);
+
+    for _ in 0..2 {
+        let mut writer = family.try_write().unwrap().unwrap();
+        crate::fault::disk_full_at("sync_dir", 0);
+        let error = writer.write_state(checkout, b"state").unwrap_err();
+        assert!(checkout_dir.is_dir());
+        assert!(
+            matches!(&error, FamilyError::Io { path, source }
+                if path == checkout_dir.parent().unwrap()
+                    && source.kind() == std::io::ErrorKind::StorageFull),
+            "expected checkout parent sync to fail before writing state, got {error}"
+        );
+        assert!(!family.layout.state(checkout, 1).exists());
+    }
+
+    assert_eq!(
+        publish(&family, b"first segment", b"state"),
+        Generation::new(1)
+    );
+}
+
+#[test]
 fn disk_full_sync_after_install_is_reported_as_published() {
     let dir = tempfile::tempdir().unwrap();
     let family = open(dir.path());

@@ -28,7 +28,8 @@
 //! which is computed from the pattern list alone and so is the same on every
 //! page.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::search_index::{GrepFileCollection, GrepFileMatches, GrepMatch, GrepResult};
@@ -112,6 +113,32 @@ pub(crate) const BOUNDED_SCAN_MATCH_LIMIT: usize = 1_000;
 /// Most definition sites the pattern summary line names.
 const SUMMARY_DEFINITION_SITES: usize = 3;
 
+pub(crate) fn named_definition_sites(sites: &[(PathBuf, u32)]) -> &[(PathBuf, u32)] {
+    &sites[..sites.len().min(SUMMARY_DEFINITION_SITES)]
+}
+
+/// Move only named definitions outside the default ten-row page. Smaller
+/// pages still describe the same canonical first page in the header.
+pub(crate) fn place_header_definitions<T>(
+    rows: &mut Vec<T>,
+    sites: &[(PathBuf, u32)],
+    path: impl Fn(&T) -> &Path,
+    mut missing: impl FnMut(&Path) -> Option<T>,
+) {
+    let mut promoted = Vec::new();
+    for (definition, _) in named_definition_sites(sites) {
+        match rows.iter().position(|row| path(row) == definition) {
+            Some(index) if index < super::paging::DEFAULT_TOP_K => (),
+            Some(index) => promoted.push(rows.remove(index)),
+            None => promoted.extend(missing(definition)),
+        }
+    }
+    if !promoted.is_empty() {
+        let insertion = 3.min(rows.len());
+        rows.splice(insertion..insertion, promoted);
+    }
+}
+
 /// (threshold / matched files) ^ decay past the threshold, 1 up to it. It
 /// depends on the alternative's file list alone, never on the page.
 pub(crate) fn damping_multiplier(matched_files: usize) -> f32 {
@@ -188,9 +215,9 @@ impl PatternSummary {
         let project_root = super::result_display_root(project_root);
         let Self {
             files,
-            overlap,
             sites,
             examination: examined,
+            ..
         } = self;
         if *files == 0 {
             return if examined.capped {
@@ -203,12 +230,11 @@ impl PatternSummary {
             };
         }
         let mut line = format!(
-            "[pattern `{pattern}`: {files} file{} matched the regex, {overlap} also found by the query",
+            "[pattern `{pattern}`: {files} file{} matched the regex",
             if *files == 1 { "" } else { "s" }
         );
-        let sites = sites
+        let sites = named_definition_sites(sites)
             .iter()
-            .take(SUMMARY_DEFINITION_SITES)
             .map(|(path, line)| {
                 format!(
                     "{}:{line}",
@@ -256,6 +282,78 @@ impl PatternFile {
     pub(crate) fn leading_line(&self) -> &GrepMatch {
         &self.file.lines[0]
     }
+
+    /// Use the pattern's source location, not the chunk the query scored.
+    /// The summary can name a definition that was not kept among the ranked
+    /// file's preview lines, so its line number alone can locate the symbol.
+    pub(super) fn show_matching_symbol(
+        &self,
+        definition_line: Option<u32>,
+        result: &mut super::HybridResult,
+    ) -> bool {
+        let matched = match definition_line {
+            Some(line) => self.file.lines.iter().find(|matched| matched.line == line),
+            None => self.file.lines.iter().min_by_key(|matched| matched.line),
+        };
+        let line =
+            definition_line.unwrap_or_else(|| matched.unwrap_or(self.leading_line()).line) - 1;
+        // Grep reports 1-based character columns, while parser ranges use
+        // 0-based byte columns. A truncated line may not carry the match.
+        let columns = matched.and_then(|matched| {
+            let (start, _) = matched
+                .line_text
+                .char_indices()
+                .nth(matched.column.saturating_sub(1) as usize)?;
+            let end = start
+                + matched
+                    .match_text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .len()
+                    .max(1);
+            Some((start as u32, end as u32))
+        });
+        // A preview must not populate the shared symbol index: its readiness
+        // determines which ranking methods a later search can use.
+        let mut parser = crate::parser::FileParser::new()
+            .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
+        let Ok(symbols) = super::waits::timed(super::waits::SearchWait::Parse, || {
+            parser.extract_symbols(self.path())
+        }) else {
+            return false;
+        };
+        let Some(symbol) = symbols
+            .into_iter()
+            .filter(|symbol| {
+                let range = &symbol.range;
+                range.start_line <= line
+                    && line <= range.end_line
+                    && columns.is_none_or(|(start, end)| {
+                        (range.start_line < line || range.start_col < end)
+                            && (line < range.end_line || start < range.end_col)
+                    })
+            })
+            .min_by_key(|symbol| {
+                let range = &symbol.range;
+                (
+                    range.end_line - range.start_line,
+                    Reverse(range.start_line),
+                    Reverse(range.start_col),
+                    range.end_col,
+                )
+            })
+        else {
+            return false;
+        };
+        result.name = symbol.name;
+        result.kind = symbol.kind;
+        result.start_line = symbol.range.start_line;
+        result.end_line = symbol.range.end_line;
+        result.exported = symbol.exported;
+        result.snippet.clear();
+        true
+    }
 }
 
 /// The pattern's complete, ranked file list, materialized before any block is
@@ -270,6 +368,7 @@ pub(crate) struct PatternList {
     pub coverage_complete: bool,
     /// The pattern's top-level alternatives, each judged on its own.
     pub alternatives: Vec<PatternAlternative>,
+    sites: Vec<(PathBuf, u32)>,
 }
 
 impl PatternList {
@@ -304,14 +403,17 @@ impl PatternList {
                 file,
             })
             .collect();
-        Self {
+        let mut list = Self {
             index_read_gaps: Vec::new(),
             pattern: pattern.to_string(),
             files,
             examination,
             coverage_complete,
             alternatives,
-        }
+            sites: Vec::new(),
+        };
+        list.sites = list.collect_definition_sites();
+        list
     }
 
     pub(crate) fn from_index_failure(pattern: &str, error: std::io::Error) -> Self {
@@ -326,6 +428,7 @@ impl PatternList {
             },
             coverage_complete: false,
             alternatives: Vec::new(),
+            sites: Vec::new(),
         }
     }
 
@@ -446,26 +549,21 @@ impl PatternList {
         self.files.iter().find(|file| file.path() == path)
     }
 
+    pub(super) fn definition_lines(&self) -> HashMap<PathBuf, u32> {
+        self.definition_sites().iter().cloned().collect()
+    }
+
     /// The admission lane's candidates: the given admitted definition files,
     /// file-level like every other split candidate, in the order given.
     pub(crate) fn admission_candidates(paths: &[PathBuf]) -> Vec<CandidateResult> {
         paths
             .iter()
-            .map(|path| CandidateResult {
-                path: path.clone(),
-                symbol_range: None,
-                evidence: EvidenceDescriptor::for_non_exact(false, false),
-                fusion_score: None,
-                // The admission lane carries presence, not a graded score.
-                lane_score: Some(0.0),
-                best_lane: Some(SearchLaneKind::PatternDefinition),
-            })
+            .map(|path| definition_candidate(path))
             .collect()
     }
 
-    /// One line describing the pattern's matches, computed from the pattern
-    /// list and the set of files the prose lanes enumerated, never from the
-    /// page, so every page of one search shows the same line.
+    /// Pattern facts, including the count of pattern files in the query's candidate set.
+    /// They are computed before paging so every page carries the same facts.
     pub(crate) fn summary(&self, prose_found: &HashSet<PathBuf>) -> PatternSummary {
         PatternSummary {
             files: self.len(),
@@ -474,7 +572,7 @@ impl PatternList {
                 .iter()
                 .filter(|file| prose_found.contains(file.path()))
                 .count(),
-            sites: self.definition_sites(),
+            sites: self.sites.clone(),
             examination: self.examination,
         }
     }
@@ -486,6 +584,10 @@ impl PatternList {
         project_root: &Path,
     ) -> String {
         self.summary(prose_found).line(&self.pattern, project_root)
+    }
+
+    pub(crate) fn definition_sites(&self) -> &[(PathBuf, u32)] {
+        &self.sites
     }
 
     /// Every file that defines something the pattern names, one site per
@@ -503,7 +605,7 @@ impl PatternList {
     ///    here, so a name that merely contains it is not listed.
     /// 3. Only when both are empty, the local variables from step 2, so the
     ///    line still names the one declaration there is.
-    pub(crate) fn definition_sites(&self) -> Vec<(PathBuf, u32)> {
+    fn collect_definition_sites(&self) -> Vec<(PathBuf, u32)> {
         let rank = |path: &Path| {
             self.files
                 .iter()
@@ -538,6 +640,86 @@ impl PatternList {
         let mut seen = HashSet::new();
         sites.retain(|(path, _)| seen.insert(path.clone()));
         sites
+    }
+}
+
+fn definition_candidate(path: &Path) -> CandidateResult {
+    CandidateResult {
+        path: path.to_path_buf(),
+        symbol_range: None,
+        evidence: EvidenceDescriptor::for_non_exact(false, false),
+        fusion_score: None,
+        // The admission lane carries presence, not a graded score.
+        lane_score: Some(0.0),
+        best_lane: Some(SearchLaneKind::PatternDefinition),
+    }
+}
+
+/// Apply the split ranking to the canonical list before cutting any page.
+pub(super) fn apply_placements(
+    list: &mut super::blocks::CanonicalList,
+    placements: &mut Vec<Placement>,
+    sites: &[(PathBuf, u32)],
+) {
+    let Some((head, later)) = list.blocks.split_first_mut() else {
+        return;
+    };
+    let mut entries = std::mem::take(&mut head.entries);
+    // Definitions outside the first block use verified pattern evidence,
+    // even if a deeper request happens to retrieve their query evidence.
+    place_header_definitions(
+        placements,
+        sites,
+        |row| &row.path,
+        |path| {
+            let entry = entries
+                .iter()
+                .position(|row| row.result.path == path)
+                .unwrap_or_else(|| {
+                    let index = entries.len();
+                    // This file has no query score. Use zero so the confidence
+                    // check can compare scores if it is one of the first two hits.
+                    let mut result = definition_candidate(path);
+                    result.fusion_score = Some(0.0);
+                    entries.push(super::blocks::BlockEntry {
+                        result,
+                        tier_index: 0,
+                        admitted_contributions: Vec::new(),
+                        lane_attribution: Vec::new(),
+                        r3_order_index: index,
+                    });
+                    index
+                });
+            Some(Placement {
+                path: path.to_path_buf(),
+                entry,
+                base_position: None,
+                anchor_bonus: 0.0,
+                admitted: true,
+                supports: None,
+                score: 0.0,
+            })
+        },
+    );
+    // Pattern-only candidates not selected by either placement step are dropped.
+    head.entries = placements
+        .iter()
+        .map(|row| entries[row.entry].clone())
+        .collect();
+    for block in later {
+        block.entries.retain(|row| {
+            !named_definition_sites(sites)
+                .iter()
+                .any(|(path, _)| *path == row.result.path)
+        });
+    }
+    for (index, row) in list
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.entries)
+        .enumerate()
+    {
+        row.r3_order_index = index;
     }
 }
 
@@ -1825,9 +2007,10 @@ mod tests {
         let prose = [PathBuf::from("/p/src/e.rs"), PathBuf::from("/p/src/a.rs")]
             .into_iter()
             .collect();
+        assert_eq!(list.summary(&prose).overlap, 2);
         assert_eq!(
             list.summary_line(&prose, Path::new("/p")),
-            "[pattern `load`: 5 files matched the regex, 2 also found by the query; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
+            "[pattern `load`: 5 files matched the regex; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
         );
     }
 
@@ -1840,7 +2023,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched the regex, 0 also found by the query; defined in pi/auto-search-pi.ts:256]"
+            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched the regex; defined in pi/auto-search-pi.ts:256]"
         );
         // With no module-level declaration the local binding is still named.
         let local_only = PatternList::from_collection(
@@ -1850,7 +2033,7 @@ mod tests {
         );
         assert_eq!(
             local_only.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch`: 1 file matched the regex, 0 also found by the query; defined in dashboard/ConfigEditor.tsx:1362]"
+            "[pattern `autoSearch`: 1 file matched the regex; defined in dashboard/ConfigEditor.tsx:1362]"
         );
         // A broad alternative names only whole-name declarations: `Error` in
         // `ParseError` is not listed, `enum Error` is, after the selective
@@ -1895,7 +2078,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `old_name`: 1 file matched the regex, 0 also found by the query; no definition found; examined 1 of 11 candidate files]"
+            "[pattern `old_name`: 1 file matched the regex; no definition found; examined 1 of 11 candidate files]"
         );
     }
 

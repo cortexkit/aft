@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Instant, SystemTime};
 
 use crate::bounded_io::open_content_file;
@@ -23,6 +27,9 @@ pub const FIRST_VERSION_FOR_TEST: i32 = FIRST_VERSION;
 pub struct DocumentEntry {
     /// Monotonically increasing LSP version.
     pub version: i32,
+    first_version: i32,
+    pub(crate) has_versioned_diagnostics: bool,
+    last_diagnostic_receive_order: Option<u64>,
     /// Filesystem modification time at the moment we last synced this file
     /// to the LSP server (didOpen or didChange). `None` if the file did not
     /// exist on disk when we last synced (e.g. in-memory-only test fixtures
@@ -39,6 +46,29 @@ pub struct DocumentEntry {
     pub sync_order: Option<u64>,
     /// Capture time of the last acknowledged text, not when the send finished.
     pub(crate) last_synced_capture_at: Option<Instant>,
+    /// Dropped push diagnostics need a fresh input even if the bytes match.
+    needs_analysis_resync: bool,
+}
+
+/// Identity of the text a request was sent against, independent of reports
+/// received or diagnostic resyncs requested while that text stayed unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SynchronizedText {
+    first_version: i32,
+    pub(super) version: i32,
+    sync_order: Option<u64>,
+    pub(super) content_hash: Option<[u8; 32]>,
+}
+
+impl DocumentEntry {
+    pub(super) fn synchronized_text(&self) -> SynchronizedText {
+        SynchronizedText {
+            first_version: self.first_version,
+            version: self.version,
+            sync_order: self.sync_order,
+            content_hash: self.content_hash,
+        }
+    }
 }
 
 /// Tracks document state for LSP synchronization.
@@ -54,16 +84,64 @@ pub struct DocumentEntry {
 #[derive(Debug)]
 pub struct DocumentStore {
     entries: HashMap<PathBuf, DocumentEntry>,
+    // Keep a fence for retired URIs until a publication identifies the reopened
+    // lifetime or the server exits. Only documents the server opened add one.
+    removed_uris: HashMap<PathBuf, ReopenFence>,
     entry_bytes: u64,
     /// Higher than every version of a closed document. A scalar floor avoids
     /// retaining one path forever for every file an inspect briefly opened.
     reopen_version_floor: i32,
 }
 
+#[derive(Debug, Default)]
+struct ReopenFence {
+    close: Option<ReopenFencePoint>,
+    open: Option<ReopenFencePoint>,
+}
+
+#[derive(Debug)]
+struct ReopenFencePoint {
+    sent: u64,
+    response: Arc<AtomicU64>,
+}
+
+impl ReopenFencePoint {
+    fn new(sent: u64) -> Self {
+        Self {
+            sent,
+            response: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn acknowledged_at(&self) -> Option<u64> {
+        let response = self.response.load(Ordering::Acquire);
+        (response > self.sent).then_some(response)
+    }
+}
+
+impl ReopenFence {
+    fn close_acknowledged_before_open(&self, open: &ReopenFencePoint) -> bool {
+        self.close
+            .as_ref()
+            .and_then(ReopenFencePoint::acknowledged_at)
+            .is_some_and(|response| response < open.sent)
+    }
+
+    fn publication_floor(&self) -> Option<u64> {
+        let open = self.open.as_ref()?;
+        if self.close_acknowledged_before_open(open) {
+            Some(open.sent)
+        } else {
+            open.acknowledged_at()
+        }
+    }
+}
+
 impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            removed_uris: HashMap::new(),
             entry_bytes: 0,
             reopen_version_floor: FIRST_VERSION,
         }
@@ -78,6 +156,7 @@ impl DocumentStore {
     pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
         crate::memory::MemoryEstimate::estimated(self.entry_bytes)
             .count("documents", self.entries.len())
+            .count("removed_uris", self.removed_uris.len())
     }
 
     #[cfg(test)]
@@ -88,7 +167,12 @@ impl DocumentStore {
                 .saturating_add(std::mem::size_of::<DocumentEntry>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
         });
-        crate::memory::MemoryEstimate::estimated(bytes).count("documents", self.entries.len())
+        let bytes = self.removed_uris.keys().fold(bytes, |bytes, file| {
+            bytes.saturating_add(Self::tombstone_bytes(file))
+        });
+        crate::memory::MemoryEstimate::estimated(bytes)
+            .count("documents", self.entries.len())
+            .count("removed_uris", self.removed_uris.len())
     }
 
     /// Check if a document is already opened (tracked).
@@ -111,13 +195,20 @@ impl DocumentStore {
     /// opened in several servers reads and hashes the file once.
     pub fn open_with(&mut self, path: PathBuf, snapshot: &DiskSnapshot) -> i32 {
         let version = self.next_open_version();
+        if let Some(fence) = self.removed_uris.get_mut(&path) {
+            fence.open = snapshot.sync_order.map(ReopenFencePoint::new);
+        }
         let entry = DocumentEntry {
             version,
+            first_version: version,
+            has_versioned_diagnostics: false,
+            last_diagnostic_receive_order: None,
             mtime: snapshot.mtime,
             size: snapshot.size,
             content_hash: snapshot.content_hash(&path),
             sync_order: snapshot.sync_order,
             last_synced_capture_at: snapshot.sync_order.and(snapshot.captured_at),
+            needs_analysis_resync: false,
         };
         if !self.entries.contains_key(&path) {
             self.entry_bytes = self.entry_bytes.saturating_add(Self::entry_bytes(&path));
@@ -144,6 +235,11 @@ impl DocumentStore {
     pub fn bump_version_with(&mut self, path: &Path, snapshot: &DiskSnapshot) -> Option<i32> {
         let content_hash = snapshot.content_hash(path);
         let entry = self.entries.get_mut(path)?;
+        if let Some(fence) = self.removed_uris.get_mut(path) {
+            if fence.open.is_none() {
+                fence.open = snapshot.sync_order.map(ReopenFencePoint::new);
+            }
+        }
         entry.version += 1;
         entry.mtime = snapshot.mtime;
         entry.size = snapshot.size;
@@ -153,7 +249,23 @@ impl DocumentStore {
             .sync_order
             .and(snapshot.captured_at)
             .or(entry.last_synced_capture_at);
+        if snapshot.sync_order.is_some() {
+            entry.needs_analysis_resync = false;
+        }
         Some(entry.version)
+    }
+
+    pub(crate) fn mark_for_analysis_resync(&mut self, needs_push: impl Fn(&Path) -> bool) {
+        for (file, entry) in &mut self.entries {
+            if needs_push(file) {
+                entry.needs_analysis_resync = true;
+            }
+        }
+    }
+
+    pub(crate) fn needs_analysis_resync(&self, path: &Path) -> bool {
+        self.entry(path)
+            .is_some_and(|entry| entry.needs_analysis_resync)
     }
 
     /// Get current version, or None if not open.
@@ -164,10 +276,36 @@ impl DocumentStore {
     /// Record an explicit version after startup coalesced several unsent edits.
     pub(crate) fn sync_at_version(&mut self, path: PathBuf, version: i32, snapshot: &DiskSnapshot) {
         self.open_with(path.clone(), snapshot);
-        self.entries
-            .get_mut(&path)
-            .expect("document just inserted")
-            .version = version;
+        let entry = self.entries.get_mut(&path).expect("document just inserted");
+        entry.first_version = version;
+        entry.version = version;
+    }
+
+    pub(crate) fn note_versioned_diagnostics(
+        &mut self,
+        path: &Path,
+        version: i32,
+    ) -> Option<(i32, bool)> {
+        let entry = self.entries.get_mut(path)?;
+        if (entry.first_version..=entry.version).contains(&version) {
+            entry.has_versioned_diagnostics = true;
+        }
+        Some((entry.version, entry.has_versioned_diagnostics))
+    }
+
+    pub(crate) fn diagnostic_receipt_is_older(&self, path: &Path, order: Option<u64>) -> bool {
+        order
+            .zip(
+                self.entry(path)
+                    .and_then(|entry| entry.last_diagnostic_receive_order),
+            )
+            .is_some_and(|(received, accepted)| received <= accepted)
+    }
+
+    pub(crate) fn note_diagnostic_receipt(&mut self, path: &Path, order: Option<u64>) {
+        if let (Some(entry), Some(order)) = (self.entries.get_mut(path), order) {
+            entry.last_diagnostic_receive_order = Some(order);
+        }
     }
 
     /// Get the full document entry, or None if not open.
@@ -175,10 +313,79 @@ impl DocumentStore {
         self.entries.get(path)
     }
 
+    pub(super) fn note_removed_uri(&mut self, path: &Path, close_order: Option<u64>) {
+        if self
+            .removed_uris
+            .insert(
+                path.to_path_buf(),
+                ReopenFence {
+                    close: close_order.map(ReopenFencePoint::new),
+                    open: None,
+                },
+            )
+            .is_none()
+        {
+            self.entry_bytes = self.entry_bytes.saturating_add(Self::tombstone_bytes(path));
+        }
+    }
+
+    /// The currently useful response boundary: after didClose while the URI
+    /// is retired, or after didOpen if the close was not acknowledged in time.
+    pub(super) fn reopen_barrier(&self, path: &Path) -> Option<(u64, &Arc<AtomicU64>)> {
+        let fence = self.removed_uris.get(path)?;
+        let point = if self.is_open(path) {
+            let open = fence.open.as_ref()?;
+            if fence.close_acknowledged_before_open(open) {
+                return None;
+            }
+            open
+        } else {
+            fence.close.as_ref()?
+        };
+        Some((point.sent, &point.response))
+    }
+
+    pub(super) fn rejects_push_after_removal(
+        &mut self,
+        path: &Path,
+        receive_order: Option<u64>,
+    ) -> bool {
+        let Some(fence) = self.removed_uris.get(path) else {
+            return false;
+        };
+        // Even didClose can publish non-empty diagnostics. If a request
+        // confirms didClose before didOpen, accept reports received after
+        // that write. Otherwise require a response to a post-open request.
+        // This assumes the server handles earlier notifications before it
+        // answers the request. A concurrent handler can publish diagnostics
+        // for the retired document after that response and break the fence.
+        if let (Some(entry), Some((floor, received))) = (
+            self.entries.get_mut(path),
+            fence.publication_floor().zip(receive_order),
+        ) {
+            if received > floor {
+                entry.last_diagnostic_receive_order =
+                    entry.last_diagnostic_receive_order.max(Some(floor));
+                self.removed_uris.remove(path);
+                self.entry_bytes = self.entry_bytes.saturating_sub(Self::tombstone_bytes(path));
+                return false;
+            }
+        }
+        true
+    }
+
+    fn tombstone_bytes(path: &Path) -> u64 {
+        (std::mem::size_of::<(PathBuf, ReopenFence)>() as u64)
+            .saturating_add(crate::memory::path_bytes(path))
+    }
+
     /// Close a document and remove from tracking. Returns the last known
     /// version, or `None` if the document was not open.
     pub fn close(&mut self, path: &Path) -> Option<i32> {
         let (stored_path, entry) = self.entries.remove_entry(path)?;
+        if let Some(fence) = self.removed_uris.get_mut(path) {
+            *fence = ReopenFence::default();
+        }
         self.entry_bytes = self
             .entry_bytes
             .saturating_sub(Self::entry_bytes(&stored_path));
@@ -343,6 +550,26 @@ pub fn file_metadata(path: &Path) -> io::Result<(SystemTime, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_response_must_precede_the_open_write_to_admit_its_first_report() {
+        use super::{ReopenFence, ReopenFencePoint};
+        use std::sync::atomic::Ordering;
+
+        let fence = ReopenFence {
+            close: Some(ReopenFencePoint::new(1)),
+            open: Some(ReopenFencePoint::new(4)),
+        };
+        let close = fence.close.as_ref().unwrap();
+        let open = fence.open.as_ref().unwrap();
+        close.response.store(5, Ordering::Release);
+        assert_eq!(fence.publication_floor(), None);
+        open.response.store(7, Ordering::Release);
+        assert_eq!(fence.publication_floor(), Some(7));
+
+        close.response.store(3, Ordering::Release);
+        assert_eq!(fence.publication_floor(), Some(4));
+    }
+
     use super::*;
     use std::fs;
     use std::io::Write;

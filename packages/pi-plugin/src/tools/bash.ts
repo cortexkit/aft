@@ -1,14 +1,16 @@
 import {
   type AftProjectTransport,
+  BASH_BACKGROUND_TIMEOUT_DESCRIPTION,
   BASH_DESCRIPTION,
   BASH_HOST_FALLBACK_REFUSAL,
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
-  BASH_RUNON_GUIDANCE,
+  BASH_WAIT_DESCRIPTION,
   BashOutputPageDecoder,
   BashPermissionLoopError,
   type BridgeRequestOptions,
   bashHostFallbackAskPattern,
+  bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
   escalationAskText,
@@ -217,27 +219,12 @@ const BashBaseParams = {
   ),
 };
 
-/**
- * `timeout` as shown while background tasks exist. It says up front that a
- * background task without a timeout is killed after 30 minutes, so a caller
- * can plan for it before launching. A fixed phrase, not the configured value,
- * so the prompt is the same for every user.
- */
 const BashBackgroundTimeoutParam = {
-  timeout: optionalInt(
-    1,
-    Number.MAX_SAFE_INTEGER,
-    "Hard kill timeout in milliseconds. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
-  ),
+  timeout: optionalInt(1, Number.MAX_SAFE_INTEGER, BASH_BACKGROUND_TIMEOUT_DESCRIPTION),
 };
 
 const BashWaitParam = {
-  wait: Type.Optional(
-    Type.Boolean({
-      description:
-        "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); any new message detaches by default, while `bash.detach_on_user_message: false` keeps it blocking unless the message contains the literal `&detach`. The token is stripped before delivery; the rest of the message is preserved, and a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
-    }),
-  ),
+  wait: Type.Optional(Type.Boolean({ description: BASH_WAIT_DESCRIPTION })),
 };
 
 const BashSandboxParam = {
@@ -709,30 +696,6 @@ function getBashSpawnHook(pi: ExtensionAPI): BashSpawnHook | undefined {
   return api.hooks?.bashSpawn;
 }
 
-/**
- * How the description tells the agent to wait on a background task, naming
- * `bash_watch` and `bash_status` only when they are registered.
- */
-function backgroundWaitSentence(c: RegisteredCompanions): string {
-  if (c.watch) {
-    const noPolling = c.status ? ", and never loop `bash_status` to wait" : "";
-    return `then \`bash_watch\` handles only a short remaining wait (in a main session a watch defaults to 30s, max bash.watch_sync_max_ms, 120s by default; in a delegated session a watch without a timeout waits up to the worker wait limit, bash.worker_wait_max_ms, 30 minutes by default, then reports it is still running; watch again to keep waiting); for anything longer, first do the work that doesn't need this result, end the turn only when everything left needs it, and let the completion reminder wake you, or use bash({wait:true}) when the result is needed before anything else — never background a command and immediately \`bash_watch\` it (that wastes a turn for what foreground returns in one)${noPolling}.`;
-  }
-  return c.status
-    ? "the task keeps running after the call returns, a completion reminder arrives when it exits, and `bash_status` reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else."
-    : "the task keeps running after the call returns and a completion reminder arrives when it exits. Use bash({wait:true}) instead when the result is needed before anything else.";
-}
-
-/** How a PTY session is driven, naming only the companions that exist. */
-function ptyDriveClause(c: RegisteredCompanions): string {
-  if (c.status && c.write) {
-    return ', and is driven with `bash_status({ output_mode: "screen" })` plus `bash_write`';
-  }
-  if (c.status) return ', and its screen is read with `bash_status({ output_mode: "screen" })`';
-  if (c.write) return ", and is driven with `bash_write`";
-  return "";
-}
-
 /** Register AFT's primary bash tool under either the host or aft_ name. */
 export function registerBashTool(
   pi: ExtensionAPI,
@@ -744,73 +707,30 @@ export function registerBashTool(
 ): void {
   const isPowerShell = shell === "powershell";
   const spawnHook = isPowerShell ? undefined : getBashSpawnHook(pi);
-  const readToolName = "read";
-  const grepToolName = "grep";
-  // Agent-facing wording: no internal vocabulary ("hoisted", "Rust handler",
-  // "command rewriting") — describe what the tool does and what NOT to use it
-  // for. The code-search prohibition steers to aft_search when registered,
-  // else to the grep tool (same surface logic as the Rust grep footer). The
-  // compression sentence only appears when compression is actually on —
-  // advertising `compressed: false` when compression is disabled would
-  // describe a no-op. Background/PTY/watch wording appears only when
-  // `bash.background` is enabled.
-  const zoomSteer = toolEnabled(ctx.config, "aft_zoom") ? ", or `aft_zoom`" : "";
-  const steerTools = [
-    aftSearchRegistered
-      ? "`aft_search` (concepts, identifiers, regex, literals)"
-      : `the \`${grepToolName}\` tool`,
-    `\`${readToolName}\``,
-    ...(toolEnabled(ctx.config, "aft_outline") ? ["`aft_outline`"] : []),
-  ].join(", ");
-  const searchSteer = `use ${steerTools}${zoomSteer} instead`;
   // Companion names appear in this tool's text only when the model can call them.
   const companions = registeredCompanions(ctx.config);
   const bashCfg = resolveBashConfig(ctx.config);
   // Every command probes the module before fallback. Retain only enough state to
   // clear fallback mode after the first successful module response.
   let hostFallbackActive = false;
-  const compressionSentence = bashCfg.compress
-    ? " Output is compressed by default; pass `compressed: false` for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without `| head`, `| tail`, or `| grep`."
-    : "";
-  // The prompt snippet lists what the call supports, so each entry follows the
-  // feature that provides it.
-  const supported = bashCfg.background
-    ? [
-        "workdir",
-        "background tasks",
-        ...(bashCfg.compress ? ["compressed output"] : []),
-        "PTY mode",
-      ].join(", ")
-    : bashCfg.compress
-      ? "workdir and compressed output"
-      : "workdir";
-  const detachSentence = bashCfg.detach_on_user_message
-    ? "Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery; the rest of the message is preserved, while a token-only message becomes `(requested background detach)`."
-    : "Because `bash.detach_on_user_message` is false, a new message leaves this wait blocking; include the literal `&detach` anywhere to force detachment, and the token is stripped before delivery; the rest of the message is preserved, while a token-only message becomes `(requested background detach)`.";
-  const tasksSentence = bashCfg.background
-    ? ` Commands run in the foreground and return inline; \`wait: true\` blocks until a long command finishes instead of auto-promoting (it blocks up to \`bash.worker_wait_max_ms\`, 30 minutes by default, then reports the command is still running; watch again to keep waiting); ${detachSentence} Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use \`background: true\` yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; ${backgroundWaitSentence(companions)} Do not change or delete files a background command uses until it finishes. A \`nohup … &\` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. \`pty: true\` runs interactive programs (REPLs, TUIs), implies background${ptyDriveClause(companions)}.`
-    : " Commands run in the foreground to completion; `timeout` is the hard kill cap (default 30 minutes).";
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,
     label: registeredName,
     get description() {
-      return isPowerShell
-        ? `Execute PowerShell commands through AFT.${compressionSentence}${tasksSentence}\n\nPowerShell syntax is not analyzed as POSIX shell. Each command requires explicit approval so syntax AFT cannot safely interpret is never auto-allowed.`
-        : `Execute shell commands.${compressionSentence}${tasksSentence} \`timeout\` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.${bashCfg.background ? " Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report." : ""}${remoteRuns() ? ` ${BASH_RUNON_GUIDANCE}` : ""}\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — ${searchSteer}. When a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; absence of that line means the list is complete.`;
+      return bashToolDescription({
+        compress: bashCfg.compress,
+        background: bashCfg.background,
+        powershell: isPowerShell,
+        remoteRuns: remoteRuns(),
+        search: aftSearchRegistered,
+        grep: toolEnabled(ctx.config, "grep"),
+        read: toolEnabled(ctx.config, "read"),
+        outline: toolEnabled(ctx.config, "aft_outline"),
+        zoom: toolEnabled(ctx.config, "aft_zoom"),
+        ...companions,
+      });
     },
-    promptSnippet: isPowerShell
-      ? `Run PowerShell commands (timeout in milliseconds; supports ${supported})`
-      : `Run shell commands (timeout in milliseconds; supports ${supported})`,
-    promptGuidelines: isPowerShell
-      ? ["Use PowerShell syntax. Every command requires explicit approval."]
-      : [
-          `DO NOT use bash for code search or exploration — ${searchSteer}.`,
-          ...(bashCfg.compress
-            ? ["Set compressed: false when you need ANSI color codes in the output."]
-            : []),
-          "Piped commands run verbatim and show the pipeline's output; run test/build tools without pipes when you need AFT's summary.",
-        ],
     get parameters() {
       return bashParamsForConfig(
         {
@@ -1327,7 +1247,7 @@ export function createBashWatchTool(ctx: PluginContext) {
         params.task_id,
         data as unknown as BashStatusDetails,
         undefined,
-        { role, capMs: syncWaitCap },
+        { role, capMs: syncWaitCap, completionOnly: waitFor === undefined },
       );
       return textResult(withKillDeadline(text, data, role), {
         ...data,
@@ -2059,11 +1979,16 @@ function formatWaitSummary(
   details: BashStatusDetails,
   watchRole: WatchRoleContext,
 ): string {
+  const completionOnlyTimeout =
+    waited.reason === "timeout" &&
+    watchRole.completionOnly === true &&
+    !isTerminalStatus(details.status);
   // Only a primary's watch is bounded by the configured cap.
   const waitedText = formatWatchWaited(
     waited.elapsed_ms,
     waited.limit_ms,
     watchRole.role === "primary" ? watchRole.capMs : undefined,
+    completionOnlyTimeout,
   );
   if (waited.reason === "matched") {
     const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -2072,20 +1997,25 @@ function formatWaitSummary(
   if (waited.reason === "timeout" && isTerminalStatus(details.status)) {
     // The task exited, but the watch ran out of time before it scanned all
     // of the captured output: neither "still running" nor "no match" is true.
-    return `${waitedText}; ${TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+  }
+  if (completionOnlyTimeout && watchRole.role === "primary") {
+    return `${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
   }
   if (waited.reason === "timeout" && watchRole.role === "worker") {
     // A watch deadline is not a failure of the command, and a delegated
     // worker that reads it as one declares a failed result mid-run. Tell it
     // the command is still running, how long it has run and what it last
     // printed, and how to wait again or stop it.
-    return `${waitedText}; timeout reached without match. ${workerWatchStillRunning({
+    const separator = completionOnlyTimeout ? "." : "; timeout reached without match. ";
+    return `${waitedText}${separator}${workerWatchStillRunning({
       taskId,
       waitedMs: waited.elapsed_ms,
       ranMs: details.duration_ms,
       output: details.output_preview,
       taskIdArg: "task_id",
       timeoutParam: "timeout_ms",
+      completionOnly: completionOnlyTimeout,
     })}`;
   }
   if (waited.reason === "timeout") {
@@ -2105,7 +2035,7 @@ function formatWaitSummary(
 }
 
 /** Role and resolved sync cap used to word a bash_watch timeout reply. */
-type WatchRoleContext = { role: WatchCallerRole; capMs: number };
+type WatchRoleContext = { role: WatchCallerRole; capMs: number; completionOnly?: boolean };
 
 async function formatBashStatus(
   extCtx: ExtensionContext,

@@ -32,13 +32,6 @@ impl consent::ConsentTransport for Deny {
     }
 }
 
-struct RestoreTransport;
-impl Drop for RestoreTransport {
-    fn drop(&mut self) {
-        consent::install_test_transport(None);
-    }
-}
-
 fn tool_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     if request.command == "configure" {
         return crate::commands::configure::handle_configure(&request, ctx);
@@ -147,10 +140,10 @@ async fn hello(daemon: &mut tokio::io::DuplexStream, ops: Vec<String>) {
 
 #[tokio::test]
 async fn remote_wire_admission_audit_read_and_pairing_custody() {
+    let transport = consent::TestTransportGuard::lock().await;
     let _env = crate::test_env::process_env_lock();
-    let _transport = RestoreTransport;
     let card_count = Arc::new(AtomicU64::new(0));
-    consent::install_test_transport(Some(Arc::new(Deny(card_count.clone()))));
+    transport.install(Arc::new(Deny(card_count.clone())));
     READS.lock().unwrap().clear();
     let storage = tempfile::tempdir().unwrap();
     let (_project, root) = test_root("remote-wire-on-b");
@@ -593,6 +586,27 @@ fn remote_pins_match_runon_variant_without_widening_base_arguments() {
             assert_eq!(result.unwrap_err().code, "invalid_request");
         }
     }
+}
+
+#[test]
+fn remote_schema_argument_refusal_uses_pinned_spellings() {
+    let request: cortexkit_role_tool_provider::call::ToolCallRequest =
+        serde_json::from_value(request(
+            "bash_status",
+            "worker",
+            json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
+            "pin-only",
+            pin("bash_status", CatalogPreset::Head, false, false, None),
+        ))
+        .unwrap();
+    let pin = tool_provider::remote_pins::parse(&request).unwrap();
+    let error = tool_provider::remote_pins::validate(&request, &pin).unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(
+        error.message,
+        "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\"."
+    );
+    assert_eq!(error.detail, Some(json!({"field":"stdoutOffset"})));
 }
 
 fn check_rows(db: &record::Db, folder: &Path) {

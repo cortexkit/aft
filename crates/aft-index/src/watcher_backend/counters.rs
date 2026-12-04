@@ -149,6 +149,7 @@ struct WatcherLossRecovery {
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct WatcherCounters {
+    registry_root: Option<PathBuf>,
     pub bash_flush: Arc<crate::watcher_backend::flush::FlushControl>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     matcher_wakes: Mutex<Vec<MatcherWake>>,
@@ -221,7 +222,7 @@ pub struct WatcherCounters {
 #[derive(Debug)]
 struct MatcherWake {
     generation: std::sync::Weak<AtomicU64>,
-    sender: std::sync::Weak<std::sync::mpsc::Sender<super::mailbox::Message>>,
+    sender: std::sync::Weak<super::mailbox::Wake>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +247,7 @@ impl WatcherCounters {
     pub(super) fn register_matcher_wake(
         &self,
         generation: &Arc<AtomicU64>,
-        sender: &Arc<std::sync::mpsc::Sender<super::mailbox::Message>>,
+        sender: &Arc<super::mailbox::Wake>,
     ) -> u64 {
         let mut wakes = self.matcher_wakes.lock().unwrap();
         wakes.retain(|wake| wake.sender.strong_count() != 0);
@@ -268,8 +269,7 @@ impl WatcherCounters {
             let Some(sender) = wake.sender.upgrade() else {
                 return false;
             };
-            wake.generation.as_ptr() != Arc::as_ptr(generation)
-                || sender.send(super::mailbox::Message::Wake).is_ok()
+            wake.generation.as_ptr() != Arc::as_ptr(generation) || sender.signal()
         });
     }
 
@@ -547,6 +547,20 @@ impl WatcherCounters {
             recovery.rescan_state = WATCHER_RESCAN_IDLE;
         }
         None
+    }
+
+    #[doc(hidden)]
+    pub fn abandon_rescan_walk(&self) -> Option<crate::watcher_filter::RescanReason> {
+        let mut recovery = self
+            .loss_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Leave the loss sequence uncovered. The next overflow can admit a new
+        // scan instead of deferring behind this abandoned attempt forever.
+        let deferred = recovery.rescan_again_reason.take();
+        let rerun = recovery.rescan_state == WATCHER_RESCAN_RERUN;
+        recovery.rescan_state = WATCHER_RESCAN_IDLE;
+        rerun.then_some(deferred.unwrap_or(crate::watcher_filter::RescanReason::Unknown))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -828,9 +842,63 @@ mod watcher_loss_recovery_tests {
     }
 }
 
+#[cfg(test)]
+mod root_counter_registry_tests {
+    use super::*;
+
+    #[test]
+    fn memory_retention_watcher_registry_removes_the_last_owners_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let watcher = watcher_counters_for_root(&root);
+        let observer = watcher_counters_for_root(&root);
+        assert!(Arc::ptr_eq(&watcher, &observer));
+        let weak = Arc::downgrade(&observer);
+
+        drop(watcher);
+        assert!(Arc::ptr_eq(&watcher_counters_for_root(&root), &observer));
+
+        drop(observer);
+        assert!(
+            weak.upgrade().is_none(),
+            "the registry still owns the counters"
+        );
+        assert!(!WATCHER_COUNTERS_BY_ROOT
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&root));
+        assert!(!std::ptr::eq(
+            watcher_counters_for_root(&root).as_ref(),
+            weak.as_ptr()
+        ));
+    }
+}
+
 static WATCHER_COUNTERS_BY_ROOT: std::sync::OnceLock<
-    Mutex<BTreeMap<PathBuf, Arc<WatcherCounters>>>,
+    Mutex<BTreeMap<PathBuf, std::sync::Weak<WatcherCounters>>>,
 > = std::sync::OnceLock::new();
+
+impl Drop for WatcherCounters {
+    fn drop(&mut self) {
+        let Some(root) = &self.registry_root else {
+            return;
+        };
+        let mut registry = WATCHER_COUNTERS_BY_ROOT
+            .get()
+            .expect("registered counters have a registry")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A new watcher may have registered after our last Arc was dropped.
+        if registry
+            .get(root)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            registry.remove(root);
+        }
+    }
+}
 
 #[doc(hidden)]
 pub fn watcher_counters_for_root(root: &Path) -> Arc<WatcherCounters> {
@@ -839,10 +907,12 @@ pub fn watcher_counters_for_root(root: &Path) -> Arc<WatcherCounters> {
     let mut registry = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(counters) = registry.get(&root) {
-        return Arc::clone(counters);
+    if let Some(counters) = registry.get(&root).and_then(std::sync::Weak::upgrade) {
+        return counters;
     }
-    let counters = Arc::new(WatcherCounters::default());
-    registry.insert(root, Arc::clone(&counters));
+    let mut counters = WatcherCounters::default();
+    counters.registry_root = Some(root.clone());
+    let counters = Arc::new(counters);
+    registry.insert(root, Arc::downgrade(&counters));
     counters
 }

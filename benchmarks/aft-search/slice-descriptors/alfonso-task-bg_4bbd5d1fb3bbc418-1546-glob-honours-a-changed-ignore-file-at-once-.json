@@ -1,0 +1,10 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": [
+    "crates/aft-engine/src/data_layer/runtime.rs",
+    "crates/aft-engine/src/data_layer/text_scope.rs"
+  ],
+  "note": "Indexed glob honors recorded ignore edits before publication, using the same checkout membership scan as grep. No search ranking, routing, or output schema changes."
+}

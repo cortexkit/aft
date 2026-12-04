@@ -770,6 +770,7 @@ pub(crate) fn main() -> io::Result<()> {
     // rust-analyzer, every later report for such a file still carries the
     // error until a new check runs.
     let mut check_errors: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut silent_first_change = std::env::var_os("AFT_FAKE_LSP_SILENT_FIRST_CHANGE").is_some();
     let ignore_shutdown = std::env::var("AFT_FAKE_LSP_IGNORE_SHUTDOWN")
         .ok()
         .as_deref()
@@ -1684,7 +1685,17 @@ pub(crate) fn main() -> io::Result<()> {
                         ),
                     )?;
                 }
+                "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
+                // In publish mode, hold the close-time request so tests can
+                // exercise the post-open fallback and its first publication.
+                "aft/syncBarrier" if open_documents.is_empty() && std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("publish") => {}
                 _ => {
+                    if method == "aft/syncBarrier" {
+                        if let Some(path) = std::env::var_os("AFT_FAKE_LSP_REOPEN_BARRIER_LOG") {
+                            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                            writeln!(log, "{}", open_documents.len())?;
+                        }
+                    }
                     write_json_message(
                         &mut writer,
                         &json!({
@@ -1696,6 +1707,11 @@ pub(crate) fn main() -> io::Result<()> {
                             }
                         }),
                     )?;
+                    if method == "aft/syncBarrier" && std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("publish") {
+                        for uri in open_documents.keys() {
+                            write_publish_diagnostics(&mut writer, json!(uri), json!([]))?;
+                        }
+                    }
                 }
             },
             ServerMessage::Notification { method, params } => match method.as_str() {
@@ -2041,6 +2057,9 @@ pub(crate) fn main() -> io::Result<()> {
                     if let Some(uri) = uri.as_str() {
                         open_documents
                             .insert(uri.to_string(), (changed_diagnostics(), version.clone()));
+                    }
+                    if std::mem::take(&mut silent_first_change) {
+                        continue;
                     }
                     delay_changed_diagnostics_if_requested();
                     if std::env::var("AFT_FAKE_LSP_ECHO_CHANGES").ok().as_deref() == Some("1") {

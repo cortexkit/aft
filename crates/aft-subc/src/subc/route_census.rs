@@ -677,6 +677,7 @@ mod tests {
             &fixture.active,
             route_key(1, 1),
             70,
+            None,
             root,
             Lane::PureRead,
             "subc-1-70".into(),
