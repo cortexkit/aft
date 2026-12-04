@@ -38,6 +38,22 @@ pub(super) fn disclose_skipped_folders(
     ctx: &AppContext,
     response: &mut Response,
 ) {
+    disclose_skipped_folders_with(req, ctx, response, |scope| {
+        std::fs::canonicalize(&scope).unwrap_or(scope)
+    });
+}
+
+fn disclose_skipped_folders_with(
+    req: &RawRequest,
+    ctx: &AppContext,
+    response: &mut Response,
+    canonicalize: impl FnOnce(PathBuf) -> PathBuf,
+) {
+    // Index gaps are only reported on successful replies. A refusal should
+    // not touch the filesystem when the request may already be out of time.
+    if !response.success {
+        return;
+    }
     let Some(root) = ctx.config().project_root.clone() else {
         return;
     };
@@ -46,7 +62,7 @@ pub(super) fn disclose_skipped_folders(
         .get("path")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| root.clone(), |path| root.join(path));
-    let scope = std::fs::canonicalize(&scope).unwrap_or(scope);
+    let scope = canonicalize(scope);
     crate::data_layer::surfaces::disclose_index_gaps(ctx, &[scope], response);
 }
 
@@ -108,5 +124,37 @@ fn pattern_param(
             ),
             serde_json::json!({ "pattern": pattern, "feature": feature }),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_search_does_not_resolve_gap_scope_after_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(dir.path().to_path_buf()),
+                storage_dir: Some(dir.path().join("storage")),
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "gap-disclosure-test",
+            "command": "semantic_search",
+            "query": "needle",
+        }))
+        .unwrap();
+        let mut response = Response::error(&req.id, "search_lanes_unavailable", "No ready lane");
+        let _budget =
+            crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(Duration::ZERO)));
+
+        disclose_skipped_folders_with(&req, &ctx, &mut response, |_| {
+            panic!("a search refusal must not canonicalize the gap scope")
+        });
+        assert_eq!(response.data["code"], "search_lanes_unavailable");
     }
 }
