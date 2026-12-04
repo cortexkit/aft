@@ -383,6 +383,8 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         // text within the protocol's bounds, so the builder cannot refuse it.
         .display_name(Some("Agent Foundational Toolkit".to_string()))
         .expect("AFT's display name is valid display text")
+        .module_name(Some("AFT".to_string()))
+        .expect("AFT's module name is valid display text")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -1471,8 +1473,7 @@ mod tests {
             ),
             None
         );
-        // The snapshot predates the display name the apps show for the
-        // module; a module that declares none is shown by its id.
+        // The snapshot predates the names apps show for the module.
         assert_eq!(
             top.insert(
                 "display_name".to_owned(),
@@ -1480,6 +1481,7 @@ mod tests {
             ),
             None
         );
+        assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
         // Project the original HELLO snapshot onto the current inventory.
         let tools = expected["provides"][0]["tools"]
             .as_array_mut()
