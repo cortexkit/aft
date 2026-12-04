@@ -171,7 +171,7 @@ pub fn middle_truncate(
     output
 }
 
-pub use crate::text_helpers::{ceil_char_boundary, floor_char_boundary};
+pub use aft_base::text_helpers::{ceil_char_boundary, floor_char_boundary};
 
 pub struct GenericCompressor;
 

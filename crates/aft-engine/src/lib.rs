@@ -83,7 +83,7 @@ pub mod callgraph;
 #[cfg(test)]
 pub(crate) use aft_base::clock;
 pub use aft_base::cold_build_limiter;
-pub use aft_base::compress;
+pub use aft_compress::compress;
 pub use aft_edit::checkpoint;
 pub mod callgraph_store;
 pub use aft_index::calls;

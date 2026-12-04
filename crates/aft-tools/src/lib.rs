@@ -97,7 +97,6 @@ pub(crate) use aft_engine::checkpoint;
 #[doc(hidden)]
 pub mod command_lane_policy;
 pub mod commands;
-pub(crate) use aft_base::compress;
 pub(crate) use aft_base::config;
 pub(crate) use aft_base::config_fix;
 pub(crate) use aft_base::config_resolve;

@@ -46,7 +46,7 @@ print("cargo-nextest fake")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         selected = [arguments[index + 1] for index, value in enumerate(arguments) if value == "-p"]
         expected = [
-            "agent-file-tools", "aft-base", "aft-db", "aft-edit", "aft-engine",
+            "agent-file-tools", "aft-base", "aft-compress", "aft-db", "aft-edit", "aft-engine",
             "aft-github", "aft-index", "aft-inspect", "aft-shell", "aft-tools", "aft-subc",
         ]
         self.assertEqual(selected, expected)

@@ -58,11 +58,11 @@ fn run_output(ctx: &AppContext, project: &Path, request: &RawRequest) -> String 
 }
 
 fn trust(storage: &Path, project: &Path) {
-    crate::compress::trust::trust_project(storage, project).unwrap();
+    aft_compress::compress::trust::trust_project(storage, project).unwrap();
 }
 
 fn untrust(storage: &Path, project: &Path) {
-    crate::compress::trust::untrust_project(storage, project).unwrap();
+    aft_compress::compress::trust::untrust_project(storage, project).unwrap();
 }
 
 fn request(id: &str, command: &str) -> RawRequest {

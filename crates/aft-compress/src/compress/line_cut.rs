@@ -80,7 +80,7 @@ pub fn omitted_marker(omitted: usize, noun: &str) -> String {
     format!("... {omitted} {noun} omitted ...")
 }
 
-pub use crate::text_helpers::is_omitted_lines_marker;
+pub use aft_base::text_helpers::is_omitted_lines_marker;
 
 /// Keep at most `max_lines` of `lines`: the head, a marker naming the omitted
 /// count, then the tail window. Returns the lines unchanged when they fit.

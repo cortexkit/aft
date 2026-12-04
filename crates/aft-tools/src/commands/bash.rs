@@ -802,7 +802,7 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
     // storage directory; a routed session's task storage sits one segment
     // deeper, so both are checked and the user's decision is found either way.
     let staged = crate::bash_background::task_storage_dir(ctx);
-    if crate::compress::trust::is_project_env_trusted(Some(&staged), &root) {
+    if aft_compress::compress::trust::is_project_env_trusted(Some(&staged), &root) {
         return true;
     }
     ctx.config()
@@ -810,7 +810,7 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
         .as_ref()
         .filter(|configured| **configured != staged)
         .is_some_and(|configured| {
-            crate::compress::trust::is_project_env_trusted(Some(configured), &root)
+            aft_compress::compress::trust::is_project_env_trusted(Some(configured), &root)
         })
 }
 

@@ -1,6 +1,6 @@
 use std::fs;
 
-use aft::compress::{builtin_filters, compress_with_registry, toml_filter};
+use aft_compress::compress::{builtin_filters, compress_with_registry, toml_filter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]

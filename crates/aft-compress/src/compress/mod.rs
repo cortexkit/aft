@@ -44,7 +44,7 @@ pub mod trust;
 pub mod tsc;
 pub mod vitest;
 
-use crate::harness::Harness;
+use aft_base::harness::Harness;
 use biome::BiomeCompressor;
 use bun::BunCompressor;
 use caps::DropClass;
@@ -1612,7 +1612,7 @@ pub fn repair_legacy_user_filter_dir(storage_dir: &Path, harness: Harness) {
     }
 
     let harness_dir = user_filter_dir(storage_dir, harness);
-    if crate::private_storage::create_dir_all(&harness_dir).is_err() {
+    if aft_base::private_storage::create_dir_all(&harness_dir).is_err() {
         return;
     }
 
@@ -1623,17 +1623,24 @@ pub fn repair_legacy_user_filter_dir(storage_dir: &Path, harness: Harness) {
         }
         // The harness folder and the root normally share a volume, but a move
         // that crosses volumes falls back to a copy instead of failing.
-        match crate::cross_volume::move_path(&entry.path(), &target) {
+        match aft_base::cross_volume::move_path(&entry.path(), &target) {
             Ok(moved) => moved.warn_if_incomplete(&entry.path(), &target),
             Err(error) => {
                 // A filter that cannot be moved stays in the root `filters/`
                 // folder; log the move failure instead of dropping it.
-                crate::slog_warn!(
-                    "legacy filter {} kept in place: cannot move it to {}: {}",
-                    entry.path().display(),
-                    target.display(),
-                    error
-                );
+                // Keep the original warning target so existing log filters still match.
+                const TARGET: &str = "aft_base::compress";
+                if aft_base::logging::slog_warn_enabled(TARGET) {
+                    aft_base::logging::emit_slog_warn(
+                        TARGET,
+                        aft_base::log_ctx::format_session_message(format_args!(
+                            "legacy filter {} kept in place: cannot move it to {}: {}",
+                            entry.path().display(),
+                            target.display(),
+                            error
+                        )),
+                    );
+                }
             }
         }
     }
@@ -1761,7 +1768,7 @@ mod tests {
         fs::create_dir_all(storage.join("opencode/filters")).unwrap();
         fs::write(storage.join("filters/root-only.toml"), "root").unwrap();
         // Every rename from the root into the harness folder now fails with EXDEV.
-        let _volume = crate::walk_boundary::simulated_volumes::simulate(
+        let _volume = aft_base::walk_boundary::simulated_volumes::simulate(
             &storage.join("opencode"),
             u64::MAX - 23,
         );
@@ -1876,7 +1883,7 @@ mod output_probe_tests {
     }
 
     fn repository_root() -> PathBuf {
-        Path::new(crate::test_support::manifest_dir())
+        Path::new(aft_base::test_support::manifest_dir())
             .parent()
             .and_then(Path::parent)
             .expect("aft crate should be nested under the repository root")
@@ -1900,7 +1907,7 @@ mod output_probe_tests {
     }
 
     fn integration_filter_inputs() -> Vec<(String, String)> {
-        let root = Path::new(crate::test_support::manifest_dir())
+        let root = Path::new(aft_base::test_support::manifest_dir())
             .join("../aft/tests/integration/fixtures/compress_filters");
         let mut paths = Vec::new();
         collect_named_files(&root, "input.txt", &mut paths);
@@ -2772,8 +2779,9 @@ ERROR: compiler crashed
         }
         output.push_str("ERROR: linker command failed for target app\n");
 
-        let (missing, allocations) =
-            crate::test_allocations::count(|| missing_raw_failure_signal_lines(&output, &output));
+        let (missing, allocations) = aft_base::test_allocations::count(|| {
+            missing_raw_failure_signal_lines(&output, &output)
+        });
 
         assert!(missing.is_empty());
         assert!(

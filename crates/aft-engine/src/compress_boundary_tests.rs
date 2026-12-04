@@ -1,10 +1,12 @@
 use crate::bash_background::output::cap_completion_output;
-use crate::compress::caps::{DropClass, COMPLETION_FAILURE_TAIL_BYTES as FAILURE_DETAIL_BYTES};
-use crate::compress::cargo::{
+use aft_compress::compress::caps::{
+    DropClass, COMPLETION_FAILURE_TAIL_BYTES as FAILURE_DETAIL_BYTES,
+};
+use aft_compress::compress::cargo::{
     failure_summary_preserved, FAILURE_DETAIL_LINES, FAILURE_SECTION_LINES,
 };
-use crate::compress::generic::GenericCompressor;
-use crate::compress::{
+use aft_compress::compress::generic::GenericCompressor;
+use aft_compress::compress::{
     builtin_filters, compress_with_registry_exit_code, toml_filter::build_registry, Compressor,
 };
 

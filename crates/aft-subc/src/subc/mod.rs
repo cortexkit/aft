@@ -8872,13 +8872,13 @@ fn install_bash_compressor(ctx: &AppContext) {
     ctx.bash_background().set_compressor_with_exit_code(
         move |command: &str, output: String, exit_code: Option<i64>| {
             if !compress_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return crate::compress::CompressionResult::new(output);
+                return aft_compress::compress::CompressionResult::new(output);
             }
             let registry_guard = match filter_registry_handle.read() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            crate::compress::compress_with_registry_exit_code(
+            aft_compress::compress::compress_with_registry_exit_code(
                 command,
                 &output,
                 exit_code,

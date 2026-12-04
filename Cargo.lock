@@ -75,7 +75,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "toml",
  "tower-layer",
  "tower-service",
  "url",
@@ -83,6 +82,18 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "aft-compress"
+version = "0.69.0"
+dependencies = [
+ "aft-base",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -151,6 +162,7 @@ name = "aft-engine"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
@@ -342,6 +354,7 @@ name = "aft-index"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-parse",
@@ -525,6 +538,7 @@ name = "aft-shell"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
@@ -612,6 +626,7 @@ name = "aft-subc"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
  "aft-secret-rules",
@@ -701,6 +716,7 @@ name = "aft-tools"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
  "aft-parse",
@@ -757,6 +773,7 @@ name = "agent-file-tools"
 version = "0.69.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
  "aft-parse",

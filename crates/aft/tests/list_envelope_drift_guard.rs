@@ -64,7 +64,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let tools_dir = manifest.join("../aft-tools/src");
     let engine_dir = manifest.join("../aft-engine/src");
     let subc_dir = manifest.join("../aft-subc/src");
-    let base_dir = manifest.join("../aft-base/src");
+    let compress_dir = manifest.join("../aft-compress/src");
     let parse_dir = manifest.join("../aft-parse/src");
     let shell_dir = manifest.join("../aft-shell/src");
     let index_dir = manifest.join("../aft-index/src");
@@ -91,7 +91,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(parse_dir.join("parser/dead_code_facts.rs"));
     files_to_scan.push(edit_dir.join("edit.rs"));
     files_to_scan.push(shell_dir.join("bash_permissions/scan.rs"));
-    files_to_scan.extend(collect_rs_files(&base_dir.join("compress")));
+    files_to_scan.extend(collect_rs_files(&compress_dir.join("compress")));
 
     let primitives: &[&'static str] = &[
         "budget.exhausted()",
@@ -121,7 +121,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| file.strip_prefix(&subc_dir))
                 .or_else(|_| file.strip_prefix(&index_dir))
                 .or_else(|_| file.strip_prefix(&edit_dir))
-                .or_else(|_| file.strip_prefix(&base_dir))
+                .or_else(|_| file.strip_prefix(&compress_dir))
                 .or_else(|_| file.strip_prefix(&parse_dir))
                 .or_else(|_| file.strip_prefix(&shell_dir))
                 .unwrap_or(&file),

@@ -25,6 +25,7 @@ test-runner-notice-fixtures = []
 aft-tools = { path = "../aft-tools", version = "=0.69.0" }
 aft-engine = { path = "../aft-engine", version = "=0.69.0" }
 aft-base = { path = "../aft-base", version = "0.69.0" }
+aft-compress = { path = "../aft-compress", version = "0.69.0" }
 aft-db = { path = "../aft-db", version = "0.69.0" }
 aft-store = { path = "../aft-store", version = "0.69.0" }
 log = "0.4"
@@ -111,6 +112,7 @@ cortexkit-occipital-registry = "=0.1.8"
 aft-tools = { path = "../aft-tools", version = "=0.69.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.69.0", features = ["test-support"] }
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+aft-compress = { path = "../aft-compress", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }

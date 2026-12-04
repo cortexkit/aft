@@ -357,10 +357,10 @@ pub(crate) fn read_raw_edges(
     if complete {
         return Some(RawEdges::Whole(tail));
     }
-    let head_end = crate::compress::generic::ceil_char_boundary(&head, width);
+    let head_end = aft_base::text_helpers::ceil_char_boundary(&head, width);
     head.truncate(head_end);
     let tail_start =
-        crate::compress::generic::floor_char_boundary(&tail, tail.len().saturating_sub(width));
+        aft_base::text_helpers::floor_char_boundary(&tail, tail.len().saturating_sub(width));
     tail.drain(..tail_start);
     Some(RawEdges::Ends { head, tail })
 }
@@ -381,7 +381,7 @@ pub(super) fn read_notice_stream_end(
         (bytes.len() as u64 == len).then_some(bytes)
     })?;
     let start =
-        crate::compress::generic::floor_char_boundary(&tail, tail.len().saturating_sub(width));
+        aft_base::text_helpers::floor_char_boundary(&tail, tail.len().saturating_sub(width));
     tail.drain(..start);
     Some(tail)
 }

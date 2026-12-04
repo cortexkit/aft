@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn is_show(command: &str) -> bool {
-    let Some(command) = crate::compress::plain_command_for_structured_output(command) else {
+    let Some(command) = aft_compress::compress::plain_command_for_structured_output(command) else {
         return false;
     };
     if command.contains('\n') {
@@ -136,7 +136,7 @@ pub(super) fn cap_git_blob_prefix(
     body: &str,
     recovery: &mut RecoveryContext,
 ) -> (String, bool, usize) {
-    use crate::compress::generic::floor_char_boundary;
+    use aft_base::text_helpers::floor_char_boundary;
 
     let cap = FINAL_OUTPUT_BODY_CAP_BYTES;
     recovery.byte_truncated |= body.len() > cap;

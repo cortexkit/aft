@@ -1,13 +1,13 @@
-use aft::compress::bun::BunCompressor;
-use aft::compress::caps::DropClass;
-use aft::compress::npm::NpmCompressor;
-use aft::compress::pnpm::PnpmCompressor;
-use aft::compress::pytest::PytestCompressor;
-use aft::compress::tsc::TscCompressor;
-use aft::compress::{self, Compressor};
 use aft::config::Config;
 use aft::context::AppContext;
 use aft::parser::TreeSitterProvider;
+use aft_compress::compress::bun::BunCompressor;
+use aft_compress::compress::caps::DropClass;
+use aft_compress::compress::npm::NpmCompressor;
+use aft_compress::compress::pnpm::PnpmCompressor;
+use aft_compress::compress::pytest::PytestCompressor;
+use aft_compress::compress::tsc::TscCompressor;
+use aft_compress::compress::{self, Compressor};
 
 fn compress_context() -> AppContext {
     AppContext::new(

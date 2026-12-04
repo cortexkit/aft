@@ -1,5 +1,9 @@
 # Engine boundary
 
+| Item | Owner | Engine boundary |
+|---|---|---|
+| Output compression, filter registry and built-in TOML filters | `aft-compress::compress` | `AppContext` owns the shared filter registry for the project. `aft_engine::compress` remains a compatibility re-export. |
+
 The engine owns the late-result bus and its notice-view readiness gate. It
 tracks durable acknowledgments for the `nv1:` entries in the existing view
 snapshot hook. The gate queues `PullRecord`, which is only an ID and bytes;

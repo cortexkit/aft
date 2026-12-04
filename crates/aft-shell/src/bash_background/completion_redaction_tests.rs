@@ -259,7 +259,7 @@ fn cargo_notice_with_unmapped_ending(ending: &str) -> String {
     let fixture = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
     registry.set_compressor_with_exit_code(|command, output, exit| {
-        use crate::compress::{cargo::CargoCompressor, Compressor};
+        use aft_compress::compress::{cargo::CargoCompressor, Compressor};
         CargoCompressor.compress_with_exit_code(command, &output, exit)
     });
     // Cargo keeps the ordinary report lines, but drops the per-test progress

@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::compress::toml_filter::{parse_filter, FilterSource, TomlFilter};
 use crate::context::AppContext;
 use crate::harness::Harness;
 use crate::protocol::{RawRequest, Response};
+use aft_compress::compress::toml_filter::{parse_filter, FilterSource, TomlFilter};
 
 #[derive(Debug, Serialize)]
 struct FilterEntry {
@@ -29,25 +29,25 @@ pub fn handle_list_filters(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let trusted_projects = storage_dir
         .as_ref()
-        .map(|dir| crate::compress::trust::list_trusted(dir))
+        .map(|dir| aft_compress::compress::trust::list_trusted(dir))
         .unwrap_or_default();
     let harness = ctx.harness.lock().clone().unwrap_or(Harness::Opencode);
     let user_dir = storage_dir.as_ref().map(|dir| {
-        crate::compress::repair_legacy_user_filter_dir(dir, harness.clone());
-        crate::compress::user_filter_dir(dir, harness)
+        aft_compress::compress::repair_legacy_user_filter_dir(dir, harness.clone());
+        aft_compress::compress::user_filter_dir(dir, harness)
     });
     let project_dir = project_root
         .as_ref()
-        .map(|root| crate::compress::project_filter_dir(root));
+        .map(|root| aft_compress::compress::project_filter_dir(root));
     let project_trusted = match (&storage_dir, &project_root) {
         (Some(storage), Some(root)) => {
-            crate::compress::trust::is_project_trusted(Some(storage), root)
+            aft_compress::compress::trust::is_project_trusted(Some(storage), root)
         }
         _ => false,
     };
 
     let mut filters = Vec::new();
-    for (name, content) in crate::compress::builtin_filters::ALL {
+    for (name, content) in aft_compress::compress::builtin_filters::ALL {
         match parse_filter(name, content, FilterSource::Builtin) {
             Ok(filter) => filters.push(entry_from_filter(filter, (*content).to_string(), None)),
             Err(error) => filters.push(FilterEntry {

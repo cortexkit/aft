@@ -35,10 +35,6 @@ use crate::db::TrackedConnection;
 use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
-use crate::compress::caps::DropClass;
-#[cfg(unix)]
-use crate::compress::single_top_level_pipeline;
-use crate::compress::CompressionResult;
 use crate::db::compression_events::CompressionAggregateCache;
 use crate::harness::Harness;
 use crate::list_envelope::ListEnvelope;
@@ -47,6 +43,10 @@ use crate::protocol::BashLongRunningFrame;
 use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
+use aft_compress::compress::caps::DropClass;
+#[cfg(unix)]
+use aft_compress::compress::single_top_level_pipeline;
+use aft_compress::compress::CompressionResult;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -14746,8 +14746,8 @@ fn normalize_piped_display_output(text: &mut String) {
 fn stream_endings(streams: [&str; 2]) -> Vec<String> {
     streams
         .into_iter()
-        .map(crate::compress::generic::strip_ansi)
-        .map(|text| crate::compress::line_cut::ensure_final_lines(&text, ""))
+        .map(aft_compress::compress::generic::strip_ansi)
+        .map(|text| aft_compress::compress::line_cut::ensure_final_lines(&text, ""))
         .filter(|text| !text.is_empty())
         .collect()
 }
@@ -14760,7 +14760,7 @@ fn restore_stream_endings(compressed: &mut String, endings: &[String]) -> Vec<St
     for ending in endings {
         let last = ending.lines().last().unwrap();
         if !compressed.lines().any(|line| line.trim_end() == last) {
-            *compressed = crate::compress::line_cut::ensure_final_lines(ending, compressed);
+            *compressed = aft_compress::compress::line_cut::ensure_final_lines(ending, compressed);
         }
     }
     endings
@@ -15017,7 +15017,8 @@ fn completion_preview_pieces_for_cache(
 }
 
 fn is_gh_structured_command(command: &str) -> bool {
-    let Some(normalized) = crate::compress::plain_command_for_structured_output(command) else {
+    let Some(normalized) = aft_compress::compress::plain_command_for_structured_output(command)
+    else {
         return false;
     };
     let tokens = shell_words_for_flags(&normalized);
@@ -21345,9 +21346,9 @@ mod tests {
     fn cargo_stderr_class_drops_name_both_capture_paths() {
         let registry = BgTaskRegistry::default();
         let dir = tempfile::tempdir().unwrap();
-        let filter_registry = crate::compress::toml_filter::FilterRegistry::default();
+        let filter_registry = aft_compress::compress::toml_filter::FilterRegistry::default();
         registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-            crate::compress::compress_with_registry_exit_code(
+            aft_compress::compress::compress_with_registry_exit_code(
                 command,
                 &output,
                 exit_code,
@@ -21409,9 +21410,9 @@ mod tests {
         let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
         registry.record_live_delivery_session("session");
         let dir = tempfile::tempdir().unwrap();
-        let filters = crate::compress::toml_filter::FilterRegistry::default();
+        let filters = aft_compress::compress::toml_filter::FilterRegistry::default();
         registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-            let result = crate::compress::compress_with_registry_exit_code(
+            let result = aft_compress::compress::compress_with_registry_exit_code(
                 command, &output, exit_code, &filters,
             );
             assert!(
@@ -21493,13 +21494,15 @@ mod tests {
         }));
         let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
         registry.record_live_delivery_session("session");
-        let filters = crate::compress::toml_filter::build_registry(
-            crate::compress::builtin_filters::ALL,
+        let filters = aft_compress::compress::toml_filter::build_registry(
+            aft_compress::compress::builtin_filters::ALL,
             None,
             None,
         );
         registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-            crate::compress::compress_with_registry_exit_code(command, &output, exit_code, &filters)
+            aft_compress::compress::compress_with_registry_exit_code(
+                command, &output, exit_code, &filters,
+            )
         });
         let dir = tempfile::tempdir().unwrap();
         let (task_id, task) =
@@ -21934,17 +21937,17 @@ mod tests {
         let stdout = include_str!("../../fixtures/bash/synapse-cargo-test/stdout");
         let stderr = include_str!("../../fixtures/bash/synapse-cargo-test/stderr");
         let merged = combine_streams(stdout, stderr);
-        let compressed = crate::compress::compress_with_registry_exit_code(
+        let compressed = aft_compress::compress::compress_with_registry_exit_code(
             include_str!("../../fixtures/bash/synapse-cargo-test/command.sh").trim(),
             &merged,
             Some(101),
-            &crate::compress::toml_filter::FilterRegistry::default(),
+            &aft_compress::compress::toml_filter::FilterRegistry::default(),
         );
         // The compound command deliberately bypasses Cargo's extractor. No
         // failure is lost until the registry applies its reply byte cap.
         assert_eq!(
             compressed.text,
-            crate::compress::generic::GenericCompressor::compress_output(&merged)
+            aft_compress::compress::generic::GenericCompressor::compress_output(&merged)
         );
         assert!(compressed
             .text
@@ -22002,14 +22005,14 @@ mod tests {
         assert!(
             foreground.contains(&format!(
                 "{}\nFAILED: step 1500 could not open fixture\nERROR: step 2200 lost its connection\nstep 3000 processed\n",
-                crate::compress::PRESERVED_FAILURES_LABEL
+                aft_compress::compress::PRESERVED_FAILURES_LABEL
             )),
             "{foreground}"
         );
         let (succeeded, _completion) =
             cargo_verdict_agent_text("./scripts/run-steps.sh", &stdout, "", 0);
         assert!(
-            !succeeded.contains(crate::compress::PRESERVED_FAILURES_LABEL),
+            !succeeded.contains(aft_compress::compress::PRESERVED_FAILURES_LABEL),
             "{succeeded}"
         );
         assert!(!succeeded.contains("FAILED: step 1500"));
@@ -22080,13 +22083,13 @@ mod tests {
     fn toml_strip_tail_cap_uses_full_output_hint_not_offset_hint() {
         let registry = BgTaskRegistry::default();
         let dir = tempfile::tempdir().unwrap();
-        let filter_registry = crate::compress::toml_filter::build_registry(
-            crate::compress::builtin_filters::ALL,
+        let filter_registry = aft_compress::compress::toml_filter::build_registry(
+            aft_compress::compress::builtin_filters::ALL,
             None,
             None,
         );
         registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-            crate::compress::compress_with_registry_exit_code(
+            aft_compress::compress::compress_with_registry_exit_code(
                 command,
                 &output,
                 exit_code,

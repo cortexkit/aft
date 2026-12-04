@@ -1,4 +1,4 @@
-use aft::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+use aft_compress::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::{Duration, Instant};

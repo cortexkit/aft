@@ -1,12 +1,12 @@
-use aft::compress::biome::BiomeCompressor;
-use aft::compress::builtin_filters::ALL;
-use aft::compress::bun::BunCompressor;
-use aft::compress::eslint::EslintCompressor;
-use aft::compress::mypy::MypyCompressor;
-use aft::compress::toml_filter::{build_registry, FilterRegistry};
-use aft::compress::tsc::TscCompressor;
-use aft::compress::vitest::VitestCompressor;
-use aft::compress::{self, Compressor};
+use aft_compress::compress::biome::BiomeCompressor;
+use aft_compress::compress::builtin_filters::ALL;
+use aft_compress::compress::bun::BunCompressor;
+use aft_compress::compress::eslint::EslintCompressor;
+use aft_compress::compress::mypy::MypyCompressor;
+use aft_compress::compress::toml_filter::{build_registry, FilterRegistry};
+use aft_compress::compress::tsc::TscCompressor;
+use aft_compress::compress::vitest::VitestCompressor;
+use aft_compress::compress::{self, Compressor};
 
 fn empty_registry() -> FilterRegistry {
     FilterRegistry::default()

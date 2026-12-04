@@ -1,0 +1,24 @@
+[package]
+name = "aft-compress"
+version = "0.69.0"
+edition = "2021"
+rust-version.workspace = true
+license = "MIT"
+repository = "https://github.com/cortexkit/aft"
+description = "Shell output compression and filters for Agent Foundational Toolkit"
+autotests = false
+exclude = ["tests/"]
+
+[features]
+test-support = ["aft-base/test-support"]
+
+[dependencies]
+aft-base = { path = "../aft-base", version = "0.69.0" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+tempfile = "3"

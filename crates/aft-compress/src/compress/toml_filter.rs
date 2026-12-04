@@ -127,7 +127,7 @@ impl FilterRegistry {
     }
 
     /// Private registry buffers, excluding shared compiled regex engines.
-    pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
+    pub fn estimated_memory(&self) -> aft_base::memory::MemoryEstimate {
         let filter_bytes = |filter: &TomlFilter| {
             let source = match &filter.source {
                 FilterSource::Builtin => 0,
@@ -190,7 +190,7 @@ impl FilterRegistry {
                     .saturating_mul(std::mem::size_of::<String>()),
             )
             .saturating_add(self.warnings.iter().map(String::capacity).sum::<usize>());
-        crate::memory::MemoryEstimate::partial(bytes as u64)
+        aft_base::memory::MemoryEstimate::partial(bytes as u64)
             .count("filters", self.all.len())
             .count("command_keywords", self.by_match.len())
             .gap("compiled_regex_automata")
@@ -1303,7 +1303,7 @@ patterns = ['^Entering']
     fn standard_registry_reuses_compiled_builtins_but_reloads_local_overrides() {
         let first = build_standard_registry(None, None);
         let (second, allocated) =
-            crate::test_allocations::count_bytes(|| build_standard_registry(None, None));
+            aft_base::test_allocations::count_bytes(|| build_standard_registry(None, None));
         assert_eq!(first.all().len(), second.all().len());
         assert!(
             allocated < 512 * 1024,
