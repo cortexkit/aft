@@ -374,4 +374,186 @@ mod tests {
             "shed details are immediately unknown"
         );
     }
+
+    fn edit_identity() -> Identity {
+        Identity {
+            schema_pin: crate::subc::tool_views::SHIPPED
+                .keys()
+                .find(|pin| pin.starts_with("tp1:edit:"))
+                .unwrap()
+                .clone(),
+            ..identity("pending-edit")
+        }
+    }
+
+    fn edit_detail() -> Value {
+        json!({
+            "schema":"aft/files-detail/1", "revision":1,
+            "files":[{"change":"modified","path":"a.txt"}],
+            "hunks":[{"title":"Change 1 · line 1", "oldStart":1, "newStart":1, "lines":[
+                {"kind":"delete","text":"old"}, {"kind":"add","text":"x".repeat(4096)}
+            ]}]
+        })
+    }
+
+    fn send_edit_record(outbox: &mut Outbox, now: Instant) {
+        assert!(outbox.admit(
+            edit_identity(),
+            DisplayKind::Record,
+            json!({"outcome":"success","durationMs":8,"fileCount":1,"modifiedCount":1,
+                "createdCount":0,"movedCount":0,"deletedCount":0,
+                "path":"a.txt","addedLines":1,"removedLines":1}),
+            &ceilings(),
+            now,
+        ));
+        let delivered = outbox.pop_due(now).expect("the record reaches the sender");
+        assert_eq!(delivered.kind, DisplayKind::Record);
+        let body: Value = serde_json::from_slice(&delivered.body).unwrap();
+        assert_eq!(body["outcome"], "success");
+        outbox.reads.push_finished(&delivered.record_id, now);
+    }
+
+    fn queue_edit_detail(outbox: &mut Outbox, now: Instant) -> bool {
+        outbox.admit(
+            edit_identity(),
+            DisplayKind::Detail,
+            edit_detail(),
+            &ceilings(),
+            now,
+        )
+    }
+
+    fn fill_bytes(outbox: &mut Outbox, now: Instant) {
+        // Fill the real queue with details from other calls; leave less free
+        // space than the edit detail needs, without hitting the call cap.
+        for index in 0..2 {
+            assert!(outbox.admit(
+                identity(&format!("large-{index}")),
+                DisplayKind::Detail,
+                json!({"text":"x".repeat(3_000_000)}),
+                &ceilings(),
+                now,
+            ));
+        }
+        let remaining = MAX_BYTES - outbox.bytes;
+        assert!(outbox.admit(
+            identity("large-tail"),
+            DisplayKind::Detail,
+            json!({"text":"x".repeat(remaining / 2 - 1000)}),
+            &ceilings(),
+            now,
+        ));
+        assert!(MAX_BYTES - outbox.bytes < 2000);
+    }
+
+    #[test]
+    #[ignore = "red reproduction: later records can evict an admitted edit detail"]
+    fn edit_display_missing_detail_when_queue_sheds_under_pressure() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        assert!(queue_edit_detail(&mut outbox, now));
+        let detail_id = outbox.entries.front().unwrap().record_id.clone();
+        fill_bytes(&mut outbox, now);
+        assert!(outbox.reads.read(&detail_id, now).is_some());
+        assert!(outbox.admit(
+            identity("pressure"),
+            DisplayKind::Record,
+            json!({"durationMs":8,"outcome":"success","path":"dir/".repeat(512)+"file"}),
+            &ceilings(),
+            now,
+        ));
+        let queued = outbox
+            .entries
+            .iter()
+            .any(|entry| entry.record_id == detail_id);
+        assert!(
+            queued || outbox.reads.read(&detail_id, now).is_some(),
+            "queue pressure lost both push and pull copies of the admitted edit detail"
+        );
+    }
+
+    #[test]
+    #[ignore = "red reproduction: edit detail can reach the byte cap after its record is sent"]
+    fn edit_display_missing_detail_when_queue_byte_cap_is_reached() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        fill_bytes(&mut outbox, now);
+        assert!(
+            queue_edit_detail(&mut outbox, now),
+            "byte cap dropped the edit detail"
+        );
+    }
+
+    #[test]
+    #[ignore = "red reproduction: after the record drains, detail counts as a new call"]
+    fn edit_display_missing_detail_when_queue_call_cap_is_reached() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        for index in 0..MAX_CALLS {
+            assert!(outbox.admit(
+                identity(&format!("waiting-{index}")),
+                DisplayKind::Record,
+                record(),
+                &ceilings(),
+                now,
+            ));
+        }
+        assert!(
+            queue_edit_detail(&mut outbox, now),
+            "call cap dropped the edit detail"
+        );
+    }
+
+    #[test]
+    #[ignore = "red reproduction: a pending edit detail can expire after its record is sent"]
+    fn edit_display_missing_detail_when_pending_push_expires() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        assert!(queue_edit_detail(&mut outbox, now));
+        assert!(
+            outbox.pop_due(now + EXPIRY).is_some(),
+            "detail expired without a push"
+        );
+    }
+
+    #[test]
+    #[ignore = "red reproduction: retry exhaustion ends edit detail delivery independently"]
+    fn edit_display_missing_detail_when_retries_are_exhausted() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        assert!(queue_edit_detail(&mut outbox, now));
+        for attempt in 0..8 {
+            let at = now + Duration::from_secs(attempt * 40);
+            let detail = outbox.pop_due(at).expect("edit detail is due for retry");
+            assert_eq!(detail.kind, DisplayKind::Detail);
+            outbox.retry(detail, at);
+        }
+        assert!(
+            outbox.pop_due(now + Duration::from_secs(8 * 40)).is_some(),
+            "detail retry budget was exhausted"
+        );
+    }
+
+    #[test]
+    #[ignore = "red reproduction: the queue can fill while the edit detail request is in flight"]
+    fn edit_display_missing_detail_when_retry_cannot_reenter_queue() {
+        let now = Instant::now();
+        let mut outbox = Outbox::new();
+        send_edit_record(&mut outbox, now);
+        assert!(queue_edit_detail(&mut outbox, now));
+        let in_flight = outbox.pop_due(now).expect("edit detail was sent");
+        fill_bytes(&mut outbox, now);
+        outbox.retry(in_flight, now);
+        let at = now + Duration::from_secs(1);
+        assert!(
+            std::iter::from_fn(|| outbox.pop_due(at))
+                .any(|entry| entry.identity.call_key == edit_identity().call_key),
+            "retry capacity dropped the edit detail"
+        );
+    }
 }
