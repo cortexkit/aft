@@ -262,21 +262,22 @@ export function buildSubcToolSchemas(
   // The powershell entry is always generated; whether it is advertised is
   // decided per host when the Rust manifest is served (only where pwsh runs).
   // It never carries `runon`: the remote runner runs bash, not PowerShell.
+  const powershellProperties: Record<string, unknown> = {
+    ...bashProperties,
+    description: {
+      ...(bashProperties.description as Record<string, unknown>),
+      description:
+        "Short 5-10 word human-readable summary shown in OpenCode UI metadata instead of raw shell syntax.",
+    },
+  };
+  delete powershellProperties.sudo;
   const powershellSchema = {
     ...bashSchema,
-    properties: {
-      ...bashProperties,
-      description: {
-        ...(bashProperties.description as Record<string, unknown>),
-        description:
-          "Short 5-10 word human-readable summary shown in OpenCode UI metadata instead of raw shell syntax.",
-      },
-    },
+    properties: powershellProperties,
     required: (bashSchema.required as string[]).filter((name) => name !== "description"),
     description:
       "Execute PowerShell commands through AFT's bash task family with UTF-8 output and conservative per-command approval.",
   };
-  delete powershellSchema.properties.sudo;
   if (remoteRuns) {
     bashProperties.runon = {
       type: "string",
