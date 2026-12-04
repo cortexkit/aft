@@ -51,11 +51,12 @@ fn role_matrix_gh_keychain_head() {
         let Some(fixture) = macos::GhItem::seed(root) else {
             return;
         };
+        let run_implicit_probe = fixture.should_probe_implicit_keychain(root);
         let shell = launch::Shell::new(root, false);
-        let script = fixture.script(root);
+        let script = fixture.script(root, run_implicit_probe);
         for mode in [SandboxMode::Off, SandboxMode::Credentials] {
             let run = shell.run(mode, &script, false);
-            macos::GhItem::assert_access(mode, &run);
+            macos::GhItem::assert_access(mode, &run, run_implicit_probe);
         }
     });
 }
