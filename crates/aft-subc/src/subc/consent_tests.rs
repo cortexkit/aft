@@ -4756,6 +4756,7 @@ fn consent_scope_unknown_alias_answer_is_not_memoized() {
 #[test]
 fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
+    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("removed-scratch");
     let grant = AccessGrant {
