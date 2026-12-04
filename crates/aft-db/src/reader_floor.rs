@@ -920,6 +920,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn local_secret_schema_thirty_is_advertised_and_prepared_before_migration() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(persisted_format::formats_json()["stores"]["aft.db"], 30);
+        assert!(prepare_uncached(root.path()).is_empty());
+        assert_eq!(
+            read(root.path())
+                .unwrap()
+                .unwrap()
+                .get(PersistedStore::AftDb),
+            Some(30)
+        );
+        assert!(!root.path().join("aft.db").exists());
+        let conn = crate::db::open(&root.path().join("aft.db")).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+             ('local_secret_pending_cards', 'local_secret_source_a_rules')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+        assert_eq!(PersistedStore::AftDb.supported(), 30);
+    }
+
+    #[test]
     fn v3_registration_is_advertised_but_not_prepared() {
         let formats = persisted_format::formats_json();
         // The registry reads verification format/schema version 3; plane stores
