@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import cache
 from importlib import import_module
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -38,7 +41,8 @@ def commits_between(base: str, head: str, *also_known: str) -> list[str]:
     return [sha for sha in git("rev-list", head).splitlines() if sha not in known]
 
 
-def check_commits(base: str, head: str, branch: str, also_known: tuple[str, ...] = ()) -> int:
+def check_commits(base: str, head: str, branch: str, also_known: tuple[str, ...] = (),
+                  *, email_exempt: Callable[[str], bool] | None = None) -> int:
     for sha in (base, head, *also_known):
         if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
             raise ValueError("identity policy requires full base/head SHAs")
@@ -49,10 +53,13 @@ def check_commits(base: str, head: str, branch: str, also_known: tuple[str, ...]
             "show", "-s", "--format=%an%x00%ae%x00%ce%x00%B", sha
         ).split("\0", 3)
         for role, email in (("author", author), ("committer", committer)):
-            if not (re.fullmatch(r"[^@\s]+@users\.noreply\.github\.com", email)
+            if (re.fullmatch(r"[^@\s]+@users\.noreply\.github\.com", email)
                     or email == "noreply@github.com"):
-                # Do not repeat a private email in public CI logs.
-                raise ValueError(f"{sha}: {role} email must be GitHub noreply")
+                continue
+            if email_exempt is not None and email_exempt(sha):
+                break
+            # Do not repeat a private email in public CI logs.
+            raise ValueError(f"{sha}: {role} email must be GitHub noreply")
         agent = (branch.startswith(AGENT_ATTRIBUTION_POLICY["branch_prefix"])
                  or name == AGENT_ATTRIBUTION_POLICY["bot_name"]
                  or author == AGENT_ATTRIBUTION_POLICY["bot_email"])
@@ -68,6 +75,43 @@ def check_commits(base: str, head: str, branch: str, also_known: tuple[str, ...]
     return count
 
 
+def pr_commit_authors(repository: str, number: int) -> dict[str, str | None]:
+    # Capture both streams: the API response includes raw commit emails.
+    result = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repository}/pulls/{number}/commits?per_page=100"],
+        capture_output=True, check=True, timeout=60,
+    )
+    return {commit["sha"]: (commit["author"] or {}).get("login")
+            for page in json.loads(result.stdout) for commit in page}
+
+
+def check_pr_commits(base: str, pr: dict, also_known: tuple[str, ...] = ()) -> int:
+    lookup_authors = cache(pr_commit_authors)
+
+    def own_fork_commit(sha: str) -> bool:
+        failure = f"{sha}: GitHub PR commit author lookup failed"
+        try:
+            base_repo = pr["base"]["repo"]["full_name"]
+            head_repo = pr["head"]["repo"]["full_name"]
+            if not base_repo or not head_repo:
+                raise ValueError
+            if head_repo.casefold() == base_repo.casefold():
+                return False
+            pr_login = (pr["user"] or {}).get("login")
+            commit_login = lookup_authors(base_repo, pr["number"]).get(sha)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            raise ValueError(failure) from None
+        if not (isinstance(pr_login, str) and pr_login and isinstance(commit_login, str) and commit_login):
+            raise ValueError(f"{failure}: missing GitHub author login")
+        # The noreply rule protects our own identities. Let outside authors
+        # use their public email, but only on commits GitHub attributes to
+        # them on their own fork PR.
+        return commit_login == pr_login
+
+    return check_commits(base, pr["head"]["sha"], pr["head"]["ref"], also_known,
+                         email_exempt=own_fork_commit)
+
+
 def fetched_main() -> tuple[str, ...]:
     """The fetched `origin/main` commit, or nothing when it isn't fetched."""
     try:
@@ -76,8 +120,13 @@ def fetched_main() -> tuple[str, ...]:
         return ()
 
 
-def check_event(event: str, payload: dict) -> int:
+def check_queue_commits(base: str, head: str, ref: str | None, repository: str) -> int:
+    # Use the PR bound to each original head, not the queue merge's author.
     queue = import_module("merge-queue-search")
+    return sum(check_pr_commits(base, pr) for pr in queue.queue_pull_requests(base, head, ref, repository))
+
+
+def check_event(event: str, payload: dict) -> int:
     if event == "pull_request":
         pr = payload["pull_request"]
         head = pr["head"]["sha"]
@@ -87,13 +136,11 @@ def check_event(event: str, payload: dict) -> int:
         # in, which would count main's own landed commits as the PR's. Commits
         # already on main passed this policy when they landed, so exclude
         # them. Without a fetched main, keep the stricter event base alone.
-        return check_commits(pr["base"]["sha"], head, pr["head"]["ref"], fetched_main())
+        return check_pr_commits(pr["base"]["sha"], pr, fetched_main())
     if event == "merge_group":
         group = payload["merge_group"]
-        members = queue.queue_members(group["base_sha"], group["head_sha"],
-                                      group["head_ref"], payload["repository"]["full_name"])
-        return sum(check_commits(group["base_sha"], member["head"], member["branch"])
-                   for member in members)
+        return check_queue_commits(group["base_sha"], group["head_sha"],
+                                   group["head_ref"], payload["repository"]["full_name"])
     if event == "push":
         head = payload["after"]
         if git("rev-parse", "HEAD") != head:
@@ -104,10 +151,10 @@ def check_event(event: str, payload: dict) -> int:
             base = git("merge-base", "origin/main", head)
             return check_commits(base, head, payload["ref"].removeprefix("refs/heads/"))
         base = payload["before"]
+        queue = import_module("merge-queue-search")
         commits = queue.first_parent_between(base, head)
         if commits and all(len(git("show", "-s", "--format=%P", sha).split()) == 2 for sha in commits):
-            members = queue.queue_members(base, head, None, payload["repository"]["full_name"])
-            return sum(check_commits(base, member["head"], member["branch"]) for member in members)
+            return check_queue_commits(base, head, None, payload["repository"]["full_name"])
         # Pre-cutover direct pushes still get the universal email check. Once
         # queue protection is enabled, main arrives through the PR path above.
         return check_commits(base, head, "main")
