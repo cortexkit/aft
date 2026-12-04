@@ -93,6 +93,14 @@ impl Command {
             .filter(|command| !command.path.is_empty() && parent(command.path) == self.path)
     }
 
+    fn option(&self, raw: &str) -> Option<&OptionSpec> {
+        let name = option_name(raw);
+        self.options.iter().find(|option| {
+            option.names.contains(&name)
+                && (raw == name || (name.starts_with("--") && option.inline))
+        })
+    }
+
     fn usage(&self) -> String {
         let mut text = String::new();
         if self.path.is_empty() {
@@ -403,7 +411,7 @@ impl<'a> Invocation<'a> {
                 println!("{}", serde_json::json!({"error": error}));
             }
         } else if usage {
-            eprintln!("{error}\nRun {help} for usage.");
+            eprintln!("{error}; see {help}");
         } else {
             eprintln!("{error}");
         }
@@ -435,35 +443,34 @@ impl<'a> Invocation<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let mut args = self.args.iter();
+        let mut args = self.args.iter().take_while(|arg| {
+            self.level.operands != Operand::SandboxTarget || arg.as_os_str() != "--"
+        });
+        // A flag-shaped token cannot be a separate option value. Check it before
+        // a missing or invalid value can hide the unknown option that was typed.
+        for arg in args.clone().filter(|arg| looks_like_option(arg)) {
+            let raw = arg.to_string_lossy();
+            if self.level.option(&raw).is_none() {
+                return Err(format!(
+                    "{}: unknown option '{}'",
+                    self.name(),
+                    raw.escape_debug()
+                ));
+            }
+        }
         let mut operands = usize::from(self.inline_selector.is_some());
         if self.inline_selector == Some("") {
             return Err("--subc needs a connection file".into());
         }
         let mut seen = Vec::new();
         while let Some(arg) = args.next() {
-            if self.level.operands == Operand::SandboxTarget && arg == "--" {
-                break;
-            }
             let raw = arg.to_string_lossy();
-            if looks_like_option(arg) {
-                let name = option_name(&raw);
-                let inline = raw.split_once('=').map(|(_, value)| value);
-                let option = self.level.options.iter().find(|option| {
-                    option.names.contains(&name)
-                        && (inline.is_none() || (name.starts_with("--") && option.inline))
-                });
-                let Some(option) = option else {
-                    if self.path() == "index" {
-                        return Err(format!("index is a bare snapshot operation and accepts no root or index filter flags (unexpected argument: {raw})"));
-                    }
-                    return Err(format!("{}: unknown option '{raw}'", self.name()));
-                };
+            if let Some(option) = self.level.option(&raw) {
                 if self.path() == "cache clean-old" && seen.contains(&option.names[0]) {
                     return Err(format!("'{raw}' was given more than once"));
                 }
                 seen.push(option.names[0]);
-                if option.value.is_some() && inline.is_none() {
+                if option.value.is_some() && !raw.contains('=') {
                     match args.next() {
                         Some(value) if !looks_like_option(value) => {}
                         Some(value) => {
@@ -480,7 +487,7 @@ impl<'a> Invocation<'a> {
                     Operand::One(_) if operands == 0 && !arg.is_empty() => operands += 1,
                     Operand::Roots => {}
                     _ if self.path() == "index" => return Err(format!("index is a bare snapshot operation and accepts no root or index filter flags (unexpected argument: {raw})")),
-                    _ if self.level.children().next().is_some() => return Err(format!("{}: unknown command '{raw}'", self.name())),
+                    _ if self.level.children().next().is_some() => return Err(format!("{}: unknown command '{}'", self.name(), raw.escape_debug())),
                     _ => return Err(format!("{}: unexpected argument '{raw}'", self.name())),
                 }
             }
