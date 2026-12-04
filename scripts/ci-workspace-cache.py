@@ -53,8 +53,16 @@ def changed_packages(changed, packages):
 
 
 def restore_mtimes(tracked, changed):
+    # Set a link's own time where the platform can (Linux, macOS). Windows
+    # Python can't, so there the target's time is set and a link to a missing
+    # target is left alone; Cargo only reads the times of files it compiles.
+    link_safe = os.utime in os.supports_follow_symlinks
+
     def touch(path, stamp):
-        os.utime(path, (stamp, stamp), follow_symlinks=False)
+        if link_safe:
+            os.utime(path, (stamp, stamp), follow_symlinks=False)
+        elif os.path.exists(path):
+            os.utime(path, (stamp, stamp))
 
     for path in sorted(tracked):
         touch(path, OLD_TIME)
