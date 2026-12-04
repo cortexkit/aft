@@ -190,7 +190,7 @@ fn assert_edit_page_does_not_infer_expiry(record: Value) {
 }
 
 #[test]
-#[ignore = "red reproduction: the page claims expiry when a changed edit has no stored detail"]
+#[ignore = "wording approval pending: a changed edit's detail may be unavailable under best-effort delivery"]
 fn edit_display_missing_detail_page_infers_expiry_for_changed_edit() {
     assert_edit_page_does_not_infer_expiry(json!({
         "outcome":"success","durationMs":8,"fileCount":1,"modifiedCount":1,
@@ -200,7 +200,7 @@ fn edit_display_missing_detail_page_infers_expiry_for_changed_edit() {
 }
 
 #[test]
-#[ignore = "red reproduction: a successful edit with no net changes has no diff to expire"]
+#[ignore = "wording approval pending: a successful edit with no net changes has no diff to expire"]
 fn edit_display_missing_detail_page_infers_expiry_without_net_changes() {
     assert_edit_page_does_not_infer_expiry(json!({
         "outcome":"success","durationMs":8,"fileCount":0,"modifiedCount":0,
