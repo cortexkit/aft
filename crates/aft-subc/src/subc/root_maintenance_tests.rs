@@ -2,6 +2,8 @@
 
 use super::test_support::*;
 use super::*;
+use aft_engine::test_bridge::display_data::AppContextTestExt as _;
+use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
 
 #[test]
 fn maintenance_bg_runtime_refresh_deduplicates_shared_db_items() {
@@ -19,7 +21,7 @@ fn maintenance_bg_runtime_refresh_deduplicates_shared_db_items() {
     assert_eq!(metrics.bg_runtime_for_test(), (2, 1, 1));
 }
 
-pub(super) fn due_maintenance_jobs_without_actor_context(
+fn due_maintenance_jobs_without_actor_context(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     budget: usize,
     pending_bind_roots: &HashSet<ProjectRootId>,
@@ -816,21 +818,3 @@ fn maintenance_pending_clears_and_poison_stops_requeue_after_fatal() {
     assert!(!meta.maintenance_pending);
     assert_eq!(meta.maintenance_jobs_in_flight, 0);
 }
-
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::AppContextTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::RetrySlotTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::BuildInputsTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspClientTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherCountersSnapshotTestExt as _;
-
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherExclusionPlanningSnapshotTestExt as _;

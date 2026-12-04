@@ -147,7 +147,7 @@ impl MaintenanceDrainKind {
 }
 
 #[derive(Debug, Default)]
-struct MaintenanceJobOutcome {
+pub(super) struct MaintenanceJobOutcome {
     empty_bg_sessions: Vec<(crate::bash_background::TaskIdentity, u64)>,
     unacked_bg_keys: Option<HashSet<String>>,
     requeue_kind: Option<MaintenanceDrainKind>,
@@ -155,7 +155,7 @@ struct MaintenanceJobOutcome {
     /// route loop keeps its own copy of for tool calls.
     diagnostics_on_edit: Option<bool>,
     /// See [`MaintenanceCompletion::identity_replay`].
-    identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
+    pub(super) identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
 }
 
 impl RootMeta {
