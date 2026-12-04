@@ -380,7 +380,13 @@ mod tests {
             assert!(stdout.is_empty(), "{args:?}");
         }
         let (result, _, _) = invoke(&fixture, &["--plan", "--plan-version", "2"], None, "");
-        assert_eq!(result.unwrap_err().to_string(), UNSUPPORTED_PLAN_VERSION);
+        let error = result.unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.show_help());
+        assert_eq!(
+            error.to_string(),
+            "unsupported_setup_plan_version: --plan-version must be 1, got 2"
+        );
         assert_eq!(user_text(&fixture), None);
     }
 
