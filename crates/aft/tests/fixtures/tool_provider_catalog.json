@@ -16,13 +16,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
-      "catalog_digest": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
+      "generation": "6f08e8a6e3050250ced223f8af68d0d33be6e1ee8dc0306c14654e8f3ef5877c",
+      "catalog_digest": "6f08e8a6e3050250ced223f8af68d0d33be6e1ee8dc0306c14654e8f3ef5877c",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -61,6 +61,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -1241,13 +1245,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
-      "catalog_digest": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
+      "generation": "c0c117821281d72b3e501dd8cb5fcd8e3c684f5cfcf4513c93815b6559a247a5",
+      "catalog_digest": "c0c117821281d72b3e501dd8cb5fcd8e3c684f5cfcf4513c93815b6559a247a5",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -1286,6 +1290,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -3610,13 +3618,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
-      "catalog_digest": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
+      "generation": "43b05cb7d73adab338584523677e0ec832387650c438edd664b4e4cb0346194d",
+      "catalog_digest": "43b05cb7d73adab338584523677e0ec832387650c438edd664b4e4cb0346194d",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -3655,6 +3663,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -4788,13 +4800,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
-      "catalog_digest": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
+      "generation": "9da989e0f021a73d5015709a9c27af45e69e0d596df311665c6247c72b977402",
+      "catalog_digest": "9da989e0f021a73d5015709a9c27af45e69e0d596df311665c6247c72b977402",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -4833,6 +4845,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -5964,13 +5980,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
-      "catalog_digest": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
+      "generation": "4531d5eebcd083c0c2feca0d9d47c84dd4bd347e694e11280a1a136bc18f9cf7",
+      "catalog_digest": "4531d5eebcd083c0c2feca0d9d47c84dd4bd347e694e11280a1a136bc18f9cf7",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -6009,6 +6025,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -7082,13 +7102,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
-      "catalog_digest": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
+      "generation": "004b710e3646f8c96d2ab97275f22d9cadc267ac5cbd67bed3680c4a2b296b4a",
+      "catalog_digest": "004b710e3646f8c96d2ab97275f22d9cadc267ac5cbd67bed3680c4a2b296b4a",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -7127,6 +7147,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -8197,13 +8221,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
-      "catalog_digest": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
+      "generation": "7ed8edbc3d8fb72f14c114faaa19d163aeb4e3d432c85e0211f318f5b5a2b891",
+      "catalog_digest": "7ed8edbc3d8fb72f14c114faaa19d163aeb4e3d432c85e0211f318f5b5a2b891",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -8242,6 +8266,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -9307,13 +9335,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
-      "catalog_digest": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
+      "generation": "3297d973706c8fbe4822648bdb584ff922eaaf9e5be37980e21f901d62ed4ffb",
+      "catalog_digest": "3297d973706c8fbe4822648bdb584ff922eaaf9e5be37980e21f901d62ed4ffb",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -9352,6 +9380,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -10411,13 +10443,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
-      "catalog_digest": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
+      "generation": "311c5cbcaad948d16d930888683a8bb3555e5a9e8a44af6f8c726a91c61bb4c4",
+      "catalog_digest": "311c5cbcaad948d16d930888683a8bb3555e5a9e8a44af6f8c726a91c61bb4c4",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -10456,6 +10488,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -11711,13 +11747,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
-      "catalog_digest": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
+      "generation": "d81274fdf2f033870926447865e3ddfa6b8adf825a1822936f4957c591ba71e4",
+      "catalog_digest": "d81274fdf2f033870926447865e3ddfa6b8adf825a1822936f4957c591ba71e4",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -11756,6 +11792,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -14230,13 +14270,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
-      "catalog_digest": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
+      "generation": "d3a394aa9d820b3c9ad8714275ffc8d47f76262ab0644733ecb7a279adefed5e",
+      "catalog_digest": "d3a394aa9d820b3c9ad8714275ffc8d47f76262ab0644733ecb7a279adefed5e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -14275,6 +14315,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -15483,13 +15527,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
-      "catalog_digest": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
+      "generation": "f9103f0c1c96f06004df110ba76d66d1addf0afefaa922f76c826c340c4214f5",
+      "catalog_digest": "f9103f0c1c96f06004df110ba76d66d1addf0afefaa922f76c826c340c4214f5",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -15528,6 +15572,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -16734,13 +16782,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
-      "catalog_digest": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
+      "generation": "6cd2a8974fccbe8a7422e4727acc60890e068e69c90cef44243e94aa80d841d2",
+      "catalog_digest": "6cd2a8974fccbe8a7422e4727acc60890e068e69c90cef44243e94aa80d841d2",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -16779,6 +16827,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -17927,13 +17979,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
-      "catalog_digest": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
+      "generation": "9fe273f69c9fe4ed74a51c70c783318a69ed49b1f5ba2a7fd747cd636e7bda86",
+      "catalog_digest": "9fe273f69c9fe4ed74a51c70c783318a69ed49b1f5ba2a7fd747cd636e7bda86",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -17972,6 +18024,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -19117,13 +19173,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
-      "catalog_digest": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
+      "generation": "3f538d1f4f494960f923d5eb98507e9aa804216527c916c43cd0eb5355eecc45",
+      "catalog_digest": "3f538d1f4f494960f923d5eb98507e9aa804216527c916c43cd0eb5355eecc45",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -19162,6 +19218,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
@@ -20302,13 +20362,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
-      "catalog_digest": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
+      "generation": "334c28fcaabb1028152102b8656420f1e7dcd715dda2e717e5aaed80f5784d3e",
+      "catalog_digest": "334c28fcaabb1028152102b8656420f1e7dcd715dda2e717e5aaed80f5784d3e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
           "semantics": 3,
           "modes": [
             "classic",
@@ -20347,6 +20407,10 @@
               },
               "description": {
                 "description": "Human-readable description shown in UI (5-10 words)",
+                "type": "string"
+              },
+              "escape_sandbox": {
+                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
                 "type": "string"
               },
               "wait": {
