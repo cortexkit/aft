@@ -1,5 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -24,6 +25,45 @@ const REMOTE_GUIDANCE =
 const PLACEHOLDER = JSON.stringify({ type: "object" });
 
 describe("subc tool schemas artifact", () => {
+  test("runner schema checksums match the published bytes on every host OS", () => {
+    const checksum = (data: string) => createHash("sha256").update(data).digest("hex");
+    const expected = [ARTIFACT_PATH, PRESETS_PATH, REMOTE_PATH].map((file) =>
+      checksum(fs.readFileSync(file, "utf8")),
+    );
+    const platform = process.platform;
+    try {
+      for (const host of ["linux", "darwin", "win32"]) {
+        Object.defineProperty(process, "platform", { value: host });
+        const fresh = [
+          buildSubcToolSchemasJson(),
+          buildSubcToolPresetsJson(),
+          buildSubcRemoteToolSchemasJson(),
+        ];
+        expect(fresh.map(checksum), host).toEqual(expected);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
+  test("bash alone offers the optional escape reason in every shell schema", () => {
+    const schemas = [
+      buildSubcToolSchemas(),
+      buildSubcToolSchemas(true),
+      buildSubcToolPresets().worker,
+    ];
+    for (const schema of schemas) {
+      const bash = schema.bash as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+      };
+      const powershell = schema.powershell as { properties?: Record<string, unknown> };
+      expect(bash.properties?.escape_sandbox).toMatchObject({ type: "string" });
+      expect(bash.required ?? []).not.toContain("escape_sandbox");
+      expect(powershell.properties?.escape_sandbox).toBeUndefined();
+    }
+  });
+
   test("default schemas omit the remote parameter and guidance", () => {
     const schemas = [
       ...Object.values(buildSubcToolSchemas()),
