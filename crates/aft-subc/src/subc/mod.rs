@@ -8608,7 +8608,7 @@ fn with_census_route_rows(
 
 mod gh_relay_routes;
 mod gh_relay_wait;
-use gh_relay_routes::{gh_relay_operation, gh_relay_route_scopes, spawn_gh_relay};
+use gh_relay_routes::{gh_relay_operation, spawn_gh_relay};
 
 /// Bit 0 of a frame's flags byte: the body is raw bytes, not JSON
 /// (`Flags::is_binary`). subc-protocol does not export the constant.

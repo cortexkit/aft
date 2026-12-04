@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use subc_protocol::scope::ScopeStamp;
 use zeroize::Zeroizing;
 
 use super::cards::{self, AuthorizationStamp, CardDb, OpenCard, PendingCard, Withdrawal};
