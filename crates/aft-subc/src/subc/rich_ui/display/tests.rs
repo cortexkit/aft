@@ -970,8 +970,8 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
     }
 }
 
-fn small_outside_edit() -> (Publication, Publication) {
-    let f = fixture("edit", "display-missing-detail-outside");
+fn small_outside_edit(case: &str) -> (Publication, Publication) {
+    let f = fixture("edit", &format!("display-missing-detail-{case}"));
     let external = tempfile::tempdir().unwrap();
     let path = external.path().join("file.txt");
     std::fs::write(&path, "new\n").unwrap();
@@ -1004,7 +1004,7 @@ fn small_outside_edit() -> (Publication, Publication) {
 }
 
 fn check_edit_detail_admission_while_writer_busy(limits_busy: bool) {
-    let (record, detail) = small_outside_edit();
+    let (record, detail) = small_outside_edit(if limits_busy { "limits" } else { "outbox" });
     // The same detail admits without contention, using the same store limits.
     assert!(enqueue_snapshot(
         &test_writer(PathBuf::new()),
@@ -1056,7 +1056,7 @@ fn edit_display_missing_detail_when_limits_lock_is_busy() {
 #[test]
 #[ignore = "red reproduction: a valid advertised limit can be smaller than the detail envelope"]
 fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
-    let (record, detail) = small_outside_edit();
+    let (record, detail) = small_outside_edit("small-limit");
     let writer = test_writer(PathBuf::new());
     // The role accepts a byte limit too small even for a detail with no files or hunks.
     let limits = display_limits(
@@ -1082,7 +1082,7 @@ fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
 #[tokio::test]
 #[ignore = "red reproduction: an unannounced pending edit detail is not recovered after restart"]
 async fn edit_display_missing_detail_on_restart_after_only_the_record_is_sent() {
-    let (record, detail) = small_outside_edit();
+    let (record, detail) = small_outside_edit("restart");
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("aft.db");
     let writer = test_writer(db.clone());
