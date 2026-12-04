@@ -404,7 +404,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
-                // Ask the daemon to identify verified operator apps at bind time.
+                // Ask the daemon to name, at route bind, the person's own app that opened
+                // the route (Alfonso Desktop) when it trusts that build; the desktop's
+                // operations are admitted only on routes it names.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
                 cortexkit_role_user_commands::PROVIDES.to_string(),
                 // Core attaches plan facts to a provider's system-text item
