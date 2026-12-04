@@ -797,7 +797,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     .config()
                     .project_root
                     .clone()
-                    .unwrap_or_else(|| workdir.clone().unwrap_or_else(|| default_workdir(ctx))),
+                    .unwrap_or_else(|| spawn_workdir.clone()),
                 session: req.session().into(),
                 argv: Vec::new(),
                 workdir: String::new(),
