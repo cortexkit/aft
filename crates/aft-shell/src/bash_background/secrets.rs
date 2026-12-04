@@ -878,11 +878,11 @@ mod local_launch_tests {
         use rustls::pki_types::pem::PemObject;
         use security_framework::trust_settings::TrustSettingsForCertificate::{Deny, TrustRoot};
         let denied = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
-            "../secret_proxy/fixtures/server-auth-root.pem"
+            "../../../aft-base/src/secret_proxy/fixtures/server-auth-root.pem"
         ))
         .unwrap();
         let allowed = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
-            "../secret_proxy/fixtures/code-signing-root.pem"
+            "../../../aft-base/src/secret_proxy/fixtures/code-signing-root.pem"
         ))
         .unwrap();
         let mut certificates = std::collections::BTreeMap::new();

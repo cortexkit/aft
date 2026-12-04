@@ -942,7 +942,7 @@ mod tests {
             "OpenSSH_8.9p1, OpenSSL 3.0.2",
             "OpenSSH_9.0",
             "OpenSSH_10.6p1, OpenSSL 3.5.9",
-            include_str!("../../tests/fixtures/ssh-version/windows-ssh-v.txt"),
+            include_str!("../../../aft/tests/fixtures/ssh-version/windows-ssh-v.txt"),
         ] {
             assert!(supported_version(good.as_bytes()), "{good}");
         }

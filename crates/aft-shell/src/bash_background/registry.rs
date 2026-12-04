@@ -16382,7 +16382,6 @@ mod completion_redaction_tests;
 
 #[path = "completion_preview.rs"]
 mod completion_preview;
-use completion_preview::rendered_execution_note;
 
 #[path = "watch_scan.rs"]
 mod watch_scan;

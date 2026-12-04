@@ -10,4 +10,4 @@ mod ssh_sources_tests;
 pub(crate) use aft_base::local_secret::*;
 pub(crate) use aft_db::local_secret::{cards, rules};
 #[cfg(test)]
-pub(crate) use aft_engine::local_secret::{helper, known_hosts, ssh_agent};
+pub(crate) use aft_engine::local_secret::known_hosts;

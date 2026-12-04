@@ -11,8 +11,7 @@ use aft_engine::local_secret::ssh_sources::{sign_private_for_test as sign_privat
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::future::Future;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -601,11 +600,14 @@ impl SecretUseTransport for SigningVault {
 #[ignore = "only scripts/local-secret-sshd-proof.sh in Motor or a marked disposable Linux VM"]
 fn vault_signed_sshd_login_and_nested_ssh_targets() {
     use super::caller::{CallSession, ProcessIdentity};
-    use super::helper::{Handler, Listener};
-    use super::ssh_agent::{Agent, CallPolicy, VersionCache};
+    use aft_engine::local_secret::helper::{Handler, Listener};
+    use aft_engine::local_secret::ssh_agent::{Agent, CallPolicy, VersionCache};
     use std::collections::HashMap;
+    use std::fs::File;
+    use std::io::Read;
     use std::io::Write;
     use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     let full_session = std::env::var_os("AFT_SSH_FULL_SESSION_PROOF").is_some();
     let motor =

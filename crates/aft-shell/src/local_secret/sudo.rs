@@ -3,11 +3,6 @@
 #[cfg(unix)]
 use std::sync::Mutex;
 
-#[cfg(not(unix))]
-pub(crate) fn pending() -> bool {
-    false
-}
-
 #[cfg(unix)]
 pub fn account_is_self(account: &str) -> bool {
     use std::ffi::CString;
