@@ -342,6 +342,7 @@ use root_reaping::*;
 use route_bind::*;
 use route_state::*;
 pub(super) use route_trust::trust_for_bind;
+#[cfg(test)]
 pub(super) use route_trust::trust_for_principal;
 pub use route_trust::BindTrust;
 use route_trust::*;
