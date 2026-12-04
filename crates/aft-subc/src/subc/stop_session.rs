@@ -363,7 +363,7 @@ pub(super) fn spawn(
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn stop_shells(
     executor: Arc<Executor>,
     storage_dir: PathBuf,
