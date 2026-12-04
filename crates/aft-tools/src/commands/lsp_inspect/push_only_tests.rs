@@ -32,6 +32,8 @@ fn lsp_inspect_keeps_push_only_document_open_to_certify_a_later_push() {
         manager.override_binary(key.kind.clone(), fake_lsp::fake_server_binary());
         manager.set_extra_env("AFT_FAKE_LSP_PULL", "0");
         manager.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        // Suppress the fake's empty didOpen push too; the injected push must be the first report.
+        manager.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
     }
     let req = serde_json::from_value(json!({"id":"inspect", "command":"lsp_inspect", "file":file}))
         .unwrap();
@@ -67,7 +69,10 @@ fn lsp_inspect_keeps_push_only_document_open_to_certify_a_later_push() {
         Some(*blake3::hash(b"pub fn f() {}\n").as_bytes())
     );
     assert_eq!(
-        manager.get_diagnostics_for_file(&file)[0].message,
-        "late push-only diagnostic"
+        manager
+            .get_diagnostics_for_file(&file)
+            .first()
+            .map(|report| report.message.as_str()),
+        Some("late push-only diagnostic")
     );
 }
