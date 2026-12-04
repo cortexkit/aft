@@ -1707,8 +1707,18 @@ jobs:
           fi
           for path in release-assets/*; do
             name=$(basename "$path"); size=$(stat -c %s "$path")
-            server_assets | grep -qx "$(printf '%s\t%s' "$name" "$size")" \
-              || { echo "::error::size mismatch on server for $name"; exit 1; }
+            # Right after an upload GitHub's API can briefly report an asset
+            # with a stale size (seen during an Actions incident on 0.69.0), so
+            # re-read before calling it a mismatch.
+            for attempt in 1 2 3 4 5; do
+              server_assets | grep -qx "$(printf '%s\t%s' "$name" "$size")" && break
+              if [ "$attempt" = 5 ]; then
+                echo "::error::size mismatch on server for $name"
+                exit 1
+              fi
+              echo "server size for $name not yet $size bytes; re-reading (attempt $attempt)"
+              sleep $((attempt * 10))
+            done
           done
 
           gh release edit "$TAG" --draft=false
