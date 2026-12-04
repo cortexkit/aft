@@ -85,6 +85,10 @@ impl App {
 }
 
 impl AppContext {
+    pub fn bash_background(&self) -> &BgTaskRegistry {
+        &self.bash_background
+    }
+
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let thread_live = self
