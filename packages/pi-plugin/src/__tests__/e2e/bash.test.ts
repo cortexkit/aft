@@ -641,10 +641,17 @@ maybeDescribe("e2e bash command (Pi adapter + bridge + Rust)", () => {
     expect(waited?.reason).toBe("timeout");
     expect(realElapsed).toBeGreaterThanOrEqual(1_900);
     expect(realElapsed).toBeLessThan(10_000);
-    const reported = Number(/Waited (\d+)ms \(limit 2000ms\)/.exec(text)?.[1]);
+    // A watch without a pattern that runs out reports the command as still
+    // running, with how long it waited.
+    const reported = Number(
+      /Still running after (\d+)ms of waiting \(limit 2000ms\)/.exec(text)?.[1],
+    );
     expect(Math.abs(reported - realElapsed)).toBeLessThan(500);
     expect(waited?.elapsed_ms).toBe(reported);
-    expect(text).toContain("timeout reached without match");
+    expect(text).not.toContain("without match");
+    expect(text).toContain(
+      "Call bash_watch again to keep waiting; don't report a result until the command finishes.",
+    );
   }, 20_000);
 });
 
