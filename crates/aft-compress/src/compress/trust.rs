@@ -240,7 +240,7 @@ fn load(storage_dir: &Path) -> Result<TrustState, String> {
 }
 
 fn save(storage_dir: &Path, state: &TrustState) -> Result<(), String> {
-    crate::private_storage::open_root(storage_dir)
+    aft_base::private_storage::open_root(storage_dir)
         .map_err(|e| format!("create_dir_all {}: {e}", storage_dir.display()))?;
     let path = trust_path(storage_dir);
     let tmp_path = save_temp_path(&path);
