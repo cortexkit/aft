@@ -970,6 +970,170 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
     }
 }
 
+fn small_outside_edit() -> (Publication, Publication) {
+    let f = fixture("edit", "display-missing-detail-outside");
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("file.txt");
+    std::fs::write(&path, "new\n").unwrap();
+    let _active = enter(Some(&f.key));
+    file(
+        path.to_str().unwrap(),
+        None,
+        Some("old\nsecond\n"),
+        Some("new\n"),
+        "modified",
+    );
+    handler_ready(
+        Some(&f.key),
+        &crate::protocol::Response::success("test", json!({})),
+    );
+    reply(&f.key, false, false, None);
+    let [record, detail]: [_; 2] = publications().try_into().ok().unwrap();
+    assert_eq!(record.kind, DisplayKind::Record);
+    assert_eq!(record.body["outcome"], "success");
+    assert_eq!(record.body["addedLines"], 1);
+    assert_eq!(record.body["removedLines"], 2);
+    assert_eq!(record.body["location"], "outside_project");
+    assert!(record.body.get("path").is_none());
+    assert_eq!(detail.kind, DisplayKind::Detail);
+    assert_eq!(
+        detail.body["hunks"][0]["lines"].as_array().unwrap().len(),
+        3
+    );
+    (record, detail)
+}
+
+fn check_edit_detail_admission_while_writer_busy(limits_busy: bool) {
+    let (record, detail) = small_outside_edit();
+    // The same detail admits without contention, using the same store limits.
+    assert!(enqueue_snapshot(
+        &test_writer(PathBuf::new()),
+        detail.identity.clone(),
+        detail.kind.clone(),
+        detail.body.clone(),
+    ));
+    let (wake, mut receiver) = tokio::sync::mpsc::channel(1);
+    let writer = Writer {
+        wake,
+        ..test_writer(PathBuf::new())
+    };
+    assert!(enqueue_snapshot(
+        &writer,
+        record.identity,
+        record.kind,
+        record.body
+    ));
+    // The record's wake lets the sender poll before the producer submits detail.
+    receiver.try_recv().unwrap();
+    let admitted = if limits_busy {
+        let _sender_refresh = writer.limits.lock().unwrap();
+        enqueue_snapshot(&writer, detail.identity, detail.kind, detail.body)
+    } else {
+        let _sender_poll = writer.outbox.lock().unwrap();
+        enqueue_snapshot(&writer, detail.identity, detail.kind, detail.body)
+    };
+    let mut outbox = writer.outbox.lock().unwrap();
+    let record = outbox.pop_due(Instant::now()).unwrap();
+    assert_eq!(record.kind, DisplayKind::Record);
+    assert!(
+        admitted,
+        "the writer kept the edit record but dropped valid detail on contention"
+    );
+}
+
+#[test]
+#[ignore = "red reproduction: the outbox try_lock can drop edit detail after keeping the record"]
+fn edit_display_missing_detail_when_outbox_lock_is_busy() {
+    check_edit_detail_admission_while_writer_busy(false);
+}
+
+#[test]
+#[ignore = "red reproduction: the limits try_lock can drop edit detail after keeping the record"]
+fn edit_display_missing_detail_when_limits_lock_is_busy() {
+    check_edit_detail_admission_while_writer_busy(true);
+}
+
+#[test]
+#[ignore = "red reproduction: a valid advertised limit can be smaller than the detail envelope"]
+fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
+    let (record, detail) = small_outside_edit();
+    let writer = test_writer(PathBuf::new());
+    // The role accepts a byte limit too small even for a detail with no files or hunks.
+    let limits = display_limits(
+        &serde_json::to_vec(&json!({"tool_display":
+            cortexkit_role_tool_display::DisplayLimits::new(16_384, 32, 16_384, 0)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    *writer.limits.lock().unwrap() = limits;
+    assert!(enqueue_snapshot(
+        &writer,
+        record.identity,
+        record.kind,
+        record.body
+    ));
+    assert!(
+        enqueue_snapshot(&writer, detail.identity, detail.kind, detail.body),
+        "the cached limit omitted detail that could not be cut to fit"
+    );
+}
+
+#[tokio::test]
+#[ignore = "red reproduction: an unannounced pending edit detail is not recovered after restart"]
+async fn edit_display_missing_detail_on_restart_after_only_the_record_is_sent() {
+    let (record, detail) = small_outside_edit();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("aft.db");
+    let writer = test_writer(db.clone());
+    assert!(enqueue_snapshot(
+        &writer,
+        record.identity,
+        record.kind,
+        record.body
+    ));
+    assert!(enqueue_snapshot(
+        &writer,
+        detail.identity,
+        detail.kind,
+        detail.body
+    ));
+    let now = Instant::now();
+    let detail_id = {
+        let mut outbox = writer.outbox.lock().unwrap();
+        let record = outbox.pop_due(now).expect("the record reaches the sender");
+        assert_eq!(record.kind, DisplayKind::Record);
+        // The sender received success for the record; neither delivery path
+        // has fetched or announced the pending detail yet.
+        outbox.reads.push_finished(&record.record_id, now);
+        let next = outbox.pop_due(now).expect("detail is still pending");
+        assert_eq!(next.kind, DisplayKind::Detail);
+        let id = next.record_id.clone();
+        assert!(outbox.reads.read(&id, now).is_some());
+        outbox.retry(next, now);
+        id
+    };
+    drop(writer);
+
+    let restarted = test_writer(db);
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let restored = read_for_reader(
+        &restarted,
+        Some(&reader),
+        Some("reader"),
+        json!({"record_id":detail_id}),
+        now,
+        crate::db::display_records::now_ms(),
+    )
+    .await;
+    assert!(
+        restored.is_ok(),
+        "restart lost the unannounced edit detail: {restored:?}"
+    );
+}
+
 #[test]
 fn native_partial_patch_publishes_only_the_applied_files() {
     let f = fixture("apply_patch", "display-partial-patch");
