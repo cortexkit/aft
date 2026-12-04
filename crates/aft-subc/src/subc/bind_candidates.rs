@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn candidate_interception_precedes_all_admission_and_ready_frames_precede_new_ingress() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("frame_loop.rs");
         let body = source
             .split_once("async fn run_module_loop_with_task_scopes<")
             .unwrap()
