@@ -4,12 +4,6 @@ use super::test_support::*;
 use super::*;
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 
-/// The table above proves `trust_for_principal` maps correctly, and the
-/// test above proves the `fed:` harness override wins — but neither
-/// exercises the ordinary path, so an implementation that ignored the
-/// principal entirely for non-fed harnesses would satisfy both. Pin the
-/// delegation itself: on a normal harness the verdict must still come from
-/// the principal, in both directions.
 #[test]
 fn worker_only_route_refresh_policy_tracks_installed_scopes_and_standing_roots() {
     let (_dir, root) = test_root("worker-refresh-policy");
