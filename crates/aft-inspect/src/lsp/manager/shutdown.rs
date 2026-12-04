@@ -3,7 +3,10 @@ use super::*;
 impl LspManager {
     /// Shut down every server concurrently within one shared grace period.
     pub fn shutdown_all(&mut self) -> LspShutdownAllOutcome {
-        let clients = self.take_all_clients();
+        let clients = self.take_all_clients_before(Some(initialize_cutoff(
+            Instant::now(),
+            LSP_SHUTDOWN_ALL_BUDGET,
+        )));
         Self::shutdown_taken_clients(clients, self.child_registry.clone())
     }
 
@@ -64,7 +67,9 @@ impl LspManager {
             .collect::<HashMap<_, _>>();
         let mut registered_only = Vec::new();
         if include_registered {
-            for process in child_registry.tracked_processes() {
+            for process in
+                child_registry.tracked_processes_for_exit(initialize_cutoff(started, budget))
+            {
                 let pid = process.pid();
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     pending_processes.entry(pid)
@@ -235,4 +240,10 @@ impl LspManager {
             _ => slog_error!("error shutting down {:?}: {}", key, error),
         }
     }
+}
+
+fn initialize_cutoff(started: Instant, budget: Duration) -> Instant {
+    // Let the startup owner begin SIGTERM-first disconnect before the sweep's
+    // forced-termination deadline, even when initialize never replies.
+    started + budget - LSP_FORCED_TERMINATION_RESERVE.min(budget / 3) * 2
 }

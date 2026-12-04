@@ -1144,7 +1144,7 @@ fn main() {
         clients.extend(runtime.lsp().take_all_clients());
         runtime.bash_background().detach();
     }
-    aft::lsp::manager::LspManager::shutdown_taken_clients(
+    aft::lsp::manager::LspManager::shutdown_at_process_exit(
         clients,
         registry.app().lsp_child_registry(),
     );
