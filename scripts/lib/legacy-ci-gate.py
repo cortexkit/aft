@@ -57,7 +57,7 @@ def _created_at(run: dict) -> datetime | None:
     return stamp
 
 
-def refusals(runs: list[dict], head: str) -> list[str]:
+def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None) -> list[str]:
     problems = []
     if not any(run["name"] == "Tests" for run in runs):
         problems.append(f"no 'Tests' workflow run found for head {head}")
@@ -84,19 +84,29 @@ def refusals(runs: list[dict], head: str) -> list[str]:
             stamp = _created_at(run)
             if stamp is not None and any(later > stamp for later in successes.get(name, [])):
                 continue
-        problems.append(f"workflow {name!r} run {run['id']}: status={status!r}, conclusion={conclusion!r}")
+        problem = f"workflow {name!r} run {run['id']}: status={status!r}, conclusion={conclusion!r}"
+        if pending is not None and conclusion is None and status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+            pending.append(problem)
+        else:
+            problems.append(problem)
     return problems
 
 
-def main(head: str) -> int:
+def main(head: str, *, report_pending: bool = False) -> int:
+    pending: list[str] = []
     try:
-        problems = refusals(workflow_runs(json.load(sys.stdin), head), head)
+        problems = refusals(workflow_runs(json.load(sys.stdin), head), head,
+                            pending=pending if report_pending else None)
     except ValueError as error:
         problems = [f"could not verify all workflow runs for head {head}: {error}"]
     for problem in problems:
         print(f"merge-pr: REFUSED - {problem}", file=sys.stderr)
-    return int(bool(problems))
+    if problems:
+        return 1
+    for problem in pending:
+        print(f"merge-pr: still running - {problem}", file=sys.stderr)
+    return 8 if pending else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(sys.argv[1], report_pending=sys.argv[2:] == ["--report-pending"]))

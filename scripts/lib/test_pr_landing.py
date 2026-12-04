@@ -914,6 +914,51 @@ class LegacyMergeCITests(PRFixture):
         self.write_state(legacy_run_count=2)
         self.assert_refuses(f"could not verify all workflow runs for head {self.head}: partial workflow-run listing (1 of 2)")
 
+    def test_land_pr_waits_for_pending_workflows_on_the_pinned_head(self) -> None:
+        sleep = Path(self.env["AFT_GH_SHIMS_DIR"]) / "sleep"
+        sleep.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+assert sys.argv[1:] == ['300'], sys.argv
+path = pathlib.Path(os.environ['PR_TEST_STATE'])
+state = json.loads(path.read_text())
+state['legacy_run_pages'] = state.pop('legacy_run_pages_after_wait')
+path.write_text(json.dumps(state))
+with path.with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'args': ['sleep', '300']}) + '\n')
+''')
+        sleep.chmod(0o755)
+        running = self.run_result(101, "Tests", None, "in_progress")
+        for timeout, runs, diagnostic in (
+            ("600", [running, self.run_result(102, conclusion="failure")], "conclusion='failure'"),
+            ("0", [running], "timed out waiting for legacy CI"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.write_state(legacy_run_pages=[runs])
+                refused = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                          env={"LAND_PR_TIMEOUT_SECONDS": timeout})
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(diagnostic, refused.stderr)
+                self.assertEqual(self.merges(), [])
+                self.assertFalse(any(call["args"][0] == "sleep" for call in self.calls()))
+                self.state = json.loads(self.state_path.read_text())
+                self.state_path.with_suffix(".calls").unlink()
+
+        self.write_state(legacy_run_pages=[[running]],
+                         legacy_run_pages_after_wait=[[self.run_result(101, "Tests")]])
+
+        result = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                 env={"LAND_PR_TIMEOUT_SECONDS": "600"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        head = self.git("rev-parse", "HEAD")
+        calls = [call["args"] for call in self.calls()]
+        listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
+        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        self.assertEqual([args for args in calls if args in (listing, ["sleep", "300"], merge)],
+                         [listing, ["sleep", "300"], listing, merge])
+        first, second = [i for i, args in enumerate(calls) if args == listing]
+        self.assertTrue(any("reviewThreads(first:100" in arg for args in calls[first:second] for arg in args))
+
 
 class DeliveryTests(PRFixture):
     def test_fake_gh_refuses_pr_text_edits_with_manifest_error(self) -> None:
