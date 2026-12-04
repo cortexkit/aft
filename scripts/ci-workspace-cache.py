@@ -150,8 +150,12 @@ def verify(lines, expected):
 
 def key(lane):
     settings = [lane, str(Path.cwd()), os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"]]
+    # ImageOS names the runner image family. Its point release (ImageVersion)
+    # is left out: GitHub serves several releases of one image at the same
+    # time, so keying on it made Windows caches miss at random. The Rust
+    # toolchain, which decides whether Cargo output is reusable, is hashed below.
     settings.extend(os.environ.get(var, "") for var in (
-        "ImageOS", "ImageVersion", "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL", "RUSTFLAGS",
+        "ImageOS", "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL", "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
         "AFT_CACHE_FEATURES", "AFT_CACHE_PROFILE", "AFT_CACHE_BUILD_CONFIG",
     ))
