@@ -878,7 +878,7 @@ mod release_write_failure_test {
 /// (see `DsrScanner`).
 const DSR_CARRY_OVER: usize = 3;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn spawn_reader(
     reader: Box<dyn Read + Send>,
     file: std::fs::File,

@@ -233,6 +233,12 @@ impl BgTaskRegistry {
                 });
 
                 self.mask_completion_text(&metadata.task_id, &mut output_preview);
+                if let Some(refusal) = &metadata.sudo_refusal {
+                    let trailer = bash_output_list_envelope
+                        .as_ref()
+                        .map(crate::list_surfaces::bash::envelope_trailer);
+                    refusal.append_notice(&mut output_preview, trailer.as_deref());
+                }
                 let saved = self.save_completion_preview(
                     &metadata.task_id,
                     &output_preview,

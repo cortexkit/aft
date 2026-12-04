@@ -542,6 +542,7 @@ async fn secret_use_skips_expired_queue_jobs_without_discarding_the_connection()
                 .try_send(Work {
                     params: golden(0),
                     test_principal: Some(principal("aft")),
+                    local_use: None,
                     deadline,
                     reply,
                     failure: Default::default(),

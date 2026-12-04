@@ -18,10 +18,10 @@ describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
     // The default artifacts on main are unchanged by local secret delivery.
     expect(digest(buildSubcToolSchemasJson())).toBe(
-      "7d92a8e2eb3ff0c25512ff72f4e2da1827b057c632fd2e245dd4175d7f740cde",
+      "78798bf8ebf212a6ff43902d9d6edb59b2166ed0db7f0967c022f0179d01a80b",
     );
     expect(digest(buildSubcToolPresetsJson())).toBe(
-      "a57986ed3347d7bf2745c6f5abfbde89838d75722e35fb334917d2502bd8441d",
+      "e7f24323fcd5775da66f614b017063bf486e10d7bb90f324b90238c7ed1e80fb",
     );
   });
 
@@ -29,11 +29,11 @@ describe("local-secret bash tool text", () => {
     const bytes = buildSubcLocalSecretToolSchemasJson();
     expect(bytes).toBe(
       readFileSync(
-        new URL("../../../../crates/aft/src/subc_tool_local_secret_schemas.json", import.meta.url),
+        new URL("../../../../crates/aft-subc/src/subc_tool_local_secret_schemas.json", import.meta.url),
         "utf8",
       ),
     );
-    expect(digest(bytes)).toBe("9e8b4192394536adf0fde8cb021a731d857de69a9298e591e00b9b70e190cf90");
+    expect(digest(bytes)).toBe("36a667b0a53957dff33898e8ca7b34eb7fb7e1be43a062d5ea6674a298c45adc");
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {
       for (const schema of Object.values(
@@ -66,8 +66,8 @@ describe("local-secret bash tool text", () => {
       const bytes = JSON.stringify({ schema, description: bash.description });
       expect(digest(bytes)).toBe(
         enabled
-          ? "f42e3911ae89d557b162b9c22c3c0456743cac8ce09e5b9df67a156e4ef0920c"
-          : "c7b02cf080c2952fce68d2986b5960588dad8cb020d6e2e0fd485c0e0612341a",
+          ? "6988d35d7fcd829640ab95c8da9ac485f7695fb7fb6e5aeed1d45608a8eda819"
+          : "8a50834a6134b4bcf519bc27aca296c8d801c1180126753c7d762f8fc1a98cef",
       );
       expect(Object.hasOwn(bash.args, "sudo")).toBe(enabled);
       expect(bash.description.includes(APPROVED)).toBe(enabled);
