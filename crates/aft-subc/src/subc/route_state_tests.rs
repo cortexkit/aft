@@ -2,6 +2,7 @@
 
 use super::test_support::*;
 use super::*;
+use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 
 /// The table above proves `trust_for_principal` maps correctly, and the
 /// test above proves the `fed:` harness override wins — but neither
