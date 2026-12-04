@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use aft_tools::cli::help::COMMANDS;
+
 use crate::test_helpers::aft_binary;
 
 struct Invocation {
@@ -22,10 +24,10 @@ fn run(args: &[&str]) -> Invocation {
         .env("USERPROFILE", &home)
         .env("APPDATA", &home)
         .env("LOCALAPPDATA", &home)
-        .env("XDG_CONFIG_HOME", &home)
-        .env("XDG_CACHE_HOME", &home)
-        .env("XDG_DATA_HOME", &home)
-        .env("XDG_STATE_HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
         .env("AFT_STORAGE_DIR", &storage)
         .current_dir(root.path())
         .stdin(Stdio::null())
@@ -91,8 +93,7 @@ fn assert_usage(text: &str) {
         "warmup",
         "profile",
         "backups",
-        "cache prune-legacy",
-        "cache clean-old",
+        "cache",
     ] {
         assert!(
             text.lines().any(|line| line.trim_start().starts_with(name)),
@@ -120,90 +121,67 @@ fn help_flags_print_usage_without_startup_files() {
 
 #[test]
 fn cli_help_walks_every_command_without_startup_files() {
-    let paths = [
-        "",
-        "setup",
-        "fix-config",
-        "index",
-        "warmup",
-        "profile",
-        "backups",
-        "backups purge",
-        "cache",
-        "cache prune-legacy",
-        "cache clean-old",
-        "--version",
-        "--formats",
-        "--subc",
-        "--probe-login-shell-path",
-        "sandbox-launch",
-        "sandbox-launch --support",
-        "grammar-smoke",
-        "gh-shim",
-        "gh-shim --status",
-        "gh-shim --shim-version",
-    ];
-    for path in paths {
-        for flag in ["--help", "-h"] {
-            let args = path.split_whitespace().chain([flag]).collect::<Vec<_>>();
-            let invocation = run(&args);
-            assert_eq!(
-                invocation.output.status.code(),
-                Some(0),
-                "{args:?}: {:?}",
-                invocation.output
-            );
-            assert!(
-                invocation.output.stderr.is_empty(),
-                "{args:?}: {:?}",
-                invocation.output
-            );
-            let usage = format!("Usage: {}", ["aft", path].join(" ").trim_end());
-            let stdout = String::from_utf8_lossy(&invocation.output.stdout);
-            assert!(
-                stdout
-                    .lines()
-                    .any(|line| line == usage || line.starts_with(&format!("{usage} "))),
-                "{args:?}: {stdout}"
-            );
-            assert_no_startup_files(&invocation);
+    for level in COMMANDS {
+        let aliases: &[&str] = match level.path {
+            "--version" => &["-V"],
+            "--subc" => &["--subc=connection.json"],
+            _ => &[],
+        };
+        for path in std::iter::once(level.path).chain(aliases.iter().copied()) {
+            let selector = path.split_whitespace().collect::<Vec<_>>();
+            let help = [selector.as_slice(), &["--help"]].concat();
+            let short = [selector.as_slice(), &["--unknown", "-h", "ignored"]].concat();
+            for args in [help, short] {
+                let invocation = run(&args);
+                assert_eq!(
+                    invocation.output.status.code(),
+                    Some(0),
+                    "{args:?}: {:?}",
+                    invocation.output
+                );
+                assert!(
+                    invocation.output.stderr.is_empty(),
+                    "{args:?}: {:?}",
+                    invocation.output
+                );
+                let usage = level.synopsis();
+                let stdout = String::from_utf8_lossy(&invocation.output.stdout);
+                assert!(
+                    stdout.lines().any(|line| line == usage),
+                    "{args:?}: {stdout}"
+                );
+                assert_no_startup_files(&invocation);
+            }
         }
     }
 }
 
 #[test]
-fn unknown_option_prints_error_and_usage_without_startup_files() {
+fn unknown_option_points_at_help_without_startup_files() {
     let invocation = run(&["--frobnicate"]);
     assert_eq!(invocation.output.status.code(), Some(2));
     assert!(invocation.output.stdout.is_empty());
     let stderr = String::from_utf8(invocation.output.stderr.clone()).unwrap();
-    let usage = stderr
-        .strip_prefix("aft: unknown option '--frobnicate'\n\n")
-        .unwrap_or_else(|| panic!("missing unknown-option diagnostic: {stderr}"));
-    assert_usage(usage);
-    let help = run(&["--help"]);
-    assert_eq!(usage.as_bytes(), help.output.stdout);
+    assert!(
+        stderr.starts_with("aft: unknown option '--frobnicate'\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("aft --help"), "{stderr}");
     assert_no_startup_files(&invocation);
-    assert_no_startup_files(&help);
 }
 
 #[test]
-fn unknown_commands_print_error_and_usage_without_startup_files() {
-    let help = run(&["--help"]);
+fn unknown_commands_point_at_help_without_startup_files() {
     for command in ["migrate-storage", "clean-old-caches", "frobnicate"] {
         let invocation = run(&[command]);
         assert_eq!(invocation.output.status.code(), Some(2), "{command}");
         assert!(invocation.output.stdout.is_empty());
         let stderr = String::from_utf8(invocation.output.stderr.clone()).unwrap();
-        let prefix = format!("aft: unknown command '{command}'\n\n");
-        let usage = stderr
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("missing unknown-command diagnostic: {stderr}"));
-        assert_usage(usage);
-        assert_eq!(usage.as_bytes(), help.output.stdout);
+        let prefix = format!("aft: unknown command '{command}'\n");
+        assert!(stderr.starts_with(&prefix), "{stderr}");
+        assert!(stderr.contains("aft --help"), "{stderr}");
         assert_no_startup_files(&invocation);
     }
-    assert_no_startup_files(&help);
 }
 
 #[test]
@@ -213,10 +191,105 @@ fn cache_clean_old_dispatches_without_startup_files() {
     assert!(invocation.output.stderr.is_empty());
     let stdout = String::from_utf8_lossy(&invocation.output.stdout);
     assert!(
-        stdout.starts_with("usage: aft cache clean-old [--yes]"),
+        stdout.starts_with("Usage: aft cache clean-old [options]"),
         "{stdout}"
     );
     assert_no_startup_files(&invocation);
+}
+
+#[test]
+fn invalid_options_name_the_offender_and_the_command_help() {
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["--version", "--unknown"], "--unknown", "aft --version"),
+        (&["index", "--json"], "--json", "aft index"),
+        (
+            &["warmup", "--root", "--unknown"],
+            "--unknown",
+            "aft warmup",
+        ),
+        (
+            &["cache", "clean-old", "--yes", "--yes"],
+            "--yes",
+            "aft cache clean-old",
+        ),
+        (
+            &["--probe-login-shell-path", "--json"],
+            "--json",
+            "aft --probe-login-shell-path",
+        ),
+        (
+            &["gh-shim", "--status", "--unknown"],
+            "--unknown",
+            "aft gh-shim --status",
+        ),
+        (
+            &["grammar-smoke", "--storage-dir"],
+            "--storage-dir",
+            "aft grammar-smoke",
+        ),
+    ];
+    for (args, offender, command) in cases {
+        let invocation = run(args);
+        assert!(!invocation.output.status.success(), "{args:?}");
+        assert!(invocation.output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&invocation.output.stderr);
+        assert!(stderr.contains(offender), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{command} --help")),
+            "{args:?}: {stderr}"
+        );
+        assert_no_startup_files(&invocation);
+    }
+}
+
+#[test]
+fn json_options_keep_errors_and_unavailable_reports_machine_readable() {
+    let cases: &[(&[&str], i32, &str)] = &[
+        (&["profile", "--memory", "--json"], 0, "no daemon"),
+        (&["profile", "--writes", "--json"], 1, "no daemon"),
+        (
+            &["profile", "--writes", "--live", "bad", "--json"],
+            2,
+            "--live",
+        ),
+        (&["profile", "--json", "--other"], 2, "--other"),
+        (&["backups", "purge", "--json"], 2, "--session"),
+        (
+            &["setup", "--plan", "--plan-version", "42"],
+            1,
+            "--plan-version",
+        ),
+    ];
+    for (args, status, message) in cases {
+        let invocation = run(args);
+        assert_eq!(
+            invocation.output.status.code(),
+            Some(*status),
+            "{args:?}: {:?}",
+            invocation.output
+        );
+        assert!(
+            invocation.output.stderr.is_empty(),
+            "{args:?}: {:?}",
+            invocation.output
+        );
+        let response: serde_json::Value = serde_json::from_slice(&invocation.output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {:?}", invocation.output));
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(message)),
+            "{args:?}: {response}"
+        );
+        if *status == 2 || args[0] == "setup" {
+            assert!(
+                response["help"]
+                    .as_str()
+                    .is_some_and(|help| help.ends_with(" --help")),
+                "{response}"
+            );
+        }
+    }
 }
 
 #[test]
