@@ -48,7 +48,6 @@ mod compress_cli_commands_test;
 mod compress_filters_test;
 mod compress_output_shape_test;
 mod compression_events_test;
-mod moved_module_facades;
 mod config_parity_test;
 mod configure_test;
 mod conflicts_discovery_test;
@@ -58,6 +57,7 @@ mod created_file_syntax_test;
 mod cuda_test;
 mod db_migration_race_test;
 mod db_read_fallback_test;
+mod moved_module_facades;
 #[cfg(target_os = "macos")]
 mod privacy_spawn_test;
 mod remote_shell_test;

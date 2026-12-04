@@ -80,21 +80,7 @@ pub fn omitted_marker(omitted: usize, noun: &str) -> String {
     format!("... {omitted} {noun} omitted ...")
 }
 
-/// True for a line produced by [`omitted_marker`]. Line counters use this to
-/// keep the marker out of the number of lines shown.
-pub fn is_omitted_lines_marker(line: &str) -> bool {
-    let Some(rest) = line
-        .trim()
-        .strip_prefix("... ")
-        .and_then(|rest| rest.strip_suffix(" omitted ..."))
-    else {
-        return false;
-    };
-    let Some((count, noun)) = rest.split_once(' ') else {
-        return false;
-    };
-    !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()) && !noun.trim().is_empty()
-}
+pub use crate::text_helpers::is_omitted_lines_marker;
 
 /// Keep at most `max_lines` of `lines`: the head, a marker naming the omitted
 /// count, then the tail window. Returns the lines unchanged when they fit.

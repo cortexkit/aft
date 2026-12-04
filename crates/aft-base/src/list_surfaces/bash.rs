@@ -53,7 +53,7 @@ pub fn count_output_lines(output: &str) -> usize {
             !recovery_marker
                 && !trailer
                 && !is_foreground_task_line(line)
-                && !crate::compress::line_cut::is_omitted_lines_marker(line)
+                && !crate::text_helpers::is_omitted_lines_marker(line)
         })
         .count()
 }

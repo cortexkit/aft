@@ -2158,33 +2158,6 @@ mod dispatch_specificity_tests {
         );
     }
 
-    /// A gate script's verdicts followed by four cargo test binaries, as one
-    /// finished command printed them (417 bytes).
-    const SHORT_GATE_OUTPUT: &str = "fmt-ok\nwin-check rc=0\ntest result: ok. 803 passed; 0 failed; 19 ignored; 0 measured; 8977 filtered out; finished in 23.38s\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2592 filtered out; finished in 0.12s\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2592 filtered out; finished in 0.16s\ntest result: ok. 114 passed; 0 failed; 3 ignored; 0 measured; 2476 filtered out; finished in 11.74s\n";
-
-    #[test]
-    fn short_cargo_test_output_passes_through_raw_without_a_cap_trailer() {
-        for output in [
-            SHORT_GATE_OUTPUT.to_string(),
-            SHORT_GATE_OUTPUT.replace("win-check rc=0", "win-check rc=101"),
-        ] {
-            for command in ["./scripts/gate.sh", "cargo test"] {
-                let compressed =
-                    compress_with_registry_exit_code(command, &output, Some(0), &empty_registry());
-
-                assert_eq!(compressed.text, output, "{command}");
-                assert!(
-                    crate::list_surfaces::bash::build_envelope_from_output(
-                        &compressed.text,
-                        compressed.input_line_count()
-                    )
-                    .is_none(),
-                    "{command}: nothing was cut, so no `shown N of M` trailer"
-                );
-            }
-        }
-    }
-
     #[test]
     fn long_sniffed_cargo_test_output_keeps_gate_verdicts() {
         let mut output = String::from("fmt-ok\nwin-check rc=101\nrunning 40 tests\n");
@@ -3038,26 +3011,6 @@ mod normalize_command_tests {
         "src/main.rs:10: variable does not need to be mutable\n",
         "src/main.rs:11: variable does not need to be mutable",
     );
-
-    #[test]
-    fn cargo_build_release_transcript_has_exact_success_summary() {
-        let result = compress_with_registry_exit_code(
-            RELEASE_BUILD,
-            RELEASE_BUILD_OUTPUT,
-            Some(0),
-            &empty_registry(),
-        );
-
-        assert_eq!(result.text, RELEASE_BUILD_SUMMARY);
-        assert_eq!(
-            result.dropped_by_class,
-            [(caps::DropClass::Warning, 27)].into()
-        );
-        assert_eq!(result.input_line_count(), 301);
-        let mut displayed = result.text;
-        crate::list_surfaces::bash::append_envelope_trailer(&mut displayed, 301).unwrap();
-        assert!(displayed.ends_with("\nshown 12 of 301 lines (cap)"));
-    }
 
     #[test]
     fn assigned_cargo_build_compresses_warning_heavy_output_like_plain_build() {

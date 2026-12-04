@@ -1,5 +1,20 @@
 use serde::{Deserialize, Serialize};
 
+/// The named files skipped by the read ceiling, with an exact omitted count.
+pub fn skipped_files_envelope(shown: usize, total: usize) -> ListEnvelope {
+    ListEnvelope::new(
+        shown,
+        Total::Exact(total),
+        Unit::Files,
+        if shown < total {
+            vec![Reason::Cap]
+        } else {
+            vec![]
+        },
+        &["path"],
+    )
+}
+
 /// Maximum total count before render-time display clamping (R23).
 pub const R23_MAX_DISPLAY_TOTAL: usize = 999_999_999;
 /// Threshold at or above which total count is clamped to `≥999999999` (R23).

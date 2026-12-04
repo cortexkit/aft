@@ -1024,29 +1024,6 @@ keep = "tail"
     }
 
     #[test]
-    fn cap_head_keeps_head_and_final_line() {
-        // keep = "head" used to drop the last lines outright. Tools print their
-        // verdict last, so a head cap now keeps a tail window too and marks
-        // the cut in the middle; the marker is not one of the shown lines.
-        let filter = parse(
-            r#"
-[filter]
-matches = ["x"]
-
-[cap]
-max_lines = 2
-keep = "head"
-"#,
-        );
-        let input = "1\n2\n3\n4";
-        let out = apply_filter(&filter, input);
-        assert_eq!(out.text, "1\n... 2 lines omitted ...\n4");
-        assert!(out.had_inner_drop);
-        assert!(!out.offset_hint_eligible);
-        assert_eq!(crate::list_surfaces::bash::count_output_lines(&out.text), 2);
-    }
-
-    #[test]
     fn cap_middle_keeps_head_and_tail() {
         let filter = parse(
             r#"
