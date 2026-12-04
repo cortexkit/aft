@@ -53,33 +53,6 @@ async function enableAftBash(env: { workdir: string }): Promise<void> {
   );
 }
 
-async function pollBashStatus(client: RpcClient, taskId: string): Promise<Record<string, unknown>> {
-  // 90s overall deadline + 60s per-poll wait: under load (cold Pi spawn,
-  // ONNX init, LLM round-trip on shared macOS runners) a single
-  // bash_status round-trip can take 20-40s. The previous 30s deadline
-  // was tight enough that one slow LLM turn would fail the whole test.
-  const deadline = Date.now() + 90_000;
-  let attempt = 0;
-  const seenToolCallIds = new Set<unknown>();
-  while (Date.now() < deadline) {
-    attempt += 1;
-    const prompt = `Check background bash task ${taskId}, attempt ${attempt}.`;
-    expect((await client.sendCommand({ type: "prompt", message: prompt })).success).toBe(true);
-    const statusEnd = await client.waitForEvent(
-      (event) =>
-        event.type === "tool_execution_end" &&
-        event.toolName === "bash_status" &&
-        !seenToolCallIds.has(event.toolCallId) &&
-        resultText(event).includes(taskId),
-      60_000,
-    );
-    seenToolCallIds.add(statusEnd.toolCallId);
-    if (resultDetails(statusEnd).status === "completed") return statusEnd;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error(`Timed out polling ${taskId} to completed`);
-}
-
 describe("background bash lifecycle (real Pi RPC)", () => {
   test("foreground bash returns inline output", async () => {
     const env = createPiIsolatedEnv();
@@ -177,6 +150,7 @@ describe("background bash lifecycle (real Pi RPC)", () => {
   test("background spawn returns a bash slug and bash_status reaches completed", async () => {
     const env = createPiIsolatedEnv();
     const aimock = await startAimock();
+    const releaseFile = join(env.workdir, "release-background");
     let client: RpcClient | undefined;
     try {
       await enableAftBash(env);
@@ -186,18 +160,17 @@ describe("background bash lifecycle (real Pi RPC)", () => {
           {
             name: "bash",
             arguments: {
-              command: "echo hello",
+              command: "while [ ! -f release-background ]; do sleep 0.05; done; echo hello",
               description: "Print a background greeting",
               background: true,
+              timeout: 180_000,
             },
           },
         ],
         followupText: "Started.",
       });
       aimock.registerTextFixture({
-        predicate: (request) =>
-          latestUserText(request).includes("[BACKGROUND BASH COMPLETED]") &&
-          !latestUserText(request).includes("Check background bash task"),
+        predicate: (request) => latestUserText(request).includes("[BACKGROUND BASH COMPLETED]"),
         content: "Noted.",
       });
 
@@ -226,20 +199,63 @@ describe("background bash lifecycle (real Pi RPC)", () => {
       const taskId = resultDetails(bashEnd).task_id;
       expect(taskId).toEqual(expect.stringMatching(BASH_TASK_ID));
       expect(resultText(bashEnd)).toContain(`Background task started: ${taskId}`);
-      // 90s budget: macOS CI runners under load can take >60s for the
-      // post-tool agent_end (model emits followup + Pi flushes).
-      await client.waitForEvent((event) => event.type === "agent_end", 90_000);
 
-      aimock.registerToolCallFixture({
-        predicate: (request) =>
-          latestUserText(request).includes(`Check background bash task ${taskId}`),
-        toolCalls: [{ name: "bash_status", arguments: { task_id: taskId } }],
-        followupText: "Checked.",
-      });
-      const statusEnd = await pollBashStatus(client, String(taskId));
-      expect(statusEnd.isError).toBe(false);
-      expect(resultDetails(statusEnd)).toMatchObject({ status: "completed", exit_code: 0 });
+      // agent_end can precede Pi settling. Skip previously observed settles
+      // because the RPC client also searches its history for each wait.
+      const seenSettles = new Set<Record<string, unknown>>();
+      async function waitForNextSettle() {
+        const event = await spawned.client.waitForEvent(
+          (event) => event.type === "agent_settled" && !seenSettles.has(event),
+          60_000,
+        );
+        seenSettles.add(event);
+        expect(event.aborted).toBe(false);
+      }
+
+      async function checkStatus(phase: string, previousCallId?: unknown) {
+        const prompt = `Check background bash task ${taskId} ${phase}.`;
+        // Each fixture allocates a different tool call ID. Reusing the same
+        // fixture lets a real reply look like a stale event from an earlier check.
+        aimock.registerToolCallFixture({
+          predicate: (request) => latestUserText(request) === prompt,
+          toolCalls: [{ name: "bash_status", arguments: { task_id: taskId } }],
+          followupText: "Checked.",
+        });
+        expect(
+          (await spawned.client.sendCommand({ type: "prompt", message: prompt })).success,
+        ).toBe(true);
+        const statusEnd = await spawned.client.waitForEvent(
+          (event) =>
+            event.type === "tool_execution_end" &&
+            event.toolName === "bash_status" &&
+            event.toolCallId !== previousCallId &&
+            resultText(event).includes(String(taskId)),
+          60_000,
+        );
+        expect(statusEnd.isError).toBe(false);
+        return statusEnd;
+      }
+
+      await waitForNextSettle();
+      const running = await checkStatus("before release");
+      expect(resultDetails(running).status).toBe("running");
+      await waitForNextSettle();
+
+      // Release only while Pi is idle. Let the completion reminder's own turn
+      // settle before sending the second status prompt so they cannot overlap.
+      await writeFile(releaseFile, "");
+      await client.waitForEvent(
+        (event) =>
+          event.type === "message_start" &&
+          JSON.stringify(event.message).includes("[BACKGROUND BASH COMPLETED]") &&
+          JSON.stringify(event.message).includes(String(taskId)),
+        60_000,
+      );
+      await waitForNextSettle();
+      const completed = await checkStatus("after release", running.toolCallId);
+      expect(resultDetails(completed)).toMatchObject({ status: "completed", exit_code: 0 });
     } finally {
+      await writeFile(releaseFile, "");
       await client?.close();
       await aimock.close();
       await cleanupPiIsolatedEnv(env);
