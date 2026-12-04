@@ -309,7 +309,7 @@ fn session_callgraph_edge_cases_match_the_unfenced_answer() {
 #[ignore = "latency measurement over the whole repository; run explicitly"]
 fn session_callgraph_cold_build_without_fence() {
     let root = crate::path_identity::canonicalize_normalized(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        &crate::test_support::manifest_dir().join("../.."),
     );
     let storage = tempfile::tempdir().unwrap();
     let config = crate::config::Config {

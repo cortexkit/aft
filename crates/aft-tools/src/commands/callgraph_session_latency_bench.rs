@@ -1,6 +1,6 @@
 //! Latency of the session's own call graph on this repository.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
@@ -64,7 +64,7 @@ fn session_callgraph_warm_latency() {
     // `AFT_BENCH_ROOT` measures another tree with this build, to tell a
     // change in the code from a change in the files it indexes.
     let root = canonicalize_normalized(&std::env::var_os("AFT_BENCH_ROOT").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        || crate::test_support::manifest_dir().join("../.."),
         PathBuf::from,
     ));
     // Keep the index store outside the checkout, as a real session does: a
