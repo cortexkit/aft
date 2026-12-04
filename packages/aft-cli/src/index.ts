@@ -7,7 +7,6 @@
  * `--harness <name>` overrides detection.
  */
 
-import { enableNodeEnvProxy } from "@cortexkit/aft-bridge";
 import { cliError, parseCli } from "./lib/argv.js";
 import { CLI } from "./lib/cli.js";
 
@@ -25,6 +24,7 @@ async function main(): Promise<number> {
   }
 
   // Enable the proxy only for commands that could fetch something.
+  const { enableNodeEnvProxy } = await import("@cortexkit/aft-bridge");
   enableNodeEnvProxy();
   const { path, args } = invocation;
   switch (path) {

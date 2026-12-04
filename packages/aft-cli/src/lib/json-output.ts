@@ -1,6 +1,22 @@
 import { type CommandPath, cliError } from "./argv.js";
 import { CLI } from "./cli.js";
 
+function nativeDocument(stdout: string): object | null {
+  try {
+    const document: unknown = JSON.parse(stdout);
+    return typeof document === "object" && document !== null ? document : null;
+  } catch {
+    return null;
+  }
+}
+
+export function nativeJsonError(stdout: string): string | undefined {
+  const document = nativeDocument(stdout);
+  return document && "error" in document && typeof document.error === "string"
+    ? document.error
+    : undefined;
+}
+
 /** Forward one native JSON document, including on failure. Cached binaries can still emit text. */
 export function writeNativeJson(
   path: CommandPath,
@@ -9,13 +25,8 @@ export function writeNativeJson(
     process.stdout.write(text);
   },
 ): number {
-  let document: unknown;
-  try {
-    document = JSON.parse(native.stdout);
-  } catch {
-    // Older native builds may log before the report or emit only a text diagnostic.
-  }
-  if (typeof document === "object" && document !== null) {
+  const document = nativeDocument(native.stdout);
+  if (document) {
     if ("help" in document && typeof document.help === "string") {
       write(`${JSON.stringify({ ...document, help: `${CLI} ${path} --help` })}\n`);
     } else write(native.stdout);

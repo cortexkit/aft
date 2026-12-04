@@ -14,7 +14,11 @@ export function forwardToNative(command: "index" | "cache" | "backups", argv: st
     const path = "backups purge";
     if (!binary)
       return nativeJsonLaunchError(path, missingAftBinaryMessage(`${CLI} ${path}`, preferred));
-    const result = spawnSync(binary, [command, ...argv], { encoding: "utf8", env: process.env });
+    const result = spawnSync(binary, [command, ...argv], {
+      encoding: "utf8",
+      env: process.env,
+      maxBuffer: Infinity,
+    });
     if (result.error) return nativeJsonLaunchError(path, result.error.message);
     const signal = result.signal ? constants.signals[result.signal] : undefined;
     return writeNativeJson(path, {

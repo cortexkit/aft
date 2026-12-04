@@ -258,7 +258,11 @@ export function runDoctorProfile(argv: string[]): number {
   const binary = findAftBinary();
   if (args.includes("--json")) {
     if (!binary) return nativeJsonLaunchError(path, missingAftBinaryMessage(`${CLI} ${path}`));
-    const result = spawnSync(binary, args, { encoding: "utf8", env: process.env });
+    const result = spawnSync(binary, args, {
+      encoding: "utf8",
+      env: process.env,
+      maxBuffer: Infinity,
+    });
     if (result.error) return nativeJsonLaunchError(path, result.error.message);
     return writeNativeJson(path, {
       stdout: result.stdout,
