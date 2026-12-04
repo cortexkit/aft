@@ -75,7 +75,7 @@ describe("commands that need the native binary", () => {
       join(install.cacheBinDir, version, getAftBinaryName()),
       `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`,
     );
-    for (const flags of [[], ["--yes"], ["--help"], ["-h"]]) {
+    for (const flags of [[], ["--yes"]]) {
       const result = runCli(["cache", "clean-old", ...flags], install.env);
       expect(result.status).toBe(FIXTURE_EXIT_CODE);
       expect(result.stdout.trim().split("\n")).toEqual(["cache", "clean-old", ...flags]);

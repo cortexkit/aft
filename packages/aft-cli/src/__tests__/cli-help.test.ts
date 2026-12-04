@@ -31,6 +31,8 @@ function run(args: readonly string[], native?: { command: string; body: string }
           XDG_STATE_HOME: join(home, "state"),
           XDG_CACHE_HOME: join(home, "cache"),
           AFT_CACHE_DIR: cache,
+          // The published CLI runs as JavaScript; Bun's test runtime must not cache transpiled TS here.
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
         },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
