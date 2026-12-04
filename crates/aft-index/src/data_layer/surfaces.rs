@@ -1696,7 +1696,7 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
 
 #[cfg(test)]
 #[test]
-fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_measurements() {
+fn operator_projection_returns_without_waiting_and_coalesces_disk_measurements() {
     let wait = Duration::from_secs(30);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("store"), b"first").unwrap();
@@ -2596,7 +2596,7 @@ mod status_disk_tests {
     }
 
     #[test]
-    fn user_commands_operator_projection_marks_an_expired_walk_as_partial() {
+    fn operator_projection_marks_an_expired_walk_as_partial() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("store"), b"first").unwrap();
         let usage = measure_disk_usage(

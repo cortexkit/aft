@@ -68,7 +68,6 @@ cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 async-trait = "0.1"
-cortexkit-role-user-commands = "=0.1.5"
 cortexkit-project-identity = "=0.1.6"
 jsonschema = { version = "0.33", default-features = false }
 serde_path_to_error = "0.1"
