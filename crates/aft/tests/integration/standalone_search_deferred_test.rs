@@ -1429,27 +1429,41 @@ fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
 }
 
 #[test]
-fn standalone_inspect_completed_cargo_check_is_fresh_while_analyzer_is_warming() {
-    // A completed explicit Cargo check supplies diagnostics while the analyzer is still warming.
+fn standalone_inspect_reports_completed_cargo_check_while_analyzer_is_warming() {
     let (response, elapsed) = warming_rust_inspect_response(
         true,
         WARMING_DIAGNOSTICS_BUDGET_MS,
         json!({"AFT_FAKE_CARGO_CHECK": "1"}),
     );
-    assert_eq!(response["success"], true, "{response:#}");
-    assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(response["summary"]["metrics"]["files"], 1, "{response:#}");
     assert_eq!(response["summary"]["todos"]["count"], 1, "{response:#}");
+    assert_completed_check_with_warming_analyzer(&response);
+    assert_returned_without_waiting_for_diagnostics(elapsed);
+}
 
+fn assert_completed_check_with_warming_analyzer(response: &Value) {
+    // Cargo supplies compiler counts, but cannot fill the native analysis gap.
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["authoritative"], 0, "{response:#}");
+    assert!(diagnostics["errors"].is_null(), "{response:#}");
     assert_eq!(
-        response["summary"]["diagnostics"]["errors"], 0,
+        diagnostics["by_producer"]["rust"]["errors"], 0,
+        "{response:#}"
+    );
+    assert!(
+        diagnostics["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| { gap["file"] == "crates/lib.rs" && gap["cause"]["producer"] == "rust" }),
         "{response:#}"
     );
     let text = response["text"].as_str().unwrap();
-    assert!(text.starts_with("FRESH"), "{text}");
+    assert!(text.starts_with("PARTIAL"), "{text}");
     assert!(text.contains("workspace analysis is warming"), "{text}");
     assert!(text.contains("from the last completed check"), "{text}");
-    assert_returned_without_waiting_for_diagnostics(elapsed);
 }
 
 #[cfg(unix)]
@@ -1474,10 +1488,7 @@ fn standalone_inspect_runs_cargo_check_while_the_analyzer_warms() {
     .unwrap();
 
     let (response, _) = warming_rust_inspect_response(true, 36_000, json!({ "CARGO": slow_cargo }));
-    assert_eq!(response["complete"], true, "{response:#}");
-    let text = response["text"].as_str().unwrap();
-    assert!(text.starts_with("FRESH"), "{text}");
-    assert!(text.contains("from the last completed check"), "{text}");
+    assert_completed_check_with_warming_analyzer(&response);
 }
 
 /// A search against an already-ready index is answered as soon as its worker
