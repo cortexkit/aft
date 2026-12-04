@@ -1,3 +1,4 @@
+use crate::process_spawn::CommandExt as _;
 use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
@@ -183,7 +184,7 @@ fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::format::isolate_in_process_group(&mut command);
-    let mut child = command.spawn().map_err(command_error)?;
+    let mut child = command.spawn_locked().map_err(command_error)?;
     let stdout_pipe = child.stdout.take().expect("piped gh stdout");
     let stderr_pipe = child.stderr.take().expect("piped gh stderr");
     let (sender, receiver) = std::sync::mpsc::channel();

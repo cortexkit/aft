@@ -1,0 +1,736 @@
+//! In-memory, agent-session output masks. Registration is a barrier before release.
+
+use super::refusal::Refusal;
+use secret_rules::scrub::{MatcherSet, Scrubber};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+#[derive(Default)]
+pub struct Sessions {
+    sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    pipes: Mutex<HashMap<String, Arc<PipeReaders>>>,
+    withheld: Arc<Mutex<HashSet<String>>>,
+}
+
+struct PipeReaders {
+    remaining: std::sync::atomic::AtomicUsize,
+    stop: AtomicBool,
+    deadline: Mutex<Option<std::time::Instant>>,
+}
+
+struct Session {
+    ended: bool,
+    masks: Scrubber,
+    scope: Option<subc_protocol::scope::ScopeStamp>,
+    sinks: Vec<Weak<Mutex<SinkState>>>,
+}
+
+struct SinkState {
+    scrubber: Scrubber,
+    finished: bool,
+    retired_tail: Vec<u8>,
+    task_id: Option<String>,
+}
+
+/// One stream's state; stdout and stderr never share a pending tail.
+#[derive(Clone)]
+pub struct Sink {
+    state: Arc<Mutex<SinkState>>,
+    session: Arc<Mutex<Session>>,
+    withheld: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Sessions {
+    fn session(&self, id: &str) -> Arc<Mutex<Session>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(Session {
+                    ended: false,
+                    masks: Scrubber::new(vec![]).expect("empty masks"),
+                    scope: None,
+                    sinks: vec![],
+                }))
+            })
+            .clone()
+    }
+
+    /// Attach before spawn or before accepting the first remote output byte.
+    pub fn sink(&self, session_id: &str) -> Option<Sink> {
+        let session = self.session(session_id);
+        let mut owner = session.lock().unwrap();
+        let state = Arc::new(Mutex::new(SinkState {
+            scrubber: owner.masks.clone(),
+            finished: false,
+            retired_tail: vec![],
+            task_id: None,
+        }));
+        owner.sinks.retain(|sink| sink.strong_count() != 0);
+        owner.sinks.push(Arc::downgrade(&state));
+        drop(owner);
+        Some(Sink {
+            state,
+            session,
+            withheld: Arc::clone(&self.withheld),
+        })
+    }
+
+    pub(crate) fn task_sink(&self, session_id: &str, task_id: &str) -> Option<Sink> {
+        let sink = self.sink(session_id)?;
+        let mut state = sink.state.lock().unwrap();
+        state.task_id = Some(task_id.to_owned());
+        if self.output_withheld(task_id) {
+            state.scrubber.suppress();
+        }
+        drop(state);
+        Some(sink)
+    }
+
+    pub(crate) fn output_withheld(&self, task_id: &str) -> bool {
+        self.withheld.lock().unwrap().contains(task_id)
+    }
+
+    /// The broker calls this before releasing a password, not from a helper.
+    /// Success means every attached live stream has installed the new mask.
+    pub fn register(
+        &self,
+        session_id: &str,
+        scope: &subc_protocol::scope::ScopeStamp,
+        request_id: &str,
+        value: &[u8],
+    ) -> Result<String, Refusal<'static>> {
+        let refused = || Refusal::SecretNotMaskable;
+        if !matches!(
+            scope.kind,
+            subc_protocol::scope::ScopeKind::Head | subc_protocol::scope::ScopeKind::Worker
+        ) || request_id.len() != 32
+            || !request_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(refused());
+        }
+        let label = format!("local-{request_id}");
+        let matcher = MatcherSet::local(&label, value).map_err(|_| refused())?;
+        let session = self.session(session_id);
+        let mut owner = session.lock().map_err(|_| refused())?;
+        if owner.ended
+            || owner
+                .scope
+                .as_ref()
+                .is_some_and(|old| old.owner != scope.owner || old.scope_ref != scope.scope_ref)
+        {
+            return Err(refused());
+        }
+        let mut masks = owner.masks.clone();
+        masks.install(matcher.clone()).map_err(|_| refused())?;
+        let live = owner
+            .sinks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        let mut guards = live
+            .iter()
+            .map(|sink| sink.lock().map_err(|_| refused()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut updates = Vec::with_capacity(guards.len());
+        for sink in &guards {
+            let mut updated = sink.scrubber.clone();
+            if !sink.finished {
+                updated.install(matcher.clone()).map_err(|_| refused())?;
+            }
+            updates.push(updated);
+        }
+        for (sink, updated) in guards.iter_mut().zip(updates) {
+            if updated.is_suppressed() {
+                if let Some(id) = &sink.task_id {
+                    self.withheld.lock().unwrap().insert(id.clone());
+                }
+            }
+            sink.scrubber = updated;
+        }
+        owner.masks = masks;
+        owner.scope = Some(scope.clone());
+        Ok(label)
+    }
+
+    /// Session teardown wipes all masks, including copies in live readers.
+    pub fn end(&self, session_id: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().get(session_id) {
+            let mut owner = session.lock().unwrap();
+            if owner.ended {
+                return;
+            }
+            owner.ended = true;
+            owner.scope = None;
+            owner.masks = Scrubber::new(vec![]).unwrap();
+            for state in owner.sinks.iter().filter_map(Weak::upgrade) {
+                let mut state = state.lock().unwrap();
+                state.retired_tail = state.scrubber.finish();
+                state.scrubber = Scrubber::new(vec![]).unwrap();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        for readers in self.pipes.lock().unwrap().values() {
+            readers.stop.store(true, Ordering::Release);
+        }
+        let ids = self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.end(&id);
+        }
+    }
+
+    pub(crate) fn scope_stamps(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|session| {
+                let owner = session.lock().unwrap();
+                (!owner.ended).then(|| owner.scope.clone()).flatten()
+            })
+            .collect()
+    }
+
+    pub(crate) fn end_scope(&self, scope: &subc_protocol::scope::ScopeStamp) {
+        if !matches!(
+            scope.kind,
+            subc_protocol::scope::ScopeKind::Head | subc_protocol::scope::ScopeKind::Worker
+        ) {
+            return;
+        }
+        let ids = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, session)| {
+                session
+                    .lock()
+                    .unwrap()
+                    .scope
+                    .as_ref()
+                    .is_some_and(|registered| {
+                        registered.owner == scope.owner && registered.scope_ref == scope.scope_ref
+                    })
+                    .then(|| id.clone())
+            })
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.end(&id);
+        }
+    }
+
+    pub(crate) fn pipes_done(&self, task_id: &str) -> bool {
+        let mut pipes = self.pipes.lock().unwrap();
+        if pipes
+            .get(task_id)
+            .is_some_and(|readers| readers.remaining.load(Ordering::Acquire) != 0)
+        {
+            return false;
+        }
+        pipes.remove(task_id);
+        true
+    }
+
+    pub(crate) fn drain_pipes(&self, task_id: &str, grace: std::time::Duration) {
+        if let Some(readers) = self.pipes.lock().unwrap().get(task_id) {
+            *readers.deadline.lock().unwrap() = Some(std::time::Instant::now() + grace);
+        }
+    }
+
+    /// Return write ends for the child's spawn. Only AFT's readers ever write
+    /// saved stdout/stderr, including during process teardown.
+    pub(crate) fn pipe_output(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        stdout: std::fs::File,
+        stderr: std::fs::File,
+    ) -> io::Result<(std::fs::File, std::fs::File)> {
+        let (read_out, write_out) = output_pipe()?;
+        let (read_err, write_err) = output_pipe()?;
+        let readers = Arc::new(PipeReaders {
+            remaining: std::sync::atomic::AtomicUsize::new(2),
+            stop: AtomicBool::new(false),
+            deadline: Mutex::new(None),
+        });
+        let out_sink = self
+            .task_sink(session_id, task_id)
+            .ok_or_else(|| io::Error::other("output masking disabled"))?;
+        let err_sink = self
+            .task_sink(session_id, task_id)
+            .ok_or_else(|| io::Error::other("output masking disabled"))?;
+        start_pipe_reader(read_out, stdout, out_sink, Arc::clone(&readers))?;
+        if let Err(error) = start_pipe_reader(read_err, stderr, err_sink, Arc::clone(&readers)) {
+            readers.stop.store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.pipes
+            .lock()
+            .unwrap()
+            .insert(task_id.to_owned(), readers);
+        Ok((write_out, write_err))
+    }
+}
+
+impl Sink {
+    fn record_withheld(&self, state: &SinkState) {
+        if state.scrubber.is_suppressed() {
+            if let Some(id) = &state.task_id {
+                self.withheld.lock().unwrap().insert(id.clone());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn suppress_after_interruption(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.scrubber.is_empty() {
+            state.scrubber.suppress();
+            self.record_withheld(&state);
+        }
+    }
+
+    /// Keep scrubbing and writing under one lock, so registration cannot return
+    /// while a reader still has an unmasked chunk waiting to be written.
+    pub fn write(&self, output: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
+        // Teardown may race a reader that already obtained a chunk. Retired
+        // streams must not write that chunk after their masks were wiped.
+        let owner = self
+            .session
+            .lock()
+            .map_err(|_| io::Error::other("session mask lock poisoned"))?;
+        if owner.ended {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("output mask lock poisoned"))?;
+        if state.finished {
+            return Err(io::Error::other("output mask already finished"));
+        }
+        self.record_withheld(&state);
+        if state.scrubber.is_suppressed() {
+            Ok(())
+        } else if state.scrubber.is_empty() {
+            output.write_all(chunk)
+        } else {
+            output.write_all(&state.scrubber.push(chunk))
+        }
+    }
+
+    pub fn finish(&self, output: &mut impl Write) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("output mask lock poisoned"))?;
+        if !state.finished {
+            self.record_withheld(&state);
+            output.write_all(&std::mem::take(&mut state.retired_tail))?;
+            output.write_all(&state.scrubber.finish())?;
+            output.flush()?;
+            state.finished = true;
+        }
+        Ok(())
+    }
+
+    pub fn ended(&self) -> bool {
+        self.session.lock().unwrap().ended
+    }
+}
+
+fn start_pipe_reader(
+    mut input: std::fs::File,
+    mut output: std::fs::File,
+    sink: Sink,
+    readers: Arc<PipeReaders>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("aft-output-mask".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
+            let result = (|| -> io::Result<()> {
+                loop {
+                    if readers.stop.load(Ordering::Acquire)
+                        || sink.ended()
+                        || readers
+                            .deadline
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        break;
+                    }
+                    if !pipe_readable(&input)? {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    match input.read(&mut chunk[..]) {
+                        Ok(0) => break,
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                        Ok(n) => sink.write(&mut output, &chunk[..n])?,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::Interrupted
+                                || error.kind() == io::ErrorKind::WouldBlock =>
+                        {
+                            continue
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            })();
+            drop(input);
+            let tail = sink.finish(&mut output);
+            if result.is_err() || tail.is_err() {
+                crate::slog_warn!("output mask reader stopped with an I/O error");
+            }
+            readers.remaining.fetch_sub(1, Ordering::Release);
+        })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    for fd in fds {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
+
+#[cfg(unix)]
+fn pipe_readable(input: &std::fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut poll, 1, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(poll.revents != 0)
+}
+
+#[cfg(windows)]
+fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::FromRawHandle;
+    let mut read = std::ptr::null_mut();
+    let mut write = std::ptr::null_mut();
+    if unsafe {
+        windows_sys::Win32::System::Pipes::CreatePipe(&mut read, &mut write, std::ptr::null(), 0)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_handle(read),
+            std::fs::File::from_raw_handle(write),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn pipe_readable(input: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    let mut available = 0;
+    if unsafe {
+        windows_sys::Win32::System::Pipes::PeekNamedPipe(
+            input.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32) {
+            return Ok(true);
+        }
+        return Err(error);
+    }
+    Ok(available != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const PASSWORD: &[u8] = b"session-password-987";
+
+    fn scope() -> ScopeStamp {
+        serde_json::from_value(serde_json::json!({
+            "owner": {"kind":"reserved", "module_id":"prefrontal-core"},
+            "ref":"scrub-head", "scope_epoch":7, "kind":"head", "owner_authorized":true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn local_secret_scrub_install_covers_existing_and_later_sinks_but_not_other_sessions() {
+        let sessions = Sessions::default();
+        let early = sessions.sink("agent").unwrap();
+        let other = sessions.sink("other").unwrap();
+        let label = sessions.register("agent", &scope(), ID, PASSWORD).unwrap();
+        assert_eq!(label, format!("local-{ID}"));
+        assert!(secret_rules::placeholder::is_label(&label));
+        for sink in [early, sessions.sink("agent").unwrap()] {
+            let mut out = vec![];
+            sink.write(&mut out, &PASSWORD[..5]).unwrap();
+            sink.write(&mut out, &PASSWORD[5..]).unwrap();
+            assert!(out.is_empty());
+            sink.finish(&mut out).unwrap();
+            assert_eq!(out, secret_rules::scrub::placeholder_for(&label));
+        }
+        let mut out = vec![];
+        other.write(&mut out, PASSWORD).unwrap();
+        assert_eq!(out, PASSWORD);
+    }
+
+    #[test]
+    fn local_secret_scrub_refuses_release_if_any_live_sink_cannot_install() {
+        let sessions = Sessions::default();
+        let sink = sessions.sink("agent").unwrap();
+        let state = Arc::clone(&sink.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state.lock().unwrap();
+            panic!("poison sink");
+        })
+        .join();
+        assert!(matches!(
+            sessions.register("agent", &scope(), ID, PASSWORD),
+            Err(Refusal::SecretNotMaskable)
+        ));
+        assert!(sessions.session("agent").lock().unwrap().masks.is_empty());
+        for invalid in [
+            "",
+            "ABCDEF0123456789abcdef0123456789ab",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            assert!(sessions
+                .register("other", &scope(), invalid, PASSWORD)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn local_secret_scrub_no_masks_is_unbuffered_and_byte_identical() {
+        let sessions = Sessions::default();
+        let sink = sessions.sink("agent").unwrap();
+        let bytes = b"\0\xff\r\nplaintext";
+        let mut out = vec![];
+        sink.write(&mut out, bytes).unwrap();
+        assert_eq!(out, bytes);
+        sink.finish(&mut out).unwrap();
+        assert_eq!(out, bytes);
+    }
+
+    #[test]
+    fn local_secret_scrub_scope_end_not_route_close_or_epoch_rebind_drops_masks() {
+        let registry = crate::bash_background::BgTaskRegistry::default();
+        registry.set_local_secret_scrubbing(true);
+        let head = scope();
+        registry
+            .register_local_secret_mask("agent", &head, ID, PASSWORD)
+            .unwrap();
+        registry.record_live_delivery_session("agent");
+        registry.replace_live_delivery_sessions(Default::default());
+        #[cfg(unix)]
+        registry.revoke_secret_authorization(&head);
+        let mut rebound = head.clone();
+        rebound.scope_epoch += 1;
+        let mut run = head.clone();
+        run.kind = ScopeKind::Ephemeral;
+        run.scope_ref = "agent-run".into();
+        registry.kill_scope(&run);
+        let sink = registry
+            .local_secret_output_sink("agent", "test-output")
+            .unwrap();
+        let mut out = vec![];
+        sink.write(&mut out, PASSWORD).unwrap();
+        sink.finish(&mut out).unwrap();
+        assert_eq!(
+            out,
+            secret_rules::scrub::placeholder_for(&format!("local-{ID}"))
+        );
+        registry.kill_scope(&rebound);
+        assert!(registry.live_scope_stamps().is_empty());
+        let sink = registry
+            .local_secret_output_sink("agent", "test-output")
+            .unwrap();
+        let mut out = vec![];
+        sink.write(&mut out, PASSWORD).unwrap();
+        assert!(out.is_empty());
+        assert!(sink.state.lock().unwrap().scrubber.is_empty());
+        assert!(registry
+            .register_local_secret_mask("agent", &head, ID, PASSWORD)
+            .is_err());
+    }
+
+    #[test]
+    fn local_secret_scrub_pipe_output_flushes_tail_and_masks_both_streams() {
+        use std::io::Read;
+        let sessions = Sessions::default();
+        let mut stdout = tempfile::tempfile().unwrap();
+        let mut stderr = tempfile::tempfile().unwrap();
+        let (mut out, mut err) = sessions
+            .pipe_output(
+                "agent",
+                "task",
+                stdout.try_clone().unwrap(),
+                stderr.try_clone().unwrap(),
+            )
+            .unwrap();
+        sessions.register("agent", &scope(), ID, PASSWORD).unwrap();
+        for writer in [&mut out, &mut err] {
+            writer.write_all(&PASSWORD[..5]).unwrap();
+            writer.write_all(&PASSWORD[5..]).unwrap();
+            writer.write_all(b" tail").unwrap();
+        }
+        drop((out, err));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while !sessions.pipes_done("task") {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        use std::io::{Seek, SeekFrom};
+        for file in [&mut stdout, &mut stderr] {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(
+                bytes,
+                format!("{{{{ck-secret:local-{ID}}}}} tail").as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_session_tests {
+    use super::*;
+    #[test]
+    fn local_secret_scrub_shared_roots_keep_flags_local_and_end_matching_session() {
+        let masks = Arc::new(Sessions::default());
+        let first = crate::bash_background::BgTaskRegistry::with_local_secret_masks(
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&masks),
+        );
+        let second = crate::bash_background::BgTaskRegistry::with_local_secret_masks(
+            Arc::new(Mutex::new(None)),
+            masks,
+        );
+        first.set_local_secret_scrubbing(true);
+        second.set_local_secret_scrubbing(true);
+        let sink = second
+            .local_secret_output_sink("agent", "test-output")
+            .unwrap();
+        let scope = serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+            "ref":"shared-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+        }))
+        .unwrap();
+        first
+            .register_local_secret_mask(
+                "agent",
+                &scope,
+                "0123456789abcdef0123456789abcdef",
+                b"shared-password",
+            )
+            .unwrap();
+        first.set_local_secret_scrubbing(false);
+        let mut out = vec![];
+        sink.write(&mut out, b"shared-").unwrap();
+        sink.write(&mut out, b"password").unwrap();
+        sink.finish(&mut out).unwrap();
+        assert_eq!(out, b"{{ck-secret:local-0123456789abcdef0123456789abcdef}}");
+        first.kill_scope(&scope);
+        let sink = second
+            .local_secret_output_sink("agent", "test-output")
+            .unwrap();
+        let mut out = vec![];
+        sink.write(&mut out, b"shared-password").unwrap();
+        assert!(out.is_empty());
+        assert!(sink.state.lock().unwrap().scrubber.is_empty());
+        let new_session = second
+            .local_secret_output_sink("new-agent", "new-output")
+            .unwrap();
+        new_session.write(&mut out, b"shared-password").unwrap();
+        assert_eq!(out, b"shared-password");
+    }
+}
+
+#[cfg(test)]
+mod pipe_lifetime_tests {
+    use super::*;
+    #[test]
+    fn local_secret_scrub_pipe_lifetime_closes_inherited_writer_and_flushes_tail() {
+        use std::io::{Read, Seek, SeekFrom};
+        let sessions = Sessions::default();
+        let scope = serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+            "ref":"pipe-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+        }))
+        .unwrap();
+        sessions
+            .register(
+                "agent",
+                &scope,
+                "0123456789abcdef0123456789abcdef",
+                b"drain-password",
+            )
+            .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let (mut writer, inherited_stderr) = sessions
+            .pipe_output(
+                "agent",
+                "held-pipe",
+                file.try_clone().unwrap(),
+                tempfile::tempfile().unwrap(),
+            )
+            .unwrap();
+        writer.write_all(b"drain-password").unwrap();
+        sessions.drain_pipes(
+            "held-pipe",
+            crate::bash_background::process::TERMINATE_GRACE,
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sessions.pipes_done("held-pipe") {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut out = vec![];
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"{{ck-secret:local-0123456789abcdef0123456789abcdef}}");
+        drop((writer, inherited_stderr));
+    }
+}

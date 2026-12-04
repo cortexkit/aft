@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+use crate::process_spawn::CommandExt as _;
 
 /// Spawn a detached background bash child process.
 ///
@@ -24,10 +26,14 @@ pub(super) fn spawn_detached_child(
     workdir: &Path,
     env: &HashMap<String, String>,
     io_handles: &mut TaskIoHandles,
+    masks: Option<&crate::local_secret::scrub::Sessions>,
+    session_id: &str,
     capture_pipeline_status: bool,
     memory_gated: bool,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
+    #[cfg(windows)] local_secret_job: Option<&crate::local_secret::windows_job::WindowsJob>,
+    #[cfg(windows)] local_proxy: Option<&super::super::secrets::SharedRuntime>,
 ) -> Result<Child, String> {
     #[cfg(windows)]
     let _ = capture_pipeline_status;
@@ -43,6 +49,23 @@ pub(super) fn spawn_detached_child(
         let stderr = io_handles
             .clone_file(TaskArtifact::Stderr)
             .map_err(|e| format!("failed to clone stderr capture handle: {e}"))?;
+        let (stdout, stderr) = if let Some(masks) = masks {
+            // Protect the raw pipe until close-on-exec is set on macOS.
+            crate::process_spawn::with_spawn_lock(|_| {
+                masks.pipe_output(session_id, &paths.task_id, stdout, stderr)
+            })
+            .map_err(|error| format!("failed to create masked output pipes: {error}"))?
+        } else {
+            (stdout, stderr)
+        };
+        if crate::local_secret::sudo::pending() {
+            return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr)
+                .map_err(|refusal| {
+                    crate::local_secret::sudo::record_spawn_refusal(refusal);
+                    format!("{}: {}", refusal.code(), refusal.render())
+                })?
+                .ok_or_else(|| "secret_not_approved: sudo handoff disappeared".to_owned());
+        }
         let prepared = spawn_plan
             .prepared_task()
             .ok_or_else(|| "background task payload was not prepared".to_string())?;
@@ -166,11 +189,14 @@ pub(super) fn spawn_detached_child(
         let attempt = crate::windows_shell::spawn_piped_candidates(
             &candidates,
             |shell, breakaway| {
-                let flags = if breakaway {
-                    with_breakaway
-                } else {
-                    without_breakaway
-                };
+                let flags = windows_secret_creation_flags(
+                    if breakaway {
+                        with_breakaway
+                    } else {
+                        without_breakaway
+                    },
+                    local_secret_job.is_some(),
+                );
                 // Each attempt consumes its Stdio wrappers, so clone the retained
                 // exclusive capture handles rather than reopening output paths.
                 let stdout = io_handles.clone_file(TaskArtifact::Stdout).map_err(|e| {
@@ -179,6 +205,17 @@ pub(super) fn spawn_detached_child(
                 let stderr = io_handles.clone_file(TaskArtifact::Stderr).map_err(|e| {
                     PipedAttemptError::Setup(format!("failed to clone stderr capture handle: {e}"))
                 })?;
+                let (stdout, stderr) = if let Some(masks) = masks {
+                    masks
+                        .pipe_output(session_id, &paths.task_id, stdout, stderr)
+                        .map_err(|error| {
+                            PipedAttemptError::Setup(format!(
+                                "failed to create masked output pipes: {error}"
+                            ))
+                        })?
+                } else {
+                    (stdout, stderr)
+                };
                 let (mut cmd, waiter_environment, memory_file_gate) = detached_shell_command_for(
                     shell.clone(),
                     command,
@@ -200,20 +237,34 @@ pub(super) fn spawn_detached_child(
                     .stderr(Stdio::from(stderr));
                 crate::agent_child_env::apply_to_command(&mut cmd, env);
                 crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut cmd, env);
+                if let Some(runtime) = local_proxy {
+                    runtime
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .configure_command(&mut cmd, env);
+                }
                 if let Some((key, value)) = waiter_environment {
                     cmd.env(key, value);
                 }
                 if let Some((key, value)) = shell.wrapper_environment(command) {
                     cmd.env(key, value);
                 }
-                cmd.spawn().map_err(|error| {
+                let mut child = cmd.spawn_locked().map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     crate::slog_warn!("background bash spawn: {} returned NotFound at runtime — trying next candidate", shell.binary());
                 } else if breakaway && error.raw_os_error() == Some(5) {
                     crate::slog_warn!("background bash spawn: CREATE_BREAKAWAY_FROM_JOB rejected with Access Denied — retrying {} without breakaway", shell.binary());
                 }
                 PipedAttemptError::Spawn(error)
-            })
+            })?;
+                if let Some(job) = local_secret_job {
+                    job.assign_and_resume(&mut child).map_err(|error| {
+                        PipedAttemptError::Setup(format!(
+                            "failed to contain suspended shell in call Job: {error}"
+                        ))
+                    })?;
+                }
+                Ok(child)
             },
         );
         match attempt {
@@ -268,5 +319,14 @@ pub(super) fn spawn_detached_child(
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn windows_secret_creation_flags(flags: u32, has_job: bool) -> u32 {
+    if has_job {
+        flags | windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+    } else {
+        flags
     }
 }

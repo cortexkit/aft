@@ -153,6 +153,7 @@ fn render_profile(profile: &SandboxProfile) -> Result<String, String> {
     render_worker_canary_metadata(&mut source, profile)?;
 
     render_worker_keychain_denies(&mut source, profile)?;
+    render_local_secret_resources(&mut source, profile)?;
     Ok(source)
 }
 
@@ -267,7 +268,270 @@ fn render_relaxed_profile(profile: &SandboxProfile) -> Result<String, String> {
     }
     render_worker_canary_metadata(&mut source, profile)?;
     render_worker_keychain_denies(&mut source, profile)?;
+    render_local_secret_resources(&mut source, profile)?;
     Ok(source)
+}
+
+fn render_local_secret_resources(
+    source: &mut String,
+    profile: &SandboxProfile,
+) -> Result<(), String> {
+    let Some(local) = &profile.local_secret else {
+        return Ok(());
+    };
+    if let Some(socket) = &local.helper_socket {
+        let parent = socket
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("helper socket has no parent")?;
+        let root = parent.to_str().ok_or("helper parent is not UTF-8")?;
+        // Seatbelt regex strings retain backslashes; escape quotes, not regex escapes.
+        escape_path(parent)?;
+        let pattern = format!(
+            "^{}/aft-secret-[^/]+/agent[.]sock$",
+            regex::escape(root).replace('"', "\\\"")
+        );
+        source.push_str(&format!(
+            "(deny network-outbound (require-all (remote unix-socket (path-regex #\"{pattern}\")) (require-not (path \"{}\"))))\n(allow network-outbound (remote unix-socket (path \"{}\")))\n",
+            escape_path(socket)?, escape_path(socket)?
+        ));
+        // Relaxed profiles otherwise leave socket denies unenforced. Helper calls
+        // must still keep the user's agent and other protected services closed.
+        if profile.mode == aft::config::SandboxMode::Relaxed {
+            for path in &profile.socket_deny {
+                source.push_str(&format!(
+                    "(deny network-outbound (path \"{}\"))\n",
+                    escape_path(path)?
+                ));
+            }
+        }
+    }
+    if let Some(proxy) = &local.proxy {
+        source.push_str(&format!(
+            "(allow network-outbound (remote tcp \"localhost:{}\"))\n(allow file-read* (literal \"{}\"))\n(deny file-write* (literal \"{}\"))\n",
+            proxy.port, escape_path(&proxy.ca_bundle)?, escape_path(&proxy.ca_bundle)?
+        ));
+    }
+    if profile.mode == aft::config::SandboxMode::Relaxed {
+        for port in &profile.loopback_tcp_connect_deny {
+            source.push_str(&format!(
+                "(deny network-outbound (remote tcp \"localhost:{port}\"))\n"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_secret_profile_tests {
+    use super::*;
+    #[cfg(unix)]
+    use aft::local_secret::{helper::Listener, refusal::Program};
+    #[cfg(target_os = "macos")]
+    use aft::sandbox_profile::LocalSecretProfile;
+    #[cfg(unix)]
+    use aft::sandbox_profile::LocalSecretProxy;
+    #[cfg(unix)]
+    use std::sync::Arc;
+
+    #[cfg(unix)]
+    fn listener(parent: &Path) -> Listener {
+        Listener::bind(
+            parent,
+            Program::Ssh,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn helper_free_profile_render_matches_main_bytes() {
+        let legacy = r#"{"v":7,"mode":"strict","worker_jail":false,"deny_prefixes":[],"data_policy":{"deny":[],"read_allow":[],"write_allow":[]},"writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_allow_listed":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":"/policy"}"#;
+        let mut profile: SandboxProfile = serde_json::from_str(legacy).unwrap();
+        assert_eq!(render_profile(&profile).unwrap(), "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n(allow file-write* (subpath \"/policy\"))\n");
+        profile.mode = aft::config::SandboxMode::Relaxed;
+        assert_eq!(
+            render_profile(&profile).unwrap(),
+            "(version 1)\n(allow default)\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registered_listener_and_proxy_render_only_exact_resource_allows() {
+        let root = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
+        .unwrap();
+        let helper = listener(root.path());
+        let bundle = root.path().join("ca.pem");
+        std::fs::write(&bundle, "CA").unwrap();
+        let bundle = bundle.canonicalize().unwrap();
+        let profile = SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            root.path().to_owned(),
+        )
+        .unwrap();
+        let mut plan = aft::sandbox_spawn::SpawnPlan::Launcher {
+            profile,
+            launcher_path: "/aft".into(),
+        };
+        plan.enable_local_secret_helper(&helper).unwrap();
+        let aft::sandbox_spawn::SpawnPlan::Launcher { mut profile, .. } = plan else {
+            unreachable!()
+        };
+        profile.local_secret.as_mut().unwrap().proxy = Some(LocalSecretProxy {
+            port: 45678,
+            ca_bundle: bundle.clone(),
+        });
+        for mode in [
+            aft::config::SandboxMode::Strict,
+            aft::config::SandboxMode::Relaxed,
+        ] {
+            profile.mode = mode;
+            let rendered = render_profile(&profile).unwrap();
+            let allows = rendered
+                .lines()
+                .filter(|line| line.starts_with("(allow network-outbound"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                allows,
+                vec![
+                    format!(
+                        "(allow network-outbound (remote unix-socket (path \"{}\")))",
+                        escape_path(&helper.endpoint().canonicalize().unwrap()).unwrap()
+                    ),
+                    "(allow network-outbound (remote tcp \"localhost:45678\"))".to_string(),
+                ]
+            );
+            assert!(rendered.contains("/aft-secret-[^/]+/agent[.]sock$"));
+            assert!(rendered.contains(&format!(
+                "(allow file-read* (literal \"{}\"))",
+                escape_path(&bundle).unwrap()
+            )));
+            assert!(rendered.ends_with(&format!(
+                "(deny file-write* (literal \"{}\"))\n",
+                escape_path(&bundle).unwrap()
+            )));
+            assert!(!rendered.contains(&format!(
+                "(allow file-read* (subpath \"{}\"))",
+                escape_path(bundle.parent().unwrap()).unwrap()
+            )));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_seatbelt_helper_socket_proxy_and_ca_are_exact() {
+        use std::os::unix::net::UnixListener;
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let own = listener(&root_path);
+        let other = listener(&root_path);
+        let upstream_path = root_path.join("upstream.sock");
+        let _upstream = UnixListener::bind(&upstream_path).unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let blocked_port = blocked.local_addr().unwrap().port();
+        let files = root_path.join("private");
+        std::fs::create_dir(&files).unwrap();
+        let ca = files.join("ca.pem");
+        let neighbor = files.join("neighbor");
+        std::fs::write(&ca, "test CA").unwrap();
+        std::fs::write(&neighbor, "private").unwrap();
+        let mut profile = SandboxProfile::build(
+            vec![files.clone()],
+            vec![],
+            vec![],
+            vec![],
+            vec![files],
+            vec![upstream_path.clone()],
+            vec![],
+            root_path.clone(),
+        )
+        .unwrap();
+        profile.loopback_tcp_connect_deny.push(blocked_port);
+        profile.local_secret = Some(LocalSecretProfile {
+            helper_socket: None,
+            proxy: Some(LocalSecretProxy {
+                port,
+                ca_bundle: ca.clone(),
+            }),
+        });
+        let mut plan = aft::sandbox_spawn::SpawnPlan::Launcher {
+            profile,
+            launcher_path: "/aft".into(),
+        };
+        plan.enable_local_secret_helper(&own).unwrap();
+        let aft::sandbox_spawn::SpawnPlan::Launcher { mut profile, .. } = plan else {
+            unreachable!()
+        };
+        let script = r#"
+import errno, socket, sys
+def denied(f):
+    try: f()
+    except OSError as e:
+        assert e.errno in (errno.EPERM, errno.EACCES), e
+    else: raise AssertionError('operation unexpectedly allowed')
+def unix(path):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(3)
+    try: s.connect(path)
+    finally: s.close()
+def tcp(port):
+    s = socket.socket(); s.settimeout(3)
+    try: s.connect(('127.0.0.1', int(port)))
+    finally: s.close()
+unix(sys.argv[1])
+denied(lambda: unix(sys.argv[2]))
+denied(lambda: unix(sys.argv[3]))
+denied(lambda: unix(sys.argv[8]))
+tcp(sys.argv[4])
+denied(lambda: tcp(sys.argv[5]))
+assert open(sys.argv[6]).read() == 'test CA'
+denied(lambda: open(sys.argv[6], 'w'))
+denied(lambda: open(sys.argv[7]).read())
+print('local-secret-seatbelt-ok')
+"#;
+        for mode in [
+            aft::config::SandboxMode::Strict,
+            aft::config::SandboxMode::Relaxed,
+        ] {
+            profile.mode = mode;
+            let source =
+                render_profile(&profile.clone().canonicalize_for_launch().unwrap()).unwrap();
+            let output = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &source, "/usr/bin/python3", "-c", script])
+                .arg(own.endpoint())
+                .arg(other.endpoint())
+                .arg(&upstream_path)
+                .arg(port.to_string())
+                .arg(blocked_port.to_string())
+                .arg(&ca)
+                .arg(&neighbor)
+                .arg(Path::new("/").join(other.endpoint().strip_prefix("/private").unwrap()))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "local-secret-seatbelt-ok"
+            );
+        }
+    }
 }
 
 fn render_secret_memory_boundary(source: &mut String, profile: &SandboxProfile) {
@@ -913,6 +1177,7 @@ mod tests {
         std::fs::create_dir_all(&task_temp).expect("task temp directory");
         let profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,
@@ -956,6 +1221,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,

@@ -1,3 +1,4 @@
+use crate::process_spawn::CommandExt as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -468,7 +469,7 @@ pub(crate) fn run_governed_gh(
     crate::agent_child_env::apply_to_command(&mut command, &environment);
     crate::privacy_spawn::install(&mut command, config.bash.disclaim_privacy, false)?;
     let child = command
-        .spawn()
+        .spawn_locked()
         .map_err(|error| format!("could not start the governed gh shim: {error}"))?;
     if config.bash.disclaim_privacy {
         crate::privacy_spawn::note_session(req.session());

@@ -1,0 +1,1406 @@
+//! Task-owned transports. Program owners supply protocol and caller-image checks;
+//! the transport never exposes an unchecked output descriptor to a handler.
+
+use super::caller::{CallSession, ProcessIdentity, VerifiedCaller};
+use super::refusal::{Program, Refusal};
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub type Result<T> = std::result::Result<T, Refusal<'static>>;
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+pub type Handler = Arc<dyn Fn(Connection) -> HandlerFuture + Send + Sync>;
+/// Runs before the handler and immediately before each write. Sudo must check
+/// the helper image and its expected parent's pid and start time here.
+pub type CallerCheck = Arc<dyn Fn(&VerifiedCaller, &CallSession) -> Result<()> + Send + Sync>;
+
+fn unverified(program: Program) -> Refusal<'static> {
+    Refusal::SecretCallerUnverified { program }
+}
+
+struct Gate {
+    active: bool,
+    session: Option<CallSession>,
+}
+
+struct Shared {
+    gate: Mutex<Gate>,
+    stop: watch::Sender<bool>,
+    program: Program,
+    check: CallerCheck,
+    #[cfg(unix)]
+    directory: PathBuf,
+    #[cfg(test)]
+    logs: Arc<Mutex<Vec<String>>>,
+}
+
+impl Shared {
+    fn revoke(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        gate.active = false;
+        self.stop.send_replace(true);
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(self.directory.join("agent.sock"));
+            let _ = std::fs::remove_file(self.directory.join("owner.json"));
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+
+    fn check(&self, gate: &Gate, caller: &VerifiedCaller) -> Result<()> {
+        let session = gate
+            .session
+            .as_ref()
+            .ok_or_else(|| unverified(self.program))?;
+        if !gate.active {
+            return Err(unverified(self.program));
+        }
+        if ProcessIdentity::of_pid(session.leader().pid, self.program)? != session.leader() {
+            return Err(unverified(self.program));
+        }
+        caller.recheck(session, self.program)?;
+        (self.check)(caller, session)
+    }
+
+    fn leader_live(&self) -> bool {
+        let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        gate.active
+            && gate.session.as_ref().is_none_or(|session| {
+                let leader = session.leader();
+                ProcessIdentity::of_pid(leader.pid, self.program).ok() == Some(leader)
+                    && session.verify_session(leader.pid, self.program).is_ok()
+            })
+    }
+}
+
+/// Transfer this owner to the registry before replying, including for background
+/// calls. Dropping it, explicit cancellation, or a dead/reused leader revokes all
+/// open connections. Revocation is synchronous with respect to delivery.
+pub struct Listener {
+    shared: Arc<Shared>,
+    endpoint: PathBuf,
+}
+
+impl Listener {
+    /// Bind before spawn; connections are refused until `arm` records the actual
+    /// spawned session. No ssh executable is resolved or probed during setup.
+    pub fn bind(
+        parent: &Path,
+        program: Program,
+        check: CallerCheck,
+        handler: Handler,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let name = format!("aft-secret-{:032x}", u128::from_le_bytes(random));
+        #[cfg(unix)]
+        let (endpoint, directory, server) = {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !parent.is_absolute() {
+                return Err(io::Error::other("helper parent must be absolute"));
+            }
+            let directory = parent.join(name);
+            std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            let endpoint = directory.join("agent.sock");
+            let bound = tokio::net::UnixListener::bind(&endpoint).and_then(|server| {
+                std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
+                Ok(server)
+            });
+            let server = match bound {
+                Ok(server) => server,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&endpoint);
+                    let _ = std::fs::remove_dir(&directory);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = write_owner(&directory) {
+                let _ = std::fs::remove_file(&endpoint);
+                let _ = std::fs::remove_file(directory.join("owner.json"));
+                let _ = std::fs::remove_dir(&directory);
+                return Err(error);
+            }
+            (endpoint, directory, server)
+        };
+        #[cfg(windows)]
+        let (endpoint, server) = {
+            let _ = parent;
+            let endpoint = PathBuf::from(format!(r"\\.\pipe\{name}"));
+            let server = pipe(&endpoint)?;
+            (endpoint, server)
+        };
+        let (stop, _) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate {
+                active: true,
+                session: None,
+            }),
+            stop,
+            program,
+            check,
+            #[cfg(unix)]
+            directory,
+            #[cfg(test)]
+            logs: Arc::new(Mutex::new(Vec::new())),
+        });
+        let worker = shared.clone();
+        drop(_entered);
+        if let Err(error) = std::thread::Builder::new()
+            .name("aft-secret-listener".into())
+            .spawn(move || {
+                #[cfg(test)]
+                crate::logging::capture_log_lines_into(worker.logs.clone(), || {
+                    runtime.block_on(serve(server, worker.clone(), handler))
+                });
+                #[cfg(not(test))]
+                runtime.block_on(serve(server, worker.clone(), handler));
+                worker.revoke();
+            })
+        {
+            shared.revoke();
+            return Err(error);
+        }
+        Ok(Self { shared, endpoint })
+    }
+
+    pub fn endpoint(&self) -> &Path {
+        &self.endpoint
+    }
+
+    pub fn arm(&self, session: CallSession) -> Result<()> {
+        let mut gate = self
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !gate.active || gate.session.is_some() {
+            return Err(unverified(self.shared.program));
+        }
+        let leader = session.leader();
+        if ProcessIdentity::of_pid(leader.pid, self.shared.program)? != leader {
+            return Err(unverified(self.shared.program));
+        }
+        session.verify_session(leader.pid, self.shared.program)?;
+        gate.session = Some(session);
+        Ok(())
+    }
+
+    pub fn revoke(&self) {
+        self.shared.revoke();
+    }
+
+    /// Call only on an admitted call, after rejecting per-call reserved names.
+    pub fn inject_agent_environment(&self, environment: &mut HashMap<String, String>) {
+        environment.insert(
+            "SSH_AUTH_SOCK".into(),
+            self.endpoint.to_string_lossy().into_owned(),
+        );
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+/// Use a short parent: a task's storage path plus the 55-byte socket suffix can
+/// exceed sockaddr_un's 104-byte macOS or 108-byte Linux address buffer.
+pub(crate) fn socket_parent() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/private/tmp")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PathBuf::from("/tmp")
+    }
+}
+
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    v: u8,
+    pid: u32,
+    start_time: u64,
+}
+
+#[cfg(unix)]
+fn write_owner(directory: &Path) -> io::Result<()> {
+    // The daemon need not have a session leader visible in its PID namespace.
+    // Record its birth time without the call-session checks required of clients.
+    let pid = std::process::id();
+    let start_time = crate::process_identity::process_start_time_ms(pid)
+        .ok_or_else(|| io::Error::other("helper owner unavailable"))?;
+    let bytes = serde_json::to_vec(&Owner {
+        v: 1,
+        pid,
+        start_time,
+    })?;
+    crate::private_storage::write(&directory.join("owner.json"), bytes)
+}
+
+/// Remove only private, same-user directories with a checked, dead owner. A
+/// matching name alone is never evidence that AFT may remove a directory.
+#[cfg(unix)]
+pub fn cleanup_dead_at_startup() {
+    cleanup_dead_in(&socket_parent());
+}
+
+#[cfg(unix)]
+const MAX_CLEANUP_ENTRIES: usize = 10_000;
+#[cfg(unix)]
+const MAX_CLEANUP_DURATION: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct CleanupReport {
+    entries_examined: usize,
+    directories_removed: usize,
+    stopped_early: bool,
+}
+
+#[cfg(unix)]
+fn cleanup_dead_in(parent: &Path) -> CleanupReport {
+    let report = cleanup_dead_entries(parent);
+    if report.directories_removed > 0 || report.stopped_early {
+        crate::slog_info!(
+            "local secret socket cleanup: entries_examined={} directories_removed={} stopped_early={}",
+            report.entries_examined,
+            report.directories_removed,
+            report.stopped_early
+        );
+    }
+    report
+}
+
+#[cfg(unix)]
+fn cleanup_dead_entries(parent: &Path) -> CleanupReport {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let started = std::time::Instant::now();
+    let mut report = CleanupReport::default();
+    let Ok(mut entries) = std::fs::read_dir(parent) else {
+        report.stopped_early = true;
+        return report;
+    };
+    let uid = unsafe { libc::geteuid() };
+    loop {
+        // Bound iterator advancement, including errors and unrelated entries;
+        // a shared temp directory is not bounded by AFT's own socket count.
+        if report.entries_examined >= MAX_CLEANUP_ENTRIES
+            || started.elapsed() >= MAX_CLEANUP_DURATION
+        {
+            report.stopped_early = true;
+            break;
+        }
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        report.entries_examined += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("aft-secret-"))
+        else {
+            continue;
+        };
+        if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
+            continue;
+        }
+        let record = path.join("owner.json");
+        let Ok(metadata) = std::fs::symlink_metadata(&record) else {
+            continue;
+        };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.len() > 1024
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&record) else {
+            continue;
+        };
+        let Ok(owner) = serde_json::from_slice::<Owner>(&bytes) else {
+            continue;
+        };
+        if owner.v != 1 || owner.pid == 0 || owner.start_time == 0 {
+            continue;
+        }
+        let dead = match crate::process_identity::process_start_time_ms(owner.pid) {
+            Some(start_time) => start_time != owner.start_time,
+            None => i32::try_from(owner.pid).ok().is_some_and(|pid| {
+                (unsafe { libc::kill(pid, 0) }) == -1
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            }),
+        };
+        if !dead {
+            continue;
+        }
+        let socket = path.join("agent.sock");
+        match std::fs::symlink_metadata(&socket) {
+            Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
+                if std::fs::remove_file(&socket).is_err() {
+                    continue;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        let _ = std::fs::remove_file(&record);
+        if std::fs::remove_dir(&path).is_ok() {
+            report.directories_removed += 1;
+        }
+    }
+    report
+}
+
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(unix)]
+type Server = tokio::net::UnixListener;
+#[cfg(windows)]
+type Server = Stream;
+
+#[cfg(windows)]
+fn pipe(endpoint: &Path) -> io::Result<Server> {
+    use std::os::windows::io::IntoRawHandle;
+    let pipe = super::windows_job::create_helper_pipe(endpoint.as_os_str())?;
+    // The confinement module creates a user-only, overlapped named pipe.
+    unsafe { Server::from_raw_handle(pipe.into_raw_handle()) }
+}
+
+#[cfg(unix)]
+async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
+    let mut stop = shared.stop.subscribe();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut timer = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = timer.tick() => if !shared.leader_live() { break; },
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = server.accept() => {
+                let Ok((stream, _)) = accepted else { break; };
+                let verified = {
+                    let gate = shared.gate.lock().unwrap_or_else(|error| error.into_inner());
+                    gate.session.as_ref().ok_or_else(|| unverified(shared.program)).and_then(|session| {
+                        let caller = session.verify_peer(&stream, shared.program)?;
+                        shared.check(&gate, &caller)?;
+                        Ok(caller)
+                    })
+                };
+                match verified {
+                    Ok(caller) => {
+                        let connection = Connection { stream: Arc::new(stream), shared: shared.clone(), caller, stop: shared.stop.subscribe(), closed: false };
+                        let handler = handler.clone();
+                        let program = shared.program;
+                        tasks.spawn(async move {
+                            if let Err(refusal) = handler(connection).await { audit(program, refusal); }
+                        });
+                    }
+                    Err(refusal) => audit(shared.program, refusal),
+                }
+            }
+        }
+    }
+    shared.revoke();
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+#[cfg(windows)]
+async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
+    let server = Arc::new(server);
+    let mut stop = shared.stop.subscribe();
+    let mut timer = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = timer.tick() => if !shared.leader_live() { break; },
+            connected = server.connect() => if connected.is_err() { break; } else {
+                let verified = {
+                    let gate = shared.gate.lock().unwrap_or_else(|error| error.into_inner());
+                    gate.session.as_ref().ok_or_else(|| unverified(shared.program)).and_then(|session| {
+                        let caller = session.verify_pipe(server.as_ref(), shared.program)?;
+                        shared.check(&gate, &caller)?;
+                        Ok(caller)
+                    })
+                };
+                if let Ok(caller) = verified {
+                    let connection = Connection { stream: server.clone(), shared: shared.clone(), caller, stop: shared.stop.subscribe(), closed: false };
+                    let future = handler(connection);
+                    tokio::pin!(future);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop.changed() => return,
+                            _ = timer.tick() => if !shared.leader_live() { shared.revoke(); return; },
+                            result = &mut future => {
+                                if let Err(refusal) = result { audit(shared.program, refusal); }
+                                break;
+                            }
+                        }
+                    }
+                } else if let Err(refusal) = verified { audit(shared.program, refusal); }
+                if server.disconnect().is_err() { break; }
+            }
+        }
+    }
+    shared.revoke();
+}
+
+fn audit(program: Program, refusal: Refusal<'_>) {
+    crate::slog_debug!(
+        "local secret helper program={} code={}",
+        program.as_str(),
+        refusal.code()
+    );
+}
+
+pub struct Connection {
+    stream: Arc<Stream>,
+    shared: Arc<Shared>,
+    caller: VerifiedCaller,
+    stop: watch::Receiver<bool>,
+    closed: bool,
+}
+
+impl Connection {
+    pub fn caller(&self) -> &VerifiedCaller {
+        &self.caller
+    }
+
+    pub async fn read_exact(&mut self, bytes: &mut [u8]) -> Result<()> {
+        if self.closed {
+            return Err(Refusal::SecretNotDelivered);
+        }
+        let mut bytes = bytes;
+        while !bytes.is_empty() {
+            if *self.stop.borrow() {
+                return Err(unverified(self.shared.program));
+            }
+            tokio::select! {
+                biased;
+                _ = self.stop.changed() => return Err(unverified(self.shared.program)),
+                ready = self.stream.readable() => ready.map_err(|_| Refusal::SecretNotDelivered)?,
+            }
+            match self.stream.try_read(bytes) {
+                Ok(0) => return Err(Refusal::SecretNotDelivered),
+                Ok(read) => bytes = &mut bytes[read..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(Refusal::SecretNotDelivered),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every nonblocking write is ordered against synchronous task revocation.
+    /// Never hold the gate across approval or a wait for socket writability.
+    pub async fn send(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Refusal::SecretNotDelivered);
+        }
+        while !bytes.is_empty() {
+            if *self.stop.borrow() {
+                return Err(unverified(self.shared.program));
+            }
+            tokio::select! {
+                biased;
+                _ = self.stop.changed() => return Err(unverified(self.shared.program)),
+                ready = self.stream.writable() => ready.map_err(|_| Refusal::SecretNotDelivered)?,
+            }
+            let gate = self
+                .shared
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.shared.check(&gate, &self.caller)?;
+            match self.stream.try_write(bytes) {
+                Ok(0) => return Err(Refusal::SecretNotDelivered),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(Refusal::SecretNotDelivered),
+            }
+        }
+        Ok(())
+    }
+
+    /// Deliver while an authorization read guard remains held by the caller.
+    /// No Tokio reactor progress is required. A stopped reader must not hold
+    /// authorization revocation hostage, so local writes have a short deadline.
+    pub fn send_sync(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Refusal::SecretNotDelivered);
+        }
+        let result = self.send_sync_until(bytes, std::time::Instant::now() + SYNC_SEND_TIMEOUT);
+        if result.is_err() {
+            self.closed = true;
+            close_stream(&self.stream);
+        }
+        result
+    }
+
+    fn send_sync_until(&self, mut bytes: &[u8], deadline: std::time::Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                return Err(Refusal::SecretNotDelivered);
+            }
+            let written = {
+                let gate = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.check(&gate, &self.caller)?;
+                write_sync(&self.stream, bytes, deadline)
+            };
+            match written {
+                Ok(0) => return Err(Refusal::SecretNotDelivered),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::Interrupted =>
+                {
+                    wait_sync(&self.stream, deadline).map_err(|_| Refusal::SecretNotDelivered)?;
+                }
+                Err(_) => return Err(Refusal::SecretNotDelivered),
+            }
+        }
+        Ok(())
+    }
+}
+
+const SYNC_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(all(test, windows))]
+mod sync_windows_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        sync::{mpsc, RwLock},
+        time::Instant,
+    };
+
+    #[test]
+    fn peer() {
+        let Some(endpoint) = std::env::var_os("AFT_SYNC_PIPE_PEER") else {
+            return;
+        };
+        let mut release = String::new();
+        std::io::stdin().read_line(&mut release).unwrap();
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(endpoint)
+            .unwrap();
+        pipe.write_all(b"ping").unwrap();
+        if std::env::var_os("AFT_SYNC_PIPE_NO_READ").is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+        } else {
+            let mut response = [0; 4];
+            pipe.read_exact(&mut response).unwrap();
+            assert_eq!(&response, b"pong");
+        }
+    }
+
+    fn exercise(nonreading: bool) {
+        let authorization = Arc::new(RwLock::new(true));
+        let revoke = authorization.clone();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let listener = Listener::bind(
+            Path::new(""),
+            Program::Ssh,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(move |mut connection| {
+                let authorization = authorization.clone();
+                let start = start_tx.clone();
+                let result = result_tx.clone();
+                Box::pin(async move {
+                    let mut request = [0; 4];
+                    connection.read_exact(&mut request).await?;
+                    assert_eq!(&request, b"ping");
+                    let guard = authorization.read().unwrap();
+                    start.send(()).unwrap();
+                    let started = Instant::now();
+                    let payload = if nonreading {
+                        vec![1; 8 * 1024 * 1024]
+                    } else {
+                        b"pong".to_vec()
+                    };
+                    let sent = connection.send_sync(&payload);
+                    if nonreading {
+                        assert!(connection.send_sync(b"tail").is_err());
+                    }
+                    drop(guard);
+                    result.send((sent, started.elapsed())).unwrap();
+                    Ok(())
+                })
+            }),
+        )
+        .unwrap();
+        let revoker = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            *revoke.write().unwrap() = false;
+            done_tx.send(()).unwrap();
+        });
+        let job = Arc::new(super::super::windows_job::WindowsJob::new().unwrap());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "local_secret::helper::sync_windows_tests::peer",
+                "--nocapture",
+            ])
+            .env("AFT_SYNC_PIPE_PEER", listener.endpoint())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        if nonreading {
+            command.env("AFT_SYNC_PIPE_NO_READ", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        job.assign_and_resume(&mut child).unwrap();
+        let identity = ProcessIdentity::of_spawned(&child, Program::Ssh).unwrap();
+        listener
+            .arm(CallSession::with_job(identity, job, Program::Ssh).unwrap())
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"start\n").unwrap();
+        let (sent, elapsed) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sent.is_err(), nonreading);
+        if nonreading {
+            assert!(
+                elapsed >= SYNC_SEND_TIMEOUT.saturating_sub(Duration::from_millis(25)),
+                "write failed before exercising backpressure: {elapsed:?}"
+            );
+        }
+        assert!(elapsed < SYNC_SEND_TIMEOUT + Duration::from_secs(1));
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        revoker.join().unwrap();
+        assert!(child.wait().unwrap().success());
+        listener.revoke();
+    }
+
+    #[test]
+    fn sync_pipe_delivers_under_the_authorization_guard() {
+        exercise(false);
+    }
+    #[test]
+    fn sync_pipe_deadline_releases_the_guard_for_a_nonreading_peer() {
+        exercise(true);
+    }
+}
+
+#[cfg(unix)]
+fn write_sync(
+    stream: &Arc<Stream>,
+    bytes: &[u8],
+    _deadline: std::time::Instant,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        let yes: libc::c_int = 1;
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&yes as *const libc::c_int).cast(),
+                std::mem::size_of_val(&yes) as _,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_DONTWAIT;
+    let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), flags) };
+    if n >= 0 {
+        return Ok(n as usize);
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(unix)]
+fn wait_sync(stream: &Arc<Stream>, deadline: std::time::Instant) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Never hold the transport gate while polling. Recheck identity and task
+    // revocation again before every write after readiness changes.
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .min(25) as i32;
+    let ready = unsafe { libc::poll(&mut fd, 1, remaining) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(io::Error::other("helper connection closed"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_sync(_stream: &Arc<Stream>, _deadline: std::time::Instant) -> io::Result<()> {
+    std::thread::sleep(Duration::from_millis(1));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn close_stream(stream: &Arc<Stream>) {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        libc::shutdown(stream.as_raw_fd(), libc::SHUT_RDWR);
+    }
+}
+
+#[cfg(windows)]
+fn write_sync(
+    stream: &Arc<Stream>,
+    bytes: &[u8],
+    deadline: std::time::Instant,
+) -> io::Result<usize> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::*,
+        Storage::FileSystem::WriteFile,
+        System::{Threading::*, IO::*},
+    };
+    struct Pending {
+        overlapped: OVERLAPPED,
+        _event: OwnedHandle,
+        bytes: Vec<u8>,
+    }
+    // The kernel owns the OVERLAPPED pointer until completion. On cancellation,
+    // one reaper thread owns the boxed storage and waits before freeing it.
+    unsafe impl Send for Pending {}
+    impl Pending {
+        fn finish(self: Box<Self>, stream: Arc<Stream>) {
+            let mut ignored = 0;
+            unsafe {
+                GetOverlappedResult(stream.as_raw_handle(), &self.overlapped, &mut ignored, 1);
+            }
+        }
+    }
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut pending = Box::new(Pending {
+        overlapped: unsafe { std::mem::zeroed() },
+        _event: event,
+        bytes: bytes[..bytes.len().min(64 * 1024)].to_vec(),
+    });
+    // The pipe belongs to Tokio's I/O completion port (IOCP). The event's low bit
+    // suppresses an IOCP packet for this independently owned OVERLAPPED, which
+    // Tokio cannot decode.
+    pending.overlapped.hEvent =
+        ((pending._event.as_raw_handle() as usize) | 1) as *mut std::ffi::c_void;
+    let mut written = 0;
+    let result = unsafe {
+        WriteFile(
+            stream.as_raw_handle(),
+            pending.bytes.as_ptr(),
+            u32::try_from(pending.bytes.len())
+                .map_err(|_| io::Error::other("oversized helper write"))?,
+            &mut written,
+            &mut pending.overlapped,
+        )
+    };
+    if result != 0 {
+        return Ok(written as usize);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+        return Err(error);
+    }
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
+    if unsafe { WaitForSingleObject(pending._event.as_raw_handle(), remaining) } == WAIT_OBJECT_0 {
+        if unsafe {
+            GetOverlappedResult(stream.as_raw_handle(), &pending.overlapped, &mut written, 0)
+        } != 0
+        {
+            return Ok(written as usize);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        CancelIoEx(stream.as_raw_handle(), &pending.overlapped);
+    }
+    close_stream(stream);
+    let stream = stream.clone();
+    std::thread::spawn(move || pending.finish(stream));
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "helper delivery deadline",
+    ))
+}
+
+#[cfg(windows)]
+fn close_stream(stream: &Arc<Stream>) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe {
+        windows_sys::Win32::System::Pipes::DisconnectNamedPipe(stream.as_raw_handle());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn helper_startup_cleanup_requires_private_records_and_a_dead_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
+        let create = |suffix: u32| {
+            let path = root.path().join(format!("aft-secret-{suffix:032x}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let live = create(1);
+        super::write_owner(&live).unwrap();
+        let malformed = create(2);
+        crate::private_storage::write(malformed.join("owner.json"), b"not an owner").unwrap();
+        let no_record = create(3);
+        let reused = create(4);
+        super::write_owner(&reused).unwrap();
+        let mut record: super::Owner =
+            serde_json::from_slice(&std::fs::read(reused.join("owner.json")).unwrap()).unwrap();
+        record.start_time += 1;
+        crate::private_storage::write(
+            reused.join("owner.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(reused.join("agent.sock")).unwrap();
+        let permissive = create(5);
+        crate::private_storage::write(
+            permissive.join("owner.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let symlinked = root.path().join(format!("aft-secret-{:032x}", 6));
+        std::os::unix::fs::symlink(&reused, &symlinked).unwrap();
+        let report = super::cleanup_dead_in(root.path());
+        assert_eq!(report.directories_removed, 1);
+        assert!(!report.stopped_early);
+        assert!(
+            !reused.exists(),
+            "a reused PID cannot keep a dead owner's socket"
+        );
+        assert!(live.exists());
+        assert!(malformed.exists());
+        assert!(no_record.exists());
+        assert!(permissive.exists());
+        assert!(std::fs::symlink_metadata(symlinked).is_ok());
+        drop(socket);
+    }
+
+    #[test]
+    fn helper_startup_cleanup_stops_at_the_entry_cap_and_reports_it() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..10_001 {
+            std::fs::write(root.path().join(format!("unrelated-{index}")), b"").unwrap();
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let report = crate::logging::capture_log_lines_into(logs.clone(), || {
+            super::cleanup_dead_in(root.path())
+        });
+        assert!(report.entries_examined > 0);
+        assert!(report.entries_examined <= 10_000);
+        assert_eq!(report.directories_removed, 0);
+        assert!(report.stopped_early);
+        let logs = logs.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].ends_with(&format!(
+            "local secret socket cleanup: entries_examined={} directories_removed=0 stopped_early=true",
+            report.entries_examined
+        )));
+    }
+
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PEER: &str = "local_secret::helper::tests::helper_peer";
+
+    fn sync_connection() -> (
+        Connection,
+        Running,
+        UnixStream,
+        tokio::runtime::Runtime,
+        tempfile::TempDir,
+    ) {
+        let root = crate::test_support::manifest_dir().join("../../target/scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::tempdir_in(root).unwrap();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let peer = Running(command.spawn().unwrap());
+        let session = session(&peer.0);
+        let caller = session.verify_session(peer.0.id(), Program::Ssh).unwrap();
+        let (stream, reader) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let stream = Arc::new(Stream::from_std(stream).unwrap());
+        drop(entered);
+        let (stop, _) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate {
+                active: true,
+                session: Some(session),
+            }),
+            stop,
+            program: Program::Ssh,
+            check: Arc::new(|_, _| Ok(())),
+            directory: directory.path().to_path_buf(),
+            logs: Arc::new(Mutex::new(Vec::new())),
+        });
+        let connection = Connection {
+            stream,
+            caller,
+            stop: shared.stop.subscribe(),
+            shared,
+            closed: false,
+        };
+        (connection, peer, reader, runtime, directory)
+    }
+
+    #[test]
+    fn sync_send_delivers_and_rechecks_revocation_before_more_bytes() {
+        let (mut connection, _peer, mut reader, _runtime, _directory) = sync_connection();
+        connection.send_sync(b"pong").unwrap();
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pong");
+        connection.shared.revoke();
+        assert!(connection.send_sync(b"must not arrive").is_err());
+        assert!(connection.send_sync(b"nor this").is_err());
+        assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+    }
+
+    #[test]
+    fn sync_send_deadline_releases_authorization_guard_for_a_nonreading_peer() {
+        use std::{
+            os::fd::AsRawFd,
+            sync::{mpsc, RwLock},
+            time::Instant,
+        };
+        let (mut connection, _peer, mut reader, _runtime, _directory) = sync_connection();
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    connection.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as _,
+                )
+            },
+            0
+        );
+        let authorization = Arc::new(RwLock::new(true));
+        let revoke = authorization.clone();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            *revoke.write().unwrap() = false;
+            done_tx.send(()).unwrap();
+        });
+        let guard = authorization.read().unwrap();
+        start_tx.send(()).unwrap();
+        let payload = vec![1; 8 * 1024 * 1024];
+        let started = Instant::now();
+        assert_eq!(
+            connection.send_sync(&payload),
+            Err(Refusal::SecretNotDelivered)
+        );
+        assert!(started.elapsed() >= SYNC_SEND_TIMEOUT.saturating_sub(Duration::from_millis(25)));
+        assert!(started.elapsed() < SYNC_SEND_TIMEOUT + Duration::from_secs(1));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "authorization guard escaped the send"
+        );
+        assert!(connection.send_sync(b"tail").is_err());
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert!(!received.is_empty() && received.len() < payload.len());
+        assert!(received.iter().all(|byte| *byte == 1));
+    }
+
+    #[test]
+    fn helper_peer() {
+        let Some(path) = std::env::var_os("AFT_HELPER_TEST_PEER") else {
+            return;
+        };
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if let Err(error) = stream.write_all(b"ping") {
+            assert!(
+                std::env::var_os("AFT_HELPER_TEST_DENIED").is_some(),
+                "{error}"
+            );
+            return;
+        }
+        let mut response = [0; 4];
+        let result = stream.read_exact(&mut response);
+        if std::env::var_os("AFT_HELPER_TEST_DENIED").is_some() {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(&response, b"pong");
+        }
+    }
+
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_peer(listener: &Listener, own_session: bool, denied: bool) -> Running {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read start; exec \"$0\" --exact \"$1\" --nocapture"])
+            .arg(std::env::current_exe().unwrap())
+            .arg(PEER)
+            .env("AFT_HELPER_TEST_PEER", listener.endpoint())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        if denied {
+            command.env("AFT_HELPER_TEST_DENIED", "1");
+        }
+        if own_session {
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+        Running(command.spawn().unwrap())
+    }
+
+    fn session(child: &Child) -> CallSession {
+        // pre_exec has completed before spawn returns.
+        CallSession::new(
+            ProcessIdentity::of_spawned(child, Program::Ssh).unwrap(),
+            unsafe { libc::geteuid() },
+            Program::Ssh,
+        )
+        .unwrap()
+    }
+
+    fn release(child: &mut Running) {
+        child.0.stdin.take().unwrap().write_all(b"start\n").unwrap();
+    }
+
+    fn listener(parent: &Path, calls: Arc<AtomicUsize>, check: CallerCheck) -> Listener {
+        Listener::bind(
+            parent,
+            Program::Ssh,
+            check,
+            Arc::new(move |mut connection| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let mut request = [0; 4];
+                    connection.read_exact(&mut request).await?;
+                    assert_eq!(&request, b"ping");
+                    connection.send(b"pong").await
+                })
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn helper_accepts_call_child_and_never_invokes_handler_for_outsider() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = listener(root.path(), calls.clone(), Arc::new(|_, _| Ok(())));
+        assert_eq!(
+            std::fs::metadata(listener.endpoint().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(listener.endpoint())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let mut inside = spawn_peer(&listener, true, false);
+        listener.arm(session(&inside.0)).unwrap();
+        let mut outside = spawn_peer(&listener, false, true);
+        release(&mut outside);
+        assert!(outside.0.wait().unwrap().success());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        release(&mut inside);
+        assert!(inside.0.wait().unwrap().success());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn helper_program_check_runs_before_handler_and_again_before_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let listener = listener(
+            root.path(),
+            calls.clone(),
+            Arc::new(move |_, _| {
+                if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(unverified(Program::Ssh))
+                }
+            }),
+        );
+        let mut peer = spawn_peer(&listener, true, true);
+        listener.arm(session(&peer.0)).unwrap();
+        release(&mut peer);
+        assert!(peer.0.wait().unwrap().success());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+
+        let refused = listener_for_refused_check(root.path(), calls.clone());
+        let mut peer = spawn_peer(&refused, true, true);
+        refused.arm(session(&peer.0)).unwrap();
+        release(&mut peer);
+        assert!(peer.0.wait().unwrap().success());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn listener_for_refused_check(parent: &Path, calls: Arc<AtomicUsize>) -> Listener {
+        listener(
+            parent,
+            calls,
+            Arc::new(|_, _| Err(unverified(Program::Ssh))),
+        )
+    }
+
+    #[test]
+    fn helper_unarmed_and_revoked_connections_deliver_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = listener(root.path(), calls.clone(), Arc::new(|_, _| Ok(())));
+        let mut peer = spawn_peer(&listener, true, true);
+        let session = session(&peer.0);
+        release(&mut peer);
+        assert!(peer.0.wait().unwrap().success());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        listener.revoke();
+        assert!(!listener.endpoint().exists());
+        assert!(UnixStream::connect(listener.endpoint()).is_err());
+        assert!(listener.arm(session).is_err());
+    }
+
+    #[test]
+    fn helper_leader_exit_removes_socket_without_a_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = listener(
+            root.path(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(|_, _| Ok(())),
+        );
+        let mut peer = spawn_peer(&listener, true, false);
+        listener.arm(session(&peer.0)).unwrap();
+        peer.0.kill().unwrap();
+        peer.0.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while listener.endpoint().exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn helper_setup_does_not_probe_ssh_or_change_plain_ls() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = listener(
+            root.path(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(|_, _| Ok(())),
+        );
+        std::fs::write(root.path().join("visible"), b"x").unwrap();
+        for candidate in [
+            None,
+            Some("#!/bin/sh\nexit 77\n"),
+            Some("#!/bin/sh\nprintf OpenSSH_8.8\n"),
+        ] {
+            let bin = root.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            if let Some(body) = candidate {
+                std::fs::write(bin.join("ssh"), body).unwrap();
+            }
+            let mut env = HashMap::from([("PATH".into(), bin.to_string_lossy().into_owned())]);
+            listener.inject_agent_environment(&mut env);
+            assert!(!env.contains_key("SSH_ASKPASS"));
+            assert!(!env.contains_key("GIT_ASKPASS"));
+            assert!(!env.contains_key("SUDO_ASKPASS"));
+            let run = |helpers: bool| {
+                let mut command = Command::new("/bin/ls");
+                command.arg(root.path()).env("PATH", &env["PATH"]);
+                if helpers {
+                    command.envs(&env);
+                }
+                command.output().unwrap()
+            };
+            let before = run(false);
+            let after = run(true);
+            assert!(after.status.success());
+            assert_eq!(after.stdout, before.stdout);
+            assert_eq!(after.stderr, before.stderr);
+        }
+    }
+
+    #[test]
+    fn helper_logs_only_program_and_refusal_code() {
+        // Carry invented sensitive bytes through real transport I/O, then cause
+        // a logged handler refusal. Neither I/O nor diagnostics may print them.
+        let payload = b"value-marker typed-text-marker sealed-bytes-marker private-key-marker";
+        let root = tempfile::tempdir().unwrap();
+        let listener = Listener::bind(
+            root.path(),
+            Program::Sudo,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(move |mut connection| {
+                Box::pin(async move {
+                    let mut request = zeroize::Zeroizing::new(vec![0; payload.len()]);
+                    connection.read_exact(&mut request).await?;
+                    assert_eq!(&request[..], payload);
+                    Err(Refusal::SecretNotDelivered)
+                })
+            }),
+        )
+        .unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read start; exec \"$0\" --exact \"$1\" --nocapture"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("local_secret::helper::tests::helper_log_peer")
+            .env("AFT_HELPER_LOG_ENDPOINT", listener.endpoint())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut peer = Running(command.spawn().unwrap());
+        listener.arm(session(&peer.0)).unwrap();
+        release(&mut peer);
+        assert!(peer.0.wait().unwrap().success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let lines = loop {
+            let lines = listener.shared.logs.lock().unwrap().clone();
+            if !lines.is_empty() {
+                break lines;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "handler refusal was not logged"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("program=sudo code=secret_not_delivered"));
+        for value in std::str::from_utf8(payload).unwrap().split_whitespace() {
+            assert!(!lines[0].contains(value));
+        }
+    }
+
+    #[test]
+    fn helper_log_peer() {
+        let Some(endpoint) = std::env::var_os("AFT_HELPER_LOG_ENDPOINT") else {
+            return;
+        };
+        let mut stream = UnixStream::connect(endpoint).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"value-marker typed-text-marker sealed-bytes-marker private-key-marker")
+            .unwrap();
+        let mut output = [0; 1];
+        assert_eq!(stream.read(&mut output).unwrap(), 0);
+    }
+}

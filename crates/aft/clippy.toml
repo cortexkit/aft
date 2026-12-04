@@ -1,0 +1,13 @@
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "Use process_spawn::CommandExt::spawn_locked; process creation must serialize with sudo password pipes." },
+    { path = "std::process::Command::output", reason = "Set output stdio defaults explicitly, then use process_spawn::CommandExt::output_locked." },
+    { path = "std::process::Command::status", reason = "Use process_spawn::CommandExt::status_locked; waits must stay outside the spawn lock." },
+    { path = "tokio::process::Command::spawn", reason = "Route process creation through process_spawn under the macOS spawn lock." },
+    { path = "tokio::process::Command::output", reason = "Spawn under process_spawn's lock, then collect output outside it." },
+    { path = "tokio::process::Command::status", reason = "Spawn under process_spawn's lock, then wait outside it." },
+    { path = "portable_pty::SlavePty::spawn_command", reason = "Use process_spawn::spawn_pty." },
+    { path = "libc::posix_spawn", reason = "Use process_spawn::posix_spawn (or the after-fork SETEXEC entry)." },
+    { path = "libc::posix_spawnp", reason = "Route process creation through process_spawn under the macOS spawn lock." },
+    { path = "libc::fork", reason = "Route process creation through process_spawn under the macOS spawn lock." },
+    { path = "libc::vfork", reason = "Route process creation through process_spawn under the macOS spawn lock." },
+]

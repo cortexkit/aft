@@ -14,6 +14,7 @@ pub mod symbol_diff;
 
 #[cfg(unix)]
 pub(crate) use aft_base::pinned_dir;
+use aft_base::process_spawn;
 #[cfg(all(test, windows))]
 pub(crate) use aft_base::windows_command;
 pub(crate) use aft_base::{

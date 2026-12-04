@@ -154,6 +154,8 @@ impl BgTaskRegistry {
                 &metadata.workdir,
                 &local.env,
                 io_handles,
+                self.local_secret_pipe_masks(),
+                &metadata.session_id,
                 local.capture_pipeline,
                 local.memory_limit_mib.is_some(),
                 scope,

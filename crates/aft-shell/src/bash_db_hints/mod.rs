@@ -3,6 +3,7 @@
 //! Only live tasks retain their launch policy. Replayed tasks deliberately do
 //! not probe: persisted metadata is not authority to reconstruct a sandbox.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::Read;
@@ -971,7 +972,7 @@ fn run_probe(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| ProbeFailure::Error)?;
+    let mut child = command.spawn_locked().map_err(|_| ProbeFailure::Error)?;
     let mut stdout = child.stdout.take().ok_or(ProbeFailure::Error)?;
     let mut stderr = child.stderr.take().ok_or(ProbeFailure::Error)?;
     for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {

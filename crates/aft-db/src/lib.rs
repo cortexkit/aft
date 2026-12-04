@@ -55,6 +55,7 @@ pub mod cache_location;
 pub mod db;
 #[doc(hidden)]
 pub mod fs_lock;
+pub mod local_secret;
 #[doc(hidden)]
 pub mod path_filters;
 #[doc(hidden)]

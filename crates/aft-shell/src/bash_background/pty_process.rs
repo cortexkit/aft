@@ -461,7 +461,7 @@ fn try_spawn_pty(
     let child = if crate::privacy_spawn::requested(env) {
         crate::privacy_spawn::spawn_pty(command, pair.master.as_ref())?
     } else {
-        pair.slave.spawn_command(command).map_err(|error| {
+        crate::process_spawn::spawn_pty(pair.slave.as_ref(), command).map_err(|error| {
             crate::process_spawn::format_spawn_failure(
                 "spawn PTY command failed",
                 &spawn_program,
@@ -471,7 +471,7 @@ fn try_spawn_pty(
         })?
     };
     #[cfg(not(target_os = "macos"))]
-    let child = pair.slave.spawn_command(command).map_err(|error| {
+    let child = crate::process_spawn::spawn_pty(pair.slave.as_ref(), command).map_err(|error| {
         crate::process_spawn::format_spawn_failure(
             "spawn PTY command failed",
             &spawn_program,
@@ -529,12 +529,15 @@ fn try_spawn_pty(
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     let _ = scope;
+    // Arming transfers the runtime out of the prepared task. The Unix PTY's
+    // proxy gate still needs its release line after that ownership transfer.
     #[cfg(unix)]
-    if spawn_plan
+    let secret_proxy = spawn_plan
         .prepared_task()
         .and_then(|task| task.secret_runtime())
-        .is_some()
-    {
+        .is_some();
+    #[cfg(unix)]
+    if secret_proxy {
         // PTY setup can close the spawn error pipe before exec finishes. A
         // forked non-dumpable child is not inspectable until exec resets its
         // state. The AFT-supplied shell gate writes readiness before waiting
@@ -598,11 +601,7 @@ fn try_spawn_pty(
     if memory_monitor.is_some() || defer_bootstrap || {
         #[cfg(unix)]
         {
-            scope.is_some()
-                || spawn_plan
-                    .prepared_task()
-                    .and_then(|task| task.secret_runtime())
-                    .is_some()
+            scope.is_some() || secret_proxy
         }
         #[cfg(not(unix))]
         {
@@ -671,7 +670,7 @@ fn try_spawn_pty(
     let release_echo_token = launch_token.map(str::to_owned);
     #[cfg(not(unix))]
     let release_echo_token = None;
-    spawn_reader(
+    spawn_reader_masked(
         reader,
         spill,
         Arc::clone(&reader_done),
@@ -679,6 +678,7 @@ fn try_spawn_pty(
         Arc::clone(&coordinator),
         Some(Arc::clone(&input)),
         release_echo_token,
+        registry.local_secret_output_sink(session_id, task_id),
     )
     .map_err(|error| format!("failed to start PTY reader: {error}"))?;
     spawn_waiter(
@@ -878,7 +878,29 @@ mod release_write_failure_test {
 /// (see `DsrScanner`).
 const DSR_CARRY_OVER: usize = 3;
 
+#[cfg(test)]
 pub(crate) fn spawn_reader(
+    reader: Box<dyn Read + Send>,
+    file: std::fs::File,
+    reader_done: Arc<AtomicBool>,
+    reader_eof: Arc<AtomicBool>,
+    coordinator: Arc<CompletionCoordinator>,
+    input: Option<Arc<super::pty_input::PtyInput>>,
+    release_echo_token: Option<String>,
+) -> io::Result<()> {
+    spawn_reader_masked(
+        reader,
+        file,
+        reader_done,
+        reader_eof,
+        coordinator,
+        input,
+        release_echo_token,
+        None,
+    )
+}
+
+fn spawn_reader_masked(
     mut reader: Box<dyn Read + Send>,
     mut file: std::fs::File,
     reader_done: Arc<AtomicBool>,
@@ -888,6 +910,7 @@ pub(crate) fn spawn_reader(
     // The token a gated Unix launch writes to release its start gate. The
     // terminal echoes it near the start of the output, where it is removed.
     release_echo_token: Option<String>,
+    mask: Option<crate::local_secret::scrub::Sink>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let mut release_echo =
@@ -896,6 +919,14 @@ pub(crate) fn spawn_reader(
     let _ = release_echo_token;
     super::worker_thread::spawn(super::worker_thread::Worker::PtyReader, move || {
         let result = (|| -> io::Result<()> {
+            let mut write = |bytes: &[u8]| {
+                if let Some(mask) = &mask {
+                    mask.write(&mut file, bytes)?;
+                } else {
+                    file.write_all(bytes)?;
+                }
+                file.flush()
+            };
             let mut buf = [0_u8; 8192];
             let mut dsr = DsrScanner::default();
             // After the capture file fails, the pseudoterminal is still read
@@ -911,9 +942,7 @@ pub(crate) fn spawn_reader(
                         #[cfg(unix)]
                         if let Some(held) = release_echo.as_mut().map(|echo| echo.finish()) {
                             if capture_error.is_none() && !held.is_empty() {
-                                if let Err(error) =
-                                    file.write_all(&held).and_then(|()| file.flush())
-                                {
+                                if let Err(error) = write(&held) {
                                     capture_error = Some(error);
                                 }
                             }
@@ -938,9 +967,7 @@ pub(crate) fn spawn_reader(
                             capture_error = Some(io::Error::other("injected capture failure"));
                         }
                         if capture_error.is_none() && !captured.is_empty() {
-                            if let Err(error) =
-                                file.write_all(&captured).and_then(|()| file.flush())
-                            {
+                            if let Err(error) = write(&captured) {
                                 capture_error = Some(error);
                             }
                         }
@@ -974,6 +1001,8 @@ pub(crate) fn spawn_reader(
             }
             capture_error.map_or(Ok(()), Err)
         })();
+        let tail = mask.as_ref().map_or(Ok(()), |mask| mask.finish(&mut file));
+        let result = result.and(tail);
         drop(file);
         if let Err(ref error) = result {
             crate::slog_warn!(
@@ -1690,4 +1719,81 @@ fn approved_pty_reader_admission_failure_returns_error_and_reaps_child() {
 #[test]
 fn approved_pty_waiter_admission_failure_returns_error_and_reaps_child() {
     approved_pty_worker_admission_failure(super::worker_thread::Worker::PtyWaiter);
+}
+
+#[cfg(test)]
+mod local_secret_scrub_tests {
+    use super::*;
+    struct Chunks(std::collections::VecDeque<Vec<u8>>);
+    impl Read for Chunks {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let Some(chunk) = self.0.pop_front() else {
+                return Ok(0);
+            };
+            output[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn local_secret_scrub_pty_path_masks_split_reads_and_preserves_off_and_empty_modes() {
+        for (enabled, registered) in [(false, false), (true, false), (true, true)] {
+            let sessions = crate::local_secret::scrub::Sessions::default();
+            let password = b"later-pty-password";
+            let id = "0123456789abcdef0123456789abcdef";
+            let scope = serde_json::from_value(serde_json::json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "ref":"pty-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+            }))
+            .unwrap();
+            let mask = enabled.then(|| sessions.sink("agent")).flatten();
+            if registered {
+                sessions.register("agent", &scope, id, password).unwrap();
+            }
+            let mut file = tempfile::tempfile().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let eof = Arc::new(AtomicBool::new(false));
+            let (tx, _) = crossbeam_channel::bounded(1);
+            spawn_reader_masked(
+                Box::new(Chunks(
+                    [
+                        password[..4].to_vec(),
+                        password[4..].to_vec(),
+                        b" tail\r\n\0\xff".to_vec(),
+                    ]
+                    .into(),
+                )),
+                file.try_clone().unwrap(),
+                Arc::clone(&done),
+                Arc::clone(&eof),
+                Arc::new(CompletionCoordinator::new(
+                    "mask-test".into(),
+                    "agent".into(),
+                    tx,
+                )),
+                None,
+                mask,
+            )
+            .unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(eof.load(Ordering::SeqCst));
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            let mut expected = if registered {
+                secret_rules::scrub::placeholder_for(&format!("local-{id}"))
+            } else {
+                password.to_vec()
+            };
+            expected.extend(b" tail\r\n\0\xff");
+            assert_eq!(
+                bytes, expected,
+                "enabled={enabled}, registered={registered}"
+            );
+        }
+    }
 }

@@ -228,6 +228,7 @@ pub fn handle_with_observation_only(
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
         Some(mut snapshot) => {
+            append_sudo_notice(&mut snapshot);
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
             // so it is added only while the task is not terminal; a terminal
@@ -430,6 +431,16 @@ pub fn handle_with_observation_only(
                 ),
             }
         }
+    }
+}
+
+pub(crate) fn append_sudo_notice(snapshot: &mut crate::bash_background::registry::BgTaskSnapshot) {
+    if let Some(refusal) = &snapshot.sudo_refusal {
+        let trailer = snapshot
+            .bash_output_list_envelope
+            .as_ref()
+            .map(crate::list_surfaces::bash::envelope_trailer);
+        refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
     }
 }
 

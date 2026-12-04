@@ -52,6 +52,23 @@ import { withHostPermissionGrants } from "./outside-permissions.js";
 import { runAsk } from "./permissions.js";
 
 const z = tool.schema;
+export const BASH_LOCAL_SECRET_DESCRIPTION =
+  "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
+
+const sudoArg = {
+  sudo: z
+    .object({
+      purpose: z.string().max(512).describe("What the command does, in one sentence."),
+      expects: z.string().max(512).describe("What you expect to happen when it succeeds."),
+      undoable: z.enum(["yes", "no", "unknown"]).describe("Whether the change can be undone."),
+    })
+    .strict()
+    .optional()
+    .describe(
+      "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+    ),
+};
+
 const METADATA_PREVIEW_LIMIT = 30 * 1024;
 export const BASH_SECRET_HOST_FALLBACK_REFUSAL =
   "Secret placeholder commands need AFT's shell; OpenCode's built-in shell cannot run them.";
@@ -226,6 +243,7 @@ export function bashCompanionRegistered(
   return resolveBashConfig(config).background && toolEnabled(config, companion);
 }
 
+
 type BridgeCaller = typeof callBashBridge;
 
 async function withPermissionLoop(
@@ -359,6 +377,7 @@ export function createBashTool(
   // config (and not turned off by the project), decided once here; runner
   // health never adds or removes it.
   const remoteRuns = () => remoteRunsOffered(ctx.config);
+  const localSecrets = () => ctx.config.secrets?.local?.enabled === true;
   const runonArg = {
     runon: z.string().optional().describe(BASH_RUNON_DESCRIPTION),
     return_paths: z.array(z.string()).max(64).optional().describe(BASH_RETURN_PATHS_DESCRIPTION),
@@ -408,19 +427,30 @@ export function createBashTool(
           status: statusRegistered,
           write: writeRegistered,
         });
-      if (!remoteRuns()) return baseDescription;
-      // The remote paragraph sits before the final code-search paragraph.
+      const guidance = [
+        ...(remoteRuns() ? [BASH_RUNON_GUIDANCE] : []),
+        ...(localSecrets() ? [BASH_LOCAL_SECRET_DESCRIPTION] : []),
+      ];
+      if (!guidance.length) return baseDescription;
+      // Policy guidance sits before the final code-search paragraph.
       const beforeSearch = baseDescription.lastIndexOf("\n\n");
-      return `${baseDescription.slice(0, beforeSearch)}\n\n${BASH_RUNON_GUIDANCE}${baseDescription.slice(beforeSearch)}`;
+      return `${baseDescription.slice(0, beforeSearch)}\n\n${guidance.join("\n\n")}${baseDescription.slice(beforeSearch)}`;
     },
     set description(value: string) {
       // Registration narrows companion wording after disabled tools are known.
       // Keep that wording, but derive remote guidance from the live gate.
-      surfaceDescription = value;
+      surfaceDescription = value
+        .replaceAll(`\n\n${BASH_LOCAL_SECRET_DESCRIPTION}`, "")
+        .replaceAll(` ${BASH_RUNON_GUIDANCE}`, "")
+        .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
       return normalizeToolArgSchemas({
-        args: { ...args, ...(remoteRuns() ? runonArg : {}) } as ToolDefinition["args"],
+        args: {
+          ...args,
+          ...(remoteRuns() ? runonArg : {}),
+          ...(localSecrets() ? sudoArg : {}),
+        } as ToolDefinition["args"],
       }).args;
     },
     execute: async (args, context) => {
@@ -560,6 +590,7 @@ export function createBashTool(
             sandbox: args.sandbox,
             ...(runon !== undefined ? { runon } : {}),
             ...(returnPaths !== undefined ? { return_paths: returnPaths } : {}),
+            ...(args.sudo !== undefined ? { sudo: args.sudo } : {}),
           },
           callBashBridge,
           {
@@ -591,6 +622,9 @@ export function createBashTool(
         if (fallbackCause === undefined) throw error;
         if (command.includes("{{ck-secret:")) {
           throw new Error(BASH_SECRET_HOST_FALLBACK_REFUSAL);
+        }
+        if (args.sudo !== undefined) {
+          throw refuseAftModuleOptionWithoutFallback(error, "sudo", BASH_HOST_FALLBACK_REFUSAL);
         }
         if (!backgroundDisabled && rawRequestedBackground) {
           throw refuseAftModuleOptionWithoutFallback(

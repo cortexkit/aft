@@ -8,6 +8,7 @@
 
 import * as path from "node:path";
 import {
+  buildSubcLocalSecretToolSchemasJson,
   buildSubcRemoteToolSchemasJson,
   buildSubcRevisionToolSchemasJson,
   buildSubcToolPresetsJson,
@@ -74,6 +75,22 @@ async function main() {
     await Bun.write(revisionPath, revisionJson);
   }
 
+  const localSecretPath = path.join(
+    repoRoot,
+    "crates",
+    "aft",
+    "src",
+    "subc_tool_local_secret_schemas.json",
+  );
+  const localSecretJson = buildSubcLocalSecretToolSchemasJson();
+  if (checkOnly) {
+    if ((await Bun.file(localSecretPath).text()) !== localSecretJson) {
+      throw new Error(`subc local-secret tool schema byte drift detected at ${localSecretPath}`);
+    }
+  } else {
+    await Bun.write(localSecretPath, localSecretJson);
+  }
+
   // --check-source-only avoids compiling the native library before a train
   // push. The unit CI workflow and release gates still run the full --check.
   if (!sourceOnly) {
@@ -116,6 +133,9 @@ async function main() {
     `✓ subc tool schemas (${count} tools) ${checkOnly ? "match" : "written"}: ${outputPath}`,
   );
   console.log(`✓ enabled-only subc bash schemas ${checkOnly ? "match" : "written"}: ${remotePath}`);
+  console.log(
+    `✓ enabled-only subc local-secret schemas ${checkOnly ? "match" : "written"}: ${localSecretPath}`,
+  );
   console.log(
     `✓ enabled-only subc revision-read schemas ${checkOnly ? "match" : "written"}: ${revisionPath}`,
   );

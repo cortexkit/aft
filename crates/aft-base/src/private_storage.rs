@@ -1,6 +1,8 @@
 //! Private store creation, independent of the process umask. These helpers are
 //! for AFT-owned state, never for edits or restorations in the user's project.
 
+#[cfg(unix)]
+use crate::process_spawn::CommandExt as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -546,7 +548,13 @@ fn tighten_sqlite_file(path: &Path) {
 #[cfg(unix)]
 pub fn extract_zip(archive: &Path, destination: &Path) -> io::Result<()> {
     use std::process::{Command, Stdio};
-    let listing = Command::new("unzip").arg("-Z1").arg(archive).output()?;
+    let listing = Command::new("unzip")
+        .arg("-Z1")
+        .arg(archive)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()?;
     if !listing.status.success() {
         return Err(io::Error::other("could not list debug archive"));
     }
@@ -575,7 +583,7 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> io::Result<()> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(file))
                 .stderr(Stdio::null())
-                .status()?;
+                .status_locked()?;
             if !status.success() {
                 return Err(io::Error::other("could not extract debug archive member"));
             }

@@ -226,7 +226,7 @@ fn settled_wait_budget() -> Duration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ConsentError {
+pub(crate) enum ConsentError {
     /// Cingulate or the daemon could not be reached.
     Unavailable(String),
     /// Cingulate answered with a named refusal.
@@ -237,12 +237,12 @@ pub(super) enum ConsentError {
     ScopeGone(String),
 }
 
-pub(super) type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
+pub(crate) type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
 pub(super) type ConsentReceipt = Box<dyn FnOnce(Value) -> ConsentFuture + Send>;
 
 /// One consent method sent under the asking route's scope.
 #[derive(Clone, Debug)]
-pub(super) struct ConsentCall {
+pub(crate) struct ConsentCall {
     pub(super) scope: ScopeSelector,
     pub(super) project_root: PathBuf,
     pub(super) session: String,
@@ -251,9 +251,29 @@ pub(super) struct ConsentCall {
     pub(super) timeout: Duration,
 }
 
+impl ConsentCall {
+    pub(crate) fn new(
+        scope: ScopeSelector,
+        project_root: PathBuf,
+        session: String,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            scope,
+            project_root,
+            session,
+            method,
+            params,
+            timeout,
+        }
+    }
+}
+
 /// The outbound consent channel. Production talks to Cingulate over the
 /// daemon; tests install a fake.
-pub(super) trait ConsentTransport: Send + Sync {
+pub(crate) trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
     /// Apply a reply before asynchronous transport cleanup can release or

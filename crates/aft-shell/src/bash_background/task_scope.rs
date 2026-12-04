@@ -548,6 +548,7 @@ mod linux {
     }
 
     fn run(command: &mut Command, limit: Duration) -> Result<Output, String> {
+        use crate::process_spawn::CommandExt as _;
         let deadline = Instant::now() + limit;
         if limit.is_zero() {
             return Err("task scope command timed out".into());
@@ -558,7 +559,7 @@ mod linux {
             .stderr(Stdio::piped());
         super::super::process::start_new_session(command);
         let mut child = command
-            .spawn()
+            .spawn_locked()
             .map_err(|e| format!("task scope command failed to start: {e}"))?;
         let mut stdout = child.stdout.take().ok_or("task scope stdout missing")?;
         let mut stderr = child.stderr.take().ok_or("task scope stderr missing")?;

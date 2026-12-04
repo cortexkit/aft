@@ -2,37 +2,36 @@
 //! memory and applied at exec, never to its persisted environment snapshot.
 
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
+
 use std::sync::Mutex;
 
 use crate::protocol::Response;
 #[cfg(unix)]
 use crate::sandbox_spawn::SandboxHost;
-#[cfg(unix)]
 use crate::sandbox_spawn::SpawnPlan;
 #[cfg(unix)]
 use crate::sandbox_spawn::{RequestedSandboxTier, SandboxRequirement, SandboxTaskKind};
 use crate::secret::{SecretVault, UnavailableVault};
-#[cfg(unix)]
 use crate::secret_proxy::{ProxyConfig, SecretProxy};
+
+#[path = "secrets_ssh.rs"]
+mod ssh;
+#[cfg(all(test, unix))]
+pub(crate) use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
 
 #[doc(hidden)]
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
 #[doc(hidden)]
 pub const ENV_CONFLICT: &str =
     "Secret placeholder commands cannot set proxy variables in env or bash.env.";
-#[cfg(unix)]
 pub(crate) const PROXY_UNAVAILABLE: &str =
     "The secret proxy or its trust bundle could not be prepared; no command was started.";
 
 pub(crate) const PROXY_KEYS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
 pub(crate) const REMOVE_KEYS: [&str; 4] = ["NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"];
-#[cfg(unix)]
 pub(crate) const TRUST_KEYS: [&str; 5] = [
     "SSL_CERT_FILE",
     "CURL_CA_BUNDLE",
@@ -41,7 +40,205 @@ pub(crate) const TRUST_KEYS: [&str; 5] = [
     "GIT_SSL_CAINFO",
 ];
 
-#[doc(hidden)]
+thread_local! {
+    static LOCAL_CALL: std::cell::RefCell<Option<crate::local_secret::eligibility::EligibleCall>> = const { std::cell::RefCell::new(None) };
+    static GIT_CONTEXT: std::cell::RefCell<Option<(crate::local_secret::approval::Context, crate::local_secret::cards::CardDb)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct GitContextScope(
+    Option<(
+        crate::local_secret::approval::Context,
+        crate::local_secret::cards::CardDb,
+    )>,
+);
+impl Drop for GitContextScope {
+    fn drop(&mut self) {
+        GIT_CONTEXT.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+pub(crate) fn git_context_scope(
+    context: crate::local_secret::approval::Context,
+    db: crate::local_secret::cards::CardDb,
+) -> GitContextScope {
+    GitContextScope(GIT_CONTEXT.with(|slot| slot.replace(Some((context, db)))))
+}
+
+pub(crate) struct LocalCallScope(Option<crate::local_secret::eligibility::EligibleCall>);
+
+impl Drop for LocalCallScope {
+    fn drop(&mut self) {
+        LOCAL_CALL.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+/// The synchronous shell spawn consumes the eligibility decision made before
+/// environment merging; it must not infer a new decision from the merged env.
+pub(crate) fn local_call_scope(
+    call: Option<crate::local_secret::eligibility::EligibleCall>,
+) -> LocalCallScope {
+    LocalCallScope(LOCAL_CALL.with(|slot| slot.replace(call)))
+}
+
+pub(crate) fn prepare_local(
+    plan: &mut SpawnPlan,
+    task: &super::persistence::ResolvedTask,
+    env: &HashMap<String, String>,
+    workdir: &Path,
+) -> Result<Option<SharedRuntime>, String> {
+    let Some(call) = LOCAL_CALL.with(|slot| slot.borrow().clone()) else {
+        return Ok(None);
+    };
+    let installation = resolve_remote_https(plan, env, workdir);
+    let (git, remote_https) =
+        installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
+    let sources = GIT_CONTEXT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|(context, db)| {
+            crate::secret_proxy::GitSources::production(
+                context,
+                db,
+                call.scopes.lifetime.stamp(),
+                git?,
+                git_trust_plan(plan),
+            )
+        });
+    #[cfg(any(test, feature = "test-support"))]
+    let test_https_port = TEST_HTTPS_PORT.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let test_https_port = None;
+    let config = ProxyConfig::new(
+        vault(),
+        call.scopes.authorization.clone(),
+        call.scopes.lifetime.clone(),
+        Vec::new(),
+        crate::secret::call_context::current_secret_consent_context(),
+        test_https_port,
+        task.paths.task_id.clone(),
+    );
+    let proxy = SecretProxy::start_local(
+        config,
+        crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
+            sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
+        ),
+    )
+    .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    let bundle = task.paths.control_dir.join("git-trust.pem");
+    write_bundle(&bundle, proxy.ca_pem()).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    // The public bundle is read-only and outside the call's writable roots.
+    // Host-tier and sandbox-off calls share AFT's OS user and can undo that bit,
+    // changing only their own trust. The CA signer stays in daemon memory.
+    let mut permissions = std::fs::metadata(&bundle)
+        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?
+        .permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&bundle, permissions).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    let runtime = Arc::new(Mutex::new(Runtime {
+        ssh: None,
+        proxy,
+        bundle: bundle.clone(),
+        lifetime: call.scopes.lifetime.clone(),
+        authorization: call.scopes.authorization.clone(),
+        armed: false,
+        local: true,
+    }));
+    plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
+        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    runtime.lock().unwrap().ssh = Some(
+        ssh::Runtime::prepare(plan, &call, env, workdir)
+            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
+    );
+    #[cfg(unix)]
+    plan.prepared_task()
+        .ok_or_else(|| PROXY_UNAVAILABLE.to_owned())?
+        .set_secret_runtime(runtime.clone());
+    Ok(Some(runtime))
+}
+
+fn resolve_remote_https(
+    plan: &SpawnPlan,
+    env: &HashMap<String, String>,
+    workdir: &Path,
+) -> Option<(
+    crate::local_secret::trusted_binary::TrustedBinary,
+    crate::local_secret::trusted_binary::TrustedBinary,
+)> {
+    use crate::local_secret::{refusal::Program, trusted_binary};
+    #[cfg(target_os = "linux")]
+    if !git_caller_verifiable(plan) {
+        return None;
+    }
+    let path = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
+    #[cfg(unix)]
+    let (helper_name, git_name) = ("git-remote-https", "git");
+    #[cfg(windows)]
+    let (helper_name, git_name) = ("git-remote-https.exe", "git.exe");
+    // First Git, then its own helper: a refused first match never selects a
+    // different installation or an unrelated remote helper on PATH.
+    let git = trusted_binary::resolve_for_plan(
+        std::ffi::OsStr::new(git_name),
+        &path,
+        workdir,
+        uid,
+        plan,
+        Program::Git,
+    )
+    .ok()?;
+    if let Some(directory) = crate::secret_proxy::git_exec::exec_path(&git, plan) {
+        if let Ok(helper) = trusted_binary::verify_path_for_plan(
+            &directory.join(helper_name),
+            uid,
+            plan,
+            Program::Git,
+        ) {
+            return Some((git, helper));
+        }
+    }
+    let prefix = git.path().parent()?.parent()?;
+    [
+        "libexec/git-core",
+        "lib/git-core",
+        "mingw64/libexec/git-core",
+        "mingw32/libexec/git-core",
+    ]
+    .into_iter()
+    .find_map(|directory| {
+        trusted_binary::verify_path_for_plan(
+            &prefix.join(directory).join(helper_name),
+            uid,
+            plan,
+            Program::Git,
+        )
+        .ok()
+    })
+    .map(|helper| (git, helper))
+}
+
+fn git_trust_plan(plan: &SpawnPlan) -> SpawnPlan {
+    #[cfg(unix)]
+    if let SpawnPlan::Prepared { plan, .. } = plan {
+        return git_trust_plan(plan);
+    }
+    plan.clone()
+}
+
+#[cfg(target_os = "linux")]
+fn git_caller_verifiable(plan: &SpawnPlan) -> bool {
+    match plan {
+        SpawnPlan::Prepared { plan, .. } => git_caller_verifiable(plan),
+        SpawnPlan::RelaxedUnenforced => false,
+        SpawnPlan::Launcher { profile, .. } => profile.mode != crate::config::SandboxMode::Relaxed,
+        _ => true,
+    }
+}
+
 pub fn labels(command: &str) -> Vec<String> {
     let mut labels = Vec::new();
     for placeholder in secret_rules::placeholder::scan(command) {
@@ -152,23 +349,50 @@ pub fn preflight(
     Ok(preflight)
 }
 
-#[cfg(unix)]
 pub(crate) type SharedRuntime = Arc<Mutex<Runtime>>;
 
-#[cfg(unix)]
 #[path = "secrets_types.rs"]
 pub(crate) mod secrets_types;
-#[cfg(unix)]
 pub(crate) use secrets_types::Runtime;
-#[cfg(unix)]
 impl Runtime {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn local_for_https_proof(
+        proxy: SecretProxy,
+        bundle: PathBuf,
+        scope: crate::secret::SecretScope,
+    ) -> SharedRuntime {
+        Arc::new(Mutex::new(Self {
+            ssh: None,
+            proxy,
+            bundle,
+            lifetime: scope.clone(),
+            authorization: scope,
+            armed: false,
+            local: true,
+        }))
+    }
+
     pub(crate) fn approval_status(&self) -> Vec<String> {
-        self.proxy.approval_status()
+        let mut status = self.proxy.approval_status();
+        if let Some(ssh) = &self.ssh {
+            status.extend(ssh.status());
+        }
+        status
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn address(&self) -> std::net::SocketAddr {
         self.proxy.address()
     }
+
+    #[cfg(test)]
+    pub(crate) fn resources(&self) -> (PathBuf, bool) {
+        (self.bundle.clone(), self.proxy.has_signer())
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn ssh_endpoint(&self) -> Option<PathBuf> {
+        Some(self.ssh.as_ref()?.endpoint().to_owned())
+    }
+    #[cfg(unix)]
     pub(crate) fn arm(&mut self, pid: u32) -> Result<(), String> {
         self.proxy.arm_command(pid).map_err(|reason| {
             #[cfg(test)]
@@ -177,17 +401,91 @@ impl Runtime {
             let _ = reason;
             PROXY_UNAVAILABLE.to_owned()
         })?;
+        self.arm_ssh()?;
         self.armed = true;
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn arm_job(
+        &mut self,
+        pid: u32,
+        job: Arc<crate::local_secret::windows_job::WindowsJob>,
+    ) -> Result<(), String> {
+        self.proxy
+            .arm_job(pid, job)
+            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+        self.arm_ssh()?;
+        self.armed = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.local
+    }
+
+    fn arm_ssh(&self) -> Result<(), String> {
+        if let Some(ssh) = &self.ssh {
+            ssh.arm(
+                self.proxy
+                    .local_call_session()
+                    .ok_or_else(|| PROXY_UNAVAILABLE.to_owned())?,
+            )
+            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_command(
+        &self,
+        command: &mut std::process::Command,
+        base: &HashMap<String, String>,
+    ) {
+        command.envs(self.exec_environment_with(base));
+        if self.is_local() {
+            command.env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
+        if let Some(ssh) = self.ssh.take() {
+            ssh.stop();
+        }
         self.proxy.stop();
+        #[cfg(windows)]
+        if let Ok(metadata) = std::fs::metadata(&self.bundle) {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&self.bundle, permissions);
+        }
         let _ = std::fs::remove_file(&self.bundle);
     }
 
-    pub(crate) fn exec_environment(&self) -> Vec<(String, String)> {
+    pub(crate) fn exec_environment_with(
+        &self,
+        base: &HashMap<String, String>,
+    ) -> Vec<(String, String)> {
         let url = self.proxy.proxy_url();
+        if self.local {
+            let mut environment = base.clone();
+            crate::agent_child_env::append_secret_proxy_git_config(
+                &mut environment,
+                &url,
+                &self.bundle,
+            );
+            if let Some(ssh) = &self.ssh {
+                ssh.inject_environment(&mut environment);
+            }
+            return environment
+                .into_iter()
+                .filter(|(key, _)| {
+                    key.starts_with("GIT_CONFIG_")
+                        || key == "GIT_TERMINAL_PROMPT"
+                        || key == "AFT_MANAGED_GIT_PROXY"
+                        || key == "SSH_AUTH_SOCK"
+                })
+                .collect();
+        }
         PROXY_KEYS
             .iter()
             .map(|key| ((*key).to_owned(), url.to_string()))
@@ -201,7 +499,6 @@ impl Runtime {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.stop();
@@ -309,11 +606,13 @@ pub fn authorize(
         preflight,
         adopted: false,
         runtime: Arc::new(Mutex::new(Runtime {
+            ssh: None,
             proxy,
             bundle,
             lifetime: scopes.lifetime,
             authorization: scopes.authorization,
             armed: false,
+            local: false,
         })),
     })
 }
@@ -344,8 +643,7 @@ fn outcome_response(id: &str, labels: &[String], outcome: crate::secret::LabelOu
     }
 }
 
-#[cfg(unix)]
-fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
+pub(crate) fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
     let mut pem = Vec::new();
     let native = zeroize::Zeroizing::new(native_roots()?);
     append_public_certificates(&mut pem, &native)?;
@@ -357,11 +655,22 @@ fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
             append_public_certificates(&mut pem, &input)?;
         }
     }
+    if let Some(directories) = std::env::var_os("SSL_CERT_DIR") {
+        for directory in std::env::split_paths(&directories) {
+            let entries = std::fs::read_dir(directory).map_err(|_| ())?;
+            for entry in entries {
+                let path = entry.map_err(|_| ())?.path();
+                if path.is_file() {
+                    let input = zeroize::Zeroizing::new(std::fs::read(path).map_err(|_| ())?);
+                    let _ = append_public_certificates(&mut pem, &input);
+                }
+            }
+        }
+    }
     append_public_certificates(&mut pem, ca.as_bytes())?;
     crate::private_storage::write(path, pem).map_err(|_| ())
 }
 
-#[cfg(unix)]
 fn append_public_certificates(output: &mut Vec<u8>, input: &[u8]) -> Result<(), ()> {
     use base64::Engine;
     use rustls::pki_types::pem::PemObject;
@@ -409,25 +718,58 @@ fn native_roots() -> Result<Vec<u8>, ()> {
 
 #[cfg(target_os = "macos")]
 fn native_roots() -> Result<Vec<u8>, ()> {
-    let mut pem = Vec::new();
-    for keychain in [
-        "/System/Library/Keychains/SystemRootCertificates.keychain",
-        "/Library/Keychains/System.keychain",
-    ] {
-        let output = std::process::Command::new("/usr/bin/security")
-            .args(["find-certificate", "-a", "-p", keychain])
-            .output()
-            .map_err(|_| ())?;
-        if !output.status.success() {
-            return Err(());
+    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+    let mut certificates = std::collections::BTreeMap::new();
+    // Mirror rustls-native-certs 0.8.4/src/macos.rs:15-68: User overrides Admin
+    // overrides System, including an explicit Deny of an otherwise trusted root.
+    for domain in [Domain::User, Domain::Admin, Domain::System] {
+        let settings = TrustSettings::new(domain);
+        let Ok(iter) = settings.iter() else {
+            continue;
+        };
+        for certificate in iter {
+            let trust = settings
+                .tls_trust_settings_for_certificate(&certificate)
+                .map_err(|_| ())?
+                .unwrap_or(TrustSettingsForCertificate::TrustRoot);
+            certificates.entry(certificate.to_der()).or_insert(trust);
         }
-        pem.extend(output.stdout);
-        pem.push(b'\n');
+    }
+    macos_roots_pem(certificates)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_roots_pem(
+    certificates: std::collections::BTreeMap<
+        Vec<u8>,
+        security_framework::trust_settings::TrustSettingsForCertificate,
+    >,
+) -> Result<Vec<u8>, ()> {
+    use base64::Engine;
+    use security_framework::trust_settings::TrustSettingsForCertificate::{TrustAsRoot, TrustRoot};
+    let mut pem = Vec::new();
+    for (der, trust) in certificates {
+        if !matches!(trust, TrustRoot | TrustAsRoot) {
+            continue;
+        }
+        pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+        for line in encoded.as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
     }
     if pem.is_empty() {
-        return Err(());
+        Err(())
+    } else {
+        Ok(pem)
     }
-    Ok(pem)
+}
+
+#[cfg(windows)]
+fn native_roots() -> Result<Vec<u8>, ()> {
+    crate::secret_proxy::windows_roots::pem()
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -474,6 +816,8 @@ pub(crate) mod test_support {
             lifetime,
             authorization,
             armed: false,
+            local: false,
+            ssh: None,
         }))
     }
 
@@ -485,5 +829,292 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
         super::write_bundle(path, ca)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod local_launch_tests {
+    use super::*;
+
+    #[test]
+    fn local_ssh_disabled_or_ineligible_setup_leaves_plan_and_environment_unchanged() {
+        let _call = local_call_scope(None);
+        let root = tempfile::tempdir().unwrap();
+        let task = super::super::persistence::allocate_task_layout(root.path(), "ssh-off").unwrap();
+        let mut plan = SpawnPlan::Unsandboxed;
+        let before = format!("{plan:?}");
+        let env = HashMap::from([("SSH_AUTH_SOCK".into(), "user-socket".into())]);
+        assert!(prepare_local(&mut plan, &task, &env, root.path())
+            .unwrap()
+            .is_none());
+        assert_eq!(format!("{plan:?}"), before);
+        assert_eq!(
+            env,
+            HashMap::from([("SSH_AUTH_SOCK".into(), "user-socket".into())])
+        );
+        assert!(std::fs::read_dir(&task.paths.control_dir)
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_proxy_bundle_excludes_explicitly_distrusted_macos_roots() {
+        use rustls::pki_types::pem::PemObject;
+        use security_framework::trust_settings::TrustSettingsForCertificate::{Deny, TrustRoot};
+        let denied = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
+            "../secret_proxy/fixtures/server-auth-root.pem"
+        ))
+        .unwrap();
+        let allowed = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
+            "../secret_proxy/fixtures/code-signing-root.pem"
+        ))
+        .unwrap();
+        let mut certificates = std::collections::BTreeMap::new();
+        // User-domain deny precedes the system-domain trust for the same root.
+        certificates.entry(denied.to_vec()).or_insert(Deny);
+        certificates.entry(denied.to_vec()).or_insert(TrustRoot);
+        certificates.entry(allowed.to_vec()).or_insert(TrustRoot);
+        let pem = macos_roots_pem(certificates).unwrap();
+        let actual = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, vec![allowed]);
+    }
+
+    fn probe_plan(directory: &Path) -> SpawnPlan {
+        use std::os::unix::fs::PermissionsExt;
+        let launcher = directory.join("probe-launcher");
+        std::fs::write(&launcher, format!("#!/bin/sh\ntest \"$1\" = sandbox-launch && test \"$2\" = --profile-json || exit 9\ncase \"$3\" in *'\"mode\":\"strict\"'*) ;; *) exit 10;; esac\nprintf profile > '{}'\nshift 3\ntest \"$1\" = -- || exit 11\nshift\nexec \"$@\"\n", directory.join("used-profile").display())).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = crate::local_secret::trusted_binary::readonly_test_plan();
+        if let SpawnPlan::Launcher { launcher_path, .. } = &mut plan {
+            *launcher_path = launcher;
+        }
+        plan
+    }
+
+    fn fake_git(hang: bool) -> (tempfile::TempDir, HashMap<String, String>, PathBuf, PathBuf) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        // The trusted-binary rule rejects world-writable ancestors such as /tmp.
+        let directory =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        let exec = root.join("custom libexec");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&exec).unwrap();
+        let marker = root.join("probe-count");
+        let quote =
+            |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+        let ending = if hang {
+            "exec /bin/sleep 30".to_owned()
+        } else {
+            format!("printf '%s\\n' {}", quote(&exec))
+        };
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\ntest \"$#\" -eq 1 && test \"$1\" = --exec-path && test -z \"${{HOME+x}}${{GIT_EXEC_PATH+x}}\" || exit 7\nprintf 'call\\n' >> {}\n{ending}\n", quote(&marker))).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(
+            std::env::current_exe().unwrap(),
+            exec.join("git-remote-https"),
+        )
+        .unwrap();
+        (
+            directory,
+            HashMap::from([("PATH".into(), bin.to_string_lossy().into_owned())]),
+            exec,
+            marker,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_proxy_relaxed_profile_cannot_verify_a_git_credential_caller() {
+        let (directory, env, _, marker) = fake_git(false);
+        let mut plan = probe_plan(directory.path());
+        if let SpawnPlan::Launcher { profile, .. } = &mut plan {
+            profile.mode = crate::config::SandboxMode::Relaxed;
+        }
+        assert!(resolve_remote_https(&plan, &env, directory.path()).is_none());
+        assert!(!marker.exists());
+        assert!(!git_caller_verifiable(&SpawnPlan::RelaxedUnenforced));
+        assert!(git_caller_verifiable(&SpawnPlan::Unsandboxed));
+        assert!(git_caller_verifiable(&probe_plan(directory.path())));
+    }
+
+    #[test]
+    fn local_proxy_git_exec_path_discovers_a_custom_trusted_installation_and_caches_it() {
+        let (directory, env, exec, marker) = fake_git(false);
+        std::os::unix::fs::symlink(
+            "/bin/sh",
+            PathBuf::from(&env["PATH"]).join("git-remote-https"),
+        )
+        .unwrap();
+        let plan = probe_plan(directory.path());
+        for _ in 0..2 {
+            let (_, helper) = resolve_remote_https(&plan, &env, directory.path()).unwrap();
+            assert_eq!(
+                helper.path(),
+                exec.join("git-remote-https").canonicalize().unwrap()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "call\n",
+            "one probe per Git file identity"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("used-profile")).unwrap(),
+            "profile"
+        );
+    }
+
+    #[test]
+    fn local_proxy_refuses_untrusted_first_git_without_probing_or_selecting_a_path_helper() {
+        let (directory, env, _, marker) = fake_git(false);
+        std::os::unix::fs::symlink(
+            std::env::current_exe().unwrap(),
+            PathBuf::from(&env["PATH"]).join("git-remote-https"),
+        )
+        .unwrap();
+        assert!(resolve_remote_https(&SpawnPlan::Unsandboxed, &env, directory.path()).is_none());
+        assert!(!marker.exists(), "untrusted Git executed before refusal");
+    }
+
+    #[test]
+    fn local_proxy_drops_relative_path_entries_before_selecting_git() {
+        let (directory, mut env, _, _) = fake_git(false);
+        let relative = directory.path().join("relative");
+        std::fs::create_dir(&relative).unwrap();
+        std::fs::write(relative.join("git"), b"#!/bin/sh\nexit 9\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(relative.join("git"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        env.insert("PATH".into(), format!("relative:{}", env["PATH"]));
+        assert!(
+            resolve_remote_https(&probe_plan(directory.path()), &env, directory.path()).is_some()
+        );
+    }
+
+    #[test]
+    fn local_proxy_git_exec_path_hanging_probe_is_bounded_and_its_failure_is_cached() {
+        let (directory, env, _, marker) = fake_git(true);
+        let plan = probe_plan(directory.path());
+        let path = PathBuf::from(env.get("PATH").unwrap()).join("git");
+        let binary = crate::local_secret::trusted_binary::verify_path_for_plan(
+            &path,
+            unsafe { libc::geteuid() },
+            &plan,
+            crate::local_secret::refusal::Program::Git,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan).is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(6),
+            "the 2s probe bound was not enforced"
+        );
+        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan).is_none());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "call\n");
+        drop(directory);
+    }
+
+    #[test]
+    fn local_proxy_bundle_and_native_host_off_plans_keep_signer_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let stamp = serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+            "owner_authorized":true,"kind":"head","ref":"local-launch","scope_epoch":1
+        }))
+        .unwrap();
+        let scope = crate::secret::SecretScope::from_stamp(&stamp);
+        let call = crate::local_secret::eligibility::EligibleCall {
+            scopes: crate::secret::eligibility::CallScopes {
+                authorization: scope.clone(),
+                lifetime: scope,
+            },
+            form: crate::secret::eligibility::EligibilityForm::DirectHead,
+            upstream_ssh_auth_sock: None,
+        };
+        let _call = local_call_scope(Some(call));
+        for tier in ["off", "host", "native"] {
+            let native = tier == "native";
+            let task =
+                super::super::persistence::allocate_task_layout(&root, "local-proxy").unwrap();
+            let environment =
+                crate::sandbox_spawn::approved_payload_environment(&HashMap::new(), &root);
+            let prepared = crate::sandbox_spawn::prepare_task_payload(
+                &task,
+                b"true",
+                &root,
+                &root,
+                &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+                Path::new("/bin/sh"),
+                &environment,
+            )
+            .unwrap();
+            let policy = if native {
+                let profile = serde_json::from_value(serde_json::json!({
+                    "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION, "mode":"strict", "worker_jail":false,
+                    "data_policy":{"deny":[],"read_allow":[],"write_allow":[]},
+                    "writable_roots":[],"write_deny":[],"write_deny_nested":[],
+                    "read_allow":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":root,
+                })).unwrap();
+                SpawnPlan::launcher_for_test(profile, PathBuf::from("/aft"))
+            } else if tier == "host" {
+                SpawnPlan::Host {
+                    shell_path: PathBuf::from("/bin/sh"),
+                    environment: environment.clone(),
+                }
+            } else {
+                SpawnPlan::Unsandboxed
+            };
+            let mut plan = policy.with_prepared_task(prepared);
+            let runtime = prepare_local(&mut plan, &task, &HashMap::new(), &root)
+                .unwrap()
+                .unwrap();
+            let runtime = runtime.lock().unwrap();
+            assert!(std::fs::metadata(&runtime.bundle)
+                .unwrap()
+                .permissions()
+                .readonly());
+            assert!(std::fs::read(&runtime.bundle)
+                .unwrap()
+                .starts_with(b"-----BEGIN CERTIFICATE-----"));
+            let env = runtime
+                .exec_environment_with(&HashMap::new())
+                .into_iter()
+                .collect::<HashMap<_, _>>();
+            assert_eq!(env["GIT_CONFIG_COUNT"], "4");
+            assert_eq!(env["GIT_CONFIG_VALUE_1"], runtime.bundle.to_string_lossy());
+            assert_eq!(env["GIT_CONFIG_VALUE_2"], "");
+            assert!(!env.contains_key("GIT_ASKPASS"));
+            assert!(!env.contains_key("HTTPS_PROXY"));
+            // All files in the call-visible control directory contain only
+            // payload/public data: no CA private key or proxy URL is serialized.
+            for file in std::fs::read_dir(&task.paths.control_dir).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    let bytes = std::fs::read(file.path()).unwrap();
+                    assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE KEY"));
+                    assert!(!bytes
+                        .windows(env["GIT_CONFIG_VALUE_0"].len())
+                        .any(|bytes| bytes == env["GIT_CONFIG_VALUE_0"].as_bytes()));
+                }
+            }
+            if native {
+                let profile = plan
+                    .changed_files_read_profile()
+                    .expect("native policy lost");
+                assert!(profile.secret_proxy);
+                assert!(profile.read_allow.contains(&runtime.bundle));
+                assert!(profile.data_policy.read_allow.contains(&runtime.bundle));
+                assert!(profile.write_deny_nested.contains(&runtime.bundle));
+            } else {
+                assert!(plan.changed_files_read_profile().is_none());
+            }
+        }
     }
 }

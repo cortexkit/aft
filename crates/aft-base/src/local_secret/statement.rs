@@ -37,7 +37,7 @@ fn has_controls(text: &str) -> bool {
 
 /// Display fields may not introduce lines, invisible formatting or unbounded text.
 /// Command arguments instead use `quote_argv` to show those characters visibly.
-pub(crate) fn validate_display_text(text: &str, max_bytes: usize) -> Result<(), Refusal<'static>> {
+pub fn validate_display_text(text: &str, max_bytes: usize) -> Result<(), Refusal<'static>> {
     if text.len() > max_bytes || has_controls(text) {
         Err(invalid())
     } else {

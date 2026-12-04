@@ -107,6 +107,7 @@ pub use aft_engine::inspect;
 pub use aft_engine::lang_id;
 pub use aft_engine::live_db_files;
 pub use aft_engine::local_embed;
+pub use aft_engine::local_secret;
 pub use aft_engine::logging;
 pub use aft_engine::lsp;
 pub use aft_engine::lsp_hints;

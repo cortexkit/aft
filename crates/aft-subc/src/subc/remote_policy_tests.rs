@@ -872,6 +872,96 @@ fn context(root: &Path, storage: &Path, connection: Option<PathBuf>) -> AppConte
     context_with_user_remote(root, storage, connection, true)
 }
 
+#[test]
+fn local_secret_worker_plan_freezes_opt_in_and_off_loop_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = identity(root.path(), "local-secret-frozen-off", 7, true);
+    let ctx = context(root.path(), storage.path(), None);
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let policy_key = key(&worker, Some("worker")).unwrap();
+    assert!(saved_policy(&ctx, &policy_key)
+        .unwrap()
+        .unwrap()
+        .local_secrets
+        .is_none());
+    drop(ctx);
+    let ctx = context(root.path(), storage.path(), None);
+    ctx.update_config(|config| config.secrets.local.enabled = true);
+    let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
+    let bash = answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert!(bash["input_schema"]["properties"].get("sudo").is_none());
+    let args = json!({"command":"sudo id", "sudo":{"purpose":"Check", "expects":"Identity", "undoable":"yes"}});
+    let error = with_call_policy(&ctx, &worker, "frozen-off", "bash", args, |_| {
+        panic!("a frozen-off sudo must not dispatch")
+    })
+    .unwrap_err();
+    let expected = cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    );
+    assert_eq!(error.data["code"], expected.code);
+    assert_eq!(error.data["message"], expected.message);
+    assert_eq!(error.data["detail"], expected.detail.unwrap());
+
+    let on = identity(root.path(), "local-secret-frozen-on", 7, true);
+    let first = catalog(fetch(&plan("broca-worker")), &on, &ctx).unwrap();
+    assert!(saved_policy(&ctx, &key(&on, Some("worker")).unwrap())
+        .unwrap()
+        .unwrap()
+        .local_secrets
+        .unwrap());
+    let refetch = catalog(json!({"preset":"worker"}), &on, &ctx).unwrap();
+    assert_eq!(first["tools"], refetch["tools"]);
+    let bash = refetch["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert!(bash["input_schema"]["properties"].get("sudo").is_some());
+}
+
+#[test]
+fn local_secret_paramless_worker_is_refused_after_process_opt_out() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = identity(root.path(), "local-secret-paramless", 7, true);
+    let ctx = context(root.path(), storage.path(), None);
+    ctx.update_config(|config| config.secrets.local.enabled = true);
+    let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
+    assert!(answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap()["input_schema"]["properties"]
+        .get("sudo")
+        .is_some());
+    assert!(saved_policy(&ctx, &key(&worker, Some("worker")).unwrap())
+        .unwrap()
+        .is_none());
+    drop(ctx);
+    let off = context(root.path(), storage.path(), None);
+    let args = json!({"command":"sudo id", "sudo":{}});
+    let error = with_call_policy(&off, &worker, "paramless-off", "bash", args, |_| {
+        panic!("opted-out sudo must not dispatch")
+    })
+    .unwrap_err();
+    let expected = cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    );
+    assert_eq!(error.data["code"], expected.code);
+    assert_eq!(error.data["message"], expected.message);
+    assert_eq!(error.data["detail"], expected.detail.unwrap());
+}
+
 fn context_with_user_remote(
     root: &Path,
     storage: &Path,

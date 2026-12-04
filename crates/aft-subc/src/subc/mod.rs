@@ -235,6 +235,7 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
 mod deferred_reply;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
@@ -280,7 +281,11 @@ use root_quiesce::{
 #[cfg(test)]
 use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
+pub(crate) use secret_consent::{
+    SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
+};
 mod settings;
+
 #[cfg(test)]
 mod views_idle_checkout_tests;
 #[cfg(all(test, unix))]
@@ -4654,6 +4659,7 @@ where
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
     consent::install_subc_transport(connection_file_path);
+    let _local_secret_runtime = secret_consent::start_local_runtime(&shared_app, storage_dir);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
     let (bus_worker, bus_health) = task_scope_runtime::start_publication_services(
@@ -5043,6 +5049,7 @@ where
         tokio::select! {
             biased;
             Some(ended) = scopes_ended_rx.recv() => {
+                crate::local_secret::authorization::revoke(&ended.stamp);
                 dispatch_path_metrics.mark_frame_loop_step("run_scopes::revoke", "", 0);
                 run_scopes.revoke(&ended.stamp);
                 session_identity.end_scope(&ended.stamp, &mut push_buffer, &dispatch_path_metrics);
@@ -5131,6 +5138,7 @@ where
                         log::warn!(
                             "subc attach: daemon connection ended without Goodbye; exiting for restart"
                         );
+                        crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::ConnectionLost);
                     }
                     Some(Err(error)) => break Err(error),
@@ -5206,6 +5214,7 @@ where
                     }
                     FrameType::Goodbye if frame.header.channel == 0 => {
                         log::info!("subc attach: received channel-0 Goodbye");
+                        crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::Graceful);
                     }
                     FrameType::Goodbye => {
@@ -6349,6 +6358,7 @@ where
             lifecycle_probe.as_ref(),
         );
     }
+    crate::local_secret::authorization::runtime_ended();
     health_rollup_worker.shutdown();
     if let Some(worker) = bus_worker {
         worker.shutdown();
@@ -8596,17 +8606,9 @@ fn with_census_route_rows(
     census
 }
 
-/// The gh shim relay operation a management request names, if any.
-fn gh_relay_operation(frame: &Frame) -> Option<String> {
-    serde_json::from_slice::<Value>(&frame.body)
-        .ok()?
-        .get("op")
-        .and_then(Value::as_str)
-        .filter(|operation| crate::gh_shim_relay::is_relay_operation(operation))
-        .map(str::to_string)
-}
-
+mod gh_relay_routes;
 mod gh_relay_wait;
+use gh_relay_routes::{gh_relay_operation, gh_relay_route_scopes};
 
 /// Run the relay off-loop, retaining ownership of its terminal frame even when
 /// cancellation or drain interrupts the provider wait.
@@ -10095,6 +10097,14 @@ async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
+        let local_secrets = executor
+            .actor_context(&identity.root)
+            .is_some_and(|ctx| crate::local_secret::setting::enabled(&ctx.config()));
+        if let Some(error) =
+            tool_provider::local_secret_argument_refusal(&call.name, &call.arguments, local_secrets)
+        {
             return send_provider_error(tx, metrics, frame, error).await;
         }
         // Plugin approvals are host metadata, not model arguments. Scoped

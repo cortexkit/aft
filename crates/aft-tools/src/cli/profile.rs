@@ -3,6 +3,7 @@
 // helpers are unreferenced by construction rather than dead.
 #![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 
+use aft::process_spawn::CommandExt as _;
 use rustc_demangle::try_demangle;
 use serde::Serialize;
 #[cfg(target_os = "linux")]
@@ -1281,7 +1282,7 @@ fn profile_command_output(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .map_err(|error| ProfileError::runtime(format!("could not start {tool}: {error}")))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");

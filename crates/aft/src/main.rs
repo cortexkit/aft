@@ -1,5 +1,8 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
+
 mod standalone_input;
 
 #[cfg(test)]
@@ -289,6 +292,62 @@ mod db_unit_test_fence {
     }
 }
 
+fn is_local_secret_helper_invocation(
+    program: &std::ffi::OsStr,
+    first_arg: Option<&std::ffi::OsStr>,
+) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("aft-local-secret-helper"))
+        || first_arg == Some(std::ffi::OsStr::new("local-secret-helper"))
+}
+
+#[cfg(test)]
+mod local_secret_helper_dispatch_tests {
+    use super::is_local_secret_helper_invocation;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn explicit_helper_entry_requires_the_first_argument() {
+        let program = OsStr::new("aft");
+        assert!(is_local_secret_helper_invocation(
+            program,
+            Some(OsStr::new("local-secret-helper"))
+        ));
+        assert!(!is_local_secret_helper_invocation(program, None));
+        for arg in ["--version", "sandbox-launch", "--local-secret-helper"] {
+            assert!(!is_local_secret_helper_invocation(
+                program,
+                Some(OsStr::new(arg))
+            ));
+        }
+    }
+
+    #[test]
+    fn askpass_entry_uses_the_program_basename_not_the_prompt() {
+        for program in [
+            Path::new("aft-local-secret-helper").to_path_buf(),
+            Path::new("helpers").join("aft-local-secret-helper"),
+        ] {
+            for first_arg in [
+                None,
+                Some(OsStr::new("Password:")),
+                Some(OsStr::new("--version")),
+            ] {
+                assert!(is_local_secret_helper_invocation(
+                    program.as_os_str(),
+                    first_arg
+                ));
+            }
+        }
+        assert!(!is_local_secret_helper_invocation(
+            Path::new("aft-local-secret-helper").join("aft").as_os_str(),
+            Some(OsStr::new("Password:"))
+        ));
+    }
+}
+
 fn main() {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -371,6 +430,15 @@ fn main() {
                 std::process::exit(error.exit_code());
             }
         }
+    }
+
+    // sudo askpass receives only the prompt as an argument, so it selects the
+    // helper by executable name instead of the explicit helper-mode token.
+    let mut helper_args = std::env::args_os();
+    if helper_args.next().is_some_and(|program| {
+        is_local_secret_helper_invocation(&program, helper_args.next().as_deref())
+    }) {
+        std::process::exit(1);
     }
 
     // The detached helper must not initialize PATH: it probes in its own

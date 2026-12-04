@@ -54,3 +54,24 @@ where
     write_task_at(task, &metadata)?;
     Ok(metadata)
 }
+
+impl PersistedTask {
+    pub(crate) fn has_safe_completion_redaction_after_restart(&self) -> bool {
+        if self.completion_has_secret_placeholders != Some(false) {
+            return false;
+        }
+        if self.completion_has_non_ticket_env_secrets != Some(false) {
+            return false;
+        }
+        match self.completion_has_env_secrets {
+            Some(false) => true,
+            Some(true) => self
+                .completion_ticket_digest
+                .as_deref()
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+            None => false,
+        }
+    }
+}

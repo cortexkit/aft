@@ -3,6 +3,7 @@
 //! Provides subprocess execution with timeout protection, language-to-formatter
 //! mapping, and the `auto_format` entry point used by `write_format_validate`.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -192,10 +193,12 @@ pub fn capture_bounded_command(
     if new_process_group {
         isolate_in_process_group(&mut command);
     }
-    let child = command.spawn().map_err(|error| FormatError::Failed {
-        tool: tool.to_string(),
-        stderr: error.to_string(),
-    })?;
+    let child = command
+        .spawn_locked()
+        .map_err(|error| FormatError::Failed {
+            tool: tool.to_string(),
+            stderr: error.to_string(),
+        })?;
     wait_with_deadline_with_limit(child, tool, deadline, cancelled, capture_bytes)
 }
 

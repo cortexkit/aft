@@ -378,6 +378,13 @@ pub(super) struct RemoteCaptureNotes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
+    /// Absent in older task files. Approved sudo is direct host execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_withheld: bool,
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_call: Option<super::shell_metadata::ShellCall>,
@@ -710,6 +717,7 @@ impl PersistedTask {
             compressed,
             completion_has_secret_placeholders,
             completion_has_env_secrets: None,
+            output_withheld: false,
             completion_has_non_ticket_env_secrets: None,
             completion_ticket_digest: None,
             completion_preview: None,
@@ -717,6 +725,8 @@ impl PersistedTask {
             pty_cols: None,
             scanner_report: Vec::new(),
             sandbox_native: false,
+            execution_mode: None,
+            sudo_refusal: None,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -920,6 +930,7 @@ impl From<BashTaskRow> for PersistedTask {
             compressed: row.compressed,
             completion_has_secret_placeholders: None,
             completion_has_env_secrets: None,
+            output_withheld: false,
             completion_has_non_ticket_env_secrets: None,
             completion_ticket_digest: None,
             completion_preview: None,
@@ -927,6 +938,8 @@ impl From<BashTaskRow> for PersistedTask {
             pty_cols: None,
             scanner_report: Vec::new(),
             sandbox_native: false,
+            execution_mode: None,
+            sudo_refusal: None,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -3709,6 +3722,26 @@ mod tests {
 
     fn valid_id(suffix: u64) -> String {
         format!("bash-{suffix:016x}")
+    }
+
+    #[test]
+    fn sudo_fields_are_optional_and_older_task_readers_ignore_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let (resolved, mut task) = counted_task(directory.path());
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("execution_mode");
+        value.as_object_mut().unwrap().remove("sudo_refusal");
+        std::fs::write(&resolved.paths.json, serde_json::to_vec(&value).unwrap()).unwrap();
+        let old = read_task_at(&resolved).unwrap();
+        assert!(old.execution_mode.is_none() && old.sudo_refusal.is_none());
+        task.execution_mode = Some("host_sudo".into());
+        task.sudo_refusal = Some(crate::local_secret::refusal::SudoRefusal::PasswordRejected);
+        write_task_at(&resolved, &task).unwrap();
+        let bytes = std::fs::read(&resolved.paths.json).unwrap();
+        assert_eq!(read_scope_blind_v7(&bytes).unwrap().task_id, task.task_id);
+        let actual = read_task_at(&resolved).unwrap();
+        assert_eq!(actual.execution_mode, task.execution_mode);
+        assert_eq!(actual.sudo_refusal, task.sudo_refusal);
     }
 
     fn counted_task(storage: &Path) -> (ResolvedTask, PersistedTask) {

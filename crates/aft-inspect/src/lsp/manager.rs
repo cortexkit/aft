@@ -1,3 +1,5 @@
+mod cargo_target;
+use cargo_target::rust_cargo_target_directory;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -7104,49 +7106,6 @@ fn isolate_rust_build_dir(def: &ServerDef, root: &Path, options: &mut serde_json
     {
         options["check"]["extraEnv"]["CARGO_BUILD_BUILD_DIR"] = build.into();
     }
-}
-
-fn rust_cargo_target_directory(
-    root: &Path,
-    env: &HashMap<String, String>,
-) -> Result<PathBuf, String> {
-    let binary = env
-        .get("CARGO")
-        .cloned()
-        .or_else(|| std::env::var("CARGO").ok())
-        .unwrap_or_else(|| "cargo".into());
-    let mut command = crate::effective_path::new_command(&binary)
-        .envs(env)
-        .build();
-    command
-        .args([
-            "metadata",
-            "--offline",
-            "--no-deps",
-            "--format-version=1",
-            "--locked",
-        ])
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    crate::format::isolate_in_process_group(&mut command);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let child = command.spawn().map_err(|error| error.to_string())?;
-    let output = crate::format::wait_with_deadline(child, "cargo metadata", deadline, || false)
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() || output.truncated {
-        return Err(format!(
-            "cargo metadata exited {} or exceeded output limit",
-            output.status
-        ));
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
-    let target = metadata["target_directory"]
-        .as_str()
-        .ok_or_else(|| "cargo metadata omitted target_directory".to_string())?;
-    Ok(PathBuf::from(target))
 }
 
 fn find_project_typescript_sdk(source_file: &Path, project_root: &Path) -> Option<PathBuf> {

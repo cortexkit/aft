@@ -1,6 +1,7 @@
 //! A completed compiler check, not an idle server, is the authority behind this
 //! cache. Disk validation is fail-closed and never installs cached rows into the
 //! live diagnostics store: a cold server can publish partial results independently.
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
@@ -603,7 +604,7 @@ fn version(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1579,7 +1580,7 @@ impl CompletedRustCheck {
             .stderr(Stdio::piped());
         crate::format::isolate_in_process_group(&mut command);
         let child = command
-            .spawn()
+            .spawn_locked()
             .map_err(|error| format!("aft_inspect: cargo check could not start: {error}"))?;
         crate::format::wait_with_deadline(child, "cargo check", deadline, cancelled).map_err(
             |error| match error {

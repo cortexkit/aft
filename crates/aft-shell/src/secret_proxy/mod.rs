@@ -1,5 +1,10 @@
 pub use aft_base::secret_proxy::*;
 
+mod git;
+pub(crate) mod git_exec;
+mod git_helper;
+pub(crate) use git::Sources as GitSources;
+
 #[cfg(test)]
 #[allow(unused_imports)]
 use crate::secret::vault::SecretVault;

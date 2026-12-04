@@ -344,8 +344,8 @@ pub(crate) const READER_TOOLS: &[&str] = &[
 
 /// The settings a runner head's catalog follows, so it is offered what an
 /// OpenCode plugin head on the same settings registers. They are read from the
-/// project's resolved configuration when the catalog is fetched, and change
-/// nothing in a catalog whose request names no model.
+/// project's resolved configuration when the catalog is fetched. Local secrets
+/// also gate bash in catalogs whose request names no model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeadSettings {
     /// `bash.background`: the plugin registers `bash_watch` only while it is on.
@@ -356,6 +356,7 @@ pub(crate) struct HeadSettings {
     /// `bash.rewrite`: rewritten `cat`/`head`/`tail` commands mint hashline
     /// tags too, so the hashline wording names them only while it is on.
     pub(crate) bash_rewrite: bool,
+    pub(crate) local_secrets: bool,
 }
 
 impl HeadSettings {
@@ -364,6 +365,7 @@ impl HeadSettings {
             background_bash: config.experimental_bash_background,
             hashline: config.hashline_enabled,
             bash_rewrite: config.experimental_bash_rewrite,
+            local_secrets: crate::local_secret::setting::enabled(config),
         }
     }
 }
@@ -388,6 +390,24 @@ pub(super) fn tools_for_session(
     runon: bool,
     revision_reads: bool,
 ) -> Vec<CatalogTool> {
+    tools_for_session_with_local_secrets(
+        preset,
+        disabled,
+        powershell_available,
+        runon,
+        revision_reads,
+        false,
+    )
+}
+
+pub(super) fn tools_for_session_with_local_secrets(
+    preset: CatalogPreset,
+    disabled: &[String],
+    powershell_available: bool,
+    runon: bool,
+    revision_reads: bool,
+    local_secrets: bool,
+) -> Vec<CatalogTool> {
     served_tools(preset)
         .iter()
         .filter(|tool| powershell_available || tool.catalog.name != "powershell")
@@ -395,13 +415,7 @@ pub(super) fn tools_for_session(
         .filter(|tool| {
             tool.catalog.name != "bash_watch" || crate::tool_gate::catalog_keeps("bash", disabled)
         })
-        .map(
-            |tool| match (&tool.with_runon, runon, &tool.with_ref, revision_reads) {
-                (Some(with_runon), true, _, _) => with_runon.clone(),
-                (_, _, Some(with_ref), true) => with_ref.clone(),
-                _ => tool.catalog.clone(),
-            },
-        )
+        .map(|tool| tool.selected(runon, revision_reads, local_secrets).clone())
         .collect()
 }
 
@@ -411,17 +425,36 @@ pub(super) fn tools_for_session(
 struct ServedTool {
     catalog: CatalogTool,
     /// The same entry with bash's `runon` argument, served only to a session
-    /// that may run commands remotely. Admission validates every call against
-    /// it, so a call from either kind of session is checked the same way.
+    /// that may run commands remotely.
     with_runon: Option<CatalogTool>,
     /// The same entry with the `ref` (git revision) argument of read, outline
     /// and zoom, served only to a session whose `revision_reads` is on.
     /// Admission validates those calls against it, and the command refuses
     /// `ref` by name when the setting is off.
     with_ref: Option<CatalogTool>,
+    with_local_secrets: [Option<CatalogTool>; 2],
     /// Filled by module preparation, not by catalog discovery. Metadata only
     /// needs schemas and digests; compiling call validators can be much slower.
     validator: OnceLock<jsonschema::Validator>,
+}
+
+impl ServedTool {
+    fn selected(&self, runon: bool, revision_reads: bool, local_secrets: bool) -> &CatalogTool {
+        local_secrets
+            .then(|| self.with_local_secrets[usize::from(runon)].as_ref())
+            .flatten()
+            .or_else(|| runon.then_some(self.with_runon.as_ref()).flatten())
+            .or_else(|| revision_reads.then_some(self.with_ref.as_ref()).flatten())
+            .unwrap_or(&self.catalog)
+    }
+
+    fn maximal(&self) -> &CatalogTool {
+        self.with_local_secrets[1]
+            .as_ref()
+            .or(self.with_runon.as_ref())
+            .or(self.with_ref.as_ref())
+            .unwrap_or(&self.catalog)
+    }
 }
 
 static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }; 3];
@@ -429,12 +462,15 @@ static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }
 fn build_served_tools(preset: CatalogPreset) -> Vec<ServedTool> {
     build_tools(preset)
         .into_iter()
-        .map(|(catalog, with_runon, with_ref)| ServedTool {
-            catalog,
-            with_runon,
-            with_ref,
-            validator: OnceLock::new(),
-        })
+        .map(
+            |(catalog, with_runon, with_ref, with_local_secrets)| ServedTool {
+                catalog,
+                with_runon,
+                with_ref,
+                with_local_secrets,
+                validator: OnceLock::new(),
+            },
+        )
         .collect()
 }
 
@@ -468,11 +504,7 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                 };
                 for served in served_tools(preset).iter().chain(extras.iter().copied()) {
                     served.validator.get_or_init(|| {
-                        let tool = served
-                            .with_runon
-                            .as_ref()
-                            .or(served.with_ref.as_ref())
-                            .unwrap_or(&served.catalog);
+                        let tool = served.maximal();
                         #[cfg(test)]
                         ADMISSION_WORK.with(|count| {
                             let (catalogs, validators) = count.get();
@@ -517,7 +549,12 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
     .get_or_init(|| build_served_tools(preset))
 }
 
-type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);
+type ServedVariants = (
+    CatalogTool,
+    Option<CatalogTool>,
+    Option<CatalogTool>,
+    [Option<CatalogTool>; 2],
+);
 
 fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
     #[cfg(test)]
@@ -594,7 +631,16 @@ fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
                 .map(|(schema, description)| entry(schema, description));
             let with_ref = manifest::revision_tool(&name)
                 .map(|(schema, description)| entry(schema, description));
-            (entry(schema, description), with_runon, with_ref)
+            let with_local_secrets = [false, true].map(|remote_runs| {
+                manifest::local_secret_tool(preset_name, &name, remote_runs)
+                    .map(|(schema, description)| entry(schema, description))
+            });
+            (
+                entry(schema, description),
+                with_runon,
+                with_ref,
+                with_local_secrets,
+            )
         })
         .collect()
 }
@@ -662,6 +708,7 @@ static RUNNER_HEAD_TOOLS: LazyLock<RunnerHeadTools> = LazyLock::new(|| {
         catalog,
         with_runon: None,
         with_ref: None,
+        with_local_secrets: [None, None],
         validator: OnceLock::new(),
     };
     let (schema, description) = manifest::preset_tool(CatalogPreset::Head.name(), "bash_watch")
@@ -756,6 +803,7 @@ impl HeadSettings {
         background_bash: true,
         hashline: false,
         bash_rewrite: true,
+        local_secrets: false,
     };
 }
 
@@ -1396,12 +1444,13 @@ fn render_catalog_answer(
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let (runon, revision_reads) = offers;
-    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session(
+    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session_with_local_secrets(
         preset,
         disabled,
         powershell_available,
         runon,
         revision_reads,
+        options.head.local_secrets,
     ));
     let model = requested_model_id(&request);
     if let Some(model) = model {
@@ -4673,6 +4722,17 @@ pub(super) fn admit_arguments(
     admit_arguments_for(call, role, check_pin, false)
 }
 
+/// Check the process opt-in before general schema admission. The same helper
+/// runs off-loop against a worker's frozen choice before dispatch.
+pub(super) fn local_secret_argument_refusal(
+    name: &str,
+    arguments: &Value,
+    enabled: bool,
+) -> Option<ErrorBody> {
+    (name == "bash" && !enabled && arguments.get("sudo").is_some())
+        .then(|| errors::invalid_request("sudo", "argument is absent from the served schema"))
+}
+
 /// [`admit_arguments`] for a route whose head catalog may have served the
 /// hashline `edit` when `hashline_route`. Which arm it served is recorded in
 /// aft.db (see [`record_runner_head_edit_mode`]), which admission runs too
@@ -4701,15 +4761,12 @@ fn admit_arguments_for(
             .find(|tool| tool.catalog.name == call.name)
             .expect("admitted tool has a schema")
     };
-    // A bash call is checked against the schema with `runon`: whether the
-    // session may run remotely is decided when the call runs, by name. A
+    // A bash call is checked against the maximal schema. The process opt-in
+    // gate runs before admission, and the frozen local-secret choice and remote
+    // policy are checked again off-loop before dispatch. A
     // read, outline or zoom call is checked against the schema with `ref` the
     // same way; the command refuses `ref` while `revision_reads` is off.
-    let tool = served
-        .with_runon
-        .as_ref()
-        .or(served.with_ref.as_ref())
-        .unwrap_or(&served.catalog);
+    let tool = served.maximal();
     if let Some(encoded) = call.schema_pin.as_ref().filter(|_| check_pin) {
         versions::admit_pin(call, encoded, role, served, tool, hashline_edit)?;
     }
@@ -5084,7 +5141,7 @@ mod tests {
     #[test]
     fn tool_views_table_covers_all_current_schema_variants() {
         for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
-            for (base, remote, revision) in build_tools(preset) {
+            for (base, remote, revision, _) in build_tools(preset) {
                 for tool in std::iter::once(base).chain(remote).chain(revision) {
                     if !matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch") {
                         continue;
@@ -5165,6 +5222,64 @@ mod tests {
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn local_secret_catalogs_compose_without_changing_off_bytes() {
+        const APPROVED: &str = "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
+        for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
+            for runon in [false, true] {
+                for revision_reads in [false, true] {
+                    let off = tools_for_session(preset, &[], true, runon, revision_reads);
+                    assert_eq!(
+                        serde_json::to_vec(&off).unwrap(),
+                        serde_json::to_vec(&tools_for_session_with_local_secrets(
+                            preset,
+                            &[],
+                            true,
+                            runon,
+                            revision_reads,
+                            false
+                        ))
+                        .unwrap()
+                    );
+                    let on = tools_for_session_with_local_secrets(
+                        preset,
+                        &[],
+                        true,
+                        runon,
+                        revision_reads,
+                        true,
+                    );
+                    for (off, on) in off.iter().zip(&on) {
+                        if off.name != "bash" {
+                            assert_eq!(
+                                serde_json::to_vec(off).unwrap(),
+                                serde_json::to_vec(on).unwrap()
+                            );
+                            continue;
+                        }
+                        assert!(off.input_schema["properties"].get("sudo").is_none());
+                        assert_eq!(
+                            on.input_schema["properties"]["sudo"]["required"],
+                            json!(["purpose", "expects", "undoable"])
+                        );
+                        assert_eq!(on.input_schema["properties"].get("runon").is_some(), runon);
+                        assert_eq!(
+                            on.description.as_ref().unwrap().matches(APPROVED).count(),
+                            1
+                        );
+                        assert!(!off.description.as_ref().unwrap().contains(APPROVED));
+                        let mut stripped = on.input_schema.clone();
+                        stripped["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("sudo");
+                        assert_eq!(stripped, off.input_schema);
+                    }
+                }
+            }
         }
     }
 
@@ -6018,6 +6133,7 @@ mod tests {
             background_bash: flag("background_bash", defaults.background_bash),
             hashline: flag("hashline", defaults.hashline),
             bash_rewrite: flag("bash_rewrite", defaults.bash_rewrite),
+            local_secrets: flag("local_secrets", defaults.local_secrets),
         }
     }
 

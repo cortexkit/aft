@@ -97,6 +97,8 @@ pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static Cata
                 Some(&tool.catalog),
                 tool.with_ref.as_ref(),
                 tool.with_runon.as_ref(),
+                tool.with_local_secrets[0].as_ref(),
+                tool.with_local_secrets[1].as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -202,6 +204,8 @@ pub(super) fn admit_pin(
         Some(&served.catalog),
         served.with_runon.as_ref(),
         served.with_ref.as_ref(),
+        served.with_local_secrets[0].as_ref(),
+        served.with_local_secrets[1].as_ref(),
     ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,

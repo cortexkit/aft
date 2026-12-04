@@ -913,3 +913,230 @@ fn agent_commands_local_shell_roots_and_cpu_are_declared_but_internal_children_a
         }
     });
 }
+
+#[test]
+fn local_secret_scrub_spawn_paths_cover_prior_background_and_later_file_output() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    registry.set_local_secret_scrubbing(true);
+    let password = b"file-password-9387";
+    fs::write(root.path().join("password"), password).unwrap();
+    let earlier = spawn(
+        &registry,
+        root.path(),
+        "while [ ! -f release ]; do sleep 0.01; done; cat password; cat password >&2",
+        true,
+    );
+    let scope = serde_json::from_value(serde_json::json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "ref":"spawn-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+    }))
+    .unwrap();
+    let label = registry
+        .register_local_secret_mask(
+            "spawn-contract",
+            &scope,
+            "0123456789abcdef0123456789abcdef",
+            password,
+        )
+        .unwrap();
+    fs::write(root.path().join("release"), b"go").unwrap();
+    wait_done(&registry, &earlier);
+    let expected = secret_rules::scrub::placeholder_for(&label);
+    let earlier_task = registry.task(&earlier).unwrap();
+    assert_eq!(fs::read(&earlier_task.paths.stdout).unwrap(), expected);
+    assert_eq!(fs::read(&earlier_task.paths.stderr).unwrap(), expected);
+    for background in [false, true] {
+        let id = spawn(
+            &registry,
+            root.path(),
+            "(sleep 0.05; cat password; cat password >&2) &",
+            background,
+        );
+        wait_done(&registry, &id);
+        let task = registry.task(&id).unwrap();
+        assert_eq!(fs::read(&task.paths.stdout).unwrap(), expected);
+        assert_eq!(fs::read(&task.paths.stderr).unwrap(), expected);
+        let reply = registry
+            .status(
+                &id,
+                "spawn-contract",
+                Some(root.path()),
+                Some(root.path()),
+                8192,
+            )
+            .unwrap();
+        assert!(!reply.output_preview.contains("file-password-9387"));
+    }
+    let pty_id = registry
+        .spawn_pty_with_shell(
+            SpawnPlan::Unsandboxed,
+            "cat password",
+            super::super::BashShell::Bash,
+            PathBuf::from("/bin/bash"),
+            "spawn-contract".into(),
+            root.path().into(),
+            HashMap::new(),
+            super::super::HardKill::After(Duration::from_secs(30)),
+            None,
+            root.path().into(),
+            4,
+            false,
+            false,
+            Some(root.path().into()),
+            24,
+            80,
+        )
+        .unwrap();
+    wait_done(&registry, &pty_id);
+    assert_eq!(
+        fs::read(&registry.task(&pty_id).unwrap().paths.pty).unwrap(),
+        expected
+    );
+    registry.shutdown();
+}
+
+#[test]
+fn local_secret_scrub_spawn_off_and_empty_masks_preserve_bytes() {
+    for enabled in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        registry.set_local_secret_scrubbing(enabled);
+        for background in [false, true] {
+            let id = spawn(
+                &registry,
+                root.path(),
+                "printf 'plain\\000\\377\\r\\n'; printf 'error\\000\\377\\r\\n' >&2",
+                background,
+            );
+            wait_done(&registry, &id);
+            let task = registry.task(&id).unwrap();
+            assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"plain\0\xff\r\n");
+            assert_eq!(fs::read(&task.paths.stderr).unwrap(), b"error\0\xff\r\n");
+        }
+        registry.shutdown();
+    }
+}
+
+#[test]
+fn local_secret_scrub_exhausted_separators_withhold_streams_and_render_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    registry.set_local_secret_scrubbing(true);
+    let scope = serde_json::from_value(serde_json::json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "ref":"exhausted-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+    }))
+    .unwrap();
+    registry
+        .register_local_secret_mask(
+            "spawn-contract",
+            &scope,
+            "0123456789abcdef0123456789abcdef",
+            b"c",
+        )
+        .unwrap();
+    registry
+        .register_local_secret_mask(
+            "spawn-contract",
+            &scope,
+            "1123456789abcdef0123456789abcdef",
+            &(0x20..=0x7e).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+    let id = spawn(
+        &registry,
+        root.path(),
+        "printf 'secret c'; printf 'secret c' >&2",
+        false,
+    );
+    wait_done(&registry, &id);
+    let task = registry.task(&id).unwrap();
+    assert!(fs::read(&task.paths.stdout).unwrap().is_empty());
+    assert!(fs::read(&task.paths.stderr).unwrap().is_empty());
+    let reply = registry
+        .status(
+            &id,
+            "spawn-contract",
+            Some(root.path()),
+            Some(root.path()),
+            8192,
+        )
+        .unwrap();
+    assert!(task.state.lock().unwrap().metadata.output_withheld);
+    assert!(reply
+        .output_preview
+        .contains(crate::local_secret::refusal::OUTPUT_WITHHELD_NOTICE));
+    assert_eq!(
+        crate::local_secret::refusal::OUTPUT_WITHHELD_NOTICE,
+        "Output withheld: it could contain an approved secret that AFT can't mask safely here."
+    );
+    registry.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_secret_scrub_timeout_keeps_term_tail_and_bounds_escaped_pipe_drain() {
+    struct Escaped(i32);
+    impl Drop for Escaped {
+        fn drop(&mut self) {
+            unsafe {
+                libc::killpg(self.0, libc::SIGKILL);
+            }
+        }
+    }
+    for enabled in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        registry.set_local_secret_scrubbing(enabled);
+        // AFT's wrapper shell is the group leader and dies immediately on TERM.
+        // terminate_pgid_with ends the grace when that leader exits, so stop the
+        // wrapper to give the payload's TERM handler its window. This fixture
+        // tests output masking and drain, not the termination grace policy.
+        let command = r#"trap 'printf TERM-OUT; printf TERM-ERR >&2; touch term-handled; exit 0' TERM; kill -STOP "$PPID"; setsid /bin/sh -c 'echo $$ > escaped-pid; touch escaped-ready; sleep 30' & while [ ! -f escaped-ready ]; do sleep 0.01; done; touch parent-ready; while :; do sleep 0.05; done"#;
+        let id = spawn(&registry, root.path(), command, false);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !root.path().join("parent-ready").exists() {
+            assert!(
+                Instant::now() < until,
+                "shell did not install its TERM trap"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let escaped = Escaped(
+            fs::read_to_string(root.path().join("escaped-pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let began = Instant::now();
+        registry.kill_for_timeout(&id, "spawn-contract").unwrap();
+        assert!(
+            began.elapsed() < super::super::process::TERMINATE_GRACE * 2 + Duration::from_secs(1)
+        );
+        assert!(registry.is_task_terminal(&id));
+        assert_eq!(
+            unsafe { libc::kill(escaped.0, 0) },
+            0,
+            "escaped descendant must still hold the pipe past the kill"
+        );
+        let task = registry.task(&id).unwrap();
+        assert_eq!(
+            fs::read(&task.paths.stdout).unwrap(),
+            b"TERM-OUT",
+            "scrubbing={enabled}, elapsed={:?}, trap_handled={}, stderr={:?}",
+            began.elapsed(),
+            root.path().join("term-handled").exists(),
+            fs::read(&task.paths.stderr).unwrap(),
+        );
+        assert!(
+            String::from_utf8_lossy(&fs::read(&task.paths.stderr).unwrap()).contains("TERM-ERR")
+        );
+        if enabled {
+            assert!(registry.inner.local_secret_masks.pipes_done(&id));
+        }
+        drop(escaped);
+        registry.shutdown();
+    }
+}

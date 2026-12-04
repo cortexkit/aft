@@ -164,8 +164,20 @@ impl Drop for Server {
     }
 }
 
+type TestUpstream = Arc<
+    dyn Fn(
+            Request<Incoming>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<Body>> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl Server {
     pub async fn new(mode: &'static str) -> Self {
+        Self::with_upstream(mode, None).await
+    }
+
+    async fn with_upstream(mode: &'static str, upstream: Option<TestUpstream>) -> Self {
         crate::platform_tls::install_default_provider();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -237,6 +249,7 @@ impl Server {
                 let overlap = overlap.clone();
                 let seen_tls = seen_tls.clone();
                 let release_tls = release_tls.clone();
+                let upstream = upstream.clone();
                 tokio::spawn(async move {
                     if mode == "delay-h1" {
                         seen_tls.notify_one();
@@ -269,7 +282,11 @@ impl Server {
                     let service = service_fn(move |mut request: Request<Incoming>| {
                         let recorded = recorded.clone();
                         let overlap = overlap.clone();
+                        let upstream = upstream.clone();
                         async move {
+                            if let Some(upstream) = upstream {
+                                return Ok::<_, std::convert::Infallible>(upstream(request).await);
+                            }
                             let upgrade = if mode.starts_with("ws") {
                                 Some(hyper::upgrade::on(&mut request))
                             } else {
@@ -302,6 +319,29 @@ impl Server {
                                 response
                                     .headers_mut()
                                     .insert("x-echo", HeaderValue::from_bytes(K1).unwrap());
+                                return Ok::<_, std::convert::Infallible>(response);
+                            }
+                            if mode.starts_with("git") {
+                                let applied = parts.headers.contains_key("authorization");
+                                let mut response = Response::new(full(Bytes::from(if applied {
+                                    let header = parts.headers["authorization"].as_bytes();
+                                    [K1, b"|", &header[6..]].concat()
+                                } else {
+                                    b"original challenge".to_vec()
+                                })));
+                                *response.status_mut() = if mode == "git-public" {
+                                    StatusCode::OK
+                                } else if !applied || mode == "git-reject401" {
+                                    StatusCode::UNAUTHORIZED
+                                } else if mode == "git-reject403" {
+                                    StatusCode::FORBIDDEN
+                                } else {
+                                    StatusCode::OK
+                                };
+                                response.headers_mut().insert(
+                                    "www-authenticate",
+                                    HeaderValue::from_static("Basic realm=git"),
+                                );
                                 return Ok::<_, std::convert::Infallible>(response);
                             }
                             if mode == "redirect"
@@ -532,7 +572,9 @@ pub struct Client {
 impl Client {
     pub fn spawn(proxy: &SecretProxy, server: &Server) -> Self {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(
+            crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image().path(),
+        );
         command
             .args([
                 "--exact",
@@ -737,6 +779,19 @@ fn client_child() {
                     return Ok(json!({"ok":true,"alpn":alpn}));
                 }
                 let index = value["connection"].as_u64().map(|v| v as usize).unwrap_or(senders.len().saturating_sub(1));
+                if value["op"] == "new-peer" {
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "secret_proxy::tests::client_child", "--nocapture"])
+                        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| ())?;
+                    let mut input = child.stdin.take().ok_or(())?;
+                    writeln!(input, "{}", json!({"op":"connect","h2":true})).map_err(|_| ())?;
+                    let mut request = value.clone();
+                    request["op"] = json!("request");
+                    writeln!(input, "{request}").map_err(|_| ())?;
+                    drop(input);
+                    let output = child.wait_with_output().map_err(|_| ())?;
+                    return String::from_utf8_lossy(&output.stdout).lines().filter_map(child_reply).last().ok_or(());
+                }
                 let sender = senders.get_mut(index).ok_or(())?;
                 if value["op"] == "many" {
                     let Sender::H2(sender, _) = sender else { return Err(()); };

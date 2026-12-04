@@ -105,6 +105,7 @@ windows-sys = { version = "0.61", features = [
 rustc-demangle = "0.1"
 
 [dev-dependencies]
+cingulate-decode = { git = "https://github.com/cortexkit/cingulate", rev = "f76a4ec7288fcfa56dd5a13fdf3b916fa1a37d72" }
 # The app catalog checker belongs to view tests, not the shipped tool provider.
 cortexkit-occipital-lang = "=0.1.15"
 cortexkit-occipital-registry = "=0.1.8"

@@ -1,0 +1,411 @@
+use super::*;
+use crate::local_secret::{approval, cards, ssh_agent::Login};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+
+fn put_string(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+    fn bytes(&mut self, count: usize) -> Option<&'a [u8]> {
+        let bytes = self.0.get(..count)?;
+        self.0 = &self.0[count..];
+        Some(bytes)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.bytes(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.bytes(4)?.try_into().ok()?))
+    }
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let count = self.u32()? as usize;
+        self.bytes(count)
+    }
+    fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn verify_signature(public: &[u8], data: &[u8], signature: &[u8]) {
+    let mut public = Reader::new(public);
+    assert_eq!(public.string(), Some(b"ssh-ed25519".as_slice()));
+    let key = ring::signature::UnparsedPublicKey::new(
+        &ring::signature::ED25519,
+        public.string().unwrap(),
+    );
+    assert!(public.done());
+    let mut signature = Reader::new(signature);
+    assert_eq!(signature.string(), Some(b"ssh-ed25519".as_slice()));
+    let bytes = signature.string().unwrap();
+    assert!(signature.done());
+    key.verify(data, bytes).unwrap();
+}
+
+fn key() -> ssh_key::PrivateKey {
+    ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap()
+}
+
+fn signature(key: &ssh_key::PrivateKey, data: &[u8]) -> Vec<u8> {
+    use ssh_signature::Signer;
+    let signature: ssh_key::Signature = key.try_sign(data).unwrap();
+    signature.try_into().unwrap()
+}
+
+fn receive(socket: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    socket.read_exact(&mut length)?;
+    let size = u32::from_be_bytes(length) as usize;
+    assert!(size <= 1_048_576);
+    let mut bytes = vec![0; size];
+    socket.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn exchange(socket: &mut UnixStream, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut framed = Vec::new();
+    put_string(&mut framed, bytes);
+    socket.write_all(&framed)?;
+    receive(socket)
+}
+
+struct Upstream {
+    socket: PathBuf,
+    signs: Arc<AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _root: tempfile::TempDir,
+}
+
+impl Upstream {
+    fn new(private: ssh_key::PrivateKey) -> Self {
+        let root = tempfile::tempdir_in(crate::local_secret::helper::socket_parent()).unwrap();
+        let socket = root.path().join("upstream.sock");
+        let server = UnixListener::bind(&socket).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let signs = Arc::new(AtomicUsize::new(0));
+        let count = signs.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match server.accept() {
+                    Ok((mut socket, _)) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let request = receive(&mut socket).unwrap();
+                        let public = private.public_key().to_bytes().unwrap();
+                        let mut response = Vec::new();
+                        match request[0] {
+                            11 => {
+                                response.push(12);
+                                response.extend_from_slice(&1u32.to_be_bytes());
+                                put_string(&mut response, &public);
+                                put_string(&mut response, b"fake upstream");
+                            }
+                            13 => {
+                                let mut reader = Reader::new(&request[1..]);
+                                assert_eq!(reader.string(), Some(public.as_slice()));
+                                let data = reader.string().unwrap();
+                                let signed = signature(&private, data);
+                                assert_eq!(reader.u32(), Some(0));
+                                assert!(reader.done());
+                                count.fetch_add(1, Ordering::SeqCst);
+                                response.push(14);
+                                put_string(&mut response, &signed);
+                            }
+                            other => panic!("unexpected upstream operation {other}"),
+                        }
+                        let mut framed = Vec::new();
+                        put_string(&mut framed, &response);
+                        socket.write_all(&framed).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("upstream accept: {error}"),
+                }
+            }
+        });
+        Self {
+            socket,
+            signs,
+            stop,
+            thread: Some(thread),
+            _root: root,
+        }
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Cards(Mutex<Vec<serde_json::Value>>);
+
+impl approval::Consent for Cards {
+    fn request<'a>(
+        &'a self,
+        params: serde_json::Value,
+        _: Option<&'a crate::local_secret::sealed_text::SealedText>,
+    ) -> approval::ApprovalFuture<'a, String> {
+        Box::pin(async move {
+            approval::validate_filed_card(&params).unwrap();
+            let mut requests = self.0.lock().unwrap();
+            requests.push(params);
+            Ok(format!("ssh-wire-{}", requests.len()))
+        })
+    }
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, serde_json::Value> {
+        Box::pin(async move {
+            Ok(
+                json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answer":{"choice_id":"once"}}),
+            )
+        })
+    }
+    fn withdraw<'a>(
+        &'a self,
+        _: &'a cards::PendingCard,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = cards::Withdrawal> + Send + 'a>> {
+        Box::pin(async { cards::Withdrawal::Replied })
+    }
+}
+
+#[test]
+fn local_ssh_client() {
+    let Some(path) = std::env::var_os("AFT_SSH_WIRING_RESULT") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let socket = std::env::var_os("SSH_AUTH_SOCK").expect("managed socket missing");
+    std::fs::write(path.with_extension("socket"), socket.as_encoded_bytes()).unwrap();
+    if let Some(other) = std::env::var_os("AFT_SSH_WIRING_OTHER") {
+        let mut outsider = UnixStream::connect(other).unwrap();
+        outsider
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(
+            exchange(&mut outsider, &[11]).is_err(),
+            "another call's socket accepted this caller"
+        );
+    }
+    let mut socket = UnixStream::connect(socket).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let listed = exchange(&mut socket, &[11]).unwrap();
+    let mut reader = Reader::new(&listed);
+    assert_eq!(reader.byte(), Some(12));
+    assert_eq!(reader.u32(), Some(1));
+    let public = reader.string().unwrap().to_vec();
+    assert_eq!(reader.string(), Some(b"fake upstream".as_slice()));
+    assert!(reader.done());
+    let host =
+        ssh_key::PrivateKey::from_openssh(std::fs::read(path.with_extension("host")).unwrap())
+            .unwrap();
+    let mut bind = vec![27];
+    put_string(&mut bind, b"session-bind@openssh.com");
+    put_string(&mut bind, &host.public_key().to_bytes().unwrap());
+    put_string(&mut bind, b"bound session");
+    put_string(&mut bind, &signature(&host, b"bound session"));
+    bind.push(0);
+    assert_eq!(exchange(&mut socket, &bind).unwrap(), [6]);
+    let mut data = Vec::new();
+    put_string(&mut data, b"bound session");
+    data.push(50);
+    put_string(&mut data, b"alice");
+    put_string(&mut data, b"ssh-connection");
+    put_string(&mut data, b"publickey");
+    data.push(1);
+    put_string(&mut data, b"ssh-ed25519");
+    put_string(&mut data, &public);
+    let mut sign = vec![13];
+    put_string(&mut sign, &public);
+    put_string(&mut sign, &data);
+    sign.extend_from_slice(&0u32.to_be_bytes());
+    let signed = exchange(&mut socket, &sign).unwrap();
+    let mut reader = Reader::new(&signed);
+    assert_eq!(reader.byte(), Some(14));
+    verify_signature(&public, &data, reader.string().unwrap());
+    assert!(reader.done());
+    std::fs::write(&path, b"verified").unwrap();
+    while !path.with_extension("release").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_file(path: &Path, ctx: &AppContext, task: &str, root: &Path) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        if start.elapsed() >= Duration::from_secs(20) {
+            let storage = crate::bash_background::task_storage_dir(ctx);
+            let status = ctx
+                .bash_background()
+                .status(
+                    task,
+                    "sandbox-spawn-test",
+                    Some(root),
+                    Some(&storage),
+                    16384,
+                )
+                .unwrap();
+            panic!("no fixture result at {}: {status:?}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
+    let storage = crate::bash_background::task_storage_dir(ctx);
+    let start = std::time::Instant::now();
+    loop {
+        let status = ctx
+            .bash_background()
+            .status(task, "sandbox-spawn-test", Some(root), Some(&storage), 4096)
+            .unwrap();
+        if status.info.status.is_terminal() {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "task failed to finish: {status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    let host = key();
+    std::fs::write(
+        home.join(".ssh/known_hosts"),
+        format!("example.com {}\n", host.public_key().to_openssh().unwrap()),
+    )
+    .unwrap();
+    let upstream = Upstream::new(key());
+    let ctx = spawn_test_context(root.path(), storage.path());
+    ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
+    ctx.update_config(|config| {
+        config.secrets.local.enabled = true;
+        config.bash.env.insert(
+            "SSH_AUTH_SOCK".into(),
+            upstream.socket.to_str().unwrap().into(),
+        );
+    });
+    let image = crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image();
+    let cards = Arc::new(Cards::default());
+    let (_lost, lost) = tokio::sync::watch::channel(false);
+    let setup = crate::bash_background::secrets::SshTestSetup {
+        consent: cards.clone(),
+        vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
+        lost,
+        image: image.clone(),
+        home,
+        login: Login {
+            target: crate::local_secret::statement::SshTarget {
+                user: "alice".into(),
+                host: "example.com".into(),
+                port: 22,
+            },
+            argv: vec!["ssh".into(), "alice@example.com".into()],
+            cwd: root.path().to_owned(),
+            identity_files: Vec::new(),
+        },
+    };
+    let command = format!(
+        "'{}' --exact commands::bash::tests::ssh_wiring::local_ssh_client --nocapture",
+        image.path().display().to_string().replace('\'', "'\\''")
+    );
+    let stamp = serde_json::from_value(json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
+    }))
+    .unwrap();
+    let mut tasks = Vec::new();
+    let mut sockets = Vec::new();
+    crate::subc::with_secret_identity_for_test(root.path(), stamp, || {
+        crate::bash_background::secrets::with_ssh_test_setup(setup, || {
+            for index in 0..2 {
+                let result = root.path().join(format!("call-{index}"));
+                std::fs::write(
+                    result.with_extension("host"),
+                    host.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
+                )
+                .unwrap();
+                let mut request = spawn_test_request("ssh-wiring", &command, true);
+                request.params["params"]["timeout"] = json!(30000);
+                request.params["params"]["env"] = json!({"AFT_SSH_WIRING_RESULT":result});
+                if let Some(socket) = sockets.first() {
+                    request.params["params"]["env"]["AFT_SSH_WIRING_OTHER"] = json!(socket);
+                }
+                let response = handle(&request, &ctx);
+                assert!(response.success, "{:?}", response.data);
+                tasks.push(response.data["task_id"].as_str().unwrap().to_owned());
+                wait_for_file(&result, &ctx, tasks.last().unwrap(), root.path());
+                assert_eq!(std::fs::read(&result).unwrap(), b"verified");
+                let socket = PathBuf::from(
+                    std::fs::read_to_string(result.with_extension("socket")).unwrap(),
+                );
+                assert!(socket.exists());
+                assert_ne!(socket, upstream.socket);
+                sockets.push(socket);
+            }
+        });
+    });
+    assert_ne!(sockets[0], sockets[1]);
+    assert_eq!(upstream.signs.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        cards.0.lock().unwrap().len(),
+        2,
+        "each once approval must reach the broker"
+    );
+    for (index, task) in tasks.iter().enumerate() {
+        std::fs::write(root.path().join(format!("call-{index}.release")), b"go").unwrap();
+        await_terminal(&ctx, root.path(), task);
+        assert!(!sockets[index].exists());
+        assert!(!sockets[index].parent().unwrap().exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let launcher = cortexkit_test_support::cargo_profile_dir_of(&std::env::current_exe().unwrap())
+        .unwrap()
+        .join("aft");
+    assert!(launcher.is_file(), "native aft launcher must be built");
+    let _launcher = crate::sandbox_spawn::install_sandbox_launcher_for_test(root.path(), launcher);
+    let ctx = spawn_test_context(root.path(), storage.path());
+    ctx.update_config(|config| {
+        config.secrets.local.enabled = true;
+        config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+    });
+    let request = spawn_test_request("ssh-seatbelt", "/usr/bin/ssh-add -l >/dev/null 2>&1; result=$?; test $result -eq 1 && test -S \"$SSH_AUTH_SOCK\" && printf 'live-agent-connected\\n'", false);
+    let output = with_local_secret_head(root.path(), || {
+        bash_output_for_test(&ctx, root.path(), &request, false)
+    });
+    // ssh-add reaches the socket, but AFT allows only the checked ssh executable
+    // to list identities. A connection failure would instead return exit code 2.
+    assert!(output.contains("live-agent-connected"), "{output}");
+}

@@ -1017,6 +1017,7 @@ pub(crate) async fn confirm_secret_rebind_for_test(
 }
 
 fn fence_confirmed_end(executor: &Executor, stamp: &ScopeStamp) {
+    crate::local_secret::authorization::revoke(stamp);
     for ctx in executor.actor_contexts() {
         ctx.bash_background().fence_scope_end(stamp);
     }

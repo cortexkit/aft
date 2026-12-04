@@ -4,6 +4,8 @@
 //! while it serves requests. Its children must keep using the startup image.
 //! Standalone hosts use versioned paths and retain normal executable discovery.
 
+#[cfg(target_os = "macos")]
+use crate::process_spawn::CommandExt as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -511,7 +513,14 @@ fn materialize(
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match link(source_path, destination) {
+    // A hard link shares the install's inode. Copy group- or other-writable
+    // images so another user cannot rewrite the pin through the install path.
+    let linked = if source.metadata()?.mode() & 0o022 != 0 {
+        Err(io::ErrorKind::PermissionDenied.into())
+    } else {
+        link(source_path, destination)
+    };
+    match linked {
         Ok(()) => {
             let held = source.metadata()?;
             let linked = std::fs::metadata(destination)?;
@@ -580,7 +589,7 @@ fn warm_new_image(image: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
+        .spawn_locked()
     {
         Ok(child) => child,
         Err(error) => {
@@ -1040,12 +1049,37 @@ pub mod tests {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
+    fn pinned_executable_writable_install_gets_a_private_copy() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for mode in [0o775, 0o757] {
+            let storage = tempfile::tempdir().unwrap();
+            let source_path = storage.path().join("deploy");
+            let destination = storage.path().join("aft");
+            std::fs::write(&source_path, b"original image").unwrap();
+            std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut source = std::fs::File::open(&source_path).unwrap();
+            materialize(&source_path, &mut source, &destination, |_, _| {
+                panic!("a writable install must not be hard-linked")
+            })
+            .unwrap();
+            let held = source.metadata().unwrap();
+            let copied = destination.metadata().unwrap();
+            assert_ne!((held.dev(), held.ino()), (copied.dev(), copied.ino()));
+            assert_eq!(copied.permissions().mode() & 0o777, 0o500);
+            assert_eq!(held.permissions().mode() & 0o777, mode);
+            assert_eq!(std::fs::read(&destination).unwrap(), b"original image");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pinned_executable_hard_link_holds_original_inode_after_replacement() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let storage = tempfile::tempdir().unwrap();
         let source_path = storage.path().join("deploy");
         let destination = storage.path().join("aft");
         std::fs::write(&source_path, b"original image").unwrap();
+        std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut source = std::fs::File::open(&source_path).unwrap();
         materialize(&source_path, &mut source, &destination, |from, to| {
             std::fs::hard_link(from, to)
@@ -1054,6 +1088,10 @@ pub mod tests {
         assert_eq!(
             source.metadata().unwrap().ino(),
             destination.metadata().unwrap().ino()
+        );
+        assert_eq!(
+            destination.metadata().unwrap().permissions().mode() & 0o777,
+            0o755
         );
         let replacement = storage.path().join("new-build");
         std::fs::write(&replacement, b"replacement image").unwrap();

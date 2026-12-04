@@ -1149,12 +1149,13 @@ pub fn terminate_process(child: &mut Child) {
 /// assume the process is gone.
 #[cfg(windows)]
 pub fn terminate_pid(pid: u32) -> bool {
+    use crate::process_spawn::CommandExt as _;
     let pid = pid.to_string();
     Command::new("taskkill")
         .args(["/PID", &pid, "/T", "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_locked()
         .is_ok_and(|status| status.success())
 }
 

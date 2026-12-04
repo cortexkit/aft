@@ -5,6 +5,7 @@
 //! external repository; grep/glob also reuse the snapshot's file scanner over
 //! candidates selected by the store. Unbounded index construction is test-only.
 
+use crate::git_probe::run_search_index_git as run_git;
 // Only the debug-build trigram counter and test hooks use `Cell`.
 #[cfg(any(debug_assertions, test))]
 use std::cell::Cell;
@@ -4927,7 +4928,7 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()
+        .spawn_locked()
         .ok()?;
     let deadline = Instant::now() + GIT_PROBE_TIMEOUT;
     let status = loop {

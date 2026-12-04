@@ -1,0 +1,386 @@
+use super::*;
+
+/// Clean up partially launched tasks until a durable task owns the resources.
+pub(super) struct SecretLaunchGuard<'a> {
+    registry: &'a BgTaskRegistry,
+    task_id: String,
+    runtime: Option<crate::bash_background::secrets::SharedRuntime>,
+    committed: bool,
+}
+
+impl<'a> SecretLaunchGuard<'a> {
+    pub(super) fn new(
+        registry: &'a BgTaskRegistry,
+        task_id: &str,
+        runtime: Option<crate::bash_background::secrets::SharedRuntime>,
+    ) -> Self {
+        Self {
+            registry,
+            task_id: task_id.to_owned(),
+            runtime,
+            committed: false,
+        }
+    }
+    pub(super) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SecretLaunchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry.stop_secret_proxy(&self.task_id);
+            if let Some(runtime) = &self.runtime {
+                runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_PROXY_REGISTRATION: std::cell::RefCell<Option<Box<dyn FnOnce(&crate::bash_background::secrets::SharedRuntime)>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl BgTaskRegistry {
+    pub fn set_local_secret_scrubbing(&self, enabled: bool) {
+        self.inner
+            .local_secret_scrubbing
+            .store(enabled, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn local_secret_pipe_masks(&self) -> Option<&crate::local_secret::scrub::Sessions> {
+        self.inner
+            .local_secret_scrubbing
+            .load(Ordering::Acquire)
+            .then_some(&*self.inner.local_secret_masks)
+    }
+
+    pub fn register_local_secret_mask(
+        &self,
+        session_id: &str,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        request_id: &str,
+        value: &[u8],
+    ) -> Result<String, crate::local_secret::refusal::Refusal<'static>> {
+        if !self.inner.local_secret_scrubbing.load(Ordering::Acquire) {
+            return Err(crate::local_secret::refusal::Refusal::SecretNotMaskable);
+        }
+        self.inner
+            .local_secret_masks
+            .register(session_id, lifetime, request_id, value)
+    }
+
+    pub fn end_local_secret_session(&self, session_id: &str) {
+        self.inner.local_secret_masks.end(session_id);
+    }
+
+    pub(crate) fn local_secret_output_sink(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> Option<crate::local_secret::scrub::Sink> {
+        self.inner
+            .local_secret_scrubbing
+            .load(Ordering::Acquire)
+            .then(|| self.inner.local_secret_masks.task_sink(session_id, task_id))
+            .flatten()
+    }
+
+    /// Transfer listener ownership before returning a foreground or background
+    /// reply. Attachment is atomic with terminalization; late owners are revoked.
+    pub fn attach_local_secret_listener(
+        &self,
+        task_id: &str,
+        listener: crate::local_secret::helper::Listener,
+    ) -> Result<(), String> {
+        let task = self
+            .task(task_id)
+            .ok_or_else(|| "task not found".to_string())?;
+        let state = task
+            .lock_state()
+            .map_err(|_| "task lock poisoned".to_string())?;
+        if state.metadata.status.is_terminal()
+            || state.kill_in_flight
+            || state
+                .metadata
+                .scope
+                .as_ref()
+                .is_some_and(|scope| self.scope_revoked(scope))
+        {
+            listener.revoke();
+            return Err("task is no longer live".into());
+        }
+        let mut listeners = task
+            .local_secret_listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let listeners = listeners
+            .as_mut()
+            .ok_or_else(|| "task listeners revoked".to_string())?;
+        listeners.push(listener);
+        Ok(())
+    }
+
+    /// The per-call Job is available only while the task is live. Callers must
+    /// keep this exact Job for both pipe and TCP peer checks.
+    #[cfg(windows)]
+    pub fn local_secret_job(
+        &self,
+        task_id: &str,
+    ) -> Option<Arc<crate::local_secret::windows_job::WindowsJob>> {
+        let task = self.task(task_id)?;
+        let state = task.lock_state().ok()?;
+        if state.metadata.status.is_terminal() {
+            return None;
+        }
+        let job = task.local_secret_job.lock().ok()?.clone();
+        job
+    }
+
+    pub(crate) fn secret_authorization_scope_stamps(
+        &self,
+    ) -> Vec<subc_protocol::scope::ScopeStamp> {
+        self.inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|runtime| {
+                runtime
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .authorization
+                    .stamp()
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// Fence approvals before asynchronous scope cleanup can block or fail.
+    pub(crate) fn fence_scope_end(&self, scope: &subc_protocol::scope::ScopeStamp) {
+        self.inner
+            .revoked_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((
+                serde_json::to_string(&scope.owner).expect("principal is JSON"),
+                scope.scope_ref.clone(),
+                scope.scope_epoch,
+            ));
+    }
+
+    /// Serialize the final approval/dispatch check with confirmed scope ends.
+    /// Callers hold the owning database lock first; the closure must not take
+    /// task-state locks. Scope-end insertion itself never takes the database lock.
+    pub(crate) fn with_live_scope<T>(
+        &self,
+        scope: &subc_protocol::scope::ScopeStamp,
+        run: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let revoked = self
+            .inner
+            .revoked_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if revoked.contains(&(
+            serde_json::to_string(&scope.owner).expect("principal is JSON"),
+            scope.scope_ref.clone(),
+            scope.scope_epoch,
+        )) {
+            None
+        } else {
+            Some(run())
+        }
+    }
+
+    pub(crate) fn kill_scope(&self, scope: &subc_protocol::scope::ScopeStamp) {
+        // Remember the end before taking the task snapshot. A dispatch already
+        // queued on another thread may register its process after this pass.
+        self.fence_scope_end(scope);
+        {
+            let mut proxies = self
+                .inner
+                .secret_proxies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut stopped = Vec::new();
+            proxies.retain(|_, runtime| {
+                let proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
+                if [proxy.lifetime.stamp(), proxy.authorization.stamp()]
+                    .iter()
+                    .any(|stamp| {
+                        stamp.owner == scope.owner
+                            && stamp.scope_ref == scope.scope_ref
+                            && stamp.scope_epoch == scope.scope_epoch
+                    })
+                {
+                    stopped.push(runtime.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(proxies);
+            let removed_proxy = !stopped.is_empty();
+            for runtime in stopped {
+                runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            }
+            if removed_proxy {
+                crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+            }
+        }
+        if let Err(error) = self.stop_scope_tasks(scope, false, None, None) {
+            log::warn!("scope revocation kill failed: {error}");
+        }
+        // Finished commands of the ended scope keep no scratch for later reads.
+        self.release_scope_scratch(scope);
+        self.inner.local_secret_masks.end_scope(scope);
+    }
+
+    /// An authorization rebind invalidates secret use, not the command's own
+    /// lifetime. This secret-authorization revocation marker never kills
+    /// ordinary shell tasks.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn revoke_secret_authorization(&self, scope: &subc_protocol::scope::ScopeStamp) {
+        crate::local_secret::authorization::revoke(scope);
+        self.inner
+            .revoked_secret_authorizations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((
+                serde_json::to_string(&scope.owner).expect("principal is JSON"),
+                scope.scope_ref.clone(),
+                scope.scope_epoch,
+            ));
+        let mut proxies = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut stopped = Vec::new();
+        proxies.retain(|_, runtime| {
+            let proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
+            let auth = proxy.authorization.stamp();
+            if auth.owner == scope.owner
+                && auth.scope_ref == scope.scope_ref
+                && auth.scope_epoch == scope.scope_epoch
+            {
+                stopped.push(runtime.clone());
+                false
+            } else {
+                true
+            }
+        });
+        drop(proxies);
+        for runtime in stopped {
+            runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+        }
+        crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn arm_secret_proxy(
+        &self,
+        plan: &SpawnPlan,
+        task_id: &str,
+        pid: u32,
+    ) -> Result<(), String> {
+        let Some(runtime) = plan
+            .prepared_task()
+            .and_then(|task| task.take_secret_runtime())
+        else {
+            return Ok(());
+        };
+        self.register_secret_proxy(runtime, task_id, pid)
+    }
+
+    pub(super) fn register_secret_proxy(
+        &self,
+        runtime: crate::bash_background::secrets::SharedRuntime,
+        task_id: &str,
+        pid: u32,
+        #[cfg(windows)] job: Arc<crate::local_secret::windows_job::WindowsJob>,
+    ) -> Result<(), String> {
+        let mut proxies = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        {
+            let mut proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
+            if self.inner.shutdown.load(Ordering::SeqCst)
+                || self.scope_revoked(proxy.lifetime.stamp())
+                || self.scope_revoked(proxy.authorization.stamp())
+                || self
+                    .inner
+                    .revoked_secret_authorizations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&(
+                        serde_json::to_string(&proxy.authorization.stamp().owner)
+                            .expect("principal is JSON"),
+                        proxy.authorization.stamp().scope_ref.clone(),
+                        proxy.authorization.stamp().scope_epoch,
+                    ))
+            {
+                #[cfg(test)]
+                eprintln!("secret proxy authorization revoked before arming");
+                proxy.stop();
+                return Err(crate::bash_background::secrets::PROXY_UNAVAILABLE.to_owned());
+            }
+            #[cfg(unix)]
+            proxy.arm(pid)?;
+            #[cfg(windows)]
+            proxy.arm_job(pid, job)?;
+        }
+        proxies.insert(task_id.to_owned(), runtime.clone());
+        drop(proxies);
+        crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PROXY_REGISTRATION.with(|slot| slot.borrow_mut().take()) {
+            hook(&runtime);
+            return Err("injected failure after proxy registration".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_secret_proxy(&self, task_id: &str) {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(task_id);
+        if let Some(runtime) = runtime {
+            runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn secret_proxy_address_for_test(
+        &self,
+        task_id: &str,
+    ) -> Option<std::net::SocketAddr> {
+        self.inner
+            .secret_proxies
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map(|runtime| runtime.lock().unwrap().address())
+    }
+}
+
+impl BgTask {
+    pub(super) fn revoke_local_secret_listeners(&self) {
+        let mut listeners = self
+            .local_secret_listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for listener in listeners.take().into_iter().flatten() {
+            listener.revoke();
+        }
+    }
+}

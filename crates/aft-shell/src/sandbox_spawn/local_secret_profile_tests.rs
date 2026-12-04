@@ -1,0 +1,109 @@
+use super::*;
+use crate::local_secret::{helper::Listener, refusal::Program};
+use std::sync::Arc;
+
+fn listener(parent: &Path) -> Listener {
+    Listener::bind(
+        parent,
+        Program::Ssh,
+        Arc::new(|_, _| Ok(())),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+    )
+    .unwrap()
+}
+
+#[test]
+fn local_secret_registration_preserves_native_host_and_refused_plans() {
+    // Keep socket names below sockaddr_un's limit even on macOS.
+    let root = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+    .unwrap();
+    let helper = listener(root.path());
+    let bundle = root.path().join("ca.pem");
+    std::fs::write(&bundle, "test CA").unwrap();
+    let bundle = bundle.canonicalize().unwrap();
+    for mode in [SandboxMode::Strict, SandboxMode::Relaxed, SandboxMode::Off] {
+        let mut profile = SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            root.path().to_owned(),
+        )
+        .unwrap();
+        profile.mode = mode;
+        let mut plan = SpawnPlan::launcher_for_test(profile, PathBuf::from("/aft"));
+        plan.enable_local_secret_helper(&helper).unwrap();
+        plan.enable_local_secret_proxy(45678, &bundle).unwrap();
+        let SpawnPlan::Launcher {
+            profile,
+            launcher_path,
+        } = &plan
+        else {
+            panic!("native tier changed")
+        };
+        assert_eq!(profile.mode, mode);
+        assert_eq!(launcher_path, Path::new("/aft"));
+        let local = profile.local_secret.as_ref().unwrap();
+        assert_eq!(
+            local.helper_socket.as_deref(),
+            Some(helper.endpoint().canonicalize().unwrap().as_path())
+        );
+        assert_eq!(local.proxy.as_ref().unwrap().port, 45678);
+        assert_eq!(local.proxy.as_ref().unwrap().ca_bundle, bundle);
+        assert!(profile.read_allow.contains(&bundle));
+        assert!(profile.data_policy.read_allow.contains(&bundle));
+        assert!(profile.write_deny_nested.contains(&bundle));
+        let revalidated = profile.clone().canonicalize_for_launch().unwrap();
+        assert_eq!(revalidated.mode, mode);
+        assert_eq!(revalidated.local_secret, profile.local_secret);
+    }
+    for mut plan in [
+        SpawnPlan::Unsandboxed,
+        SpawnPlan::RelaxedUnenforced,
+        SpawnPlan::Host {
+            shell_path: PathBuf::from("/bin/sh"),
+            environment: ChildEnvironment::new(),
+        },
+    ] {
+        let before = plan.clone();
+        plan.enable_local_secret_helper(&helper).unwrap();
+        plan.enable_local_secret_proxy(45678, &bundle).unwrap();
+        assert_eq!(plan, before);
+    }
+    let mut refused = SpawnPlan::refused_for_test("sandbox_unavailable");
+    let before = refused.clone();
+    assert!(refused.enable_local_secret_helper(&helper).is_err());
+    assert!(refused.enable_local_secret_proxy(45678, &bundle).is_err());
+    assert_eq!(refused, before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn local_secret_proxy_cannot_reopen_a_protected_loopback_port() {
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("ca.pem");
+    std::fs::write(&bundle, "test CA").unwrap();
+    let mut profile = SandboxProfile::build(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        root.path().to_owned(),
+    )
+    .unwrap();
+    profile.loopback_tcp_connect_deny = vec![45678];
+    let mut plan = SpawnPlan::launcher_for_test(profile, PathBuf::from("/aft"));
+    let before = plan.clone();
+    assert!(plan.enable_local_secret_proxy(45678, &bundle).is_err());
+    assert_eq!(plan, before);
+}

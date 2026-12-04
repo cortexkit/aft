@@ -534,6 +534,7 @@ impl Drop for Monitor {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::process_spawn::CommandExt as _;
     use std::path::{Path, PathBuf};
 
     pub(super) fn write_control(path: &Path, value: &str) -> std::io::Result<()> {
@@ -602,7 +603,7 @@ mod linux {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
         else {
             return (None, None);
         };

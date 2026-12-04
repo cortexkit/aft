@@ -6,6 +6,8 @@
 //! watched loops publish and nonblocking diagnostic snapshots, so it keeps running when those loops are wedged on a
 //! lock or descheduled, and it can capture evidence while the stall is live.
 
+#[cfg(target_os = "macos")]
+use crate::process_spawn::CommandExt as _;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -140,7 +142,7 @@ impl StallCapture for PlatformCapture {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
-            .spawn()
+            .spawn_locked()
             .map(CaptureStarted::Spawned)
     }
 

@@ -62,14 +62,17 @@ rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functi
 rustls.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = { version = "0.10", features = ["compress"] }
+sha2 = { version = "0.10", features = ["compress", "oid"] }
+ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "rsa", "encryption"] }
+ssh-signature = { package = "signature", version = "2" }
+rsa = "0.9"
 similar = "2"
 subc-client-rs = ">=0.47.3, <0.48"
 subc-os = { version = "=0.1.61", features = ["tokio"] }
 subc-protocol = "=0.39.2"
 subc-transport = "=0.19.0"
 tempfile = { version = "3.27.0", optional = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tree-sitter = "=0.26.7"
@@ -83,6 +86,10 @@ zeroize = "1"
 [target.'cfg(unix)'.dependencies]
 aft-inspect = { path = "../aft-inspect", version = "0.69.0" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.14"
+security-framework = "=3.7.0"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -93,9 +100,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
+    "Win32_System_Pipes",
 ] }
 
 [dev-dependencies]
+rand = "0.8"
+hpke = { version = "0.11", default-features = false, features = ["alloc", "x25519"] }
+cingulate-decode = { git = "https://github.com/cortexkit/cingulate", rev = "f76a4ec7288fcfa56dd5a13fdf3b916fa1a37d72" }
 futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }

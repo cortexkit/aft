@@ -1,3 +1,4 @@
+use crate::process_spawn::CommandExt as _;
 #[cfg(test)]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1061,7 +1062,10 @@ fn detect_worktree_bridge(ctx: &AppContext, project_root: &Path) -> (bool, Optio
             "--git-dir",
             "--git-common-dir",
         ])
-        .output();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked();
     if configure_cancellation_requested() {
         return fail_closed_topology();
     }
@@ -4967,6 +4971,8 @@ fn run_configure_maintenance_unit_inner(
         }
         ConfigureMaintenanceStage::BashRuntime => {
             let config = ctx.config();
+            ctx.bash_background()
+                .set_local_secret_scrubbing(crate::local_secret::setting::enabled(&config));
             ctx.bash_background().configure_long_running_reminders(
                 config.bash_long_running_reminder_enabled,
                 config.bash_long_running_reminder_interval_ms,

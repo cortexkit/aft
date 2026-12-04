@@ -54,11 +54,16 @@
 
 mod audit;
 mod diagnostics;
+mod git;
+mod git_request;
 mod limits;
+mod local;
 mod peer;
 mod request;
 mod response;
 mod websocket;
+#[cfg(windows)]
+pub(crate) mod windows_roots;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -130,6 +135,8 @@ impl ProxyConfig {
         }
     }
 }
+pub use git::GitApproval;
+pub use local::{GitPeer, LocalDelivery};
 
 /// Errors contain no transport diagnostics, URLs, credentials or vault text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +154,7 @@ test_support_visibility! {
 /// This protection is process-wide and intentionally irreversible. Resolution
 /// adapters can transiently receive material, so every proxy owner must prevent
 /// core dumps before starting a secret runtime.
-pub(crate) fn protect_secret_process() -> Result<(), ProxyError> {
+pub fn protect_secret_process() -> Result<(), ProxyError> {
     // Test builds harden for real only inside the isolated child processes the
     // audit tests spawn. In a shared test process the change would outlive the
     // test that made it: on Linux a non-dumpable process can no longer read its
@@ -180,13 +187,14 @@ pub(crate) fn protect_secret_process() -> Result<(), ProxyError> {
 pub(crate) struct State {
     approvals: crate::secret::requests::RequestSecrets,
     config: ProxyConfig,
+    local: Option<LocalDelivery>,
     session: AtomicI32,
     session_birth: std::sync::atomic::AtomicU64,
     stopped: Arc<AtomicBool>,
     token: Zeroizing<String>,
     expected_auth: Zeroizing<Vec<u8>>,
     ca: rcgen::Certificate,
-    ca_key: KeyPair,
+    ca_key: Mutex<Option<KeyPair>>,
     upstream: rustls::ClientConfig,
     material_gate: Mutex<()>,
     connections: Arc<tokio::sync::Semaphore>,
@@ -206,9 +214,42 @@ pub(crate) struct State {
     test_upstream: Mutex<std::collections::HashMap<String, SocketAddr>>,
     #[cfg(any(test, feature = "test-support"))]
     test_refusals: Mutex<Vec<String>>,
+    #[cfg(test)]
+    test_git_peers: Mutex<Vec<GitPeer>>,
+    #[cfg(all(test, unix))]
+    test_accept_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl State {
+    async fn resolve_upstream(
+        &self,
+        authority: &ConnectAuthority,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(address) = self.test_upstream.lock().get(&authority.host).copied() {
+            return Ok(vec![address]);
+        }
+        let addresses = tokio::net::lookup_host((network_host(&authority.host), authority.port))
+            .await?
+            .collect::<Vec<_>>();
+        if self.local.is_some()
+            && (addresses.is_empty()
+                || addresses
+                    .iter()
+                    .any(|address| !local_target_allowed(address.ip())))
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(addresses)
+    }
+
+    async fn upstream_socket(&self, authority: &ConnectAuthority) -> std::io::Result<TcpStream> {
+        // Connect to checked addresses, never a second DNS lookup, so rebinding
+        // between CONNECT and a later HTTPS request cannot reach a denied IP.
+        let addresses = self.resolve_upstream(authority).await?;
+        TcpStream::connect(addresses.as_slice()).await
+    }
+
     fn is_https_port(&self, port: u16) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if self.config.test_https_port == Some(port) {
@@ -227,6 +268,9 @@ impl State {
         limits::IDLE
     }
     fn generation_valid(&self) -> bool {
+        if let Some(local) = &self.local {
+            return local.generation_valid();
+        }
         let pid = self.session.load(Ordering::Acquire);
         if pid <= 0 {
             return false;
@@ -251,11 +295,20 @@ impl State {
         let _gate = self.material_gate.lock();
     }
 
+    fn matcher(&self, label: &str, value: &[u8]) -> Result<MatcherSet, ()> {
+        if self.local.is_some() {
+            MatcherSet::local(label, value)
+        } else {
+            MatcherSet::new(label, value)
+        }
+        .map_err(|_| ())
+    }
+
     fn scrubber(&self) -> Result<Scrubber, ()> {
         let patterns = self.patterns.lock();
         let sets = patterns
             .iter()
-            .map(|(label, key)| MatcherSet::new(label, key).map_err(|_| ()))
+            .map(|(label, key)| self.matcher(label, key))
             .collect::<Result<Vec<_>, _>>()?;
         Scrubber::new(sets).map_err(|_| ())
     }
@@ -264,14 +317,21 @@ impl State {
         let patterns = self.patterns.lock();
         for (label, key) in &patterns[scrubber.matcher_count()..] {
             scrubber
-                .install(MatcherSet::new(label, key).map_err(|_| ())?)
+                .install(self.matcher(label, key)?)
                 .map_err(|_| ())?;
         }
         Ok(())
     }
 
     fn install(&self, label: &str, key: &[u8]) -> Result<(), ()> {
-        if key.len() > limits::MATERIAL_BYTES {
+        let maximum = if self.local.is_some() {
+            // Basic's payload includes the vault's at-most-128-byte username,
+            // a colon and the token, then expands all three as base64.
+            (limits::MATERIAL_BYTES + 129).div_ceil(3) * 4
+        } else {
+            limits::MATERIAL_BYTES
+        };
+        if key.len() > maximum {
             return Err(());
         }
         let mut patterns = self.patterns.lock();
@@ -289,9 +349,9 @@ impl State {
         }
         let mut sets = patterns
             .iter()
-            .map(|(l, k)| MatcherSet::new(l, k).map_err(|_| ()))
+            .map(|(l, k)| self.matcher(l, k))
             .collect::<Result<Vec<_>, _>>()?;
-        sets.push(MatcherSet::new(label, key).map_err(|_| ())?);
+        sets.push(self.matcher(label, key)?);
         Scrubber::new(sets).map_err(|_| ())?;
         patterns.push((label.to_owned(), Zeroizing::new(key.to_vec())));
         Ok(())
@@ -315,8 +375,9 @@ impl State {
             .distinguished_name
             .push(rcgen::DnType::CommonName, host);
         params.use_authority_key_identifier_extension = true;
+        let signer = self.ca_key.lock();
         let cert = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(&key, &self.ca, signer.as_ref().ok_or(())?)
             .map_err(|_| ())?;
         let der = Zeroizing::new(key.serialize_der());
         let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(der.to_vec()).into();
@@ -355,19 +416,33 @@ impl SecretProxy {
         Self::start_with_tls(config, upstream)
     }
 
-    #[rustfmt::skip]
-    test_support_visibility! {
-
+    pub fn start_local(config: ProxyConfig, local: LocalDelivery) -> Result<Self, ProxyError> {
+        protect_secret_process()?;
+        let upstream =
+            crate::platform_tls::client_config().map_err(|_| ProxyError::Initialization)?;
+        Self::start_mode(config, upstream, Some(local))
+    }
     fn start_with_tls(
         config: ProxyConfig,
         upstream: rustls::ClientConfig,
     ) -> Result<Self, ProxyError> {
+        Self::start_mode(config, upstream, None)
+    }
+
+    fn start_mode(
+        config: ProxyConfig,
+        upstream: rustls::ClientConfig,
+        local: Option<LocalDelivery>,
+    ) -> Result<Self, ProxyError> {
         protect_secret_process()?;
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos"))
+            && !(cfg!(windows) && local.is_some())
+        {
             return Err(ProxyError::UnsupportedPlatform);
         }
         let scanned: BTreeSet<_> = config.scanned_labels.iter().collect();
-        if scanned.is_empty()
+        if (local.is_none() && scanned.is_empty())
+            || (local.is_some() && !scanned.is_empty())
             || scanned.len() != config.scanned_labels.len()
             || scanned
                 .iter()
@@ -410,13 +485,14 @@ impl SecretProxy {
         let state = Arc::new(State {
             approvals,
             config,
+            local,
             session: AtomicI32::new(0),
             session_birth: std::sync::atomic::AtomicU64::new(0),
             stopped,
             token,
             expected_auth,
             ca,
-            ca_key,
+            ca_key: Mutex::new(Some(ca_key)),
             upstream,
             material_gate: Mutex::new(()),
             connections: Arc::new(tokio::sync::Semaphore::new(limits::CONNECTIONS)),
@@ -432,6 +508,10 @@ impl SecretProxy {
             test_upstream: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_refusals: Mutex::default(),
+            #[cfg(test)]
+            test_git_peers: Mutex::default(),
+            #[cfg(all(test, unix))]
+            test_accept_gate: Mutex::default(),
         });
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| ProxyError::Initialization)?;
@@ -455,6 +535,11 @@ impl SecretProxy {
                 shared.mark_stopped();
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 shared.patterns.lock().clear();
+                if let Some(local) = &shared.local {
+                    if let Ok(mut operations) = local.operations.try_lock() {
+                        operations.clear();
+                    }
+                }
             })
             .map_err(|_| ProxyError::Initialization)?;
         Ok(Self {
@@ -465,15 +550,18 @@ impl SecretProxy {
             thread: Some(thread),
         })
     }
-    }
 
     pub fn address(&self) -> SocketAddr {
         self.address
     }
 
-    #[cfg(unix)]
+    pub fn local_call_session(&self) -> Option<crate::local_secret::caller::CallSession> {
+        self.state.local.as_ref()?.call_session()
+    }
+
     pub fn approval_status(&self) -> Vec<String> {
-        self.state
+        let mut status = self
+            .state
             .approvals
             .status()
             .into_iter()
@@ -483,7 +571,11 @@ impl SecretProxy {
                     .ok()
                     .and_then(|bytes| String::from_utf8(bytes).ok())
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(local) = &self.state.local {
+            status.extend(local.status());
+        }
+        status
     }
 
     /// Exec-time only: never persist the returned credential with a task request.
@@ -507,6 +599,12 @@ impl SecretProxy {
     /// Arm only a newly created session leader, while the child is held at its
     /// exec barrier. Connections handled while no session is armed are refused.
     pub fn arm_command(&self, pid: u32) -> Result<(), ProxyError> {
+        if let Some(local) = &self.state.local {
+            if self.state.stopped.load(Ordering::Acquire) {
+                return Err(ProxyError::Stopped);
+            }
+            return local.arm(pid);
+        }
         let pid = i32::try_from(pid).map_err(|_| ProxyError::InvalidSession)?;
         let _gate = self.state.material_gate.lock();
         if self.state.stopped.load(Ordering::Acquire) {
@@ -519,6 +617,22 @@ impl SecretProxy {
         self.state.session_birth.store(birth, Ordering::Release);
         self.state.session.store(pid, Ordering::Release);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn arm_job(
+        &self,
+        pid: u32,
+        job: Arc<crate::local_secret::windows_job::WindowsJob>,
+    ) -> Result<(), ProxyError> {
+        if self.state.stopped.load(Ordering::Acquire) {
+            return Err(ProxyError::Stopped);
+        }
+        self.state
+            .local
+            .as_ref()
+            .ok_or(ProxyError::InvalidSession)?
+            .arm_job(pid, job)
     }
 
     pub fn stop_if_scope_ended(&mut self, scope: &SecretScope) {
@@ -540,6 +654,12 @@ impl SecretProxy {
             let _ = thread.join();
         }
         self.state.patterns.lock().clear();
+        self.state.ca_key.lock().take();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_signer(&self) -> bool {
+        self.state.ca_key.lock().is_some()
     }
 }
 
@@ -554,6 +674,7 @@ async fn serve(
     state: Arc<State>,
     mut stop: watch::Receiver<bool>,
 ) {
+    use diagnostics::{log_refusal, Reason};
     let Ok(listener) = TcpListener::from_std(listener) else {
         return;
     };
@@ -565,25 +686,54 @@ async fn serve(
             _ = stop.changed() => break,
             _ = monitor.tick() => {
                 let session = state.session.load(Ordering::Acquire);
-                if session > 0 && (!state.generation_valid() || !peer::session_alive(session)) { break; }
+                if let Some(local) = &state.local {
+                    if local.armed() && !state.generation_valid() { break; }
+                } else if session > 0 && (!state.generation_valid() || !peer::session_alive(session)) { break; }
             }
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { break; };
-                let Ok(lease) = state.connections.clone().try_acquire_owned() else { continue; };
+                let Ok(lease) = state.connections.clone().try_acquire_owned() else {
+                    log_refusal(&state, Reason::ConnectionLimit, "", "");
+                    continue;
+                };
                 let lease = Arc::new(lease);
                 let state = state.clone();
                 connections.spawn(async move {
+                    #[cfg(all(test, unix))]
+                    {
+                        let gate = state.test_accept_gate.lock().take();
+                        if let Some(gate) = gate {
+                            gate.notified().await;
+                        }
+                    }
                     let session = state.session.load(Ordering::Acquire);
-                    if session <= 0 || !state.generation_valid() || !peer::authorized(&socket, session) || !state.generation_valid() { return; }
+                    let (socket, caller) = if let Some(local) = &state.local {
+                        let Some((socket, caller)) = local.accept(socket) else {
+                            log_refusal(&state, Reason::ConnectCaller, "", "");
+                            return;
+                        };
+                        (socket, Some(caller))
+                    } else {
+                        if session <= 0 || !state.generation_valid() || !peer::authorized(&socket, session) || !state.generation_valid() {
+                            log_refusal(&state, Reason::ConnectCaller, "", "");
+                            return;
+                        }
+                        (socket, None)
+                    };
                     let refused_upload = Arc::new(AtomicBool::new(false));
                     let socket = limits::IdleIo::new(socket, state.idle_timeout())
                         .with_approval_waits(state.approvals.activity())
                         .with_refused_upload_drain(refused_upload.clone());
+                    let shared = state.clone();
                     let service = service_fn(move |request| {
-                        connect(request, state.clone(), lease.clone(), refused_upload.clone())
+                        connect(request, shared.clone(), lease.clone(), refused_upload.clone(), caller.clone())
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
+                    let result = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service).with_upgrades().await;
+                    // Service errors are refusals already logged by `connect`.
+                    if result.is_err_and(|error| !error.is_user()) {
+                        log_refusal(&state, Reason::ConnectProtocol, "", "");
+                    }
                 });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -599,7 +749,8 @@ async fn connect(
     state: Arc<State>,
     lease: Arc<tokio::sync::OwnedSemaphorePermit>,
     refused_upload: Arc<AtomicBool>,
-) -> Result<Response<Body>, std::convert::Infallible> {
+    caller: Option<local::AcceptedPeer>,
+) -> Result<Response<Body>, std::io::Error> {
     use diagnostics::Reason;
     let host = request
         .uri()
@@ -607,7 +758,7 @@ async fn connect(
         .and_then(|value| ConnectAuthority::parse(value.as_str()).ok())
         .map(|authority| authority.host)
         .unwrap_or_default();
-    let refused = |reason| {
+    let log = |reason| {
         diagnostics::log_refusal(
             &state,
             reason,
@@ -618,38 +769,88 @@ async fn connect(
                 .map_or("", String::as_str),
             &host,
         );
-        refusal(Bytes::from(diagnostics::refusal_line(reason, "", "")))
     };
-    if request.method() != Method::CONNECT {
-        return Ok(refused(Reason::ConnectMethod));
+    let refused = |reason| {
+        log(reason);
+        if state.local.is_some() {
+            if let Some(caller) = &caller {
+                caller.close();
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(refusal(Bytes::from(diagnostics::refusal_line(
+                reason, "", "",
+            ))))
+        }
+    };
+    if state.local.is_none() && request.method() != Method::CONNECT {
+        return refused(Reason::ConnectMethod);
     }
     if state.stopped.load(Ordering::Acquire) {
-        return Ok(refused(Reason::Stopped));
+        return refused(Reason::Stopped);
     }
     let mut credentials = request.headers().get_all("proxy-authorization").iter();
-    if credentials.next().map(|v| v.as_bytes()) != Some(state.expected_auth.as_slice())
-        || credentials.next().is_some()
-    {
-        return Ok(refused(Reason::ProxyAuth));
+    let auth_refusal = match credentials.next() {
+        None => Some(Reason::ProxyAuthMissing),
+        Some(value)
+            if value.as_bytes() != state.expected_auth.as_slice()
+                || credentials.next().is_some() =>
+        {
+            Some(Reason::ProxyAuth)
+        }
+        Some(_) => None,
+    };
+    if let Some(reason) = auth_refusal {
+        if state.local.is_none() {
+            return refused(Reason::ProxyAuth);
+        }
+        diagnostics::log_refusal(&state, reason, "", "");
+        // Admission is checked again when a client retries on a new socket.
+        // Let Hyper send the challenge before closing this one.
+        return Ok(Response::builder()
+            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            .header(hyper::header::PROXY_AUTHENTICATE, "Basic realm=\"aft\"")
+            .header(hyper::header::CONNECTION, "close")
+            .body(full(Bytes::new()))
+            .expect("valid static proxy challenge"));
+    }
+    if request.method() != Method::CONNECT {
+        return refused(Reason::ConnectMethod);
     }
     let Some(authority) = request.uri().authority() else {
-        return Ok(refused(Reason::ConnectAuthority));
+        return refused(Reason::ConnectAuthority);
     };
     let Ok(authority) = ConnectAuthority::parse(authority.as_str()) else {
-        return Ok(refused(Reason::ConnectAuthority));
+        return refused(Reason::ConnectAuthority);
     };
     if request.headers().get_all("host").iter().any(|h| {
         h.to_str().ok().is_none_or(|h| {
             secret_rules::target::authority_matches_connect(&authority, Some(h), None, "/").is_err()
         })
     }) {
-        return Ok(refused(Reason::HostMismatch));
+        return refused(Reason::HostMismatch);
     }
     let intercepted = state.is_https_port(authority.port);
+    let git_peer: Option<GitPeer> = state.local.as_ref().and_then(|local| {
+        let peer = local.git_peer(caller.as_ref()?)?;
+        local.recheck(&peer).then_some(peer)
+    });
+    if state.local.is_some() {
+        if !matches!(
+            tokio::time::timeout(state.idle_timeout(), state.resolve_upstream(&authority)).await,
+            Ok(Ok(_))
+        ) {
+            return refused(Reason::ConnectAuthority);
+        }
+    }
+    #[cfg(test)]
+    if let Some(peer) = &git_peer {
+        state.test_git_peers.lock().push(peer.clone());
+    }
     let tls = if intercepted {
         match state.tls_for(&authority.host) {
             Ok(tls) => Some(tls),
-            Err(()) => return Ok(refused(Reason::TlsConfiguration)),
+            Err(()) => return refused(Reason::TlsConfiguration),
         }
     } else {
         None
@@ -657,15 +858,10 @@ async fn connect(
     let upstream = if intercepted {
         None
     } else {
-        match tokio::time::timeout(
-            state.idle_timeout(),
-            TcpStream::connect((network_host(&authority.host), authority.port)),
-        )
-        .await
-        {
+        match tokio::time::timeout(state.idle_timeout(), state.upstream_socket(&authority)).await {
             Ok(Ok(socket)) => Some(limits::IdleIo::new(socket, state.idle_timeout())),
-            Ok(Err(_)) => return Ok(refused(Reason::UpstreamConnect)),
-            Err(_) => return Ok(refused(Reason::UpstreamConnectTimeout)),
+            Ok(Err(_)) => return refused(Reason::UpstreamConnect),
+            Err(_) => return refused(Reason::UpstreamConnectTimeout),
         }
     };
     tokio::spawn(async move {
@@ -683,13 +879,34 @@ async fn connect(
             else {
                 return;
             };
-            let service = service_fn(move |request| {
-                request::forward(
-                    request,
-                    authority.clone(),
-                    state.clone(),
-                    refused_upload.clone(),
-                )
+            let service = service_fn(move |mut request: Request<Incoming>| {
+                let (state, authority, peer) = (state.clone(), authority.clone(), git_peer.clone());
+                let caller = caller.clone();
+                let refused_upload = refused_upload.clone();
+                async move {
+                    if let (Some(local), Some(caller)) = (&state.local, &caller) {
+                        if !local.recheck_connection(caller) {
+                            diagnostics::log_refusal(&state, Reason::ConnectCaller, "", "");
+                            local.unverified();
+                            caller.close();
+                            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                        }
+                    }
+                    if let (Some(local), Some(peer)) = (&state.local, &peer) {
+                        if !local.recheck(peer) {
+                            diagnostics::log_refusal(&state, Reason::ConnectCaller, "", "");
+                            local.unverified();
+                            peer.close();
+                            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                        }
+                    }
+                    if let Some(peer) = peer {
+                        request.extensions_mut().insert(peer);
+                    }
+                    request::forward(request, authority, state, refused_upload)
+                        .await
+                        .map_err(|never| match never {})
+                }
             });
             let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(TokioIo::new(tls), service)
@@ -697,6 +914,18 @@ async fn connect(
         }
     });
     Ok(Response::new(full(Bytes::new())))
+}
+
+fn local_target_allowed(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+        }
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || !ip.is_loopback() && !ip.is_unicast_link_local() && !ip.is_unspecified(),
+            |ip| local_target_allowed(ip.into()),
+        ),
+    }
 }
 
 fn basic_credentials(token: &str) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
@@ -773,6 +1002,8 @@ pub mod test_hardening {
     }
 }
 
+#[cfg(test)]
+mod local_tests;
 #[cfg(all(any(test, feature = "test-support"), unix))]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod tests;

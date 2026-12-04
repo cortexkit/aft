@@ -15,6 +15,7 @@ import { tool } from "@opencode-ai/plugin";
 import { resolveBashConfig } from "./config.js";
 import { astTools } from "./tools/ast.js";
 import {
+  BASH_LOCAL_SECRET_DESCRIPTION,
   bashCompanionRegistered,
   createBashKillTool,
   createBashStatusTool,
@@ -91,7 +92,7 @@ export type SubcBareToolName = (typeof BARE_TOOL_ORDER)[number];
  * artifacts omit `ref`, and `subc_tool_revision_schemas.json` holds the three
  * schemas a session with `revision_reads` on is served instead.
  */
-export function makeSubcSchemaStubCtx(revisionReads = false): PluginContext {
+export function makeSubcSchemaStubCtx(revisionReads = false, localSecrets = false): PluginContext {
   return {
     pool: {
       getBridge: () =>
@@ -104,6 +105,7 @@ export function makeSubcSchemaStubCtx(revisionReads = false): PluginContext {
       disabled_tools: [],
       sandbox: { profile: { head: "strict" } },
       ...(revisionReads ? { revision_reads: true } : {}),
+      ...(localSecrets ? { secrets: { local: { enabled: true } } } : {}),
     } as PluginContext["config"],
     storageDir: "/tmp/aft-subc-schema",
   };
@@ -166,7 +168,7 @@ function catalogBashDescription(
 ): string {
   const { compress, background } = resolveBashConfig(ctx.config);
   // The catalog renderer drops names from this text after it knows the tool set.
-  return bashToolDescription({
+  const description = bashToolDescription({
     compress,
     background,
     role,
@@ -180,6 +182,9 @@ function catalogBashDescription(
     status: true,
     write: true,
   });
+  if (!ctx.config.secrets?.local?.enabled) return description;
+  const beforeSearch = description.lastIndexOf("\n\n");
+  return `${description.slice(0, beforeSearch)}\n\n${BASH_LOCAL_SECRET_DESCRIPTION}${description.slice(beforeSearch)}`;
 }
 
 /**
@@ -188,8 +193,9 @@ function catalogBashDescription(
 export function buildSubcToolSchemas(
   remoteRuns = false,
   revisionReads = false,
+  localSecrets = false,
 ): Record<SubcBareToolName, Record<string, unknown>> {
-  const ctx = makeSubcSchemaStubCtx(revisionReads);
+  const ctx = makeSubcSchemaStubCtx(revisionReads, localSecrets);
   const bash = createBashTool(ctx);
   const read = createReadTool(ctx);
   const hoisted = hoistedTools(ctx);
@@ -270,6 +276,7 @@ export function buildSubcToolSchemas(
     description:
       "Execute PowerShell commands through AFT's bash task family with UTF-8 output and conservative per-command approval.",
   };
+  delete powershellSchema.properties.sudo;
   if (remoteRuns) {
     bashProperties.runon = {
       type: "string",
@@ -359,9 +366,10 @@ export const SUBC_BARE_TOOL_NAMES: readonly SubcBareToolName[] = BARE_TOOL_ORDER
  */
 export function buildSubcToolPresets(
   remoteRuns = false,
+  localSecrets = false,
 ): Record<string, Record<string, Record<string, unknown>>> {
-  const ctx = makeSubcSchemaStubCtx();
-  const base = buildSubcToolSchemas(remoteRuns);
+  const ctx = makeSubcSchemaStubCtx(false, localSecrets);
+  const base = buildSubcToolSchemas(remoteRuns, false, localSecrets);
   const statusRegistered = bashCompanionRegistered(ctx.config, "bash_status");
   return {
     head: {
@@ -465,6 +473,15 @@ export function buildSubcRemoteToolSchemasJson(): string {
     null,
     2,
   )}\n`;
+}
+
+/** Enabled-only bash schemas, including the combination with remote runs. */
+export function buildSubcLocalSecretToolSchemasJson(): string {
+  const variants = (remoteRuns: boolean) => ({
+    head: { bash: buildSubcToolSchemas(remoteRuns, false, true).bash },
+    worker: { bash: buildSubcToolPresets(remoteRuns, true).worker.bash },
+  });
+  return `${JSON.stringify({ local: variants(false), remote: variants(true) }, null, 2)}\n`;
 }
 
 /** The tools that take `ref` while `revision_reads` is on. */

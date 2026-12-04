@@ -29,6 +29,41 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+impl App {
+    /// Peek before opening a writable handle so a fresh startup with no cards
+    /// to withdraw does not create a database.
+    pub fn local_secret_recovery_db(
+        &self,
+        path: &Path,
+    ) -> Result<Option<aft_db::local_secret::cards::CardDb>, crate::db::OpenError> {
+        use aft_db::local_secret::cards::has_pending;
+
+        let key = database_path_key(path);
+        let slot = self.db.lock();
+        let pending = if let Some((_, resident)) = slot.as_ref().filter(|(path, _)| path == &key) {
+            resident
+                .try_lock()
+                .ok()
+                .and_then(|conn| has_pending(&conn).ok())
+        } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            Some(false)
+        } else {
+            // Hold the writer slot while closing the peek's descriptor so the
+            // close cannot release an advisory lock acquired by a new writer.
+            crate::db::open_readonly(path).ok().and_then(|conn| {
+                conn.busy_timeout(Duration::ZERO).ok()?;
+                has_pending(&conn).ok()
+            })
+        };
+        drop(slot);
+        if pending == Some(false) {
+            return Ok(None);
+        }
+        // A busy or unreadable peek is not evidence that there are no cards.
+        self.open_db(path).map(Some)
+    }
+}
+
 impl AppContext {
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();

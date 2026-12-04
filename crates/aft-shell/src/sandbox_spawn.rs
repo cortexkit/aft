@@ -17,6 +17,8 @@
 //! Formatters, their version probes, and checkers do execute project code, so
 //! [`ToolLaunchPolicy`] carries the session shell's launch policy to those tools.
 
+#[cfg(unix)]
+use crate::process_spawn::CommandExt as _;
 use std::cell::RefCell;
 
 #[cfg(any(test, target_os = "linux"))]
@@ -105,6 +107,7 @@ pub mod remote;
 #[doc(hidden)]
 pub mod remote_shell_guard;
 
+mod local_secrets;
 mod requirement;
 
 #[cfg(unix)]
@@ -734,6 +737,9 @@ impl SpawnPlan {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod local_secret_profile_tests;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn secret_ptrace_scope_safe(value: Option<&str>) -> bool {
@@ -2354,6 +2360,7 @@ fn build_relaxed_profile(
     }
     let mut profile = SandboxProfile {
         secret_proxy: false,
+        local_secret: None,
         v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
         mode: SandboxMode::Relaxed,
         worker_jail: false,
@@ -4056,7 +4063,7 @@ fn git_policy_output(project_root: &Path, args: &[&str]) -> std::io::Result<std:
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
     GIT_POLICY_COUNTERS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     child.wait_with_output()
 }
@@ -6085,7 +6092,7 @@ pub(crate) fn spawn_detached_for_plan(
         .stdout(io.stdout.try_clone()?)
         .stderr(io.stderr.try_clone()?);
     disclaim_command_for_plan(plan, command, environment).map_err(std::io::Error::other)?;
-    command.spawn().map(Into::into)
+    command.spawn_locked().map(Into::into)
 }
 
 fn isolated_environment_for_plan(
@@ -6386,10 +6393,15 @@ pub(crate) fn apply_sandbox_environment(
     #[cfg(unix)]
     if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
         let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-        for key in crate::bash_background::secrets::REMOVE_KEYS {
-            command.env_remove(key);
+        if !runtime.is_local() {
+            for key in crate::bash_background::secrets::REMOVE_KEYS {
+                command.env_remove(key);
+            }
+        } else {
+            command.env_remove("GIT_ASKPASS");
+            command.env_remove("SSH_ASKPASS");
         }
-        command.envs(runtime.exec_environment());
+        runtime.configure_command(command, request_environment);
     }
 }
 
@@ -6490,10 +6502,15 @@ pub(crate) fn pty_command_for_plan(
     #[cfg(unix)]
     if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
         let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-        for key in crate::bash_background::secrets::REMOVE_KEYS {
-            command.env_remove(key);
+        if !runtime.is_local() {
+            for key in crate::bash_background::secrets::REMOVE_KEYS {
+                command.env_remove(key);
+            }
+        } else {
+            command.env_remove("GIT_ASKPASS");
+            command.env_remove("SSH_ASKPASS");
         }
-        for (key, value) in runtime.exec_environment() {
+        for (key, value) in runtime.exec_environment_with(env) {
             command.env(key, value);
         }
     }
@@ -9963,6 +9980,7 @@ mod read_allow_tests {
         let connection = PathBuf::from("/home/alice/daemon/connection.json");
         let profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
@@ -10603,6 +10621,7 @@ mod worker_gh_fence_tests {
     fn fenced_profile(canary_dir: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: true,

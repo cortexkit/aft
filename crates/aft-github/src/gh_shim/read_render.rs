@@ -1249,7 +1249,10 @@ fn jq_command(executable: &Path) -> Command {
 fn jq_supports_binary(executable: &Path) -> bool {
     jq_command(executable)
         .args(["--binary", "--version"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .is_ok_and(|result| result.status.success())
 }
 
@@ -1312,7 +1315,7 @@ fn write_json(value: &Value, jq: Option<&str>, output: &mut impl Write) -> Resul
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .map_err(|error| failed(format!("--jq needs the local jq executable: {error}")))?;
         let mut input = child
             .stdin

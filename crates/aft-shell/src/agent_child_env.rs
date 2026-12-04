@@ -4,6 +4,7 @@
 //! children. AFT never edits the user's shell startup files or global Git
 //! configuration, so an operator's terminal keeps its existing behavior.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -592,6 +593,41 @@ fn append_managed_git_config(environment: &mut HashMap<String, String>, storage_
     );
 }
 
+const SECRET_PROXY_GIT_KEYS: [&str; 5] = [
+    "http.proxy",
+    "http.sslCAInfo",
+    "credential.helper",
+    "core.askPass",
+    "http.proxyAuthMethod",
+];
+
+/// Append per-call Git transport settings after existing Git configuration entries.
+/// These values are injected at exec only, never into the persisted task payload.
+pub(crate) fn append_secret_proxy_git_config(
+    environment: &mut HashMap<String, String>,
+    proxy: &str,
+    bundle: &Path,
+) {
+    environment.retain(|name, _| {
+        !name.eq_ignore_ascii_case("GIT_ASKPASS") && !name.eq_ignore_ascii_case("SSH_ASKPASS")
+    });
+    environment.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let count = git_config_count(environment).unwrap_or(0);
+    // Git's default waits for a challenge. The call already has its proxy
+    // credentials, so send Basic on the first CONNECT instead of retrying.
+    let values = [proxy, &bundle.to_string_lossy(), "", "", "basic"];
+    for (offset, (key, value)) in SECRET_PROXY_GIT_KEYS.into_iter().zip(values).enumerate() {
+        let index = count + offset;
+        environment.insert(format!("GIT_CONFIG_KEY_{index}"), key.into());
+        environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.into());
+    }
+    environment.insert(
+        "GIT_CONFIG_COUNT".into(),
+        (count + SECRET_PROXY_GIT_KEYS.len()).to_string(),
+    );
+    environment.insert("AFT_MANAGED_GIT_PROXY".into(), count.to_string());
+}
+
 fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     environment: &mut HashMap<String, V>,
     storage_root: &Path,
@@ -599,8 +635,33 @@ fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     let Some(count) = git_config_count(environment) else {
         return;
     };
+    let proxy_len = SECRET_PROXY_GIT_KEYS.len();
+    let managed_proxy = environment
+        .remove("AFT_MANAGED_GIT_PROXY")
+        .and_then(|value| {
+            value
+                .as_ref()
+                .to_str()
+                .and_then(|value| value.parse::<usize>().ok())
+        })
+        .filter(|start| start.checked_add(proxy_len).is_some_and(|end| end <= count))
+        .filter(|start| {
+            SECRET_PROXY_GIT_KEYS
+                .into_iter()
+                .enumerate()
+                .all(|(offset, key)| {
+                    environment[&format!("GIT_CONFIG_KEY_{}", start + offset)].as_ref()
+                        == std::ffi::OsStr::new(key)
+                })
+        });
+    if managed_proxy.is_some() {
+        environment.remove("GIT_TERMINAL_PROMPT");
+    }
     let mut entries = Vec::new();
     for index in 0..count {
+        if managed_proxy.is_some_and(|start| (start..start + proxy_len).contains(&index)) {
+            continue;
+        }
         let key = environment[&format!("GIT_CONFIG_KEY_{index}")].clone();
         let value = environment[&format!("GIT_CONFIG_VALUE_{index}")].clone();
         if key.as_ref() != std::ffi::OsStr::new("core.hooksPath")
@@ -1213,7 +1274,7 @@ fn probe_gh_shim_binary_with_budget(
         command.process_group(0);
     }
     let mut child = command
-        .spawn()
+        .spawn_locked()
         .map_err(|error| format!("could not execute --shim-version probe: {error}"))?;
     let deadline = Instant::now() + budget;
     let status = loop {
@@ -2557,8 +2618,8 @@ mod tests {
             .unwrap();
         let sandbox = include_str!("sandbox_spawn.rs");
 
-        // Unix uses the native/fallback adapter; Windows retains Command::spawn.
-        let detached_spawns = detached.matches(".spawn()").count()
+        // Unix uses the native/fallback adapter; Windows locks shell creation.
+        let detached_spawns = detached.matches(".spawn_locked()").count()
             + detached
                 .matches("sandbox_spawn::spawn_detached_for_plan(")
                 .count();
@@ -2571,7 +2632,7 @@ mod tests {
             "every detached spawn must apply the scrubbed child environment"
         );
 
-        let pty_spawns = pty.matches(".spawn_command(").count();
+        let pty_spawns = pty.matches("process_spawn::spawn_pty(").count();
         // The macOS opt-in branch has its own privacy-aware fork/exec setup;
         // these inherited alternatives are mutually exclusive cfg paths.
         assert_eq!(pty_spawns, 2, "agent PTY spawn inventory drifted");
@@ -3451,6 +3512,79 @@ mod tests {
         assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
         assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/user/hooks");
         assert!(!environment.contains_key("GIT_CONFIG_KEY_2"));
+    }
+
+    #[test]
+    fn local_proxy_git_config_appends_with_or_without_co_author() {
+        for co_author in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let mut environment = HashMap::from([
+                ("GIT_CONFIG_COUNT".into(), "1".into()),
+                ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+                ("GIT_CONFIG_VALUE_0".into(), "Original".into()),
+            ]);
+            if co_author {
+                append_managed_git_config(&mut environment, storage.path());
+            }
+            let offset = if co_author { 2 } else { 1 };
+            environment.insert("GIT_ASKPASS".into(), "must-not-run".into());
+            environment.insert("SSH_ASKPASS".into(), "must-not-run".into());
+            environment.insert("GIT_TERMINAL_PROMPT".into(), "1".into());
+            append_secret_proxy_git_config(
+                &mut environment,
+                "http://per-call-proxy",
+                Path::new("/public/ca.pem"),
+            );
+            assert_eq!(environment["GIT_CONFIG_COUNT"], (offset + 5).to_string());
+            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
+            for (index, (key, value)) in [
+                ("http.proxy", "http://per-call-proxy"),
+                ("http.sslCAInfo", "/public/ca.pem"),
+                ("credential.helper", ""),
+                ("core.askPass", ""),
+                ("http.proxyAuthMethod", "basic"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    environment[&format!("GIT_CONFIG_KEY_{}", offset + index)],
+                    key
+                );
+                assert_eq!(
+                    environment[&format!("GIT_CONFIG_VALUE_{}", offset + index)],
+                    value
+                );
+            }
+            assert!(!environment.contains_key("GIT_ASKPASS"));
+            assert!(!environment.contains_key("SSH_ASKPASS"));
+            assert_eq!(environment["GIT_TERMINAL_PROMPT"], "0");
+            assert_eq!(
+                environment
+                    .keys()
+                    .filter(|key| key.starts_with("GIT_CONFIG_KEY_"))
+                    .count(),
+                offset + 5
+            );
+        }
+    }
+
+    #[test]
+    fn nested_feature_off_drops_only_managed_proxy_git_entries() {
+        let storage = tempfile::tempdir().unwrap();
+        let original = HashMap::from([
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "http.proxy".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "user-proxy".into()),
+        ]);
+        let mut inherited = original.clone();
+        append_secret_proxy_git_config(
+            &mut inherited,
+            "http://per-call-token@127.0.0.1:1",
+            Path::new("/call/git-trust.pem"),
+        );
+        remove_managed_git_config(&mut inherited, storage.path());
+        assert_eq!(inherited, original);
     }
 
     #[test]

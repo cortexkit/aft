@@ -260,6 +260,7 @@ pub use aft_index::search_state;
 pub mod secret;
 pub use aft_index::semantic_admission;
 pub use aft_index::semantic_index;
+pub use aft_shell::local_secret;
 pub use aft_shell::secret_proxy;
 pub mod setup_plan;
 pub use aft_base::shell_format;

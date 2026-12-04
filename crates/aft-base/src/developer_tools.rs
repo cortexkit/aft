@@ -24,6 +24,7 @@
 //! user whose PATH finds a real git first (Homebrew, MacPorts, Nix) keeps
 //! every git feature even without the Xcode tools.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -298,7 +299,8 @@ fn xcode_select_reports_developer_dir() -> bool {
         .arg("-p")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .output_locked()
         .is_ok_and(|output| {
             output.status.success()
                 && is_developer_dir(Path::new(String::from_utf8_lossy(&output.stdout).trim()))

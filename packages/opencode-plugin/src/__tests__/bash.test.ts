@@ -183,6 +183,22 @@ function createHarness(
   return { calls, ctx, tool: createBashTool(ctx, aftSearchRegistered) };
 }
 
+test("local-secret sudo metadata reaches the engine even on a stale off surface", async () => {
+  const sudo = { purpose: "Install", expects: "Installed", undoable: "unknown" };
+  for (const enabled of [false, true]) {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "" }),
+      undefined,
+      false,
+      {
+        secrets: { local: { enabled } },
+      } as PluginContext["config"],
+    );
+    await bash.execute({ command: "sudo apt install x", sudo }, createMockSdkContext());
+    expect(calls.find((call) => call.command === "bash")?.params.sudo).toEqual(sudo);
+  }
+});
+
 function safeParse(schema: unknown, value: unknown): { success: boolean } {
   return (schema as SafeParseSchema).safeParse(value);
 }

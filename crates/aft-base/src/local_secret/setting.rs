@@ -5,6 +5,12 @@ pub fn enabled(config: &crate::config::Config) -> bool {
     config.secrets.local.enabled
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn enable_for_test(config: &mut crate::config::Config) {
+    config.secrets.local.enabled = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::enabled;

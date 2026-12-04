@@ -58,14 +58,14 @@ pub struct SealedText {
     input: Value,
     field: String,
     max_bytes: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     _drop_probe: Option<DropProbe>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct DropProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for DropProbe {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -73,8 +73,9 @@ impl Drop for DropProbe {
 }
 
 impl SealedText {
-    #[cfg(test)]
-    pub(crate) fn observe_drop(&mut self, probe: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn observe_drop(&mut self, probe: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self._drop_probe = Some(DropProbe(probe));
     }
 
@@ -96,7 +97,7 @@ impl SealedText {
             }),
             field: field.to_owned(),
             max_bytes,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             _drop_probe: None,
         })
     }
@@ -224,10 +225,7 @@ fn binding_info(card: &str, field: &str, round: u64, version: &str) -> Vec<u8> {
 }
 
 /// Attach exactly one input without changing the broker's card wording.
-pub(crate) fn request_params(
-    mut params: Value,
-    key: &SealedText,
-) -> Result<Value, SealedTextError> {
+pub fn request_params(mut params: Value, key: &SealedText) -> Result<Value, SealedTextError> {
     if params["kind"].as_str() != Some("consent") || params.get("inputs").is_some() {
         return Err(SealedTextError::InvalidCard);
     }
@@ -235,20 +233,19 @@ pub(crate) fn request_params(
     Ok(params)
 }
 
-pub(crate) fn release_params(elicitation_id: &str) -> Value {
+pub fn release_params(elicitation_id: &str) -> Value {
     json!({"elicitation_id": elicitation_id})
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixtures {
     use super::*;
-    use sha2::{Digest, Sha256};
 
-    const APPROVE: &str =
+    pub(super) const APPROVE: &str =
         include_str!("../../../aft/tests/fixtures/sealed-text-v1.1/approve-request.json");
-    const README: &str = include_str!("../../../aft/tests/fixtures/sealed-text-v1.1/README.md");
 
-    pub(crate) fn fixture_key(max_bytes: usize) -> SealedText {
+    pub fn fixture_key(max_bytes: usize) -> SealedText {
         let mut key = SealedText::new("password", "Password", max_bytes).unwrap();
         let hex = "005f1745058397e767449339f0e3910c1f945e96456260f688182a904313412c";
         let mut private_bytes = Zeroizing::new([0u8; 32]);
@@ -262,7 +259,7 @@ pub(crate) mod tests {
         key
     }
 
-    pub(crate) fn fixture_record() -> Value {
+    pub fn fixture_record() -> Value {
         let request: Value = serde_json::from_str(APPROVE).unwrap();
         json!({
             "kind": "consent", "state": "answered", "elicitation_id": "el_1", "round": 0,
@@ -270,13 +267,21 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) fn fixture_key_for(field: &str, label: &str, max_bytes: usize) -> SealedText {
+    pub fn fixture_key_for(field: &str, label: &str, max_bytes: usize) -> SealedText {
         let mut key = fixture_key(max_bytes);
         key.field = field.to_owned();
         key.input["id"] = json!(field);
         key.input["label"] = json!(label);
         key
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use sha2::{Digest, Sha256};
+    const README: &str = include_str!("../../../aft/tests/fixtures/sealed-text-v1.1/README.md");
 
     #[test]
     fn tagged_vector_bytes_and_key_pair_are_pinned() {

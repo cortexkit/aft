@@ -198,6 +198,31 @@ function makeMockContext(
   };
 }
 
+test("local-secret sudo metadata reaches the engine even on a stale off surface", async () => {
+  const sudo = { purpose: "Install", expects: "Installed", undoable: "unknown" };
+  for (const enabled of [false, true]) {
+    const tools = new Map<string, MockToolDef>();
+    const { bridge, calls } = makeTrackableMockBridge({ output: "" });
+    const ctx = makeMockContext(bridge, {
+      secrets: { local: { enabled } },
+    } as PluginContext["config"]);
+    registerBashTool(makeMockApi(tools), ctx);
+    await tools
+      .get("bash")!
+      .execute("sudo", { command: "sudo apt install x", sudo }, undefined, undefined, {
+        cwd: process.cwd(),
+      });
+    expect(
+      calls.some(
+        (call) =>
+          (call as [string, Record<string, unknown>])[0] === "bash" &&
+          JSON.stringify((call as [string, Record<string, unknown>])[1].sudo) ===
+            JSON.stringify(sudo),
+      ),
+    ).toBe(true);
+  }
+});
+
 async function spill(contents: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "aft-pi-bash-status-test-"));
   const file = join(dir, "task.out");

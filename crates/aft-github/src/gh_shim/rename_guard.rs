@@ -1,4 +1,5 @@
 use super::{executing_image, resolve_real_gh, RefusalCode};
+use crate::process_spawn::CommandExt as _;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
@@ -325,7 +326,7 @@ fn read_gh_after_spawn(
         .stderr(Stdio::piped());
     crate::format::isolate_in_process_group(&mut command);
     let mut child = command
-        .spawn()
+        .spawn_locked()
         .map_err(|e| format!("could not run real gh: {e}"))?;
     let result = (|| {
         after_spawn()?;

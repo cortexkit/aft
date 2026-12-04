@@ -34,6 +34,7 @@ use crate::secret::{file_consent, withhold_consent};
 use crate::secret::{
     CallScopes, ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,
 };
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use subc_protocol::call_mode::CallMode;
@@ -51,11 +52,611 @@ pub(super) use crate::secret::call_context::FetchReplyDeadline;
 /// Cingulate as its reserved AFT module principal. Retain each secret card's id
 /// so a held call waits for the existing card instead of filing another.
 pub(super) fn install_subc_transport(transport: Arc<dyn super::consent::ConsentTransport>) {
+    crate::local_secret::approval::install_transport(transport.clone());
+    *SEALED_TEXT_TRANSPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(transport.clone());
     crate::secret::consent::install_transport(Some(Arc::new(SubcSecretConsent {
         transport,
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     })));
+}
+
+static SEALED_TEXT_TRANSPORT: std::sync::Mutex<Option<Arc<dyn super::consent::ConsentTransport>>> =
+    std::sync::Mutex::new(None);
+
+/// Scope, project root and session captured by the approval broker for its calls.
+#[derive(Clone)]
+pub(crate) struct SealedTextConsentContext {
+    pub scope: SecretScope,
+    pub project_root: std::path::PathBuf,
+    pub session: String,
+}
+
+/// Transport failures are separate from the codec's typed delivery failures.
+/// Peer error messages are intentionally not retained: they may quote input.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SealedTextConsentError {
+    Unavailable,
+    ScopeGone,
+    Refused { code: String },
+    Codec(crate::local_secret::sealed_text::SealedTextError),
+    InvalidReply,
+}
+
+/// Transport-only access to typed cards. The broker owns the id and key, and
+/// decides when to wait again, open an answer, end a card or withdraw it.
+pub(crate) struct SealedTextConsent {
+    transport: Arc<dyn super::consent::ConsentTransport>,
+    context: SealedTextConsentContext,
+}
+
+impl SealedTextConsent {
+    #[cfg(test)]
+    pub(crate) fn with_test_transport(
+        context: SealedTextConsentContext,
+        transport: Arc<dyn super::consent::ConsentTransport>,
+    ) -> Self {
+        Self { transport, context }
+    }
+
+    pub fn new(context: SealedTextConsentContext) -> Result<Self, SealedTextConsentError> {
+        let transport = SEALED_TEXT_TRANSPORT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(SealedTextConsentError::Unavailable)?;
+        Ok(Self { transport, context })
+    }
+
+    async fn call(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SealedTextConsentError> {
+        let stamp = self.context.scope.stamp();
+        self.call_in_scope(
+            subc_protocol::scope::ScopeSelector::new(
+                stamp.owner.clone(),
+                stamp.scope_ref.clone(),
+                Some(stamp.scope_epoch),
+            ),
+            method,
+            params,
+            timeout,
+        )
+        .await
+    }
+
+    async fn call_in_scope(
+        &self,
+        scope: subc_protocol::scope::ScopeSelector,
+        method: &'static str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SealedTextConsentError> {
+        let call = super::consent::ConsentCall {
+            scope,
+            project_root: self.context.project_root.clone(),
+            session: self.context.session.clone(),
+            method,
+            params,
+            timeout,
+        };
+        tokio::time::timeout(timeout, self.transport.call(call))
+            .await
+            .map_err(|_| SealedTextConsentError::Unavailable)?
+            .map_err(|error| match error {
+                super::consent::ConsentError::Unavailable(_) => SealedTextConsentError::Unavailable,
+                super::consent::ConsentError::ScopeGone(_) => SealedTextConsentError::ScopeGone,
+                super::consent::ConsentError::Refused { code, .. } => {
+                    SealedTextConsentError::Refused { code }
+                }
+            })
+    }
+
+    pub async fn request(
+        &self,
+        params: serde_json::Value,
+        key: &crate::local_secret::sealed_text::SealedText,
+    ) -> Result<String, SealedTextConsentError> {
+        let params = crate::local_secret::sealed_text::request_params(params, key)
+            .map_err(SealedTextConsentError::Codec)?;
+        let reply = self
+            .call("consent.request", params, SECRET_CONSENT_TIMEOUT)
+            .await?;
+        decode_secret_elicitation(&reply)
+            .map(str::to_owned)
+            .ok_or(SealedTextConsentError::InvalidReply)
+    }
+
+    pub async fn get(
+        &self,
+        elicitation_id: &str,
+    ) -> Result<serde_json::Value, SealedTextConsentError> {
+        self.read(elicitation_id, None).await
+    }
+
+    pub async fn await_answer(
+        &self,
+        elicitation_id: &str,
+        hold: Duration,
+    ) -> Result<serde_json::Value, SealedTextConsentError> {
+        self.read(elicitation_id, Some(hold.min(SECRET_AWAIT_CAP)))
+            .await
+    }
+
+    /// Recovery can forget a card after any reply to its withdrawal request,
+    /// even not-found or refusal. No reply (including an unreachable old scope)
+    /// leaves the row for retry until its recorded expiry.
+    pub async fn withdraw(&self, elicitation_id: &str) -> crate::local_secret::cards::Withdrawal {
+        let stamp =
+            crate::local_secret::cards::AuthorizationStamp::from(self.context.scope.stamp());
+        self.withdraw_in_scope(&stamp, elicitation_id).await
+    }
+
+    /// Startup recovery must use the recorded authorization, never the new
+    /// broker's route identity. Project/session context remains in memory only.
+    pub async fn withdraw_recorded(
+        &self,
+        card: &crate::local_secret::cards::PendingCard,
+    ) -> crate::local_secret::cards::Withdrawal {
+        self.withdraw_in_scope(&card.scope, &card.elicitation_id)
+            .await
+    }
+
+    async fn withdraw_in_scope(
+        &self,
+        stamp: &crate::local_secret::cards::AuthorizationStamp,
+        elicitation_id: &str,
+    ) -> crate::local_secret::cards::Withdrawal {
+        use crate::local_secret::cards::Withdrawal;
+        match self
+            .call_in_scope(
+                stamp.selector(),
+                "consent.withdraw",
+                crate::local_secret::sealed_text::release_params(elicitation_id),
+                SECRET_CONSENT_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_)
+            | Err(SealedTextConsentError::Refused { .. } | SealedTextConsentError::ScopeGone) => {
+                Withdrawal::Replied
+            }
+            Err(_) => Withdrawal::Unavailable,
+        }
+    }
+
+    async fn read(
+        &self,
+        elicitation_id: &str,
+        hold: Option<Duration>,
+    ) -> Result<serde_json::Value, SealedTextConsentError> {
+        let mut params = crate::local_secret::sealed_text::release_params(elicitation_id);
+        let (method, timeout) = if let Some(hold) = hold {
+            params["timeout_ms"] = serde_json::json!(hold.as_millis() as u64);
+            ("consent.await", hold + SECRET_CONSENT_TIMEOUT)
+        } else {
+            ("consent.get", SECRET_CONSENT_TIMEOUT)
+        };
+        let record = self.call(method, params, timeout).await?;
+        // Delete sealed inputs before returning to a caller that may reject or
+        // fail to open them. Even a malformed or missing answered input is released.
+        if record.get("answer_inputs").is_some() || record["state"].as_str() == Some("answered") {
+            self.call(
+                "consent.release_inputs",
+                crate::local_secret::sealed_text::release_params(elicitation_id),
+                SECRET_CONSENT_TIMEOUT,
+            )
+            .await?;
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod sealed_text_transport_tests {
+    use super::*;
+    use crate::local_secret::sealed_text::{
+        fixtures::{fixture_key, fixture_record},
+        SealedTextError,
+    };
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ById {
+        elicitation_id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Await {
+        elicitation_id: String,
+        timeout_ms: u64,
+    }
+
+    fn accepts(method: &str, params: Value) -> bool {
+        match method {
+            "consent.request" => {
+                crate::local_secret::approval::validate_filed_card(&params).is_ok()
+            }
+            "consent.await" => serde_json::from_value::<Await>(params)
+                .is_ok_and(|p| p.elicitation_id == "el_1" && p.timeout_ms <= 120_000),
+            "consent.get" | "consent.withdraw" | "consent.release_inputs" => {
+                serde_json::from_value::<ById>(params).is_ok_and(|p| p.elicitation_id == "el_1")
+            }
+            _ => false,
+        }
+    }
+
+    struct StrictCards {
+        calls: std::sync::Mutex<Vec<super::super::consent::ConsentCall>>,
+        record: Value,
+        release_fails: bool,
+    }
+    impl super::super::consent::ConsentTransport for StrictCards {
+        fn call(
+            &self,
+            call: super::super::consent::ConsentCall,
+        ) -> super::super::consent::ConsentFuture {
+            let valid = accepts(call.method, call.params.clone());
+            let reply = if !valid || (call.method == "consent.release_inputs" && self.release_fails)
+            {
+                Err(super::super::consent::ConsentError::Refused {
+                    code: "elicitation_invalid_request".into(),
+                    message: "invalid".into(),
+                })
+            } else {
+                Ok(match call.method {
+                    "consent.request" => json!({"elicitation_id": "el_1"}),
+                    "consent.get" | "consent.await" => self.record.clone(),
+                    "consent.release_inputs" => json!({}),
+                    "consent.withdraw" => json!({"kind": "consent", "state": "withdrawn"}),
+                    _ => unreachable!(),
+                })
+            };
+            self.calls.lock().unwrap().push(call);
+            Box::pin(async move { reply })
+        }
+    }
+
+    fn client(record: Value, release_fails: bool) -> (SealedTextConsent, Arc<StrictCards>) {
+        let stamp: ScopeStamp = serde_json::from_value(json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "typed-card", "scope_epoch": 7, "kind": "worker", "owner_authorized": true
+        }))
+        .unwrap();
+        let fake = Arc::new(StrictCards {
+            calls: Default::default(),
+            record,
+            release_fails,
+        });
+        (
+            SealedTextConsent {
+                transport: fake.clone(),
+                context: SealedTextConsentContext {
+                    scope: SecretScope::from_stamp(&stamp),
+                    project_root: std::path::PathBuf::from("/project"),
+                    session: "typed-card".into(),
+                },
+            },
+            fake,
+        )
+    }
+
+    fn card_params() -> Value {
+        json!({"kind":"consent","title":"Title","prompt":"Body",
+            "options":[{"id":"allow_once","label":"Allow once","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}],
+            "default":"decline","urgency":"normal","on_expiry":"deny","material_damage":false,
+            "late_execution":"notify_only","scope":{},"target":{"kind":"test","label":"Target"},"expires_in_ms":600000})
+    }
+
+    struct ScriptedWithdrawal {
+        calls: std::sync::Mutex<Vec<super::super::consent::ConsentCall>>,
+        // No scripted answer simulates a transport that never replies.
+        answer: std::sync::Mutex<Option<Result<Value, super::super::consent::ConsentError>>>,
+    }
+
+    impl super::super::consent::ConsentTransport for ScriptedWithdrawal {
+        fn call(
+            &self,
+            call: super::super::consent::ConsentCall,
+        ) -> super::super::consent::ConsentFuture {
+            assert_eq!(call.method, "consent.withdraw");
+            assert!(accepts(call.method, call.params.clone()));
+            self.calls.lock().unwrap().push(call);
+            let answer = self.answer.lock().unwrap().take();
+            Box::pin(async move {
+                match answer {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_secret_withdraw_uses_snake_case_scope_and_distinguishes_no_reply() {
+        use super::super::consent::ConsentError;
+        use crate::local_secret::cards::Withdrawal;
+        for (answer, expected) in [
+            (Some(Ok(json!({"state": "withdrawn"}))), Withdrawal::Replied),
+            (Some(Ok(json!({"state": "not_found"}))), Withdrawal::Replied),
+            (
+                Some(Err(ConsentError::Refused {
+                    code: "not_found".into(),
+                    message: "gone".into(),
+                })),
+                Withdrawal::Replied,
+            ),
+            (
+                Some(Err(ConsentError::Refused {
+                    code: "denied".into(),
+                    message: "denied".into(),
+                })),
+                Withdrawal::Replied,
+            ),
+            (
+                Some(Err(ConsentError::Unavailable("offline".into()))),
+                Withdrawal::Unavailable,
+            ),
+            (
+                Some(Err(ConsentError::ScopeGone("ended".into()))),
+                Withdrawal::Replied,
+            ),
+            (None, Withdrawal::Unavailable),
+        ] {
+            let (mut client, _) = client(Value::Null, false);
+            let fake = Arc::new(ScriptedWithdrawal {
+                calls: Default::default(),
+                answer: std::sync::Mutex::new(answer),
+            });
+            client.transport = fake.clone();
+            assert_eq!(client.withdraw("el_1").await, expected);
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params, json!({"elicitation_id": "el_1"}));
+            assert_eq!(calls[0].scope.owner, client.context.scope.stamp().owner);
+            assert_eq!(calls[0].scope.scope_ref, "typed-card");
+            assert_eq!(calls[0].scope.scope_epoch, Some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_secret_disabled_start_withdraws_only_existing_cards() {
+        use crate::local_secret::cards::{self, AuthorizationStamp, PendingCard};
+
+        let _serial = crate::secret::consent::TEST_TRANSPORT_LOCK.lock().unwrap();
+        assert!(!crate::local_secret::setting::enabled(
+            &crate::config::Config::default()
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let (client, transport) = client(fixture_record(), false);
+        {
+            let db = crate::db::open(&path).unwrap();
+            cards::record(
+                &db,
+                &PendingCard {
+                    elicitation_id: "el_1".into(),
+                    scope: AuthorizationStamp::from(client.context.scope.stamp()),
+                    expires_at_ms: i64::MAX,
+                },
+            )
+            .unwrap();
+        }
+        crate::local_secret::approval::install_transport(transport.clone());
+        let app = Arc::new(crate::context::App::default());
+        recover_local_cards(Arc::clone(&app), path.clone()).await;
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "consent.withdraw");
+        assert_eq!(calls[0].params, json!({"elicitation_id": "el_1"}));
+        let db = app
+            .db_for_path(&path)
+            .expect("withdrawal needed a writable handle");
+        assert!(cards::pending(&db.lock().unwrap()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_secret_disabled_start_with_no_cards_never_opens_a_writer() {
+        let _serial = crate::secret::consent::TEST_TRANSPORT_LOCK.lock().unwrap();
+        assert!(!crate::local_secret::setting::enabled(
+            &crate::config::Config::default()
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let (_, transport) = client(fixture_record(), false);
+        crate::local_secret::approval::install_transport(transport.clone());
+        let app = Arc::new(crate::context::App::default());
+        let absent = dir.path().join("absent.db");
+        recover_local_cards(Arc::clone(&app), absent.clone()).await;
+        assert!(!absent.exists());
+
+        let old = dir.path().join("old.db");
+        drop(rusqlite::Connection::open(&old).unwrap());
+        let old_bytes = std::fs::read(&old).unwrap();
+        recover_local_cards(Arc::clone(&app), old.clone()).await;
+        assert_eq!(std::fs::read(old).unwrap(), old_bytes);
+
+        let empty = dir.path().join("empty.db");
+        drop(crate::db::open(&empty).unwrap());
+        recover_local_cards(Arc::clone(&app), empty.clone()).await;
+        assert!(app.db().is_none());
+        assert!(transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_secret_startup_withdraws_old_cards_not_the_new_route_scope() {
+        use super::super::consent::ConsentError;
+        use crate::local_secret::cards::{self, AuthorizationStamp, PendingCard};
+        for answer in [
+            Ok(json!({"state": "not_found"})),
+            Err(ConsentError::Refused {
+                code: "not_found".into(),
+                message: "gone".into(),
+            }),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("aft.db");
+            let (mut client, _) = client(Value::Null, false);
+            let mut scope = AuthorizationStamp::from(client.context.scope.stamp());
+            scope.scope_ref = "previous-process".into();
+            scope.scope_epoch = 3;
+            let recorded = PendingCard {
+                elicitation_id: "el_1".into(),
+                scope,
+                expires_at_ms: 1000,
+            };
+            {
+                let old = crate::db::open(&path).unwrap();
+                cards::record(&old, &recorded).unwrap();
+            }
+            let db = Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
+            let fake = Arc::new(ScriptedWithdrawal {
+                calls: Default::default(),
+                answer: std::sync::Mutex::new(Some(answer)),
+            });
+            client.transport = fake.clone();
+            let recovery = cards::withdraw_pending(&db, 1, |card| {
+                let client = &client;
+                async move { client.withdraw_recorded(&card).await }
+            })
+            .await
+            .unwrap();
+            assert_eq!(recovery, cards::Recovery { ended: 1, retry: 0 });
+            assert!(cards::pending(&db.lock().unwrap()).unwrap().is_empty());
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].scope.scope_ref, "previous-process");
+            assert_eq!(calls[0].scope.scope_epoch, Some(3));
+            assert_eq!(calls[0].scope.owner, recorded.scope.owner);
+        }
+    }
+
+    #[tokio::test]
+    async fn await_and_get_release_before_successful_open() {
+        for get in [false, true] {
+            let (client, fake) = client(fixture_record(), false);
+            let key = fixture_key(1024);
+            let id = client.request(card_params(), &key).await.unwrap();
+            let record = if get {
+                client.get(&id).await
+            } else {
+                client.await_answer(&id, Duration::from_secs(300)).await
+            }
+            .unwrap();
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(
+                calls.iter().map(|c| c.method).collect::<Vec<_>>(),
+                [
+                    "consent.request",
+                    if get { "consent.get" } else { "consent.await" },
+                    "consent.release_inputs"
+                ]
+            );
+            assert_eq!(calls[0].params["inputs"], json!([key.input()]));
+            assert_eq!(calls[2].params, json!({"elicitation_id": "el_1"}));
+            for call in calls.iter() {
+                assert_eq!(call.scope.scope_epoch, Some(7));
+                assert_eq!(call.project_root, std::path::PathBuf::from("/project"));
+                assert_eq!(call.session, "typed-card");
+            }
+            // The caller cannot open the reply until the release call above completed.
+            assert_eq!(
+                key.open(&id, 0, &record).unwrap().as_slice(),
+                b"invented-sudo-password"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_releases_even_when_open_will_fail() {
+        for get in [false, true] {
+            for bad in ["missing", "malformed", "oversized", "authentication"] {
+                let mut record = fixture_record();
+                match bad {
+                    "missing" => {
+                        record.as_object_mut().unwrap().remove("answer_inputs");
+                    }
+                    "malformed" => record["answer_inputs"] = Value::Null,
+                    "authentication" => {
+                        record["answer_inputs"][0]["ciphertext"] =
+                            json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                    }
+                    "oversized" => {}
+                    _ => unreachable!(),
+                }
+                let (client, fake) = client(record, false);
+                let record = if get {
+                    client.get("el_1").await
+                } else {
+                    client.await_answer("el_1", Duration::ZERO).await
+                }
+                .unwrap();
+                assert_eq!(
+                    fake.calls.lock().unwrap().last().unwrap().method,
+                    "consent.release_inputs"
+                );
+                let error = fixture_key(if bad == "oversized" { 20 } else { 1024 })
+                    .open("el_1", 0, &record)
+                    .unwrap_err();
+                assert_eq!(error.code(), "secret_not_delivered");
+                assert_ne!(error, SealedTextError::InvalidCard);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_read_keeps_inputs_and_failed_release_returns_no_record() {
+        let (pending, fake) = client(json!({"kind": "consent", "state": "pending"}), false);
+        assert_eq!(pending.get("el_1").await.unwrap()["state"], "pending");
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        let (failed, fake) = client(fixture_record(), true);
+        assert!(matches!(
+            failed.get("el_1").await,
+            Err(SealedTextConsentError::Refused { .. })
+        ));
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn strict_cingulate_rejects_unknown_members_and_other_id_spellings() {
+        let key = fixture_key(1024);
+        let request =
+            crate::local_secret::sealed_text::request_params(card_params(), &key).unwrap();
+        for method in [
+            "consent.request",
+            "consent.await",
+            "consent.get",
+            "consent.withdraw",
+            "consent.release_inputs",
+        ] {
+            let base = match method {
+                "consent.request" => request.clone(),
+                "consent.await" => json!({"elicitation_id": "el_1", "timeout_ms": 0}),
+                _ => json!({"elicitation_id": "el_1"}),
+            };
+            assert!(accepts(method, base.clone()), "{method}");
+            for spelling in [
+                "elicitationId",
+                "elicitationID",
+                "Elicitation_id",
+                "unknown",
+            ] {
+                let mut bad = base.clone();
+                bad.as_object_mut().unwrap().remove("elicitation_id");
+                bad[spelling] = json!("el_1");
+                assert!(!accepts(method, bad), "{method} {spelling}");
+            }
+            let mut unknown = base;
+            unknown["extra"] = json!(true);
+            assert!(!accepts(method, unknown), "{method}");
+        }
+    }
 }
 
 struct SubcSecretConsent {
@@ -1037,3 +1638,30 @@ pub(crate) fn use_current_secret_label(
 #[cfg(all(test, unix))]
 #[path = "secret_proxy_vault_tests.rs"]
 mod vault_tests;
+
+pub(super) fn start_local_runtime(
+    app: &Arc<crate::context::App>,
+    storage: &Path,
+) -> crate::local_secret::approval::RuntimeGuard {
+    let guard = crate::local_secret::approval::runtime_guard();
+    {
+        let app = Arc::clone(app);
+        let path = storage.join("aft.db");
+        tokio::spawn(recover_local_cards(app, path));
+    }
+    // Shared-temp housekeeping must not delay database opening or card recovery.
+    #[cfg(unix)]
+    tokio::task::spawn_blocking(aft_engine::local_secret::helper::cleanup_dead_at_startup);
+    guard
+}
+
+async fn recover_local_cards(app: Arc<crate::context::App>, path: std::path::PathBuf) {
+    match tokio::task::spawn_blocking(move || app.local_secret_recovery_db(&path)).await {
+        Ok(Ok(db)) => {
+            if let Err(error) = crate::local_secret::approval::startup(db).await {
+                log::warn!("local secret card startup cleanup failed: {}", error.code());
+            }
+        }
+        _ => log::warn!("local secret card startup cleanup could not open database"),
+    }
+}

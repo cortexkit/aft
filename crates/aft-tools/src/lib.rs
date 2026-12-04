@@ -179,6 +179,7 @@ pub(crate) use aft_base::private_storage;
 #[cfg(all(test, unix))]
 pub(crate) use aft_base::process_identity;
 pub(crate) use aft_base::process_io;
+pub(crate) use aft_base::process_spawn;
 pub(crate) use aft_base::project_walk;
 pub(crate) use aft_base::protocol;
 pub(crate) use aft_base::pty_render;
@@ -208,6 +209,7 @@ pub(crate) use aft_base::storage_path;
 pub(crate) use aft_base::subc_config;
 #[cfg(any(test, unix))]
 pub(crate) use aft_db::sandbox_profile;
+pub(crate) use aft_engine::local_secret;
 pub(crate) use aft_engine::runtime_drain;
 pub(crate) use aft_engine::sandbox_spawn;
 #[cfg(test)]

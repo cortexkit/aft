@@ -1,6 +1,11 @@
 use super::*;
 
 pub struct BgTask {
+    pub(super) local_secret_listeners: Mutex<Option<Vec<crate::local_secret::helper::Listener>>>,
+    #[cfg(windows)]
+    pub(super) local_secret_job: Mutex<Option<Arc<crate::local_secret::windows_job::WindowsJob>>>,
+    #[cfg(windows)]
+    pub(super) local_secret_job_released: std::sync::Condvar,
     pub(super) start_view: Mutex<Option<crate::gh_shim_speech::start_view::StartView>>,
     #[cfg(unix)]
     pub(super) provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
@@ -103,6 +108,16 @@ pub struct BgTask {
 
 impl BgTask {
     pub(super) fn mark_terminal_now(&self) {
+        self.revoke_local_secret_listeners();
+        #[cfg(windows)]
+        if let Some(job) = self
+            .local_secret_job
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            job.revoke();
+        }
         #[cfg(unix)]
         self.finish_local_capture_command();
         if let Ok(mut terminal_at) = self.terminal_at.lock() {

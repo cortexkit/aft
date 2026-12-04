@@ -74,7 +74,7 @@ subc-transport = { version = "=0.19.0", optional = true }
 subc-client-rs = ">=0.47.3, <0.48"
 subc-jsonc = "=0.1.4"
 subc-os = { version = "=0.1.61", features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }
 
@@ -95,6 +95,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
@@ -102,6 +103,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_UI_Shell",
 ] }
 

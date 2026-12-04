@@ -248,7 +248,7 @@ impl SubcSecretVault {
     }
 }
 
-pub(crate) fn local_secret_outcome(
+pub fn local_secret_outcome(
     request: &crate::local_secret::statement::Request,
     answer: crate::local_secret::statement::Answer,
 ) -> Result<crate::local_secret::statement::Answer, crate::local_secret::refusal::Refusal<'static>>

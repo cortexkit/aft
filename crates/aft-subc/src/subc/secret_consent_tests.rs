@@ -914,6 +914,16 @@ struct ScriptedSecretUse {
 }
 
 impl crate::secret::SecretUseTransport for ScriptedSecretUse {
+    fn secret_local_use(
+        &self,
+        request: &crate::local_secret::statement::Request,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        if request.is_ssh_sign() {
+            self.secret_ssh_sign(request.to_params())
+        } else {
+            self.secret_use(request.to_params())
+        }
+    }
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
         self.calls.lock().unwrap().push(params);
         Ok(zeroize::Zeroizing::new(

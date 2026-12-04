@@ -14,9 +14,9 @@ use aft_base::interrupted_storage;
 use aft_base::{
     bounded_io, cache_freshness, cold_build_limiter, config, developer_tools, effective_path,
     executor, file_kind, inspect_category, io_accounting, jsonc, jsonc_edit, logging, memory,
-    native_stat, private_storage, project_content, project_walk, protocol, shared_timer,
-    slog_debug, slog_error, slog_info, slog_warn, storage_path, symbols, tool_progress,
-    walk_boundary, windows_path,
+    native_stat, private_storage, process_spawn, project_content, project_walk, protocol,
+    shared_timer, slog_debug, slog_error, slog_info, slog_warn, storage_path, symbols,
+    tool_progress, walk_boundary, windows_path,
 };
 use aft_db::{db, fs_lock, path_identity, root_cache, root_identity};
 use aft_edit::{format, imports};

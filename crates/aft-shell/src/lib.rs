@@ -24,6 +24,7 @@ pub mod exec_remote;
 pub mod gh_shim_worker_broker;
 #[doc(hidden)]
 pub mod late_result_bus;
+pub mod local_secret;
 #[doc(hidden)]
 pub mod output_store;
 #[doc(hidden)]

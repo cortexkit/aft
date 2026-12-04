@@ -70,6 +70,31 @@ pub(super) fn remote_tool(preset: Option<&str>, name: &str) -> Option<(Value, Op
     Some((schema, description))
 }
 
+static SUBC_LOCAL_SECRET_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> =
+    LazyLock::new(|| {
+        serde_json::from_str(include_str!("../subc_tool_local_secret_schemas.json"))
+            .unwrap_or_else(|e| panic!("subc_tool_local_secret_schemas.json: {e}"))
+    });
+
+/// Enabled-only sudo fields and text, composed with the remote-run surface.
+pub(super) fn local_secret_tool(
+    preset: Option<&str>,
+    name: &str,
+    remote_runs: bool,
+) -> Option<(Value, Option<String>)> {
+    let mut schema = SUBC_LOCAL_SECRET_TOOL_SCHEMAS
+        .get(if remote_runs { "remote" } else { "local" })?
+        .get(preset.unwrap_or("head"))?
+        .get(name)?
+        .clone();
+    let description = schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    strip_consumer_only_properties(&mut schema);
+    Some((schema, description))
+}
+
 /// Enabled-only `read`, `outline` and `zoom` schemas carrying the `ref`
 /// (git revision) argument. Kept apart from the default artifacts for the
 /// same reason as the remote bash overrides: a session whose

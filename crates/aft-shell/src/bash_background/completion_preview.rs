@@ -1508,3 +1508,51 @@ fn lossy_watch_offset(bytes: &[u8], offset: usize, round_up: bool) -> usize {
     }
     text_start
 }
+
+pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String> {
+    let warning = metadata
+        .remote
+        .as_ref()
+        .and_then(|remote| remote.output_incomplete.as_ref())
+        .map(remote::RemoteOutputIncomplete::warning_line);
+    let mut note = match (warning, metadata.execution_note.as_deref()) {
+        (Some(warning), Some(note)) if !note.is_empty() => Some(format!("{warning}\n{note}")),
+        (Some(warning), _) => Some(warning),
+        (None, Some(note)) => Some(note.to_owned()),
+        (None, None) => None,
+    };
+    if metadata.output_withheld {
+        let withheld = crate::local_secret::refusal::OUTPUT_WITHHELD_NOTICE;
+        note = Some(match note {
+            Some(note) => format!("{withheld}\n{note}"),
+            None => withheld.to_owned(),
+        });
+    }
+    // Disk recovery can render the task's terminal result before the finalizer has
+    // saved its execution note. Keep the same memory advice on that path.
+    if let Some(oom) = remote::remote_oom_kill(metadata) {
+        let message = oom.message();
+        if !note.as_ref().is_some_and(|note| note.contains(&message)) {
+            note = Some(match note {
+                Some(note) => format!("{note}\n{message}"),
+                None => message,
+            });
+        }
+    }
+    let note = if metadata.status == BgTaskStatus::Killed
+        && metadata.status_reason.as_deref() == Some(OWNER_PAUSED_REASON)
+    {
+        let cancellation = "[killed (cancelled by owner); expected stop, not a command failure]";
+        Some(match note {
+            Some(note) => format!("{cancellation}\n{note}"),
+            None => cancellation.to_owned(),
+        })
+    } else {
+        note
+    };
+    match (metadata.memory_policy.as_ref(), note) {
+        (Some(policy), Some(note)) => Some(format!("{}\n{note}", policy.note())),
+        (Some(policy), None) => Some(policy.note()),
+        (None, note) => note,
+    }
+}

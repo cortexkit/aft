@@ -10,6 +10,7 @@
 //! either direction. Operation gating is holder-side classification over the
 //! routed request, not a property of any token the shim can see or hold.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -56,6 +57,7 @@ use state_paths::StatePaths;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
+mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
 pub mod read_contract;
@@ -3446,7 +3448,10 @@ fn origin_remote(cwd: &Path) -> Option<String> {
         .build()
         .current_dir(cwd)
         .args(["remote", "get-url", "origin"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .ok()?;
     output
         .status

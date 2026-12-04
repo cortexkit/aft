@@ -11,6 +11,7 @@
 //! poll). Signal handlers must finish quickly. Graceful shutdown still
 //! happens on the natural stdin-closed exit path via `LspManager::shutdown_all`.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -199,7 +200,7 @@ impl LspChildRegistry {
             .inner
             .lock()
             .map_err(|_| io::Error::other("LSP child registry mutex poisoned"))?;
-        let child = command.spawn()?;
+        let child = command.spawn_locked()?;
         let process = TrackedProcess::new(child.id(), kind);
         // The caller is about to wrap this child in an `LspClient`. Until it
         // calls `mark_client_live`, the child must not look like an orphan:
@@ -587,7 +588,7 @@ impl LspChildRegistry {
         for pid in pids {
             if std::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
-                .status()
+                .status_locked()
                 .is_ok()
             {
                 killed += 1;

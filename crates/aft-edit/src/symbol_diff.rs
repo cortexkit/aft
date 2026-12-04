@@ -3,6 +3,7 @@
 //! This module reads blobs directly from Git so delivery-review packets describe
 //! committed revisions rather than the caller's working tree.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -453,7 +454,10 @@ fn git_name_status(repo_root: &Path, base_sha: &str, tip_sha: &str) -> Option<Ve
             "--no-ext-diff",
             &range,
         ])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .ok()?;
     output
         .status
@@ -551,7 +555,7 @@ impl GitBlobReader {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
             .ok()?;
         #[cfg(test)]
         BLOB_READER_SPAWNS.with(|count| count.set(count.get() + 1));
@@ -632,7 +636,10 @@ fn read_git_blob_fallback(repo_root: &Path, sha: &str, path_bytes: &[u8]) -> Opt
         .arg(repo_root)
         .args(["-c", "core.quotepath=false", "show", "--no-textconv"])
         .arg(object)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .ok()?;
     output.status.success().then_some(output.stdout)
 }

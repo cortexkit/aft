@@ -1378,7 +1378,11 @@ pub fn spawn_with_secrets(
     };
     let session_dir = persistence::session_tasks_dir(&storage_dir, session_id);
     #[cfg(unix)]
-    let (spawn_plan, unregistered_task) = if secret_launch.is_some()
+    let (spawn_plan, unregistered_task) = if crate::local_secret::sudo::pending() {
+        // The consumed sudo approval covers precisely its direct argv at host
+        // tier. No shell payload or host-escalation grant is involved.
+        (crate::sandbox_spawn::SpawnPlan::Unsandboxed, None)
+    } else if secret_launch.is_some()
         || sandbox_requirement.is_some()
         || (native_sandbox_enforced(ctx, &principal) && host_escalation.is_none())
     {

@@ -1,0 +1,96 @@
+//! Local secret requests and source interfaces shared by launchers and the daemon.
+
+use super::custody::{ApprovalFuture, Credential};
+use super::sealed_text::SealedText;
+use super::statement::{ProxyTarget, SshTarget, Undoable};
+use super::{GitOperation, PendingCard, Withdrawal};
+use crate::secret::vault::Material;
+use serde_json::Value;
+use std::{future::Future, path::PathBuf, pin::Pin};
+use subc_protocol::scope::ScopeStamp;
+
+/// The transport deletes stored sealed ciphertext via `consent.release_inputs`
+/// immediately after reading `answer_inputs` and before returning it.
+pub trait Consent: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        params: Value,
+        key: Option<&'a SealedText>,
+    ) -> ApprovalFuture<'a, String>;
+    fn read<'a>(&'a self, id: &'a str, first: bool) -> ApprovalFuture<'a, Value>;
+    fn withdraw<'a>(
+        &'a self,
+        card: &'a PendingCard,
+    ) -> Pin<Box<dyn Future<Output = Withdrawal> + Send + 'a>>;
+}
+
+/// The caller supplies verified key provenance and validated userauth data.
+pub trait SshSigner: Send + Sync {
+    fn agent_sign<'a>(&'a self, key: &'a [u8], data: &'a [u8]) -> ApprovalFuture<'a, Material>;
+    fn file_sign<'a>(
+        &'a self,
+        file: &'a str,
+        key: &'a [u8],
+        data: &'a [u8],
+        passphrase: Material,
+    ) -> ApprovalFuture<'a, Material>;
+}
+
+/// `configured` examines only global/system config. `fill` runs after approval,
+/// without prompting, using the trusted git image and the original credential
+/// path (including any trailing `.git`).
+pub trait CredentialHelper: Send + Sync {
+    fn configured(&self) -> bool;
+    fn fill<'a>(
+        &'a self,
+        target: &'a ProxyTarget,
+        credential_path: &'a str,
+    ) -> ApprovalFuture<'a, Option<Credential>>;
+}
+
+#[derive(Clone)]
+pub struct Context {
+    pub stamp: ScopeStamp,
+    pub project_root: PathBuf,
+    pub session: String,
+    pub argv: Vec<String>,
+    pub workdir: String,
+    pub agent: String,
+    pub purpose: String,
+}
+
+pub struct SudoRequest {
+    pub target_user: String,
+    pub invoking_user: String,
+    pub computer: String,
+    pub expects: String,
+    pub undoable: Undoable,
+}
+
+/// Provenance comes from the identity listing; it is never an agent argument.
+pub enum SshKey {
+    Agent,
+    Vault { credential_id: String },
+    EncryptedFile { path: String },
+}
+
+pub struct SshSignRequest {
+    pub source: SshKey,
+    pub public_key: Vec<u8>,
+    pub data: Vec<u8>,
+    pub target: SshTarget,
+}
+
+pub struct SshPassphraseRequest {
+    pub file: String,
+    pub target: SshTarget,
+}
+
+pub struct GitRequest {
+    /// The card/rule's normalized repository path, without a leading slash.
+    pub target: ProxyTarget,
+    /// Absolute first-request path, without query, passed unchanged to the vault.
+    pub request_path: String,
+    pub operation: GitOperation,
+    pub credential_path: String,
+}
