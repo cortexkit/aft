@@ -8887,6 +8887,17 @@
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_fence_tests.rs",
+      "line": 234,
+      "column": 76,
+      "token": "toFile",
+      "text": "json!({\"file\": public, \"symbol\": \"entry\", \"toSymbol\": \"goal\", \"toFile\": missing}),",
+      "location": "line 234, column 76",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     }
   ]
 }
