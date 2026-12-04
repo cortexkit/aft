@@ -2,6 +2,9 @@
 
 use super::test_support::*;
 use super::*;
+use aft_engine::test_bridge::display_data::AppContextTestExt as _;
+use aft_engine::test_bridge::display_data::RetrySlotTestExt as _;
+use aft_engine::test_bridge::search_misc::LspClientTestExt as _;
 
 #[test]
 fn subc_bridge_routebind_ack_is_prioritized_over_reliable_flood_probe() {
@@ -3318,21 +3321,3 @@ fn configure_tail_burst_measurement_from_env() {
         },
     );
 }
-
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::AppContextTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::RetrySlotTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::BuildInputsTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspClientTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherCountersSnapshotTestExt as _;
-
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherExclusionPlanningSnapshotTestExt as _;
