@@ -404,6 +404,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
+                // Ask the daemon to identify verified operator apps at bind time.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
                 cortexkit_role_user_commands::PROVIDES.to_string(),
                 // Core attaches plan facts to a provider's system-text item
@@ -905,6 +906,7 @@ mod tests {
                 "page-collect/v1".to_string(),
                 "permissions/v1".to_string(),
                 "shells/v1".to_string(),
+                "operator-app/v1".to_string(),
                 "user-commands/v1".to_string(),
                 "system-text-facts/v1".to_string(),
                 "notice-record-writer/v1".to_string(),
@@ -931,6 +933,7 @@ mod tests {
                 "page-collect/v1",
                 "permissions/v1",
                 "shells/v1",
+                "operator-app/v1",
                 "user-commands/v1",
                 "system-text-facts/v1",
                 "notice-record-writer/v1"
@@ -1353,7 +1356,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
