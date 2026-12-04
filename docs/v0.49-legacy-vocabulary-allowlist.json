@@ -668,11 +668,11 @@
     },
     {
       "path": "crates/aft-subc/src/subc/route_bind_tests.rs",
-      "line": 2243,
+      "line": 2245,
       "column": 22,
       "token": "filePath",
       "text": "\"filePath\": fixture.dir.path().join(\"module_0.rs\")",
-      "location": "line 2243, column 22",
+      "location": "line 2245, column 22",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."

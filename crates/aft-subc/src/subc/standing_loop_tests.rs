@@ -3,7 +3,6 @@
 use super::test_support::*;
 use super::*;
 
-
 #[tokio::test]
 async fn standing_tick_skips_busy_lifecycle_and_acks_another_root_bind() {
     let (dir, busy_root) = test_root("standing-busy-lifecycle");
@@ -451,21 +450,3 @@ async fn standing_actor_lock_contention_does_not_block_route_binds_or_health() {
     while_held.expect("standing maintenance must never park the frame loop");
     recovery.expect("releasing standing locks must restore successful route binds");
 }
-
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::AppContextTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::RetrySlotTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::BuildInputsTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspClientTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherCountersSnapshotTestExt as _;
-
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherExclusionPlanningSnapshotTestExt as _;
