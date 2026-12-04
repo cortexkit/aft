@@ -36,13 +36,27 @@
 //! carriage return, vertical tab, form feed or non-ASCII whitespace), it
 //! makes a same-length copy of the command in which each body line the
 //! grammar would wrongly take as the end has its first delimiter byte
-//! replaced by a different letter, and parses that copy once. Masking may
-//! touch only literal body text: a quoted body, or an unquoted body with no
-//! `$`, backtick or backslash in it. Node byte ranges are identical in both
-//! strings, so callers keep reading text from the original command. If the
-//! second tree still disagrees, or a heredoc's end cannot be settled at all
-//! (no terminator line, a delimiter the grammar reads differently), parsing
-//! reports failure and the permission scanner fails closed.
+//! replaced by a different letter, and parses that copy once. Masking a
+//! quoted body is safe because it is literal. In unquoted bodies only plain
+//! parameter lookups are allowed: ASCII names, positional digits, and the
+//! one-byte special parameters (`$#`, `$?`, `$$`, `$!`, `$@`, `$*`, `$-`),
+//! with or without braces. Braced positional parameters may have multiple
+//! digits. None can span a line, so masking a delimiter prefix cannot change
+//! a lookup.
+//!
+//! Masking still refuses backticks and `$(` (command substitutions), `$((`
+//! and `$[` (arithmetic evaluation), and backslashes (escaping and line
+//! joining can change the terminator or introduce an expansion). Braced
+//! operators can evaluate another expression, and indirect lookups and array
+//! subscripts can evaluate indexes as arithmetic. None of those forms is
+//! allowed. Dollar-prefixed quoting (`$'` and `$"`) and dangling or unknown
+//! dollar forms are refused rather than guessing how the shell reads them.
+//!
+//! Node byte ranges are identical in both strings, so callers keep reading
+//! text from the original command. If the second tree still disagrees, or a
+//! heredoc's end cannot be settled at all (no terminator line, a delimiter
+//! the grammar reads differently), parsing reports failure and the permission
+//! scanner fails closed.
 //!
 //! [`parse_checked`] also refuses a `${…}` expansion holding a substitution
 //! the grammar did not parse (see `substitutions_visible`).
@@ -491,13 +505,50 @@ fn prefix_lines(source: &str, shell: &ShellHeredoc) -> Vec<usize> {
     found
 }
 
+/// The bytes after one plain parameter lookup, starting just after its `$`.
+fn after_plain_parameter(mut bytes: &[u8]) -> Option<&[u8]> {
+    let braced = bytes.first() == Some(&b'{');
+    if braced {
+        bytes = &bytes[1..];
+    }
+    let (&first, rest) = bytes.split_first()?;
+    let tail_len = match first {
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+            .count(),
+        b'0'..=b'9' if braced => rest.iter().take_while(|byte| byte.is_ascii_digit()).count(),
+        b'0'..=b'9' | b'#' | b'?' | b'$' | b'!' | b'@' | b'*' | b'-' => 0,
+        _ => return None,
+    };
+    let after = &rest[tail_len..];
+    if braced {
+        after.strip_prefix(b"}")
+    } else {
+        Some(after)
+    }
+}
+
+fn maskable_unquoted_body(mut body: &[u8]) -> bool {
+    while let Some((&byte, rest)) = body.split_first() {
+        body = match byte {
+            b'`' | b'\\' => return false,
+            b'$' => match after_plain_parameter(rest) {
+                Some(after) => after,
+                None => return false,
+            },
+            _ => rest,
+        };
+    }
+    true
+}
+
 /// A same-length copy of `source` in which no body line before the shell's
 /// terminator still starts, after blanks, with the delimiter. `None` when the
-/// shell end of some heredoc cannot be settled, or when a line to change is
-/// not plain text to the shell: masking may touch only a quoted body, or an
-/// unquoted body with no `$`, backtick or backslash anywhere in it. (In an
-/// unquoted body with a `$(…)`, changing `else` to `xlse` would turn a
-/// keyword inside the substitution into an ordinary word.)
+/// shell end of some heredoc cannot be settled, or when a body to change may
+/// contain anything beyond literal text and plain parameter lookups. Changing
+/// `else` to `xlse` inside a command substitution, for example, would hide a
+/// shell keyword from the parser.
 fn masked_source(source: &str, tree: &Tree) -> Option<String> {
     let heredocs = tree_heredocs(tree);
     let paired = pair(source, &heredocs, true)?;
@@ -509,7 +560,7 @@ fn masked_source(source: &str, tree: &Tree) -> Option<String> {
             continue;
         }
         let body = &source[shell.body_start..shell.end_line_start];
-        if !shell.quoted && body.contains(['$', '`', '\\']) {
+        if !shell.quoted && !maskable_unquoted_body(body.as_bytes()) {
             return None;
         }
         let first = shell.delimiter.as_bytes()[0];
