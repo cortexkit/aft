@@ -45,6 +45,15 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
         (None, Some(note)) => Some(note.to_owned()),
         (None, None) => None,
     };
+    for path in &metadata.omitted_windows_siblings {
+        let note = note.get_or_insert_with(String::new);
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&format!(
+            "the remote job does not receive the sibling checkout {path}: Windows build servers can't carry sibling checkouts."
+        ));
+    }
     // Disk recovery can render the task's terminal result before the finalizer has
     // saved its execution note. Keep the same memory advice on that path.
     if let Some(oom) = remote::remote_oom_kill(metadata) {
