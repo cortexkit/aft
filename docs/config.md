@@ -378,9 +378,10 @@ Omit an optional setting instead of using `null`.
   // home directory is not treated as a project root.
 
   // Optional embedding-backend configuration for aft_search. Omit this block to use
-  // the local fastembed default. Three backends are supported: "fastembed" (default,
+  // the local fastembed default. Four backends are supported: "fastembed" (default,
   // local ONNX), "openai_compatible" (any /v1/embeddings endpoint — OpenAI, Together,
-  // Voyage, vLLM, LM Studio, etc.), and "ollama" (self-hosted at /api/embeddings).
+  // Voyage, vLLM, LM Studio, etc.), "ollama" (self-hosted at /api/embeddings), and
+  // "synapse" (CortexKit Synapse).
   //
   // USER-only fields: "backend", "base_url", "api_key_env" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
@@ -392,7 +393,7 @@ Omit an optional setting instead of using `null`.
   // semantic spaces differ across models). Rotating an API key without changing
   // "api_key_env" does NOT trigger a rebuild.
   "semantic": {
-    "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama"
+    "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama" | "synapse"
     "model": "all-MiniLM-L6-v2",       // model id understood by the backend
     "query_instruction": "auto",        // QUERY-only: "auto" (default), "off", or literal task text.
                                          // Auto applies Qwen3-Embedding's model-card retrieval task;

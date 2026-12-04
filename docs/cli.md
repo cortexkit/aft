@@ -13,7 +13,7 @@ The unified `@cortexkit/aft` CLI works across every supported harness:
 | `npx @cortexkit/aft@latest backups purge --path <p> [--session <id>] [--yes]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
 | `npx @cortexkit/aft@latest cache prune-legacy [--yes]` | Delete the index folders AFT used before 0.64 (dry run unless `--yes`) |
 
-Add `--harness opencode` or `--harness pi` to any command to target one harness explicitly.
+Add `--harness opencode`, `--harness pi` or `--harness omp` to any command to target one harness explicitly.
 
 ---
 

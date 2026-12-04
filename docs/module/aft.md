@@ -1,6 +1,6 @@
 # Agent Foundational Toolkit
 
-Agent Foundational Toolkit (AFT) gives coding agents fast code search, structure-aware reading and editing, code health checks, shell tools and undo backups. It works with OpenCode, Pi and OMP, and you control it through CortexKit settings or the `aft` command-line program.
+Agent Foundational Toolkit (AFT) is the CortexKit module that gives agents fast code search, structure-aware reading and editing, code health checks, shell tools and undo backups. `ck setup` installs it, and agents running under CortexKit receive its tools without a separate plugin. You control AFT on CortexKit's Settings page or in its JSONC settings files, and check whether it is running and healthy with `ck health aft`.
 
 ## What it does
 
@@ -12,25 +12,25 @@ AFT gives an agent a practical programming environment instead of making it read
 - **Work with GitHub:** when enabled, read issue and pull-request discussions and post or edit conversation comments.
 - **Recover:** use per-file undo history and named checkpoints, and restore earlier file contents without depending on the agent's chat history.
 
-AFT supplies tools to agent apps and session runners, including [Model Runner](https://docs.cortexkit.io/modules/broca). It uses [Message Bus](https://docs.cortexkit.io/modules/ckbus) for daemon-supervised module connections and remote runs. It can use [Local AI Engine](https://docs.cortexkit.io/modules/synapse) for local embedding and reranking models, and [Credential Vault](https://docs.cortexkit.io/modules/claustrum) for credentials under your rules.
+AFT supplies tools to [Model Runner](https://docs.cortexkit.io/modules/broca) and to Third-Party Harnesses for OpenCode, Pi and Claude Code, with no separate plugin required under CortexKit. It uses [Message Bus](https://docs.cortexkit.io/modules/ckbus) for daemon-supervised module connections and remote runs. It can use [Local AI Engine](https://docs.cortexkit.io/modules/synapse) for local embedding and reranking models, and [Credential Vault](https://docs.cortexkit.io/modules/claustrum) for credentials under your rules.
 
 ## How to use it
 
-### Install and set up
+### Use AFT with CortexKit
 
-Run:
+If you have not set up CortexKit yet, run:
 
 ```sh
-npx @cortexkit/aft@latest setup
+ck setup
 ```
 
-Setup detects installed OpenCode, Pi and OMP hosts, asks which ones to configure, registers the matching plugin and lets you choose AFT features. Start a new agent session after setup. To target one host, add `--harness opencode`, `--harness pi` or `--harness omp`.
+Setup installs AFT as a module. There is no plugin to register and no separate AFT setup command to run. Agents using [Model Runner](https://docs.cortexkit.io/modules/broca), and OpenCode, Pi or Claude Code agents using Third-Party Harnesses, receive AFT's tools automatically.
 
-For unattended setup, `setup --plan` prints the available features as JSON, `setup --answers <file|->` applies choices from a JSON answers file or standard input, and `setup --yes` accepts the proposed defaults for settings that are not already in your file.
+Use `ck health aft` to check whether the module is running and healthy, and `ck module logs aft` to read its logs.
 
 ### Ask your agent to use the tools
 
-Once AFT is registered, ask for the outcome in ordinary language. For example, ask the agent to outline a module before changing it, find code by meaning, trace who calls a function, run the relevant tests in the background, or undo its last edit. The agent chooses the AFT tools and arguments; you do not need to call each tool yourself.
+Once the module is installed, ask for the outcome in ordinary language. For example, ask the agent to outline a module before changing it, find code by meaning, trace who calls a function, run the relevant tests in the background, or undo its last edit. The agent chooses the AFT tools and arguments; you do not need to call each tool yourself.
 
 ### Change settings
 
@@ -43,9 +43,21 @@ Project settings override compatible user settings for that project. Security-se
 
 Each setting below states when its change applies. “Live” means AFT applies it without a module restart, usually to subsequent operations; an operation already running keeps the settings it started with. “New sessions” means to start another agent session. “Module restart” means to restart AFT.
 
+### Use AFT on its own
+
+For OpenCode, Pi and OMP (oh-my-pi) without CortexKit, install the standalone plugin by running:
+
+```sh
+npx @cortexkit/aft@latest setup
+```
+
+This setup path detects installed hosts, asks which ones to configure and registers the matching plugin. Start a new agent session afterwards. To target one host, add `--harness opencode`, `--harness pi` or `--harness omp`.
+
+For unattended standalone setup, `setup --plan` prints the available features as JSON, `setup --answers <file|->` applies choices from a JSON answers file or standard input, and `setup --yes` accepts the proposed defaults for settings that are not already in your file.
+
 ### Check or repair an installation
 
-Run `npx @cortexkit/aft@latest doctor` for a read-only health check. It reports host and plugin registration, cached program versions, configuration errors, local model runtime availability, storage sizes and log status. Use `doctor --fix` when you want AFT to propose and apply supported repairs.
+With CortexKit, run `ck health aft` to confirm that the module is running and healthy, and `ck doctor` for AFT's configuration, logs and free disk space. For a standalone plugin install, run `npx @cortexkit/aft@latest doctor` for the fuller host and plugin checks. It reports host and plugin registration, cached program versions, configuration errors, local model runtime availability, storage sizes and log status. Use `doctor --fix` when you want AFT to propose and apply supported repairs.
 
 ## Features
 
@@ -1894,7 +1906,7 @@ Choose the instruction that AFT sends to the embedding model with each search qu
 
 ## Commands
 
-AFT adds no `ck` subcommands. Use `ck health aft` for module health and `ck module logs aft` for its logs. The following commands are available through `npx @cortexkit/aft@latest`; where noted, the installed native program accepts the equivalent `aft` command.
+AFT adds no `ck` subcommands of its own. CortexKit's standard `ck health aft`, `ck doctor` and `ck module logs aft` commands work with the module. The following commands are available through `npx @cortexkit/aft@latest`; where noted, the installed native program accepts the equivalent `aft` command.
 
 ### Setup
 
@@ -1920,15 +1932,15 @@ AFT adds no `ck` subcommands. Use `ck health aft` for module health and `ck modu
 
 ## Troubleshooting
 
-`ck doctor` has no AFT-specific checks of its own; it still checks that the module's program is installed and running healthy. Run `npx @cortexkit/aft@latest doctor` for AFT's host, plugin, configuration, binary, model-runtime, storage and log checks, and `ck module logs aft` for module logs.
+`ck doctor` reports AFT's configuration, logs and free disk space. When it finds retired settings in the user settings file, it can offer the migration as a fix. For a standalone plugin install, `npx @cortexkit/aft@latest doctor` remains the fuller check of hosts, plugin registration, binary and other caches, configuration, model runtime, storage and logs. Use `ck module logs aft` for module logs.
 
 ### AFT tools are missing
 
-Confirm registration with `npx @cortexkit/aft@latest doctor`, then rerun `setup` or use `doctor --fix`. Check `disabled_tools` and the active `harnesses` override. Start a new session after registration or settings changes that require one. Pi and OMP do not provide `apply_patch` or `glob`.
+With CortexKit, run `ck health aft` to confirm that the module is running and healthy; no separate host plugin is required. With a standalone install, confirm registration with `npx @cortexkit/aft@latest doctor`, then rerun `setup` or use `doctor --fix`. In either case, check `disabled_tools` and the active `harnesses` override. Start a new session after registration or settings changes that require one. The Pi and OMP hosts do not provide `apply_patch` or `glob`.
 
 ### Search or call-graph results are unavailable
 
-Run `npx @cortexkit/aft@latest doctor` and check `indexes.trigram`, `indexes.semantic` and `indexes.callgraph`. An index that is off or still building is reported rather than represented as an empty result. Text search can fall back to a filesystem scan; semantic search needs at least one usable search lane. For a local model runtime problem, `doctor --fix` can clear a mismatched managed runtime so it downloads again.
+A search or call-graph reply names an index that is off or still building rather than returning an empty result. For a standalone install, `npx @cortexkit/aft@latest doctor` shows `indexes.trigram`, `indexes.semantic` and `indexes.callgraph`. Text search can fall back to a filesystem scan. For a local model runtime problem in a standalone install, `doctor --fix` can clear a mismatched managed runtime so it downloads again.
 
 ### A file has no language-server diagnostics
 
