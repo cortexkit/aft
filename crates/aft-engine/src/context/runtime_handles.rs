@@ -205,31 +205,20 @@ impl AppContext {
         self.rescan_after_watcher_gap_from(self.watcher_drain_source(), expected_generation, epoch);
     }
 
-    pub(crate) fn rescan_after_standalone_watcher_attachment(
-        &self,
-        source: WatcherDrainSource,
-        expected_generation: u64,
-    ) {
-        if self.configure_generation() != expected_generation
-            || self.subc_unbound_quiesced()
-            || self.watcher_gap_pending()
-            || source
-                .shutdown
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            || source.repair.pending_native_loss().is_some()
+    pub(crate) fn rescan_after_standalone_watcher_attachment(&self, expected_generation: u64) {
+        if !self.standalone_watcher_reconcile_pending()
+            || !self.take_initial_watcher_attachment(expected_generation)
         {
             return;
         }
-        self.watcher_gap
-            .standalone_reconcile
-            .store(false, Ordering::Release);
+        // A checkout bound after this snapshot reads disk with the watcher
+        // already live, so it does not need the attachment scan.
         for checkout in self.watcher_gap_checkouts() {
             checkout.rescan_watcher_gap(|_| {});
         }
     }
 
-    pub(crate) fn rescan_after_watcher_gap_from(
+    fn rescan_after_watcher_gap_from(
         &self,
         source: WatcherDrainSource,
         expected_generation: u64,

@@ -105,15 +105,30 @@ impl AppContext {
         self.watcher_drain_source_locked()
     }
 
-    /// Takes the first-attach signal only from the watcher currently installed.
-    pub(crate) fn take_initial_watcher_attachment(&self) -> Option<WatcherDrainSource> {
+    pub(super) fn take_initial_watcher_attachment(&self, expected_generation: u64) -> bool {
         let _runtime = self.watcher_runtime_lock.lock();
-        let attached = self
-            .watcher_thread
-            .lock()
-            .as_mut()?
-            .take_attachment_reconcile();
-        attached.then(|| self.watcher_drain_source_locked())
+        if self.configure_generation() != expected_generation
+            || self.subc_unbound_quiesced()
+            || self.watcher_gap_pending()
+        {
+            return false;
+        }
+        let mut watcher = self.watcher_thread.lock();
+        let Some(runtime) = watcher.as_mut() else {
+            return false;
+        };
+        // Leave the attachment signal pending if a native-loss scan must run
+        // first. Once the drain takes the signal, it submits the scan.
+        if runtime.shutdown_flag().load(Ordering::Acquire)
+            || runtime.watch_repair_slot().pending_native_loss().is_some()
+            || !runtime.take_attachment_reconcile()
+        {
+            return false;
+        }
+        self.watcher_gap
+            .standalone_reconcile
+            .store(false, Ordering::Release);
+        true
     }
 
     pub(crate) fn take_watcher_drain(

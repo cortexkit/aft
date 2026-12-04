@@ -1696,9 +1696,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         return outcome;
     }
     ctx.record_checkout_pending_watcher_gap();
-    if let Some(source) = ctx.take_initial_watcher_attachment() {
-        ctx.rescan_after_standalone_watcher_attachment(source, configure_generation);
-    }
+    ctx.rescan_after_standalone_watcher_attachment(configure_generation);
     // Off-loop queries run concurrently with maintenance. An empty pass moves
     // no events, so it must not mark their answer incomplete. Leave later
     // arrivals in the channel for the next guarded pass.
@@ -2602,6 +2600,62 @@ pub(crate) mod tests {
         root: &Path,
     ) -> (AppContext, crossbeam_channel::Sender<WatcherDispatchEvent>) {
         super::watcher_fixture::watcher_context_with(root, AppContext::new)
+    }
+
+    #[test]
+    fn stale_drain_generation_leaves_standalone_attachment_for_current_drain() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let deleted = root.join("seed.rs");
+        std::fs::write(&deleted, "fn seed() {}\n").unwrap();
+        let (ctx, _fixture_sender) = watcher_context(&root);
+        ctx.update_config(|config| config.indexes.trigram = true);
+        crate::index_test_binding::serve_text_index_for_test(&ctx);
+        let checkout = ctx.data_checkout().unwrap();
+        let contains_deleted = || {
+            checkout
+                .view()
+                .unwrap()
+                .current_state()
+                .get(b"seed.rs")
+                .is_some()
+        };
+        assert!(contains_deleted());
+
+        ctx.request_standalone_watcher_reconcile();
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let join = std::thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        });
+        let thread_id = join.thread().id();
+        assert!(ctx.install_watcher_runtime_with_thread_id(
+            receiver,
+            crate::watcher_filter::WatcherThreadHandle::new(shutdown, join),
+            thread_id,
+            Some(ctx.watcher_gap_epoch()),
+            Some(Arc::new(AtomicBool::new(true))),
+        ));
+        std::fs::remove_file(deleted).unwrap();
+        let generation = ctx.configure_generation();
+        ctx.rescan_after_standalone_watcher_attachment(generation.wrapping_sub(1));
+        assert!(ctx.standalone_watcher_reconcile_pending());
+
+        ctx.rescan_after_standalone_watcher_attachment(generation);
+        assert!(!ctx.standalone_watcher_reconcile_pending());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while contains_deleted() {
+            assert!(
+                Instant::now() < deadline,
+                "the current drain lost its attachment scan"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
