@@ -17,7 +17,7 @@ fn rage(client: &mut LspClient) -> bool {
         .send_request_with_timeout::<Rage>(json!({}), WAIT)
         .unwrap();
     response["entries"].as_array().unwrap().iter().any(|entry| {
-        entry.get("Markup").is_some_and(|markup| {
+        entry.get("markup").is_some_and(|markup| {
             markup
                 .to_string()
                 .contains("Other Active Server Workspaces:")
