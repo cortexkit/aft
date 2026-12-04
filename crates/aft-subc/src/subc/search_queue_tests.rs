@@ -66,6 +66,7 @@ fn warm_context(root: &ProjectRootId) -> Arc<AppContext> {
     git(&["add", "--all"]);
     git(&["commit", "-qm", "search fixture"]);
     let ctx = test_support::test_ctx();
+    ctx.set_canonical_cache_root(root.as_path().to_path_buf());
     ctx.update_config(|config| {
         config.project_root = Some(root.as_path().to_path_buf());
         config.indexes.trigram = true;
