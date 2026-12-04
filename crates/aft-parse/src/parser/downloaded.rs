@@ -9,7 +9,8 @@ use tree_sitter::Tree;
 use super::{AftError, LangId};
 
 /// SystemVerilog source ceiling, matching the background indexer's read limit.
-pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SOURCE_MIB: usize = 4;
+pub const MAX_SOURCE_BYTES: usize = MAX_SOURCE_MIB * 1024 * 1024;
 const TREE_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1024;
 
@@ -93,8 +94,8 @@ pub(super) fn read_source(path: &Path) -> std::io::Result<String> {
     use crate::large_read_counts::{record_whole, skip_with_reason, Site};
     let mut reader = crate::bounded_io::reader(path, None)?;
     let too_large = || {
-        let reason = "SystemVerilog source exceeds the 4 MiB limit";
-        skip_with_reason(Site::ParseSource, path, reason);
+        let reason = format!("SystemVerilog source exceeds the {MAX_SOURCE_MIB} MiB limit");
+        skip_with_reason(Site::ParseSource, path, &reason);
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{reason}: {}", path.display()),

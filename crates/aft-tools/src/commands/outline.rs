@@ -3783,11 +3783,16 @@ fn outline_skip_reason(path: &Path, parser: Option<&mut FileParser>) -> Option<&
 }
 
 fn outline_error_reason(error: &AftError) -> &'static str {
+    use crate::parser::downloaded::MAX_SOURCE_MIB;
+    use std::sync::LazyLock;
+
+    static SOURCE_TOO_LARGE: LazyLock<String> =
+        LazyLock::new(|| format!("file_too_large (over {MAX_SOURCE_MIB} MiB)"));
     match error.code() {
         "invalid_request" => "unsupported_language",
         "parse_error" => "parse_error",
         "file_not_found" => "file_not_found",
-        "file_too_large" => "file_too_large (over 4 MiB)",
+        "file_too_large" => SOURCE_TOO_LARGE.as_str(),
         "project_too_large" => "too_large",
         _ => "error",
     }
