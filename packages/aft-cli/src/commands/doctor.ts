@@ -82,6 +82,7 @@ import { dirSize, formatBytes } from "../lib/fs-util.js";
 import { createGitHubIssue, isGhInstalled, openBrowser } from "../lib/github.js";
 import { resolveAdaptersForCommand } from "../lib/harness-select.js";
 import { capBodyToGithubLimit, extractRecentErrors } from "../lib/issue-body.js";
+import { nativeJsonLaunchError, writeNativeJson } from "../lib/json-output.js";
 import {
   AFT_SCHEMA_URL,
   ensureAftSchemaUrl,
@@ -252,12 +253,24 @@ export function buildDoctorProfileArgs(argv: string[]): string[] {
 
 /** Run the native sampler directly so doctor does not add its normal diagnostics output. */
 export function runDoctorProfile(argv: string[]): number {
+  const path = "doctor --profile";
+  const args = buildDoctorProfileArgs(argv);
   const binary = findAftBinary();
+  if (args.includes("--json")) {
+    if (!binary) return nativeJsonLaunchError(path, missingAftBinaryMessage(`${CLI} ${path}`));
+    const result = spawnSync(binary, args, { encoding: "utf8", env: process.env });
+    if (result.error) return nativeJsonLaunchError(path, result.error.message);
+    return writeNativeJson(path, {
+      stdout: result.stdout,
+      stderr: result.stderr,
+      status: result.status ?? 1,
+    });
+  }
   if (!binary) {
     console.error(missingAftBinaryMessage(`${CLI} doctor --profile`));
     return 1;
   }
-  const result = spawnSync(binary, buildDoctorProfileArgs(argv), {
+  const result = spawnSync(binary, args, {
     stdio: "inherit",
     env: process.env,
   });
@@ -272,16 +285,18 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
   if (options.issue) {
     return runIssueFlow(options.argv);
   }
+  const featureArgs = options.argv.filter((arg) => arg !== "--reconfigure");
+  const featureDeps = { ...options.features, run: options.runNative ?? options.features?.run };
+  if (options.reconfigure && featureArgs.includes("--plan")) {
+    return runFeatureSetup(featureArgs, featureDeps, "doctor --reconfigure");
+  }
   installCliLogger({ verbose: options.argv.includes("--verbose") });
   // Name the command as it was run, flags included, so a `--fix` run is not
   // headed as if it were a plain read-only check.
   intro(doctorCommandLine(options.argv));
 
   if (options.reconfigure) {
-    return runFeatureSetup(
-      options.argv.filter((arg) => arg !== "--reconfigure"),
-      { ...options.features, run: options.runNative ?? options.features?.run },
-    );
+    return runFeatureSetup(featureArgs, featureDeps, "doctor --reconfigure");
   }
 
   if (options.fix) {
