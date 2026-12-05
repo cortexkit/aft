@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
+mod bubblewrap;
+#[cfg(target_os = "linux")]
 mod landlock_backend;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
@@ -94,6 +96,20 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
         if args.command.is_empty() {
             return Err(SandboxLaunchError::usage("missing target command after --"));
         }
+        #[cfg(target_os = "linux")]
+        if args.bwrap_inner {
+            let setup =
+                if args.remote_strict || args.profile_file.is_some() || args.profile_json.is_some()
+                {
+                    Err(SandboxLaunchError::unavailable(
+                        "--bwrap-inner accepts only a local descriptor-backed profile",
+                    ))
+                } else {
+                    bubblewrap::apply_inner(&args)
+                };
+            report_failure(&args, setup)?;
+            return exec_target(&args.command);
+        }
 
         let source_count = usize::from(args.profile_fd.is_some())
             + usize::from(args.profile_file.is_some())
@@ -127,6 +143,10 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             .canonicalize_for_launch()
             .map_err(|error| SandboxLaunchError::unavailable(error.to_string()));
         let applied = profile.and_then(|profile| {
+            #[cfg(target_os = "linux")]
+            if !args.remote_strict && profile.linux_mounts.is_some() {
+                return bubblewrap::launch(&args, profile);
+            }
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
@@ -143,17 +163,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             }
             apply_sandbox(&profile)
         });
-        if let Err(error) = applied {
-            if error.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE {
-                if let Some(path) = args.failure_marker.as_deref() {
-                    let _ = write_failure_marker(path);
-                }
-                if let Some(fd) = args.failure_fd {
-                    let _ = write_failure_fd(fd);
-                }
-            }
-            return Err(error);
-        }
+        report_failure(&args, applied)?;
         exec_target(&args.command)
     }
 }
@@ -161,6 +171,8 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Default)]
 struct LaunchArgs {
+    #[cfg(target_os = "linux")]
+    bwrap_inner: bool,
     #[cfg(feature = "test-timing-hooks")]
     start_gate: Option<PathBuf>,
     profile_fd: Option<i32>,
@@ -179,98 +191,127 @@ struct LaunchArgs {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum LaunchOption {
+    #[cfg(target_os = "linux")]
+    BwrapInner,
+    #[cfg(feature = "test-timing-hooks")]
+    StartGate,
+    Help,
+    Support,
+    RemoteStrict,
+    ProfileFd,
+    ProfileFile,
+    ProfileJson,
+    FailureFd,
+    FailureMarker,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum ValueSyntax {
+    Flag,
+    Separate(&'static str),
+    SeparateOrInline(&'static str),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
+    use LaunchOption::*;
+    use ValueSyntax::*;
+
+    &[
+        #[cfg(target_os = "linux")]
+        (BwrapInner, "--bwrap-inner", Flag),
+        #[cfg(feature = "test-timing-hooks")]
+        (StartGate, "--test-start-gate", Separate("a path")),
+        (Help, "--help", Flag),
+        (Help, "-h", Flag),
+        (Support, "--support", Flag),
+        (RemoteStrict, "--remote-strict", Flag),
+        (
+            ProfileFd,
+            "--profile-fd",
+            SeparateOrInline("an integer value"),
+        ),
+        (
+            ProfileFile,
+            "--profile-file",
+            SeparateOrInline("a path value"),
+        ),
+        (ProfileJson, "--profile-json", Separate("a JSON value")),
+        (FailureFd, "--failure-fd", Separate("an integer value")),
+        (
+            FailureMarker,
+            "--failure-marker",
+            SeparateOrInline("a path value"),
+        ),
+    ]
+};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl LaunchArgs {
     fn parse(args: Vec<OsString>) -> Result<Self, SandboxLaunchError> {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
-            #[cfg(feature = "test-timing-hooks")]
-            if arg == "--test-start-gate" {
-                parsed.start_gate = Some(PathBuf::from(args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--test-start-gate requires a path")
-                })?));
-                continue;
-            }
             if arg == "--" {
                 parsed.command.extend(args);
                 break;
             }
-            if arg == "--help" || arg == "-h" {
-                parsed.help = true;
-                continue;
+            let inline = arg.to_str().and_then(|arg| arg.split_once('='));
+            let matched = LAUNCH_OPTIONS.iter().find_map(|&(option, name, syntax)| {
+                if arg == name {
+                    return Some((option, name, syntax, None));
+                }
+                let (key, value) = inline?;
+                (key == name && matches!(syntax, ValueSyntax::SeparateOrInline(_))).then_some((
+                    option,
+                    name,
+                    syntax,
+                    Some(value),
+                ))
+            });
+            let Some((option, name, syntax, inline_value)) = matched else {
+                return Err(SandboxLaunchError::usage(format!(
+                    "unknown sandbox-launch argument: {}",
+                    arg.to_string_lossy()
+                )));
+            };
+            let mut value = || {
+                let expected = match syntax {
+                    ValueSyntax::Separate(expected) | ValueSyntax::SeparateOrInline(expected) => {
+                        expected
+                    }
+                    ValueSyntax::Flag => unreachable!("flag {name} has no value"),
+                };
+                inline_value
+                    .map(OsString::from)
+                    .or_else(|| args.next())
+                    .ok_or_else(|| SandboxLaunchError::usage(format!("{name} requires {expected}")))
+            };
+
+            match option {
+                #[cfg(target_os = "linux")]
+                LaunchOption::BwrapInner => parsed.bwrap_inner = true,
+                #[cfg(feature = "test-timing-hooks")]
+                LaunchOption::StartGate => parsed.start_gate = Some(PathBuf::from(value()?)),
+                LaunchOption::Help => parsed.help = true,
+                LaunchOption::Support => parsed.support = true,
+                LaunchOption::RemoteStrict => parsed.remote_strict = true,
+                LaunchOption::ProfileFd => parsed.profile_fd = Some(parse_fd(name, &value()?)?),
+                LaunchOption::ProfileFile => parsed.profile_file = Some(PathBuf::from(value()?)),
+                LaunchOption::ProfileJson => {
+                    parsed.profile_json =
+                        Some(value()?.into_string().map_err(|_| {
+                            SandboxLaunchError::usage("--profile-json must be UTF-8")
+                        })?);
+                }
+                LaunchOption::FailureFd => parsed.failure_fd = Some(parse_fd(name, &value()?)?),
+                LaunchOption::FailureMarker => {
+                    parsed.failure_marker = Some(PathBuf::from(value()?))
+                }
             }
-            if arg == "--support" {
-                parsed.support = true;
-                continue;
-            }
-            if arg == "--remote-strict" {
-                parsed.remote_strict = true;
-                continue;
-            }
-            if arg == "--profile-fd" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-fd requires an integer value")
-                })?;
-                parsed.profile_fd = Some(parse_fd("--profile-fd", &value)?);
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--profile-fd="))
-            {
-                parsed.profile_fd = Some(parse_fd("--profile-fd", &OsString::from(value))?);
-                continue;
-            }
-            if arg == "--profile-file" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-file requires a path value")
-                })?;
-                parsed.profile_file = Some(PathBuf::from(value));
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--profile-file="))
-            {
-                parsed.profile_file = Some(PathBuf::from(value));
-                continue;
-            }
-            if arg == "--profile-json" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-json requires a JSON value")
-                })?;
-                parsed.profile_json = Some(
-                    value
-                        .into_string()
-                        .map_err(|_| SandboxLaunchError::usage("--profile-json must be UTF-8"))?,
-                );
-                continue;
-            }
-            if arg == "--failure-fd" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--failure-fd requires an integer value")
-                })?;
-                parsed.failure_fd = Some(parse_fd("--failure-fd", &value)?);
-                continue;
-            }
-            if arg == "--failure-marker" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--failure-marker requires a path value")
-                })?;
-                parsed.failure_marker = Some(PathBuf::from(value));
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--failure-marker="))
-            {
-                parsed.failure_marker = Some(PathBuf::from(value));
-                continue;
-            }
-            return Err(SandboxLaunchError::usage(format!(
-                "unknown sandbox-launch argument: {}",
-                arg.to_string_lossy()
-            )));
         }
         Ok(parsed)
     }
@@ -300,7 +341,7 @@ fn read_profile_json(value: &str) -> Result<SandboxProfile, SandboxLaunchError> 
 }
 
 #[cfg(unix)]
-fn read_profile(fd: RawFd) -> Result<SandboxProfile, SandboxLaunchError> {
+fn read_profile<T: serde::de::DeserializeOwned>(fd: RawFd) -> Result<T, SandboxLaunchError> {
     // Validate first because constructing `File` ownership from a closed raw
     // descriptor triggers Rust's IO-safety abort instead of a recoverable error.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -346,6 +387,30 @@ fn read_profile_file(path: &Path) -> Result<SandboxProfile, SandboxLaunchError> 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_failure(
+    args: &LaunchArgs,
+    setup: Result<(), SandboxLaunchError>,
+) -> Result<(), SandboxLaunchError> {
+    if setup
+        .as_ref()
+        .is_err_and(|error| error.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE)
+    {
+        if let Some(path) = args.failure_marker.as_deref() {
+            let _ = write_failure_marker(path);
+        }
+        if let Some(fd) = args.failure_fd {
+            #[cfg(target_os = "linux")]
+            if args.bwrap_inner {
+                let _ = bubblewrap::mark_inner_failure(fd);
+                return setup;
+            }
+            let _ = write_failure_fd(fd);
+        }
+    }
+    setup
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_failure_marker(path: &Path) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -358,6 +423,11 @@ fn write_failure_marker(path: &Path) -> std::io::Result<()> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_failure_fd(fd: RawFd) -> std::io::Result<()> {
+    write_marker_fd(fd, b"sandbox_unavailable")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_marker_fd(fd: RawFd, marker: &[u8]) -> std::io::Result<()> {
     // Validate first: building a `File` from a closed descriptor aborts
     // under Rust's IO-safety checks instead of returning an error.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -366,7 +436,7 @@ fn write_failure_fd(fd: RawFd) -> std::io::Result<()> {
     // SAFETY: the descriptor is open and belongs to the supervising caller;
     // ManuallyDrop leaves it open so this write does not close it.
     let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    file.write_all(b"sandbox_unavailable")
+    file.write_all(marker)
 }
 
 #[cfg(unix)]
@@ -402,6 +472,11 @@ fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
     seatbelt::apply(profile).map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to apply Seatbelt profile: {error}"))
     })?;
+    if profile.mode == aft::config::SandboxMode::Credentials
+        && profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced)
+    {
+        eprintln!("sandbox-launch: profile=credentials unenforced=[operator gh fence: unenforced (credentials profile)]");
+    }
     verify_worker_gh_fence(profile)
 }
 
@@ -483,6 +558,12 @@ fn emit_off_worker_gh_warning(profile: &SandboxProfile) {
 }
 
 #[cfg(target_os = "linux")]
+const SESSION_DBUS_KEYRING: &str = "session_dbus_keyring";
+#[cfg(target_os = "linux")]
+const SESSION_DBUS_KEYRING_REASON: &str =
+    " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect";
+
+#[cfg(target_os = "linux")]
 fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::AppliedLandlock) {
     let signal_scope = signal_scope_label(applied.signal_scope_enforced);
     if profile.worker_jail {
@@ -495,14 +576,18 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
     // Landlock's filesystem rights do not mediate AF_UNIX connect. Removing the
     // address from the environment does not hide predictable session-bus paths.
     let session_bus_reason = if profile.worker_jail {
-        " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
+        SESSION_DBUS_KEYRING_REASON
     } else {
         ""
     };
-    if profile.mode == aft::config::SandboxMode::Relaxed {
+    // Both modes currently use the same allow-by-default Landlock policy.
+    if matches!(
+        profile.mode,
+        aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
+    ) {
         let mut denies = Vec::new();
         if profile.worker_jail {
-            denies.push("session_dbus_keyring".to_string());
+            denies.push(SESSION_DBUS_KEYRING.to_string());
         }
         for path in profile.read_deny.iter().chain(&profile.data_policy.deny) {
             denies.push(format!("read:{}", path.display()));
@@ -519,18 +604,21 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
             denies.push(format!("read:{}*", path.display()));
             denies.push(format!("write:{}*", path.display()));
         }
-        // Relaxed Linux cannot deny the gh-shim canary, so the shim
+        // The allow-by-default Landlock policy cannot deny the gh-shim canary, so the shim
         // cannot recognize this worker shell. Say so with the other denies.
         if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
-            denies.push("operator gh fence: unenforced (relaxed profile)".to_string());
+            denies.push(format!(
+                "operator gh fence: unenforced ({} profile)",
+                profile.mode
+            ));
         }
-        eprintln!("sandbox-launch: profile=relaxed unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", denies.join(","));
+        eprintln!("sandbox-launch: profile={} unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", profile.mode, denies.join(","));
         return;
     }
     let write_roots = profile.write_allow_roots();
     let mut unenforced = Vec::new();
     if profile.worker_jail {
-        unenforced.push("session_dbus_keyring");
+        unenforced.push(SESSION_DBUS_KEYRING);
     }
     if !profile.deny_prefixes.is_empty() {
         unenforced.push("credential_filename_prefix_future_entries_unenforced_on_landlock");
@@ -691,6 +779,34 @@ mod tests {
 
     fn os_args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn launcher_options_pass_cli_preflight() {
+        use super::super::help::Invocation;
+
+        for &(option, name, syntax) in LAUNCH_OPTIONS {
+            // --support is registered as a command selector, not a launch option.
+            if matches!(option, LaunchOption::Support) {
+                continue;
+            }
+            let check = |args: &[&str]| {
+                LaunchArgs::parse(os_args(args)).expect("the launcher must accept the sample");
+                let mut argv = os_args(&["sandbox-launch"]);
+                argv.extend(os_args(args));
+                let expected = matches!(option, LaunchOption::Help).then_some(0);
+                assert_eq!(Invocation::parse(&argv).early_exit(), expected, "{argv:?}");
+            };
+
+            match syntax {
+                ValueSyntax::Flag => check(&[name]),
+                ValueSyntax::Separate(_) => check(&[name, "9"]),
+                ValueSyntax::SeparateOrInline(_) => {
+                    check(&[name, "9"]);
+                    check(&[&format!("{name}=9")]);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -595,7 +595,8 @@ fn dangling_socket_deny_blocks_target_created_after_sandbox_start() {
         root.clone(),
     )
     .expect("compile dangling socket deny");
-    assert_eq!(profile.socket_deny, vec![target.clone()]);
+    // Strict keeps the alias denied even if a shell replaces the socket symlink.
+    assert_eq!(profile.socket_deny, vec![alias.clone(), target.clone()]);
     let inherited = InheritedProfile::new(&profile);
     let release = root.join("release");
     let python = "import socket,sys,errno\nfor path in sys.argv[1:]:\n try:\n  socket.socket(socket.AF_UNIX).connect(path)\n except OSError as e:\n  assert e.errno in (errno.EPERM, errno.EACCES), e\n else:\n  raise AssertionError('socket connection escaped deny: ' + path)\nprint('BOTH_DENIED')";
