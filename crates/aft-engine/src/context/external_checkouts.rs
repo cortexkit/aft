@@ -26,7 +26,7 @@ impl AppContext {
     /// keep enforcing the origin context's path policy, never the reader's.
     #[doc(hidden)]
     pub fn held_project_folder(&self, session: &str, path: &Path) -> Option<(PathBuf, Arc<Self>)> {
-        let origin = self.canonical_cache_root_opt()?;
+        let origin = crate::path_identity::normalize_path(&self.canonical_cache_root_opt()?);
         let key = (origin, session.to_owned());
         if !self.app.project_folder_readers.read().contains_key(&key) {
             return None;
@@ -43,11 +43,23 @@ impl AppContext {
             })
             .max_by_key(|(root, _)| root.components().count())
             .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
-            .filter(|(_, reader)| {
-                reader
-                    .project_folder_index_held
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
+            .filter(|(_, reader)| reader.holds_project_folder_index())
+    }
+
+    /// The actor's existing checkout. Unlike `data_checkout`, this cannot
+    /// open a checkout if the last hold went away while the caller resolved
+    /// its path, or if the actor has not published an index yet.
+    #[doc(hidden)]
+    pub fn project_folder_checkout(&self) -> Option<Arc<DataCheckout>> {
+        if !self.holds_project_folder_index() || self.watcher_gap_pending() {
+            return None;
+        }
+        self.data_checkout.lock().clone()
+    }
+
+    fn holds_project_folder_index(&self) -> bool {
+        self.project_folder_index_held
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

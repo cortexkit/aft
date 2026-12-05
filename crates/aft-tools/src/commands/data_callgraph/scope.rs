@@ -42,17 +42,23 @@ pub(in crate::commands) fn resolve(
     let config = ctx.config();
     let project_root = config.project_root.as_deref();
     let requested = ctx.resolve_relative_path(path);
+    let external = project_root.filter(|root| !under_root(&requested, root));
+    let path = if let Some(origin) = external {
+        let path = read_for_search(req, ctx, path)?;
+        if ctx.request_outside_roots(&req.id) == OutsideRoots::Deny {
+            return Err(outside(&req.id, &path, origin));
+        }
+        path
+    } else {
+        validate_local(req, ctx, path)?
+    };
     if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
         let canonical = crate::bounded_io::canonicalize(&requested)
             .map(|path| normalize_path(&path))
             .map_err(|error| probe_error(&req.id, error))?;
-        if !canonical.starts_with(&root)
-            || (ctx.request_outside_roots(&req.id) == OutsideRoots::Deny
-                && !project_root.is_some_and(|origin| under_root(&canonical, origin)))
-        {
+        if !canonical.starts_with(&root) {
             return Err(outside(&req.id, &canonical, project_root.unwrap_or(&root)));
         }
-        read_for_search(req, ctx, path)?;
         read_for_search(req, ctx, &root)?;
         read_for_search(req, ctx, &canonical)?;
         return Ok(Target {
@@ -60,16 +66,11 @@ pub(in crate::commands) fn resolve(
             side: Some(External::Held { root, reader }),
         });
     }
-    let Some(project_root) = project_root.filter(|root| !under_root(&requested, root)) else {
-        let path = validate_local(req, ctx, path)?;
+    let Some(project_root) = external else {
         return Ok(Target { path, side: None });
     };
 
-    let path = read_for_search(req, ctx, path)?;
     let refuse = || outside(&req.id, &path, project_root);
-    if ctx.request_outside_roots(&req.id) == OutsideRoots::Deny {
-        return Err(refuse());
-    }
     let (canonical, root) = git_location(&path)
         .map_err(|error| probe_error(&req.id, error))?
         .ok_or_else(refuse)?;
