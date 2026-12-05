@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timezone
 import json
 import sys
@@ -57,10 +58,12 @@ def _created_at(run: dict) -> datetime | None:
     return stamp
 
 
-def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None) -> list[str]:
+def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None,
+             required_workflows: tuple[str, ...] = ("Tests",)) -> list[str]:
     problems = []
-    if not any(run["name"] == "Tests" for run in runs):
-        problems.append(f"no 'Tests' workflow run found for head {head}")
+    for required in required_workflows:
+        if not any(run["name"] == required for run in runs):
+            problems.append(f"no {required!r} workflow run found for head {head}")
     succeeded = {run["name"] for run in runs
                  if run["status"] == "completed" and run["conclusion"] == "success"}
     successes = {}
@@ -92,13 +95,15 @@ def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None) -
     return problems
 
 
-def main(head: str, *, report_pending: bool = False) -> int:
+def main(head: str, *, report_pending: bool = False, repo: str | None = None,
+         required_workflows: tuple[str, ...] = ("Tests",)) -> int:
     pending: list[str] = []
     try:
         problems = refusals(workflow_runs(json.load(sys.stdin), head), head,
-                            pending=pending if report_pending else None)
+                            pending=pending if report_pending else None, required_workflows=required_workflows)
     except ValueError as error:
-        problems = [f"could not verify all workflow runs for head {head}: {error}"]
+        target = f" in {repo}" if repo and repo.casefold() != "cortexkit/aft" else ""
+        problems = [f"could not verify all workflow runs for head {head}{target}: {error}"]
     for problem in problems:
         print(f"merge-pr: REFUSED - {problem}", file=sys.stderr)
     if problems:
@@ -109,4 +114,11 @@ def main(head: str, *, report_pending: bool = False) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], report_pending=sys.argv[2:] == ["--report-pending"]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("head")
+    parser.add_argument("--repo")
+    parser.add_argument("--required-workflows", type=json.loads, default=["Tests"])
+    parser.add_argument("--report-pending", action="store_true")
+    args = parser.parse_args()
+    sys.exit(main(args.head, repo=args.repo, required_workflows=tuple(args.required_workflows),
+                  report_pending=args.report_pending))
