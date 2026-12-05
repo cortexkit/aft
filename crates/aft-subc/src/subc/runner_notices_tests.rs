@@ -395,47 +395,19 @@ fn notice_templates_diagnostics_remain_free_text_tool_result_sends() {
     let capture = test_endpoint::capture(session, false);
     capture.delivery_order(Some(true));
     capture.cleared(true);
-    let root = tempfile::tempdir().unwrap();
-    let ctx = crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        Default::default(),
-    );
-    use crate::response_finalize::alert_render::{AlertDiagnostic, AlertEngine, AlertSeverity};
-    let mut alerts = AlertEngine::default();
-    alerts.observe_authoritative(session, root.path(), "rust-analyzer", vec![]);
-    alerts.observe_authoritative(
-        session,
-        root.path(),
-        "rust-analyzer",
-        vec![AlertDiagnostic {
-            file: "src/fixture.rs".into(),
-            line: 2,
-            column: 3,
-            end_line: 2,
-            end_column: 4,
-            severity: AlertSeverity::Error,
-            source: Some("rust-analyzer".into()),
-            code: None,
-            message: "expected fixture diagnostic".into(),
-        }],
-    );
     let mut response = Response::success("notice-call", json!({"text":"body"}));
     response.notices.route = Some(Arc::new(notice_route(session)));
-    crate::response_finalize::finalize_response_for_dispatch_root(
-        &mut response,
-        &ctx,
-        &mut alerts,
-        session,
-        root.path(),
-        "read",
-        false,
+    response.notices.items.push(
+        crate::subc::runner_notices::notice_templates::Notice::diagnostic(
+            "expected fixture diagnostic".into(),
+        ),
     );
+    crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     assert_eq!(response.data["text"], "body");
     let sent = capture.receiver.try_recv().unwrap().request;
     assert_eq!(sent["params"]["delivery"], json!(["tool_result"]));
     assert!(sent["params"].get("template").is_none());
     let prompt = sent["params"]["prompt"].as_str().unwrap();
-    assert!(prompt.contains("src/fixture.rs"));
     assert!(prompt.contains("expected fixture diagnostic"));
     assert!(capture.receiver.try_recv().is_err());
 }

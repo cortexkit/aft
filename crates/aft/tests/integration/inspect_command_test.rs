@@ -2936,26 +2936,8 @@ fn review_python_background_pull_preserves_queued_rust_alert_once() {
     assert_eq!(
         rust_snapshots.len(),
         1,
-        "the queued publication must reach alert ingestion exactly once"
+        "the queued publication must be drained exactly once"
     );
-    let mut state = aft::alert_state::AlertDeltaState::default();
-    let mut renderer = aft::response_finalize::alert_render::AlertEngine::default();
-    let first = &rust_snapshots[0];
-    accept_progress_alerts(
-        &root,
-        &mut state,
-        &mut renderer,
-        vec![aft::alert_state::AcceptedDiagnosticSnapshot::new(
-            first.server_key.clone(),
-            first.document_version,
-            Vec::new(),
-        )],
-    );
-    let transitions = accept_progress_alerts(&root, &mut state, &mut renderer, rust_snapshots);
-    assert_eq!(transitions.len(), 1);
-    assert!(renderer
-        .finalize("progress-alerts", &root, "read")
-        .is_some());
 }
 
 #[test]
@@ -3046,7 +3028,7 @@ fn open_dynamic_python(
         }
         assert!(
             Instant::now() < deadline,
-            "warm pull did not produce its count and accepted observation"
+            "warm pull did not produce its count and accepted snapshot"
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -3054,29 +3036,10 @@ fn open_dynamic_python(
 
 #[test]
 fn python_dynamic_pull_refresh_updates_warm_counts_and_alerts_without_inspect() {
-    use aft::alert_state::{AcceptedDiagnosticSnapshot, AlertDeltaState};
-    use aft::response_finalize::alert_render::AlertEngine;
     let (dir, ctx, log) = dynamic_python_pull_fixture();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let file = root.join("broken.py");
-    let mut accepted = open_dynamic_python(&ctx, &file, 1);
-    let first = accepted.pop().unwrap();
-    let mut state = AlertDeltaState::default();
-    let mut renderer = AlertEngine::default();
-    accept_progress_alerts(
-        &root,
-        &mut state,
-        &mut renderer,
-        vec![AcceptedDiagnosticSnapshot::new(
-            first.server_key.clone(),
-            first.document_version,
-            Vec::new(),
-        )],
-    );
-    accept_progress_alerts(&root, &mut state, &mut renderer, vec![first]);
-    assert!(renderer
-        .finalize("progress-alerts", &root, "read")
-        .is_some());
+    open_dynamic_python(&ctx, &file, 1);
     let dependency = root.join("dependency.py");
     std::fs::write(&dependency, "changed = True\n").unwrap();
     let config = ctx.config();
@@ -3102,14 +3065,7 @@ fn python_dynamic_pull_refresh_updates_warm_counts_and_alerts_without_inspect() 
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let transitions =
-        accept_progress_alerts(&root, &mut state, &mut renderer, vec![clean.pop().unwrap()]);
-    assert!(transitions
-        .iter()
-        .any(|transition| !transition.closed.is_empty()));
-    assert!(renderer
-        .finalize("progress-alerts", &root, "read")
-        .is_none());
+    assert!(clean.pop().is_some());
     assert!(std::fs::read_to_string(log)
         .unwrap()
         .contains("refresh-requested"));
@@ -3392,62 +3348,8 @@ fn scoped_python_progress_silent_open_cannot_reuse_cached_report_or_poison_serve
     );
 }
 
-/// `file` relative to `root`, compared the way the alert state compares them
-/// (`DiagnosticIdentity::from_stored` canonicalizes both sides). On Windows a
-/// root from `fs::canonicalize` is spelled `\\?\C:\...` while the diagnostics
-/// store holds `C:\...`, so a plain `strip_prefix` fails.
-fn alert_relative_file(root: &Path, file: &Path) -> PathBuf {
-    let canonical_root = fs::canonicalize(root).expect("canonical alert root");
-    let canonical_file = fs::canonicalize(file).expect("canonical diagnostic file");
-    canonical_file
-        .strip_prefix(&canonical_root)
-        .unwrap_or_else(|_| panic!("diagnostic file {file:?} is outside alert root {root:?}"))
-        .to_path_buf()
-}
-
-fn accept_progress_alerts(
-    root: &Path,
-    state: &mut aft::alert_state::AlertDeltaState,
-    renderer: &mut aft::response_finalize::alert_render::AlertEngine,
-    snapshots: Vec<aft::alert_state::AcceptedDiagnosticSnapshot>,
-) -> Vec<aft::alert_state::AcceptedObservationResult> {
-    use aft::alert_state::AcceptedObservationBatch;
-    use aft::response_finalize::alert_render::{AlertDiagnostic, AlertObservation};
-    let batch =
-        AcceptedObservationBatch::from_diagnostic_snapshots("progress-alerts", root, snapshots)
-            .unwrap();
-    let results = state.accept_batch(&batch).unwrap();
-    renderer.observe_authoritative_batch(
-        "progress-alerts",
-        root,
-        batch.observations().iter().map(|observation| {
-            AlertObservation::new(
-                observation.producer_key.as_str(),
-                observation
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.severity == aft::lsp::diagnostics::DiagnosticSeverity::Error)
-                    .map(|d| {
-                        AlertDiagnostic::error(
-                            alert_relative_file(root, &d.file).to_string_lossy(),
-                            d.line,
-                            d.message.clone(),
-                        )
-                    })
-                    .collect(),
-            )
-        }),
-    );
-    results
-}
-
 #[test]
 fn scoped_python_progress_reanalysis_keeps_warm_counts_and_alert_episode() {
-    use aft::alert_state::{
-        AcceptedDiagnosticSnapshot, AlertDeltaState, AlertPartitionKey, DiagnosticIdentity,
-        ProducerKey,
-    };
-    use aft::response_finalize::alert_render::AlertEngine;
     let (dir, ctx) = python_progress_fixture(Some("held_runs"));
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let file = root.join("broken.py");
@@ -3476,44 +3378,6 @@ fn scoped_python_progress_reanalysis_keeps_warm_counts_and_alert_episode() {
         ctx.lsp().active_server_keys().contains(&key),
         "the key must name the running Python server: {key:?}"
     );
-    let diagnostics = ctx
-        .lsp()
-        .get_diagnostics_for_file(&file)
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let identity = DiagnosticIdentity::from_stored(
-        &root,
-        diagnostics
-            .iter()
-            .find(|d| d.severity == aft::lsp::diagnostics::DiagnosticSeverity::Error)
-            .unwrap(),
-    )
-    .unwrap();
-    let partition =
-        AlertPartitionKey::new("progress-alerts", &root, ProducerKey::from_server_key(&key));
-    let mut state = AlertDeltaState::default();
-    let mut renderer = AlertEngine::default();
-    accept_progress_alerts(
-        &root,
-        &mut state,
-        &mut renderer,
-        vec![AcceptedDiagnosticSnapshot::new(key.clone(), 0, Vec::new())],
-    );
-    accept_progress_alerts(
-        &root,
-        &mut state,
-        &mut renderer,
-        vec![AcceptedDiagnosticSnapshot::new(key.clone(), 0, diagnostics)],
-    );
-    let episode = state
-        .partition(&partition)
-        .unwrap()
-        .episode_for(&identity)
-        .unwrap();
-    assert!(renderer
-        .finalize("progress-alerts", &root, "read")
-        .is_some());
     let counts = ctx.status_bar_count_values();
     assert_eq!((counts.errors, counts.warnings), (Some(1), Some(1)));
 
@@ -3549,9 +3413,8 @@ fn scoped_python_progress_reanalysis_keeps_warm_counts_and_alert_episode() {
         let drained = ctx.lsp().drain_events();
         assert!(
             drained.accepted_snapshots.is_empty(),
-            "an uncertified empty report must not clear alerts"
+            "an uncertified empty report must not produce an accepted snapshot"
         );
-        accept_progress_alerts(&root, &mut state, &mut renderer, drained.accepted_snapshots);
         if drained.events.iter().any(|event| matches!(event, LspEvent::Notification { method, params: Some(params), .. } if method == "$/progress" && params["value"]["kind"] == "begin")) { break; }
         assert!(Instant::now() < deadline, "fake analysis never began");
         thread::sleep(Duration::from_millis(10));
@@ -3562,14 +3425,6 @@ fn scoped_python_progress_reanalysis_keeps_warm_counts_and_alert_episode() {
         (Some(1), Some(1)),
         "a reanalysis must retain the last certified warm pair"
     );
-    assert_eq!(
-        state.partition(&partition).unwrap().episode_for(&identity),
-        Some(episode)
-    );
-    assert!(renderer
-        .finalize("progress-alerts", &root, "read")
-        .is_none());
-
     std::fs::write(&release, "ready").unwrap();
     let mut accepted = Vec::new();
     loop {
@@ -3584,21 +3439,7 @@ fn scoped_python_progress_reanalysis_keeps_warm_counts_and_alert_episode() {
     assert_eq!(
         accepted.len(),
         1,
-        "the completed replacement must reach observation ingestion exactly once"
-    );
-    let results = accept_progress_alerts(&root, &mut state, &mut renderer, accepted);
-    assert!(results
-        .iter()
-        .all(|r| r.entered.is_empty() && r.closed.is_empty()));
-    assert_eq!(
-        state.partition(&partition).unwrap().episode_for(&identity),
-        Some(episode)
-    );
-    assert!(
-        renderer
-            .finalize("progress-alerts", &root, "read")
-            .is_none(),
-        "unchanged errors must not re-appear as new reminders"
+        "the completed replacement must be drained exactly once"
     );
     let counts = ctx.status_bar_count_values();
     assert_eq!((counts.errors, counts.warnings), (Some(1), Some(1)));

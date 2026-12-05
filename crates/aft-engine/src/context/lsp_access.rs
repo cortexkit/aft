@@ -26,16 +26,6 @@ impl AppContext {
         )
     }
 
-    #[doc(hidden)]
-    pub fn current_lsp_observations(
-        &self,
-        mut snapshots: Vec<crate::alert_state::AcceptedDiagnosticSnapshot>,
-    ) -> Vec<crate::alert_state::AcceptedDiagnosticSnapshot> {
-        self.lsp()
-            .retain_current_watched_observations(&mut snapshots);
-        snapshots
-    }
-
     /// Saved Rust checks that still match the inputs as they are now. The
     /// manager lock is released while their fingerprints are checked (see
     /// [`LspManager::saved_rust_checks_unlocked`]).

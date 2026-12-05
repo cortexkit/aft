@@ -438,7 +438,6 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-rust",
- "unicode-normalization",
  "url",
  "which",
  "windows-sys 0.61.2",
