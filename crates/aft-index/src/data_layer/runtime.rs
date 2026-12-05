@@ -3187,6 +3187,42 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn grep_status_does_not_wait_for_a_meaning_fingerprint_probe() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        checkout.configure_meaning_without_fill_for_test(Some(&Default::default()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(move |scope| {
+            let release = release_tx;
+            let probe = scope.spawn(move || {
+                checkout
+                    .work
+                    .meaning
+                    .probe_plane_for_test(&checkout.work.checkout, || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || {
+                // Grep's trigram disclosure reads the text field of the composed report.
+                let report = super::super::surfaces::report_of(checkout);
+                report_tx.send(report.text.status).unwrap();
+            });
+            let status = report_rx.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert!(probe.join().unwrap());
+            assert_eq!(
+                status.expect("grep status waited for the embedding probe"),
+                super::super::surfaces::READY,
+            );
+        });
+    }
+
+    #[test]
     fn missing_source_repair_leaves_a_file_recreated_before_the_stat_alone() {
         let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
         fixture.add("removed", 1);

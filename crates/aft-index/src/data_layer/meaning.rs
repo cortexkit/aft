@@ -443,6 +443,21 @@ impl Meaning {
         Arc::clone(&lock(&self.plane).as_ref().unwrap().plane)
     }
 
+    #[cfg(test)]
+    pub(super) fn probe_plane_for_test(
+        &self,
+        checkout: &Arc<Checkout>,
+        probe: impl FnOnce(),
+    ) -> bool {
+        let config = self.config().unwrap();
+        self.plane_for(checkout, &config, || {
+            probe();
+            Ok(crate::semantic_index::SemanticIndexFingerprint::for_config_dimension(&config, 2))
+        })
+        .unwrap();
+        true
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn refresh_for_test(&self, view: Option<&CheckoutView>) {
