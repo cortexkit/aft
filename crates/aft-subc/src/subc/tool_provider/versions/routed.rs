@@ -96,7 +96,7 @@ fn pin_major(encoded: &str) -> u64 {
     }
 }
 
-pub(super) fn wire_refusal(error: ErrorBody, sent_pin: Option<&str>) -> ErrorBody {
+pub fn wire_refusal(error: ErrorBody, sent_pin: Option<&str>) -> ErrorBody {
     if error.code == errors::TOOL_MAJOR_CHANGED {
         if let Some((sent, pin)) =
             sent_pin.and_then(|sent| Some((sent, VersionedSchemaPin::parse(sent).ok()?)))
@@ -111,7 +111,7 @@ pub(super) fn wire_refusal(error: ErrorBody, sent_pin: Option<&str>) -> ErrorBod
     error
 }
 
-pub(in crate::subc) fn record_pin(sent: Option<String>, checked: Option<String>) -> Option<String> {
+pub fn record_pin(sent: Option<String>, checked: Option<String>) -> Option<String> {
     sent.filter(|pin| is_tp2(pin)).or(checked)
 }
 

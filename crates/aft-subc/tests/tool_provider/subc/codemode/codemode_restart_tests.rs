@@ -61,7 +61,7 @@ impl Restart {
         data.project_root = runner_root.as_path().join("workspace");
         std::fs::create_dir(&data.project_root).unwrap();
         data.spawn_principal = AuthenticatedPrincipal::RouteBind {
-            trust: data.trust.sandbox_trust(),
+            trust: sandbox_trust(data.trust),
             route_channel: 1,
             route_epoch: 4,
             project_root: data.project_root.clone(),

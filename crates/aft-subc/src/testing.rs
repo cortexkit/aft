@@ -1,3 +1,3 @@
-//! Internal fixtures and accessors for the consent integration target.
+//! Internal fixtures and accessors for the crate's integration targets.
 
 pub use crate::subc::testing::*;

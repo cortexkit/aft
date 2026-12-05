@@ -645,8 +645,6 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
                 storage.path(),
                 QuiescedLsp::ReapInBackground,
                 None,
-                None,
-                None,
             ),
         ),
     );

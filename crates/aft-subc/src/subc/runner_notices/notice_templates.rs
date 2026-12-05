@@ -1,16 +1,16 @@
 //! Registered, typed notice text shared by `tool.catalog` and runner sends.
 
-#[cfg(test)]
-pub(crate) use crate::bash_rewrite::notices::Target;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use crate::bash_rewrite::notices::Target;
 use crate::bash_rewrite::notices::{bash_templates, enumeration};
-pub(crate) use crate::bash_rewrite::notices::{code_search_slots, deliver, Notice, CODE_SEARCH};
-pub(crate) use crate::response_finalize::{DRIFTING, IDENTICAL};
-#[cfg(test)]
-pub(crate) use aft_engine::test_bridge::bash_remote::PREFER_TOOL;
+pub use crate::bash_rewrite::notices::{code_search_slots, deliver, Notice, CODE_SEARCH};
+pub use crate::response_finalize::{DRIFTING, IDENTICAL};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use aft_engine::test_bridge::bash_remote::PREFER_TOOL;
 use cortexkit_role_llm_runner::delivery_order::{Slot, Template};
 use std::collections::BTreeMap;
 
-pub(crate) fn templates(preset: &str) -> Vec<Template> {
+pub fn templates(preset: &str) -> Vec<Template> {
     let mut templates = if preset == "reader" {
         vec![]
     } else {

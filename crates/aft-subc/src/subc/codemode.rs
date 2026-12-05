@@ -29,7 +29,7 @@
 use super::*;
 
 /// Refusal for a codemode call whose owning route can't be located.
-pub(super) const RUN_OWNER_NOT_BOUND: &str = "run_owner_not_bound";
+pub const RUN_OWNER_NOT_BOUND: &str = "run_owner_not_bound";
 
 /// Which kind of run a codemode call belongs to, and who it is attributed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl RunOwner {
     }
 
     /// Whether this is a worker run, which carries only its worker's access.
-    pub(super) fn is_worker_run(&self) -> bool {
+    pub fn is_worker_run(&self) -> bool {
         matches!(self.kind, RunKind::Worker { .. })
     }
 }
@@ -82,7 +82,7 @@ impl RunOwner {
 /// params) applies to calls on `identity`: a worker run's own worker route,
 /// otherwise `identity` itself. An agent run's head route has no worker
 /// authority to restore, so it is not substituted here.
-pub(super) fn worker_authority_route(identity: &RouteIdentity) -> &RouteIdentity {
+pub fn worker_authority_route(identity: &RouteIdentity) -> &RouteIdentity {
     identity
         .run_owner
         .as_ref()
@@ -213,7 +213,7 @@ pub(super) fn admit_with_saved(
 
 /// Copy of `routes` in which `route` carries the owner-derived identity, so
 /// every admission step after this one sees the owner route's access.
-pub(super) fn overlay(
+pub fn overlay(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     route: RouteChannel,
     effective: RouteIdentity,
@@ -271,7 +271,7 @@ pub(super) fn run_kind(
 
 /// Scope owners can bind routes to keep a scope live or make their own calls.
 /// Those binds must not lend the owner's grants or sandbox settings to the runner.
-pub(super) fn is_scope_owner_route(identity: &RouteIdentity) -> bool {
+pub fn is_scope_owner_route(identity: &RouteIdentity) -> bool {
     let Some(scope) = &identity.scope else {
         return false;
     };
@@ -535,9 +535,9 @@ fn ambiguous_owner(
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectiveSavedPolicy {
-    confined: bool,
-    params: Option<Value>,
-    task_identity: Option<crate::bash_background::TaskIdentity>,
+    pub confined: bool,
+    pub params: Option<Value>,
+    pub task_identity: Option<crate::bash_background::TaskIdentity>,
 }
 
 #[cfg(test)]
@@ -561,7 +561,7 @@ struct CandidatePolicy {
     read: SavedPolicyRead,
 }
 
-pub(super) struct SavedPolicies(Vec<CandidatePolicy>);
+pub struct SavedPolicies(Vec<CandidatePolicy>);
 
 #[derive(Clone, Copy)]
 enum TaskIdentityRead {
@@ -572,7 +572,7 @@ enum TaskIdentityRead {
 
 impl SavedPolicies {
     /// Read each principal's own policy; never copy a saved row to another principal.
-    pub(super) fn read(candidates: Vec<(RouteIdentity, Arc<AppContext>)>) -> Self {
+    pub fn read(candidates: Vec<(RouteIdentity, Arc<AppContext>)>) -> Self {
         Self::read_with_task_identity(candidates, TaskIdentityRead::Skip)
     }
 
@@ -637,11 +637,7 @@ impl SavedPolicies {
         )
     }
 
-    pub(super) fn get(
-        &self,
-        ctx: &Arc<AppContext>,
-        identity: &RouteIdentity,
-    ) -> Option<SavedPolicyRead> {
+    pub fn get(&self, ctx: &Arc<AppContext>, identity: &RouteIdentity) -> Option<SavedPolicyRead> {
         let key = remote_policy::key(identity, Some("worker"));
         self.0
             .iter()
@@ -654,10 +650,7 @@ impl SavedPolicies {
     }
 }
 
-pub(super) fn head_access_differences(
-    head: &RouteIdentity,
-    other: &RouteIdentity,
-) -> Vec<&'static str> {
+pub fn head_access_differences(head: &RouteIdentity, other: &RouteIdentity) -> Vec<&'static str> {
     [
         ("root", other.root != head.root),
         ("project_root", other.project_root != head.project_root),
@@ -683,12 +676,12 @@ pub(super) fn head_access_differences(
 }
 
 #[derive(PartialEq, Eq)]
-struct PrincipalAccessClass {
-    strict_sandbox: bool,
+pub struct PrincipalAccessClass {
+    pub strict_sandbox: bool,
     flow_read_carrier: bool,
 }
 
-fn principal_access_class(principal: &AuthenticatedPrincipal) -> PrincipalAccessClass {
+pub fn principal_access_class(principal: &AuthenticatedPrincipal) -> PrincipalAccessClass {
     PrincipalAccessClass {
         strict_sandbox: crate::sandbox_spawn::principal_requires_strict(principal),
         flow_read_carrier: super::flow_read::principal_is_flow_read_carrier(principal),
@@ -830,7 +823,3 @@ pub(super) fn audit_call(identity: &RouteIdentity, tool: &str, corr: u64) {
         ),
     }
 }
-
-#[cfg(test)]
-#[path = "codemode_tests.rs"]
-mod tests;

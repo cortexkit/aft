@@ -211,7 +211,7 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    pub(super) fn from_envelope(received_at: Instant, body: &Value) -> Option<Self> {
+    pub fn from_envelope(received_at: Instant, body: &Value) -> Option<Self> {
         let unix_ms = body.get("deadline_ms")?.as_u64()?;
         let now = Instant::now();
         let wall = crate::bash_background::persistence::unix_millis();
@@ -261,7 +261,7 @@ pub(super) fn guard(
     })
 }
 
-pub(super) fn release_route(
+pub fn release_route(
     active: &ActiveToolCalls,
     executor: &Executor,
     route: RouteChannel,

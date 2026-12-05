@@ -203,11 +203,11 @@ pub(in crate::subc) struct Tracker {
 
 impl Tracker {
     pub(in crate::subc) fn new(control: Arc<readiness::DaemonControl>) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let interval = TEST_POLL_INTERVAL
             .try_with(|interval| *interval)
             .unwrap_or_else(|_| poll_interval());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let interval = poll_interval();
         let (ends, ended_notices) = mpsc::unbounded_channel();
         Self {
@@ -320,9 +320,9 @@ impl Tracker {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 tokio::task_local! {
-    pub(in crate::subc) static TEST_POLL_INTERVAL: Duration;
+    pub static TEST_POLL_INTERVAL: Duration;
 }
 
 #[cfg(test)]

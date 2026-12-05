@@ -195,8 +195,6 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
             storage.path(),
             QuiescedLsp::ReapInBackground,
             None,
-            None,
-            None,
         ),
     );
     let exercise = async {

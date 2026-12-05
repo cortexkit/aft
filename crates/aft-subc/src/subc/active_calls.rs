@@ -91,7 +91,7 @@ impl PersistentCancelSignal {
     }
 }
 
-pub(super) fn submit_active_tool_call(
+pub fn submit_active_tool_call(
     executor: &Executor,
     active: &ActiveToolCalls,
     route: RouteChannel,
@@ -175,11 +175,7 @@ pub(super) fn resubmit_active_tool_call(
 /// false when the call is no longer tracked (a Cancel or route teardown already
 /// ended it) or another path already claimed it. The entry stays in the map
 /// until [`finish_active_tool_call`] runs after the response frame is queued.
-pub(super) fn claim_active_tool_call(
-    active: &ActiveToolCalls,
-    route: RouteChannel,
-    corr: u64,
-) -> bool {
+pub fn claim_active_tool_call(active: &ActiveToolCalls, route: RouteChannel, corr: u64) -> bool {
     let mut calls = active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -192,11 +188,7 @@ pub(super) fn claim_active_tool_call(
     }
 }
 
-pub(super) fn finish_active_tool_call(
-    active: &ActiveToolCalls,
-    route: RouteChannel,
-    corr: u64,
-) -> bool {
+pub fn finish_active_tool_call(active: &ActiveToolCalls, route: RouteChannel, corr: u64) -> bool {
     active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -251,13 +243,13 @@ pub(super) fn abandon_route_tool_calls_for_reclaim(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RouteWorkDisposition {
+pub enum RouteWorkDisposition {
     RetainForReplay,
     RetainStartedForReplay,
     Abandon,
 }
 
-pub(super) fn apply_route_work_disposition(
+pub fn apply_route_work_disposition(
     active: &ActiveToolCalls,
     executor: &Executor,
     route: RouteChannel,

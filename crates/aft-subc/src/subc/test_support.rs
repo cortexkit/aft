@@ -1,15 +1,12 @@
 //! Fixtures shared by daemon-edge unit tests.
 
-/// Write user configuration with indexes and views disabled for transport tests.
-/// Default configure can start index builds that these tests do not exercise.
-pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::PathBuf {
-    let path = root.join("protocol-user-config.json");
-    std::fs::write(
-        &path,
-        r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false}}"#,
-    )
-    .unwrap();
-    path
+pub(super) use super::provider_fixtures::{bind_config_without_indexes, test_request_meta};
+
+pub(super) fn test_ctx() -> Arc<AppContext> {
+    Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config::default(),
+    ))
 }
 use super::*;
 use crate::protocol::{
@@ -19,15 +16,6 @@ use crate::protocol::{
 #[cfg(unix)]
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
     super::bash::assert_deferred_wait_entrypoint_for_test(command, release).await;
-}
-
-/// Frame metadata for a tracked request in tests that never write its frame.
-pub(super) fn test_request_meta() -> RequestFrameMeta {
-    RequestFrameMeta {
-        ver: PROTOCOL_VERSION,
-        flags: Flags::new(false, Priority::Interactive, false),
-        deadline: None,
-    }
 }
 
 pub(super) use super::consent_fixtures::test_root;
@@ -76,13 +64,6 @@ pub(super) fn test_git_family(
         "HEAD",
     ]);
     (main_dir, main, linked_dir, linked)
-}
-
-pub(super) fn test_ctx() -> Arc<AppContext> {
-    Arc::new(crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        crate::config::Config::default(),
-    ))
 }
 
 pub(super) fn inspect_context(root: &Path) -> Arc<AppContext> {

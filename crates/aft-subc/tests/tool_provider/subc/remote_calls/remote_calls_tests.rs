@@ -1,42 +1,10 @@
 use super::*;
 use crate::subc::test_support::{bind_config_without_indexes, route_identity, test_root};
+pub(super) use aft_subc::testing::provider::remote_calls::fixtures::{registry, stamp};
 use cortexkit_project_identity::RootIdentity;
 use std::sync::atomic::AtomicUsize;
 
 pub(super) const REMOTE: &str = "fed:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-pub(super) fn stamp(claim: Value) -> Value {
-    json!({
-        "owner": {"kind":"reserved", "module_id":"callosum"},
-        "ref":"remote-session", "kind":"federated", "scope_epoch":1,
-        "workdir":"relative-on-A", "owner_authorized":false,
-        "attributes": {
-            "agent_id":"not-the-remote-caller",
-            "federated": {
-                "peer_class":"computer", "peer_fingerprint":"a".repeat(32),
-                "peer_box_id":"b".repeat(32), "peer_name":"Computer A", "pairing_id":"pairing-A",
-                "origin_principal":{"kind":"reserved", "module_id":"llm-runner"},
-                "project":{"project_id":"B-project", "root_key":{"kind":"label", "key":"B-root"}},
-                "remote_claim":claim,
-            }
-        }
-    })
-}
-
-pub(super) fn registry(root: &Path) -> EnumerateReply {
-    serde_json::from_value(json!({
-        "workspaces": [], "generation": 1, "incarnation": "local-registry",
-        "projects": [{
-            "projectId": "B-project", "name": "B's project", "roots": [root],
-            "implicit": false, "refKind": "local",
-            "rootRecords": [{
-                "root": root, "remotes": [], "rootKey": {"kind":"label", "rootKey":"B-root"},
-                "identity":"unbound", "approval":{"state":"unapproved"}
-            }]
-        }]
-    }))
-    .unwrap()
-}
 
 pub(super) fn bind(
     channel: u16,
@@ -142,8 +110,6 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             None,
             storage.path(),
             QuiescedLsp::ReapInBackground,
-            None,
-            None,
             None,
         ),
     );

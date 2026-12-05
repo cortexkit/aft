@@ -1,4 +1,4 @@
-//! Re-exports for the external consent harness. The implementation modules
+//! Re-exports for external test harnesses. The implementation modules
 //! remain private to the crate.
 
 pub use super::active_calls::{
@@ -370,5 +370,194 @@ pub mod shells_bash {
 
     pub mod shells {
         pub use super::implementation::shells::{admission, capture, output, runtime, state, wire};
+    }
+}
+
+// Tool provider and catalog harness.
+pub mod provider {
+    pub use super::super::active_calls::{
+        apply_route_work_disposition, claim_active_tool_call, finish_active_tool_call,
+        submit_active_tool_call, RouteDetachPolicy, RouteWorkDisposition,
+    };
+    pub use super::super::deferred_responses::PendingSubcResponses;
+    pub use super::super::management_dispatch::submit_provider_read;
+    #[cfg(target_os = "linux")]
+    pub use super::super::task_scope_runtime::with_module_runtime_stack;
+
+    pub fn sandbox_trust(trust: super::BindTrust) -> aft_engine::sandbox_spawn::PrincipalTrust {
+        trust.sandbox_trust()
+    }
+
+    pub mod fixtures {
+        pub use super::super::super::consent_fixtures::test_root;
+        pub use super::super::super::provider_fixtures::{bind_config_without_indexes, test_request_meta};
+        pub use super::super::super::route_test_fixtures::{route_identity, route_identity_with_trust};
+    }
+
+    pub mod manifest {
+        pub use super::super::super::manifest::provider_test::*;
+    }
+
+    pub mod installed_routes {
+        pub use super::super::super::installed_routes::remove_route_channel;
+        pub use super::super::installed_routes::insert_route_channel;
+    }
+
+    pub mod remote_policy {
+        pub use super::super::super::remote_policy::{
+            confined, lookup, policy_unavailable, source,
+        };
+        pub use super::super::remote_policy::{catalog, key};
+    }
+
+    pub mod tool_provider {
+        pub use super::super::super::tool_provider::{
+            admit, admit_as, admit_on_route_at, build_tools, catalog, catalog_content_digest,
+            catalog_for_route, catalog_for_session_with, describe, hashline_edit_description,
+            hashline_tag_source_sentence, ledger_scope, legacy_file_path_digests,
+            log_scoped_preset_refusal_at, model_uses_patch, prepare_admission,
+            recognized_operation, resolve_caller_role, resolve_tool_references,
+            route_head_call_name, route_role, runner_tool_name, same_tool, served_tools,
+            tool_references, tools, tools_for_session, unserved_argument, validate_catalog_request,
+            validate_catalog_request_with_default, CallerRole, CatalogPreset, HeadSettings,
+            LedgerEdge, RenderedCatalog, RouteRole, ServedTool, ADMISSION_WORK,
+            BARE_TOOL_REFERENCE_FORMS, METADATA, READER_TOOLS, RUNNER_HEAD_TOOLS,
+            SCOPED_PRESET_REFUSALS, SCOPED_PRESET_REFUSAL_STATE_LIMIT,
+            SCOPED_PRESET_REFUSAL_TEST_LOCK, SCOPED_PRESET_REFUSAL_WINDOW, UNSCOPED_DEFAULT_PRESET,
+            VALIDATORS_COMPILED, VALIDATOR_BUILD_GATE,
+        };
+        pub use aft_engine::blocking_wait::WORKER_REPLY_MARGIN_MS;
+
+        pub mod guidance {
+            pub use super::super::super::super::tool_provider::guidance::{
+                checked_set, render, render_facts, MACOS_PS_NOTE,
+            };
+        }
+
+        pub mod versions {
+            pub use super::super::super::super::tool_provider::versions::routed::record_pin;
+            pub use super::super::super::super::tool_provider::versions::{
+                current_pin_tools, digest, legacy_admission_major, legacy_catalog, shipped_major,
+                version, PUBLISH_TOOL_VERSIONS, SHIPPED, VERSIONS,
+            };
+            pub mod routed {
+                pub use super::super::super::super::super::tool_provider::versions::routed::wire_refusal;
+            }
+        }
+
+        pub mod remote_pins {
+            pub use super::super::super::super::tool_provider::remote_pins::{
+                hashline_edit_pin, parse, validate,
+            };
+        }
+    }
+
+    pub mod tool_views {
+        pub mod current {
+            pub use super::super::super::super::tool_views::current::{
+                CATALOG_DIGEST, PREVIOUS_CATALOG_DIGEST,
+            };
+        }
+        pub use super::super::super::tool_views::{
+            answer, bus_snapshot, has_bash_tail, notice_view_pins, versioned_source_for, view,
+            Shipped, BASH_LOCAL_REQUIRED_DESCRIPTION_PIN, BASH_REMOTE_REQUIRED_DESCRIPTION_PIN,
+            BASH_SEMANTICS, SHIPPED, VERSIONED_VIEW_PINS,
+        };
+    }
+
+    pub mod remote_calls {
+        pub use super::super::super::remote_calls::{
+            admission_refusal, admit_scope, locally_bound_root, registered_root, TEST_REGISTRY,
+        };
+        pub mod authorization {
+            pub use super::super::super::super::remote_calls::authorization::denied;
+        }
+        pub mod dispatch {
+            pub use super::super::super::super::remote_calls::dispatch::operation;
+        }
+        pub mod record {
+            pub use super::super::super::super::remote_calls::record::Db;
+        }
+        pub mod fixtures {
+            pub use super::super::super::super::remote_calls::fixtures::{registry, stamp};
+        }
+        pub mod remote_bash {
+            #[cfg(target_os = "linux")]
+            pub use super::super::super::super::remote_calls::remote_bash::TEST_LAUNCHER;
+            pub use super::super::super::super::remote_calls::remote_bash::{
+                check_remote_arguments, non_linux_refusal, unavailable, BACKGROUND,
+            };
+        }
+    }
+
+    pub mod codemode {
+        pub use super::super::super::codemode::{
+            head_access_differences, is_scope_owner_route, overlay, principal_access_class,
+            worker_authority_route, SavedPolicies, RUN_OWNER_NOT_BOUND,
+        };
+    }
+
+    pub mod flow_read {
+        pub use super::super::super::flow_read::principal_is_flow_read_carrier;
+    }
+
+    pub mod gh_shim_session {
+        pub use super::super::super::gh_shim_session::route_scopes_with_speech;
+    }
+
+    pub mod codemode_owners {
+        pub use super::super::super::codemode_owners::{admit_frame, save, FrameAdmission};
+    }
+
+    pub mod rich_ui {
+        pub mod notices {
+            pub use super::super::super::super::rich_ui::notices::view;
+        }
+        pub mod records {
+            pub use super::super::super::super::rich_ui::records::{bash_schema, files_schema};
+        }
+    }
+
+    pub mod scope_describe {
+        pub use super::super::super::scope_describe::{describe_timeout, finish_confirmed_end};
+        pub use super::super::super::testing::scope_describe::*;
+        pub mod remote {
+            pub use super::super::super::super::scope_describe::remote::TEST_POLL_INTERVAL;
+        }
+    }
+
+    pub mod scope_workdir_tests {
+        pub use super::super::super::workdir_test_observer::{
+            observe_next_comparison, take_comparison_observer,
+        };
+    }
+
+    pub mod consent {
+        pub use super::super::super::consent::TestTransportGuard;
+        pub use super::super::consent::*;
+    }
+
+    pub mod runner_notices {
+        pub use super::super::super::runner_notices::nudge_request;
+        pub mod notice_templates {
+            pub use super::super::super::super::runner_notices::notice_templates::{
+                code_search_slots, templates, Notice, Target, CODE_SEARCH, DRIFTING, IDENTICAL,
+                PREFER_TOOL,
+            };
+        }
+    }
+
+    pub mod queued_call {
+        pub use super::super::super::queued_call::{release_route, Deadline};
+    }
+
+    pub mod scope_background_tasks {
+        pub use super::super::super::scope_background_tasks::OPERATION;
+    }
+    pub mod diagnostics_findings {
+        pub use super::super::super::diagnostics_findings::OPERATION;
+    }
+    pub mod permissions {
+        pub use super::super::super::permissions::{LIST_OPERATION, REVOKE_OPERATION};
     }
 }

@@ -13,7 +13,7 @@ use super::health::{
     FINDINGS_SNAPSHOT_MAX_AGE_MS,
 };
 
-pub(super) const OPERATION: &str = "diagnostics.findings";
+pub const OPERATION: &str = "diagnostics.findings";
 
 const DEFAULT_WINDOW_MS: u64 = 21_600_000;
 const MAX_WINDOW_MS: u64 = 604_800_000;

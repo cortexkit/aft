@@ -20,7 +20,7 @@ pub(in crate::subc) enum Authorization {
 
 pub(in crate::subc) type Decision = Result<(Preflight, Authorization), ErrorBody>;
 
-pub(super) fn denied() -> ErrorBody {
+pub fn denied() -> ErrorBody {
     ErrorBody::new(
         "remote_access_denied",
         "Denied by the person on this computer.",
@@ -321,7 +321,7 @@ impl Authorizer {
         let db = self.db.clone();
         let transport = self.transport.clone();
         let connection_file = self.connection_file.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let fixture = TEST_REGISTRY.try_with(Arc::clone).ok();
         let asking_scope = scope_describe::stamp_key(&waiters[0].call.scope);
         self.pending.insert(
@@ -359,7 +359,7 @@ impl Authorizer {
                 }
                 let (scope, id) = card.answer(&*transport, &cancel).await?;
                 let lookup = enumerate(
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     fixture,
                     connection_file,
                 );

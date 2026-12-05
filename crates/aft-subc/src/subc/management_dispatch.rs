@@ -815,7 +815,7 @@ pub(super) fn occipital_session_refusal(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn submit_provider_read(
+pub async fn submit_provider_read(
     tx: &WriterSender,
     frame: &Frame,
     identity: RouteIdentity,

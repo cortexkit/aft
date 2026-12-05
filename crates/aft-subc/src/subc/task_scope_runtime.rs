@@ -110,7 +110,7 @@ pub(super) fn start_publication_services(
 // module loop and its callees need headroom even with their futures boxed.
 pub(super) const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
+pub fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("aft-subc-runtime".to_string())

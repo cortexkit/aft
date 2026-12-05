@@ -1,0 +1,24 @@
+//! Bind configuration and request metadata shared by the library and integration harnesses.
+
+use super::*;
+
+/// Write user configuration with indexes and views disabled for transport tests.
+/// Default configure can start index builds that these tests do not exercise.
+pub fn bind_config_without_indexes(root: &std::path::Path) -> std::path::PathBuf {
+    let path = root.join("protocol-user-config.json");
+    std::fs::write(
+        &path,
+        r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false}}"#,
+    )
+    .unwrap();
+    path
+}
+
+/// Frame metadata for a tracked request in tests that never write its frame.
+pub fn test_request_meta() -> RequestFrameMeta {
+    RequestFrameMeta {
+        ver: PROTOCOL_VERSION,
+        flags: Flags::new(false, Priority::Interactive, false),
+        deadline: None,
+    }
+}

@@ -58,7 +58,7 @@ pub(super) fn public_name(wire_name: &str) -> &str {
     }
 }
 
-pub(super) fn operation(wire_name: &str) -> Option<(&'static str, Mode)> {
+pub fn operation(wire_name: &str) -> Option<(&'static str, Mode)> {
     read_operation(wire_name)
         .map(|op| (op, Mode::Read))
         .or_else(|| edit_operation(wire_name).map(|op| (op, Mode::ReadWrite)))

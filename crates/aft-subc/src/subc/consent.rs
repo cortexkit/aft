@@ -289,31 +289,32 @@ static TEST_TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
 #[cfg(any(test, feature = "test-hooks"))]
 pub static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(test)]
-pub(super) struct TestTransportGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct TestTransportGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl TestTransportGuard {
-    pub(super) async fn lock() -> Self {
+    pub async fn lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.lock().await,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn blocking_lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.blocking_lock(),
         }
     }
 
-    pub(super) fn install(&self, transport: Arc<dyn ConsentTransport>) {
+    pub fn install(&self, transport: Arc<dyn ConsentTransport>) {
         install_test_transport(Some(transport));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for TestTransportGuard {
     fn drop(&mut self) {
         install_test_transport(None);

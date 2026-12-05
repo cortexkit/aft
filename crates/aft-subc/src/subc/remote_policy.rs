@@ -622,7 +622,7 @@ pub(super) fn confined_tool(name: &str) -> bool {
 /// [`confinement_from_memory`] or
 /// has `persistence::DatabaseWaits::read_confinement` run this on a blocking
 /// thread first (see [`admit_confined_on_frame_loop`]).
-pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> ConfinementRead {
+pub fn confined(ctx: &AppContext, identity: &RouteIdentity) -> ConfinementRead {
     if let Some(known) = confinement_from_memory(ctx, identity) {
         return known;
     }
@@ -703,7 +703,7 @@ impl CarriedConfinement {
     }
 }
 
-pub(super) fn policy_unavailable() -> subc_protocol::ErrorBody {
+pub fn policy_unavailable() -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new(
         "confine_policy_unavailable",
         "cannot read the scoped worker's confinement policy",
@@ -820,7 +820,7 @@ pub enum RemoteSource {
 }
 
 /// The remote-run policy source for a call made under `preset`.
-pub(super) fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSource {
+pub fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSource {
     if preset == Some("worker") {
         RemoteSource::Worker(key(identity, preset))
     } else {
@@ -840,7 +840,7 @@ fn connection_file(ctx: &AppContext) -> Option<std::path::PathBuf> {
 /// The session's remote-run policy, or `None` when it has none. A head's
 /// comes from the user config (with a project's opt-out applied by the config
 /// resolver); a worker's only from the policy frozen at its catalog fetch.
-pub(super) fn lookup(
+pub fn lookup(
     ctx: &AppContext,
     source: &RemoteSource,
 ) -> Option<crate::bash_background::RemoteLaunch> {
