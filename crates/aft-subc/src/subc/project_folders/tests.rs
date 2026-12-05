@@ -21,6 +21,38 @@ fn resolution(root: &Path, generation: i64, incarnation: &str) -> ResolveReply {
     .unwrap()
 }
 
+async fn wait_for_held_text(reader: &AppContext) {
+    use crate::data_layer::checkout::PlaneStatus;
+    use crate::data_layer::surfaces::{report, DataCheckoutProbe};
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    run_configure_tail_maintenance(reader);
+    loop {
+        if reader
+            .project_folder_checkout()
+            .and_then(|checkout| checkout.view())
+            .is_some_and(|view| !view.rescanning() && view.status().text == PlaneStatus::Ready)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "held text index did not publish (watcher gap: {}, index: {:?})",
+            reader.watcher_gap_pending(),
+            report(reader)
+        );
+        // The tail starts asynchronous index work. Do not keep asking an
+        // already bound checkout to refresh while waiting for it to settle.
+        if matches!(
+            reader.probe_data_checkout(),
+            Some(DataCheckoutProbe::NotBound)
+        ) {
+            run_configure_tail_maintenance(reader);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn project_folder_registry_checks_versions_before_reenumerating() {
     let tmp = tempfile::tempdir().unwrap();
@@ -337,23 +369,8 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         ["agent-first", "agent-second"]
     );
     assert_eq!(projects.next_bind, 1, "the two chats share one configure");
-    run_configure_tail_maintenance(&reader);
-    while reader
-        .project_folder_checkout()
-        .and_then(|checkout| checkout.view())
-        .filter(|view| {
-            !view.rescanning()
-                && view.status().text == crate::data_layer::checkout::PlaneStatus::Ready
-        })
-        .is_none()
-    {
-        assert!(
-            Instant::now() < deadline,
-            "project folder index did not publish"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        run_configure_tail_maintenance(&reader);
-    }
+    wait_for_held_text(&reader).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
 
     let caller = AppContext::from_app(
         Arc::clone(&app),
@@ -761,20 +778,7 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let reader = executor.actor_context(&side).unwrap();
-    run_configure_tail_maintenance(&reader);
-    while reader
-        .project_folder_checkout()
-        .and_then(|checkout| checkout.view())
-        .filter(|view| {
-            !view.rescanning()
-                && view.status().text == crate::data_layer::checkout::PlaneStatus::Ready
-        })
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "held index did not publish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        run_configure_tail_maintenance(&reader);
-    }
+    wait_for_held_text(&reader).await;
 
     let caller = AppContext::from_app(
         Arc::clone(&app),
