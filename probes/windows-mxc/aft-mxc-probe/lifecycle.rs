@@ -1,9 +1,7 @@
+use std::fs;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::process::Stdio;
 
 use mxc_sdk::v1::{self, NetworkAction, SpawnOptions};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -12,33 +10,8 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE,
 };
 
+use crate::protocol::{marker, wait_file};
 use crate::{expect, print_result, Fixture, Result};
-
-pub(crate) fn wait_file(file: &Path) -> Result<String> {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        match fs::read_to_string(file) {
-            Ok(data) => return Ok(data),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => anyhow::bail!("waiting for {}: {error}", file.display()),
-        }
-    }
-}
-
-fn marker(file: &Path, data: impl AsRef<[u8]>) -> Result<()> {
-    let complete = file.with_extension("complete");
-    fs::write(&complete, data)?;
-    fs::rename(complete, file)?;
-    Ok(())
-}
-
-fn quiet(cmd: &mut Command) -> &mut Command {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-}
 
 pub(crate) fn restart(f: &Fixture) -> Result<()> {
     let status = f.helper("background-starter").status()?;
@@ -92,31 +65,6 @@ pub(crate) fn launcher(f: &Fixture) -> Result<()> {
     result
 }
 
-pub(crate) fn guest(mode: &str, name: &str) -> Result<()> {
-    let local = |suffix| std::path::PathBuf::from(format!("{name}.{suffix}"));
-    match mode {
-        "background-guest" => {
-            marker(&local("ready"), std::process::id().to_string())?;
-            let release = wait_file(&local("release"))?;
-            marker(&local("survived"), release)?;
-            println!("guest observed host starter exit");
-        }
-        "tree-root" => {
-            let child =
-                quiet(Command::new(env::current_exe()?).args(["tree-leaf", name])).spawn()?;
-            marker(&local("root"), child.id().to_string())?;
-            wait_file(&local("finish"))?;
-        }
-        "tree-leaf" => {
-            marker(&local("leaf"), std::process::id().to_string())?;
-            wait_file(&local("release"))?;
-            marker(&local("survived"), "leaf was not reaped")?;
-        }
-        _ => unreachable!(),
-    }
-    Ok(())
-}
-
 fn open_live(pid: u32) -> Result<OwnedHandle> {
     let handle = unsafe {
         OpenProcess(
@@ -152,7 +100,7 @@ fn reaped(label: &str, process: &OwnedHandle, expected: u32) -> Result<()> {
 
 fn tree(f: &Fixture, name: &str, kill: bool) -> Result<()> {
     let local = |suffix| f.rw.join(format!("{name}.{suffix}"));
-    let request = f.request(&f.exe, &["tree-root", name], NetworkAction::Deny);
+    let request = f.request(&f.guest_exe, &["tree-root", name], NetworkAction::Deny);
     let mut process = v1::spawn(request, SpawnOptions::default())?;
     let root = open_live(process.id())?;
     let leaf_pid = wait_file(&local("root"))?.parse::<u32>()?;

@@ -1,4 +1,3 @@
-use std::io;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -6,35 +5,40 @@ use std::{env, fs};
 
 use mxc_sdk::v1::{
     self, ContainerRequest, Containment, ExecutionResult, FilesystemPolicy, NetworkAction,
-    NetworkEgressPolicy, NetworkPolicy, RunOptions, WaitResult,
+    NetworkEgressPolicy, NetworkPolicy, RunOptions, UiPolicy, WaitResult,
 };
 
 mod lifecycle;
 mod memory;
+#[path = "../aft-mxc-guest/protocol.rs"]
+mod protocol;
 
 type Result<T> = anyhow::Result<T>;
 
-const FS_DENIED: i32 = 31;
-const NETWORK_BLOCKED: i32 = 32;
-const MEMORY_BLOCKED: i32 = 33;
+use protocol::{FS_DENIED, NETWORK_BLOCKED};
 
 struct Fixture {
     exe: PathBuf,
+    guest_exe: PathBuf,
     scratch: PathBuf,
     git: PathBuf,
     rw: PathBuf,
     ro: PathBuf,
+    win32k_diagnostic: bool,
 }
 
 impl Fixture {
     fn new(scratch: &str, git: &str) -> Result<Self> {
         let scratch = PathBuf::from(scratch);
+        let exe = env::current_exe()?;
         Ok(Self {
-            exe: env::current_exe()?,
+            guest_exe: exe.with_file_name("aft-mxc-guest.exe"),
+            exe,
             rw: scratch.join("rw"),
             ro: scratch.join("ro"),
             git: git.into(),
             scratch,
+            win32k_diagnostic: env::var_os("MXC_PROBE_WIN32K_DIAGNOSTIC").is_some_and(|v| v == "1"),
         })
     }
 
@@ -79,6 +83,14 @@ impl Fixture {
             }),
             ..Default::default()
         });
+        if self.win32k_diagnostic {
+            // Some DLLs need Windows GUI system calls (Win32k) during initialization.
+            // Change only that switch, not the clipboard, injection, or UI isolation settings.
+            request.ui = Some(UiPolicy {
+                disable: false,
+                ..Default::default()
+            });
+        }
         request
     }
 
@@ -88,7 +100,7 @@ impl Fixture {
     }
 
     fn guest(&self, args: &[&str]) -> Result<ExecutionResult> {
-        self.run(&self.exe, args, NetworkAction::Deny)
+        self.run(&self.guest_exe, args, NetworkAction::Deny)
     }
 
     fn helper(&self, mode: &str) -> Command {
@@ -149,6 +161,10 @@ fn check(name: &str, check: impl FnOnce() -> Result<()>) -> bool {
 }
 
 fn suite(f: &Fixture) -> Result<i32> {
+    println!(
+        "Win32k diagnostic (ui.disable = false): {}",
+        f.win32k_diagnostic
+    );
     fs::create_dir(&f.rw)?;
     fs::create_dir(&f.ro)?;
     let denied = f.rw.join("denied.txt");
@@ -245,13 +261,13 @@ fn suite(f: &Fixture) -> Result<i32> {
                 .to_string();
             let args = ["connect", &endpoint];
             expect(
-                f.run(&f.exe, &args, NetworkAction::Allow)?,
+                f.run(&f.guest_exe, &args, NetworkAction::Allow)?,
                 0,
                 "TCP connected",
             )?;
             expect(f.guest(&args)?, NETWORK_BLOCKED, "")?;
             expect(
-                f.run(&f.exe, &args, NetworkAction::Allow)?,
+                f.run(&f.guest_exe, &args, NetworkAction::Allow)?,
                 0,
                 "TCP connected",
             )
@@ -275,38 +291,11 @@ fn unchanged(f: &Fixture, file: &Path) -> Result<()> {
     expect(observed?, FS_DENIED, "")
 }
 
-fn guest_io(operation: &str, target: &str) -> i32 {
-    let r = match operation {
-        "read" => fs::read_to_string(target).map(|data| println!("read: {data}")),
-        "write" => fs::write(target, "changed").map(|()| println!("write: completed")),
-        "connect" => std::net::TcpStream::connect_timeout(
-            &target.parse().expect("numeric endpoint"),
-            std::time::Duration::from_secs(5),
-        )
-        .map(|_| println!("TCP connected")),
-        _ => unreachable!(),
-    };
-    match r {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{operation} {target}: {e} ({e:?})");
-            match (operation, e.raw_os_error(), e.kind()) {
-                ("connect", Some(10013 | 10060), _) | ("connect", _, io::ErrorKind::TimedOut) => {
-                    NETWORK_BLOCKED
-                }
-                ("read" | "write", Some(5 | 65), _) => FS_DENIED,
-                _ => 2,
-            }
-        }
-    }
-}
-
 fn dispatch() -> Result<i32> {
     let args: Vec<_> = env::args().skip(1).collect();
     let s = |i: usize| args[i].as_str();
     match s(0) {
         "run" => suite(&Fixture::new(s(1), s(2))?),
-        "read" | "write" | "connect" => Ok(guest_io(s(0), s(1))),
         "background-starter" | "background-launcher" | "memory-launcher" => {
             let f = Fixture::new(s(1), s(2))?;
             match s(0) {
@@ -316,12 +305,6 @@ fn dispatch() -> Result<i32> {
             }
             Ok(0)
         }
-        "background-guest" | "tree-root" | "tree-leaf" => {
-            lifecycle::guest(s(0), s(1))?;
-            Ok(0)
-        }
-        "memory-root" => memory::root(),
-        "memory-leaf" => Ok(memory::allocate()),
         _ => anyhow::bail!("unknown probe mode {:?}", args),
     }
 }

@@ -25,6 +25,7 @@ try {
     $ubr = [int]$os.UBR
     Write-Host "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion architecture=$env:RUNNER_ARCH"
     Write-Host "OS=$($product.Caption) DisplayVersion=$($os.DisplayVersion) Build=$build.$ubr ProductType=$($product.ProductType)"
+    Write-Host "Runner process session ID=$([Diagnostics.Process]::GetCurrentProcess().SessionId)"
     $floor = @{26100 = 9278; 26200 = 9278; 26300 = 9550; 28000 = 2804}
     if ($product.ProductType -ne 1 -or $env:RUNNER_ARCH -ne 'ARM64' -or
         -not $floor.ContainsKey($build) -or $ubr -lt $floor[$build]) {
@@ -65,10 +66,15 @@ try {
     if ($gitVersion -notmatch '^git version 2\.98\.0[.-]rc0\.windows\.1$') { throw "Unexpected Git version: $gitVersion" }
     & (Join-Path $gitDir 'bin\bash.exe') --version
     Require-NativeSuccess 'Bash host control'
+    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+    Require-NativeSuccess 'Windows PowerShell host control'
 
-    # Compile an example of the checked source release with its existing lockfile.
+    # Compile both examples of the checked source release with its existing lockfile.
     $source = Join-Path $scratch 'mxc-1.2.0\src'
-    Copy-Item -Recurse (Join-Path $PSScriptRoot 'aft-mxc-probe') (Join-Path $source 'mxc-sdk\examples\aft-mxc-probe')
+    foreach ($name in 'aft-mxc-probe', 'aft-mxc-guest') {
+        Copy-Item -Recurse (Join-Path $PSScriptRoot $name) (Join-Path $source "mxc-sdk\examples\$name")
+    }
     Push-Location $source
     try {
         $env:MXC_TELEMETRY_COMPONENT_PATH = ''
@@ -77,7 +83,7 @@ try {
         }
         Write-Host 'MXC_TELEMETRY_COMPONENT_PATH is set to the empty string.'
         # The hosted compiler deprecates fetch_update. Keep MXC's other flags and unmodified source.
-        rustup run $toolchain cargo build --locked -p mxc-sdk --example aft-mxc-probe --target aarch64-pc-windows-msvc -j 2 `
+        rustup run $toolchain cargo build --locked -p mxc-sdk --example aft-mxc-probe --example aft-mxc-guest --target aarch64-pc-windows-msvc -j 2 `
             --config 'target.aarch64-pc-windows-msvc.rustflags=["-A","deprecated"]'
         Require-NativeSuccess 'MXC SDK source build'
     } finally {
@@ -88,11 +94,24 @@ try {
     New-Item -ItemType Directory $binDir | Out-Null
     $probe = Join-Path $binDir 'aft-mxc-probe.exe'
     Copy-Item (Join-Path $source 'target\aarch64-pc-windows-msvc\debug\examples\aft-mxc-probe.exe') $probe
-    $probeLog = Join-Path $results 'probe.txt'
-    & $probe run $scratch $gitDir *> $probeLog
-    $probeExit = $LASTEXITCODE
-    Get-Content $probeLog
-    if ($probeExit -ne 0) { throw "MXC ProcessContainer probe exited $probeExit" }
+    $guest = Join-Path $binDir 'aft-mxc-guest.exe'
+    Copy-Item (Join-Path $source 'target\aarch64-pc-windows-msvc\debug\examples\aft-mxc-guest.exe') $guest
+    if (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue) {
+        llvm-readobj.exe --coff-imports $guest
+    }
+    $failure = $false
+    foreach ($mode in 'default-ui', 'win32k-diagnostic') {
+        $fixture = Join-Path $scratch $mode
+        New-Item -ItemType Directory $fixture | Out-Null
+        $env:MXC_PROBE_WIN32K_DIAGNOSTIC = if ($mode -eq 'win32k-diagnostic') { '1' } else { '0' }
+        $probeLog = Join-Path $results "$mode.txt"
+        & $probe run $fixture $gitDir *> $probeLog
+        $probeExit = $LASTEXITCODE
+        Write-Host "=== $mode : exit $probeExit ==="
+        Get-Content $probeLog
+        if ($probeExit -ne 0) { $failure = $true }
+    }
+    if ($failure) { throw 'At least one MXC ProcessContainer probe mode failed; see both logs.' }
 } catch {
     Write-Host ($_ | Out-String)
     throw
