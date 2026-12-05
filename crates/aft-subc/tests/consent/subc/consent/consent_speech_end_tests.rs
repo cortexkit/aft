@@ -243,6 +243,8 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
         end_control.runs.clone(),
         aft_subc::testing::speech_startup::Readiness::from_started_service_for_test(service.clone()),
     );
+    // The test starts the worker without the frame loop that connects the service's end notifications.
+    service.set_end_notice(describes.speech_end_notice());
     describes.goodbye(stamp.clone());
     let request = end_control.next().await;
     end_control.reply(&request, subc_protocol::scope::ScopeStatus::Ended, &stamp);

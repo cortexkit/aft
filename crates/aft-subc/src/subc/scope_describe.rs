@@ -149,7 +149,7 @@ pub fn start_for_speech(
     )
 }
 impl ScopeDescribes {
-    pub(super) fn speech_end_notice(&self) -> crate::gh_shim_speech::service::EndNotice {
+    pub fn speech_end_notice(&self) -> crate::gh_shim_speech::service::EndNotice {
         let sender = self.observed.clone();
         Arc::new(move |stamp| {
             let _ = sender.send(stamp);
