@@ -61,10 +61,9 @@ fn launch(
     let shell = if requested_shell.is_powershell() {
         WindowsShell::Pwsh
     } else {
-        crate::windows_shell::shell_candidates()
-            .into_iter()
-            .find(|shell| !matches!(shell, WindowsShell::Powershell))
-            .ok_or_else(|| io::Error::other("no compatible shell"))?
+        super::shells::shell()
+            .cloned()
+            .map_err(|_| io::Error::other("no compatible shell"))?
     };
     let executable =
         crate::windows_path::normalize_windows_path(&which::which(shell.binary().as_ref())?);
@@ -88,16 +87,35 @@ fn launch(
         }));
     let mut environment = super::super::isolated_environment_for_plan(plan, env)
         .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
+    if let Some(ticket) = super::super::memory_only_ticket(env) {
+        environment.insert(
+            crate::gh_shim_paths::GH_SHIM_TICKET_ENV.into(),
+            ticket.into(),
+        );
+    }
+    for key in super::profile::tool_homes::environment_keys() {
+        if let Some(value) = std::env::var_os(key) {
+            environment.entry(key.into()).or_insert(value);
+        }
+    }
     for key in ["TEMP", "TMP", "TMPDIR"] {
         environment.insert(
             key.into(),
             crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string(),
         );
     }
-    let script = if matches!(shell, WindowsShell::Cmd) {
-        format!("@echo off\r\nsetlocal DisableDelayedExpansion\r\n{command}\r\n")
-    } else {
-        command.to_owned()
+    let capture_pipes = matches!(shell, WindowsShell::Posix(_));
+    if capture_pipes {
+        environment.entry("HOME".into()).or_insert_with(|| {
+            crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string()
+        });
+    }
+    let script = match shell {
+        WindowsShell::Cmd => {
+            format!("@echo off\r\nsetlocal DisableDelayedExpansion\r\n{command}\r\n")
+        }
+        WindowsShell::Pwsh => crate::windows_shell::powershell_payload(command, None),
+        _ => command.to_owned(),
     };
     std::fs::OpenOptions::new()
         .create_new(true)
@@ -123,7 +141,21 @@ fn launch(
         environment.insert("AFT_MXC_SCRIPT".into(), script_path.into_os_string());
         command_line.push_str(" /d /s /v:on /c \"\"!AFT_MXC_SCRIPT!\"\"");
     } else {
-        for arg in shell.wrapper_file_args(&script_path) {
+        let args = if capture_pipes {
+            // Use Git Bash's -c startup, but keep the potentially long command
+            // text in a file rather than in the Windows process arguments.
+            vec![
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                r#". "$1""#.into(),
+                "aft-bash".into(),
+                script_path.display().to_string(),
+            ]
+        } else {
+            shell.wrapper_file_args(&script_path)
+        };
+        for arg in args {
             command_line.push(' ');
             command_line.push_str(&quote(&arg));
         }
@@ -143,6 +175,7 @@ fn launch(
     let payload = serde_json::to_vec(&json!({
         "profile": serde_json::to_value(profile)?,
         "command_line": command_line,
+        "capture_pipes": capture_pipes,
         "cwd": crate::windows_path::normalize_windows_path(&workdir.canonicalize()?),
         "environment": environment,
         "memory_mib": memory_mib.filter(|&mib| mib > 0),

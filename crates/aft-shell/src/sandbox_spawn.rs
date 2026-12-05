@@ -940,6 +940,7 @@ pub fn sandbox_required(ctx: &dyn SandboxHost) -> bool {
         || (cfg!(unix) && worker_jail_active())
 }
 
+#[cfg(any(not(windows), test))]
 fn worker_jail_refusal(reason: &str) -> SpawnPlan {
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
@@ -1562,8 +1563,10 @@ pub fn native_sandbox_enforced(ctx: &dyn SandboxHost, principal: &AuthenticatedP
     #[cfg(windows)]
     return effective_sandbox_mode(ctx, principal) != SandboxMode::Off;
     #[cfg(not(windows))]
-    cfg!(unix)
-        && (effective_sandbox_mode(ctx, principal) != SandboxMode::Off || worker_jail_active())
+    {
+        cfg!(unix)
+            && (effective_sandbox_mode(ctx, principal) != SandboxMode::Off || worker_jail_active())
+    }
 }
 
 pub fn unsupported_platform_sandbox_refusal(ctx: &dyn SandboxHost) -> Option<SpawnPlan> {
@@ -1584,36 +1587,7 @@ fn unsupported_profile_sandbox_refusal(mode: SandboxMode) -> Option<SpawnPlan> {
 }
 
 #[cfg(any(not(windows), test))]
-fn platform_sandbox_plan(
-    mode: SandboxMode,
-    requested_tier: RequestedSandboxTier,
-    native_backend: bool,
-) -> Option<SpawnPlan> {
-    if native_backend {
-        return None;
-    }
-    match mode {
-        SandboxMode::Off => return Some(SpawnPlan::Unsandboxed),
-        SandboxMode::Standard | SandboxMode::Credentials => {
-            return Some(if requested_tier == RequestedSandboxTier::Native {
-                SpawnPlan::Unenforced {
-                    mode,
-                    worker_gh_fence: worker_jail_active(),
-                }
-            } else {
-                worker_jail_refusal(&format!(
-                    "the command asked to leave the configured {mode} profile"
-                ))
-            });
-        }
-        SandboxMode::Strict => {}
-    }
-    Some(SpawnPlan::Refused {
-        code: "sandbox_unavailable",
-        message: format!("sandbox profile {mode} is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"),
-        mismatch_class: None,
-    })
-}
+use plan_access::platform_sandbox_plan;
 
 /// Resolve policy for an agent-command process.
 ///
@@ -1654,9 +1628,7 @@ fn resolve_sandbox_spawn_with_mode(
     #[cfg(not(unix))]
     let _ = requirement;
 
-    // This check must remain ahead of every platform and production-policy
-    // branch. Windows tests use it to avoid entering process paths that cannot
-    // consume native launcher plans.
+    // Test plans bypass platform and production policy, including OS probes.
     #[cfg(any(test, feature = "test-support"))]
     if let Some(plan) = TEST_PLAN_OVERRIDE.with(|slot| slot.borrow().clone()) {
         return plan;
@@ -1665,6 +1637,13 @@ fn resolve_sandbox_spawn_with_mode(
     #[cfg(windows)]
     {
         let _ = host_escalation;
+        if task_kind == SandboxTaskKind::BashPty && mode != SandboxMode::Off {
+            return SpawnPlan::Refused {
+                code: "sandbox_unavailable",
+                message: windows_mxc::PLACEHOLDER.to_owned(),
+                mismatch_class: None,
+            };
+        }
         return windows_mxc::resolve(ctx, principal, task_bundle_dir, mode, requested_tier);
     }
 
@@ -2472,7 +2451,7 @@ fn relaxed_compile_environment_key(key: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sccache_server_ports(configured: Option<&str>) -> Vec<u16> {
     let mut ports = vec![4226];
     if let Some(port) = configured.and_then(|value| value.parse::<u16>().ok()) {
@@ -7812,7 +7791,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn windows_relaxed_profile_runs_unenforced_but_strict_refuses() {
+    fn legacy_platform_plan_without_a_native_backend() {
         assert_eq!(
             platform_sandbox_plan(SandboxMode::Standard, RequestedSandboxTier::Native, false),
             Some(SpawnPlan::Unenforced {
@@ -9421,17 +9400,12 @@ mod policy_tests {
             None,
         );
         assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(
-            plan.refusal_message(),
-            Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
-            )
-        );
+        assert_eq!(plan.refusal_message(), Some(windows_mxc::PLACEHOLDER));
     }
 
     #[cfg(windows)]
     #[test]
-    fn enabled_native_tier_is_refused_on_windows() {
+    fn enabled_native_tier_is_refused_on_windows_without_a_launcher() {
         let project = tempfile::tempdir().unwrap();
         let ctx = context(project.path().to_path_buf());
         let plan = resolve_sandbox_spawn(
@@ -9443,12 +9417,7 @@ mod policy_tests {
             None,
         );
         assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(
-            plan.refusal_message(),
-            Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
-            )
-        );
+        assert_eq!(plan.refusal_message(), Some(windows_mxc::PLACEHOLDER));
     }
 }
 

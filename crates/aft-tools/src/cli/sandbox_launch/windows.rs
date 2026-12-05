@@ -1,6 +1,6 @@
 use super::{mxc_policy, print_json, SandboxLaunchError};
-use aft::sandbox_profile::SandboxProfile;
 use aft::sandbox_spawn::windows_mxc;
+use aft_db::sandbox_profile::SandboxProfile;
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsString;
@@ -8,11 +8,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+mod filesystem;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
     profile: SandboxProfile,
     command_line: String,
+    capture_pipes: bool,
     cwd: PathBuf,
     environment: Vec<String>,
     memory_mib: Option<u64>,
@@ -46,21 +49,38 @@ fn unavailable() -> SandboxLaunchError {
 
 fn support_status() -> serde_json::Value {
     let support = windows_mxc::support();
+    let defaults = if support.available() {
+        aft::config::SandboxRoles::default()
+    } else {
+        aft::config::SandboxRoles {
+            head: aft::config::SandboxMode::Off,
+            worker: aft::config::SandboxMode::Off,
+        }
+    };
     json!({
         "platform": "windows",
         "supported": support.available(),
         "backend": support.available().then_some("mxc-processcontainer"),
         "reason_code": support.reason(),
         "reason": support.reason().map(|_| windows_mxc::PLACEHOLDER),
-        "unenforced": ["private_lan_egress_unavailable"],
+        "defaults": defaults,
+        "unenforced": ["private_lan_egress_unavailable", "operator_gh_fence_unenforced"],
     })
 }
 
 impl Launch {
     fn start(&self) -> Result<i32, Box<dyn std::error::Error>> {
         let profile = self.profile.clone().canonicalize_for_launch()?;
-        let mut request = mxc_policy::compile(&profile, mxc_policy::Egress::Allow)?
+        let egress = mxc_policy::Egress::Allow;
+        #[cfg(feature = "test-hooks")]
+        let egress = if std::env::var_os("AFT_TEST_MXC_EGRESS_DENY").is_some() {
+            mxc_policy::Egress::Deny
+        } else {
+            egress
+        };
+        let mut request = mxc_policy::compile(&profile, egress)?
             .ok_or_else(|| io::Error::other("MXC needs an active sandbox level"))?;
+        filesystem::prepare(&mut request["filesystem"])?;
         request["process"] = json!({
             "commandLine": self.command_line,
             "cwd": self.cwd,
@@ -70,6 +90,7 @@ impl Launch {
         let data = serde_json::to_vec(&json!({
             "protocol": 1,
             "request": request,
+            "capture_pipes": self.capture_pipes,
             "memory_mib": self.memory_mib,
             "cancel": self.cancel,
             "exit": self.exit,
@@ -85,6 +106,13 @@ impl Launch {
             let _ = child.wait();
             return Err(error.into());
         }
-        Ok(child.wait()?.code().unwrap_or(1))
+        let code = child.wait()?.code().unwrap_or(1);
+        #[cfg(feature = "test-hooks")]
+        if code == super::SANDBOX_UNAVAILABLE_EXIT_CODE
+            && std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some()
+        {
+            eprintln!("MXC filesystem request: {}", request["filesystem"]);
+        }
+        Ok(code)
     }
 }

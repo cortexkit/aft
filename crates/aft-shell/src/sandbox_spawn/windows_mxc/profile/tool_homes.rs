@@ -1,0 +1,225 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+// Some tools accept a direct cache override and others configure a parent
+// directory. Keeping the suffix in the table prevents granting the parent
+// instead of the cache, particularly for Cargo's credential-bearing home.
+struct ToolHome {
+    key: &'static str,
+    suffix: &'static str,
+    fallback_key: &'static str,
+    fallback_suffix: &'static str,
+}
+
+const TOOLS: &[ToolHome] = &[
+    ToolHome {
+        key: "CARGO_HOME",
+        suffix: "registry",
+        fallback_key: "",
+        fallback_suffix: ".cargo/registry",
+    },
+    ToolHome {
+        key: "CARGO_HOME",
+        suffix: "git",
+        fallback_key: "",
+        fallback_suffix: ".cargo/git",
+    },
+    ToolHome {
+        key: "RUSTUP_HOME",
+        suffix: "",
+        fallback_key: "",
+        fallback_suffix: ".rustup",
+    },
+    ToolHome {
+        key: "npm_config_cache",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "npm-cache",
+    },
+    ToolHome {
+        key: "PNPM_STORE_DIR",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "pnpm/store",
+    },
+    ToolHome {
+        key: "YARN_CACHE_FOLDER",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "Yarn/Cache",
+    },
+    ToolHome {
+        key: "BUN_INSTALL_CACHE_DIR",
+        suffix: "",
+        fallback_key: "BUN_INSTALL",
+        fallback_suffix: "install/cache",
+    },
+    ToolHome {
+        key: "PIP_CACHE_DIR",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "pip/Cache",
+    },
+    ToolHome {
+        key: "UV_CACHE_DIR",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "uv/cache",
+    },
+    ToolHome {
+        key: "GOCACHE",
+        suffix: "",
+        fallback_key: "LOCALAPPDATA",
+        fallback_suffix: "go-build",
+    },
+    ToolHome {
+        key: "GOMODCACHE",
+        suffix: "",
+        fallback_key: "GOPATH",
+        fallback_suffix: "pkg/mod",
+    },
+    ToolHome {
+        key: "NUGET_PACKAGES",
+        suffix: "",
+        fallback_key: "",
+        fallback_suffix: ".nuget/packages",
+    },
+    ToolHome {
+        key: "GRADLE_USER_HOME",
+        suffix: "",
+        fallback_key: "",
+        fallback_suffix: ".gradle",
+    },
+    ToolHome {
+        key: "MAVEN_USER_HOME",
+        suffix: "",
+        fallback_key: "",
+        fallback_suffix: ".m2",
+    },
+];
+
+const LOCAL_FALLBACK: &[(&str, &str)] = &[
+    ("LOCALAPPDATA", "AppData/Local"),
+    ("BUN_INSTALL", ".bun"),
+    ("GOPATH", "go"),
+];
+
+pub(crate) fn resolve(home: &Path, getenv: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    TOOLS
+        .iter()
+        .map(|tool| resolve_one(tool, home, &getenv))
+        .collect()
+}
+
+pub(crate) fn environment_keys() -> impl Iterator<Item = &'static str> {
+    TOOLS
+        .iter()
+        .flat_map(|tool| [tool.key, tool.fallback_key])
+        .filter(|key| !key.is_empty())
+}
+
+pub(crate) fn credential_paths(
+    home: &Path,
+    getenv: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let maven = absolute(getenv("MAVEN_USER_HOME")).unwrap_or_else(|| home.join(".m2"));
+    let gradle = absolute(getenv("GRADLE_USER_HOME")).unwrap_or_else(|| home.join(".gradle"));
+    let appdata = absolute(getenv("APPDATA")).unwrap_or_else(|| home.join("AppData/Roaming"));
+    vec![
+        maven.join("settings.xml"),
+        maven.join("settings-security.xml"),
+        gradle.join("gradle.properties"),
+        appdata.join("NuGet/NuGet.Config"),
+        home.join(".yarnrc.yml"),
+    ]
+}
+
+pub(crate) fn cargo_read_paths(home: &Path, override_home: Option<OsString>) -> [PathBuf; 3] {
+    let cargo = absolute(override_home).unwrap_or_else(|| home.join(".cargo"));
+    ["bin", "config", "config.toml"].map(|path| cargo.join(path))
+}
+
+fn absolute(value: Option<OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+fn resolve_one(
+    tool: &ToolHome,
+    home: &Path,
+    getenv: &impl Fn(&str) -> Option<OsString>,
+) -> PathBuf {
+    if let Some(path) = absolute(getenv(tool.key)) {
+        return if tool.suffix.is_empty() {
+            path
+        } else {
+            path.join(tool.suffix)
+        };
+    }
+    let parent = (!tool.fallback_key.is_empty())
+        .then(|| {
+            let value = getenv(tool.fallback_key);
+            if tool.fallback_key == "GOPATH" {
+                value
+                    .as_deref()
+                    .and_then(|value| std::env::split_paths(value).next())
+                    .filter(|path| path.is_absolute())
+            } else {
+                absolute(value)
+            }
+        })
+        .flatten()
+        .unwrap_or_else(|| {
+            LOCAL_FALLBACK
+                .iter()
+                .find(|(key, _)| *key == tool.fallback_key)
+                .map_or_else(|| home.to_path_buf(), |(_, path)| home.join(path))
+        });
+    parent.join(tool.fallback_suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mxc_tool_homes_resolve_the_expected_cache_roots() {
+        let home = Path::new(r"C:\Home");
+        let custom = Path::new(r"D:\Cache");
+        let defaults = [
+            ".cargo/registry",
+            ".cargo/git",
+            ".rustup",
+            "AppData/Local/npm-cache",
+            "AppData/Local/pnpm/store",
+            "AppData/Local/Yarn/Cache",
+            ".bun/install/cache",
+            "AppData/Local/pip/Cache",
+            "AppData/Local/uv/cache",
+            "AppData/Local/go-build",
+            "go/pkg/mod",
+            ".nuget/packages",
+            ".gradle",
+            ".m2",
+        ];
+        assert_eq!(TOOLS.len(), defaults.len());
+        for (i, (tool, default)) in TOOLS.iter().zip(defaults).enumerate() {
+            assert_eq!(
+                resolve_one(tool, home, &|_| None),
+                home.join(default),
+                "{}",
+                tool.key
+            );
+            let expected = match i {
+                0 => custom.join("registry"),
+                1 => custom.join("git"),
+                _ => custom.to_path_buf(),
+            };
+            assert_eq!(
+                resolve_one(tool, home, &|key| (key == tool.key).then(|| custom.into())),
+                expected,
+                "{}",
+                tool.key
+            );
+        }
+    }
+}

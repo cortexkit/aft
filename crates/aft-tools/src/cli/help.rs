@@ -471,6 +471,11 @@ impl<'a> Invocation<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
+        // On Windows, sandbox-launch --mxc-stdin takes one request on stdin.
+        #[cfg(windows)]
+        if self.path() == "sandbox-launch" && self.args == ["--mxc-stdin"] {
+            return Ok(());
+        }
         let mut args = self.args.iter().take_while(|arg| {
             self.level.operands != Operand::SandboxTarget || arg.as_os_str() != "--"
         });
@@ -539,6 +544,16 @@ impl<'a> Invocation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_launcher_handoff_passes_cli_preflight() {
+        let args = [
+            OsString::from("sandbox-launch"),
+            OsString::from("--mxc-stdin"),
+        ];
+        assert_eq!(Invocation::parse(&args).early_exit(), None);
+    }
 
     fn os_args(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()

@@ -1,5 +1,5 @@
 use aft::config::SandboxMode;
-use aft::sandbox_profile::SandboxProfile;
+use aft_db::sandbox_profile::SandboxProfile;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy)]
 pub(super) enum Egress {
     Allow,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Deny,
 }
 
@@ -15,7 +15,7 @@ impl Egress {
     fn action(self) -> &'static str {
         match self {
             Self::Allow => "allow",
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Deny => "deny",
         }
     }

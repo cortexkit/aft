@@ -1,0 +1,35 @@
+name: Windows MXC backend
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/windows-mxc-backend]
+  pull_request:
+    paths:
+      - .github/workflows/windows-mxc-backend.yml
+      - crates/aft-mxc-launch/**
+      - crates/aft-shell/src/sandbox_spawn/**
+      - crates/aft-shell/src/bash_background/**
+      - crates/aft-tools/src/cli/sandbox_launch/**
+      - crates/aft/tests/integration/windows_mxc.rs
+      - scripts/windows-mxc-backend.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  windows-mxc:
+    runs-on: windows-11-arm
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Build and verify the native backend
+        run: ./scripts/windows-mxc-backend.ps1
+        env:
+          RUSTFLAGS: '-A deprecated'
+          MXC_TELEMETRY_COMPONENT_PATH: ''

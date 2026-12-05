@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::{AuthenticatedPrincipal, RequestedSandboxTier, SandboxHost, SandboxMode, SpawnPlan};
 
 mod profile;
+mod shells;
 mod spawn;
 pub(crate) use spawn::{cancel, spawn};
 
@@ -25,6 +26,8 @@ pub enum Support {
     LauncherMissing,
     InvalidLauncher,
     ProcessContainerUnavailable,
+    LegacyPowerShellOnly,
+    ShellMissing,
 }
 
 impl Support {
@@ -38,6 +41,8 @@ impl Support {
             Self::LauncherMissing => Some("mxc_launcher_missing"),
             Self::InvalidLauncher => Some("mxc_launcher_handshake_failed"),
             Self::ProcessContainerUnavailable => Some("mxc_process_container_unavailable"),
+            Self::LegacyPowerShellOnly => Some("windows_powershell_51_only"),
+            Self::ShellMissing => Some("windows_sandbox_shell_missing"),
         }
     }
 }
@@ -148,6 +153,9 @@ fn probe() -> Support {
     ) {
         (false, _) => Support::InvalidLauncher,
         (true, false) => Support::ProcessContainerUnavailable,
-        (true, true) => Support::Available,
+        (true, true) => match shells::shell() {
+            Ok(_) => Support::Available,
+            Err(reason) => *reason,
+        },
     }
 }

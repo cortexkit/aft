@@ -11,7 +11,7 @@ fn path(relative: &str) -> PathBuf {
 
 fn profile(mode: SandboxMode) -> SandboxProfile {
     serde_json::from_value(json!({
-        "v": aft::sandbox_profile::SANDBOX_PROFILE_VERSION,
+        "v": aft_db::sandbox_profile::SANDBOX_PROFILE_VERSION,
         "mode": mode,
         "temp_dir": path("temp"),
         "writable_roots": [path("work")],

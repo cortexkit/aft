@@ -39,6 +39,8 @@ def handoff(kind="library", target="aarch64-apple-darwin", explicit=False):
         filename = "aft.exe" if target.endswith("windows-msvc") else "aft"
         product = directory / ("libaft.rlib" if kind == "library" else filename)
         product.write_bytes(b"compiled native release output")
+        if kind == "binary" and target.endswith("windows-msvc"):
+            product.with_name("aft-mxc-launch.exe").write_bytes(b"compiled MXC launcher")
         archive = root / "handoff.tar"
         expected = {**facts(), "target": target, "profile_manifest_sha256": native.digest(source)}
         with patch.object(native, "ROOT", root), patch.object(native, "facts", return_value=expected), \
@@ -126,6 +128,20 @@ class NativeReleaseArtifactTests(unittest.TestCase):
                 output.assert_called_once_with("git", "rev-parse", "HEAD")
                 self.assertEqual(destination.read_bytes(), tested)
                 self.assertEqual(hashlib.sha256(destination.read_bytes()).hexdigest(), hashlib.sha256(tested).hexdigest())
+                if target.endswith("windows-msvc"):
+                    self.assertEqual(destination.with_name("aft-mxc-launch.exe").read_bytes(), b"compiled MXC launcher")
+
+    def test_published_windows_bundle_rejects_tampered_launcher(self):
+        target = "x86_64-pc-windows-msvc"
+        with handoff("binary", target, True) as (root, archive, product, _):
+            launcher = product.with_name("aft-mxc-launch.exe")
+            launcher.write_bytes(b"launcher that did not pass E2E")
+            with tarfile.open(archive, "w") as bundle:
+                for source in (root / "native-release-manifest.json", product, launcher):
+                    bundle.add(source, arcname=source.relative_to(root).as_posix())
+            with patch.object(native, "output", return_value="a" * 40):
+                with self.assertRaisesRegex(ValueError, "MXC launcher checksum mismatch"):
+                    native.unpack_published(archive, target, root / "npm/bin/aft.exe", None)
 
     def test_publication_rejects_a_different_sha_or_target(self):
         with handoff("binary") as (root, archive, _, _):

@@ -99,6 +99,12 @@ pub(crate) fn resolve_command_sandbox_spawn(
             requested_tier,
             cfg!(any(target_os = "macos", target_os = "linux")),
         ) {
+            #[cfg(windows)]
+            let message = if requested_tier == RequestedSandboxTier::Host {
+                message
+            } else {
+                requirement.refusal_message(super::windows_mxc::PLACEHOLDER)
+            };
             return SpawnPlan::Refused {
                 code: requirement.refusal_code(),
                 message,

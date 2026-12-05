@@ -1,6 +1,10 @@
 use super::*;
 use crate::access_policy::AccessOperation;
+use crate::agent_child_env;
 use crate::sandbox_profile::SandboxProfile;
+
+mod git;
+pub(super) mod tool_homes;
 
 pub(super) fn build(
     ctx: &dyn SandboxHost,
@@ -29,8 +33,13 @@ pub(super) fn build(
     let initial_temp = std::env::temp_dir()
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    let tools = tool_homes::resolve(&home, |key| std::env::var_os(key));
+    let caches = tools
+        .into_iter()
+        .filter(|path| path.is_dir() && !home.starts_with(path))
+        .collect();
     let mut profile = access
-        .compile_shell(initial_temp.clone(), Vec::new(), Vec::new())
+        .compile_shell(initial_temp.clone(), caches, Vec::new())
         .map_err(|error| error.to_string())?;
     // The launcher grants a private task directory after allocating its output
     // layout. Do not retain the placeholder system temp as a private exception.
@@ -44,18 +53,34 @@ pub(super) fn build(
         .retain(|path| path != &initial_temp);
     profile.mode = mode;
     profile.worker_jail = super::super::worker_jail_active();
+    let managed =
+        agent_child_env::managed_sandbox_paths(&config, &ctx.storage_dir(), profile.worker_jail)?;
+    for path in managed.into_iter().filter(|path| path.exists()) {
+        profile.data_policy.read_allow.push(path.clone());
+        profile.write_deny.push(path);
+    }
+    profile.read_allow.extend(
+        tool_homes::cargo_read_paths(&home, std::env::var_os("CARGO_HOME"))
+            .into_iter()
+            .filter(|path| path.exists()),
+    );
+    if profile.worker_jail && mode == SandboxMode::Strict {
+        profile.loopback_tcp_connect_deny = super::super::sccache_server_ports(
+            std::env::var("SCCACHE_SERVER_PORT").ok().as_deref(),
+        );
+    }
     profile
         .read_deny
         .extend(config.sandbox.read_deny.iter().cloned());
     let write_roots = access.shell_grants(AccessOperation::Write);
     for root in [&checkout].into_iter().chain(&write_roots) {
-        profile
-            .write_deny
-            .extend(super::super::checkout_controls::remote_control_denies(
-                root,
-            )?);
+        git::add(&mut profile, root, &access.roots)?;
     }
     super::super::add_credential_floor(&mut profile, &home, &[checkout])?;
+    for path in tool_homes::credential_paths(&home, |key| std::env::var_os(key)) {
+        profile.read_deny.push(path.clone());
+        profile.write_deny.push(path);
+    }
     if let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

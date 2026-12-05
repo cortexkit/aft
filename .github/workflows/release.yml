@@ -640,6 +640,12 @@ jobs:
       - name: Verify and package Windows PDB
         shell: pwsh
         run: python scripts/release-debug-symbols.py windows --binary target/aarch64-pc-windows-msvc/release/aft.exe --pdb "$env:AFT_CI_JOB_DIR/aft.pdb" --archive release-debug/aft-windows-arm64-pdb.zip
+      - name: Build pinned MXC launcher for Windows ARM64
+        shell: pwsh
+        run: |
+          cargo fetch --locked --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --target aarch64-pc-windows-msvc --target-dir target -p aft-mxc-launch
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-pdb
@@ -651,7 +657,9 @@ jobs:
         with:
           name: win32-arm64
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: target/aarch64-pc-windows-msvc/release/aft.exe
+          path: |
+            target/aarch64-pc-windows-msvc/release/aft.exe
+            target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
           if-no-files-found: error
 
       - uses: ./.github/actions/native-ci-state
@@ -827,6 +835,13 @@ jobs:
       - name: Smoke-test binary
         run: target/x86_64-pc-windows-msvc/release/aft.exe --version
         shell: pwsh
+
+      - name: Build pinned MXC launcher for Windows x64
+        shell: pwsh
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -p aft-mxc-launch
 
       - name: Bundle shipped Windows binary
         id: bundle
