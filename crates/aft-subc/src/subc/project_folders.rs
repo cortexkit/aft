@@ -320,7 +320,7 @@ impl Projects {
             }
         }
 
-        let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::new();
+        let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
         for (root, channels) in holds.drain() {
             let Some(owner) = channels.iter().find_map(|channel| routes.get(channel)) else {
                 continue;
@@ -368,10 +368,16 @@ impl Projects {
             if !meta.unbound_quiesced {
                 for channel in &meta.project_holds {
                     if let Some(route) = routes.get(channel) {
-                        readers
-                            .entry((route.root.as_path().to_path_buf(), route.session.clone()))
-                            .or_default()
-                            .push((root.as_path().to_path_buf(), Arc::downgrade(&ctx)));
+                        readers.record(
+                            route.root.as_path(),
+                            &route.session,
+                            root.as_path(),
+                            &ctx,
+                            route
+                                .scope
+                                .as_ref()
+                                .and_then(|stamp| stamp.attributes.agent_id.as_deref()),
+                        );
                     }
                 }
             }
@@ -389,7 +395,7 @@ impl Projects {
     ) {
         self.next_bind += 1;
         let id = self.next_bind;
-        let request_id = format!("subc-project-folder-{id}");
+        let request_id = format!("subc-bind-project-folder-{id}");
         let response_id = request_id.clone();
         let user_path = runtime.user_config.map(Path::to_path_buf);
         let dispatch = runtime.dispatch;

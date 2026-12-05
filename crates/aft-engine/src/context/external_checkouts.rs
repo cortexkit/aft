@@ -1,6 +1,6 @@
 #![doc(hidden)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -10,9 +10,36 @@ use crate::parent_search::external::ExternalSearch;
 
 use super::{App, AppContext};
 
-/// Origin root, session and the read-only index actors held for that session.
+/// A snapshot of route-held index readers and their status associations.
 /// The loop owns the holds; merely looking one up cannot keep it bound.
-pub type ProjectFolderReaders = HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>;
+#[derive(Default)]
+pub struct ProjectFolderReaders {
+    readers: HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>,
+    agents: HashMap<PathBuf, BTreeSet<String>>,
+}
+
+impl ProjectFolderReaders {
+    #[doc(hidden)]
+    pub fn record(
+        &mut self,
+        origin: &Path,
+        session: &str,
+        root: &Path,
+        reader: &Arc<AppContext>,
+        agent: Option<&str>,
+    ) {
+        self.readers
+            .entry((origin.to_path_buf(), session.to_owned()))
+            .or_default()
+            .push((root.to_path_buf(), Arc::downgrade(reader)));
+        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
+            self.agents
+                .entry(root.to_path_buf())
+                .or_default()
+                .insert(agent.to_owned());
+        }
+    }
+}
 
 impl App {
     #[doc(hidden)]
@@ -28,7 +55,13 @@ impl AppContext {
     pub fn held_project_folder(&self, session: &str, path: &Path) -> Option<(PathBuf, Arc<Self>)> {
         let origin = crate::path_identity::normalize_path(&self.canonical_cache_root_opt()?);
         let key = (origin, session.to_owned());
-        if !self.app.project_folder_readers.read().contains_key(&key) {
+        if !self
+            .app
+            .project_folder_readers
+            .read()
+            .readers
+            .contains_key(&key)
+        {
             return None;
         }
         let path =
@@ -36,6 +69,7 @@ impl AppContext {
         self.app
             .project_folder_readers
             .read()
+            .readers
             .get(&key)?
             .iter()
             .filter(|(root, _)| {
@@ -60,6 +94,24 @@ impl AppContext {
     fn holds_project_folder_index(&self) -> bool {
         self.project_folder_index_held
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn project_folder_agent_ids(&self) -> Vec<String> {
+        if !self.holds_project_folder_index() {
+            return Vec::new();
+        }
+        self.canonical_cache_root_opt()
+            .and_then(|root| {
+                let root = crate::path_identity::normalize_path(&root);
+                self.app
+                    .project_folder_readers
+                    .read()
+                    .agents
+                    .get(&root)
+                    .map(|ids| ids.iter().cloned().collect())
+            })
+            .unwrap_or_default()
     }
 }
 
