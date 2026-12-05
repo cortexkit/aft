@@ -78,10 +78,9 @@ pub(super) fn submit(
         active: Arc::default(),
         connection_cancel: cancel.connection.clone(),
         drain: cancel.drain.clone(),
-        ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-            carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-            call_key: key.clone(),
-        }),
+        ledger_key: call_key
+            .as_deref()
+            .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
     tokio::spawn(async move {
@@ -206,7 +205,13 @@ pub(super) fn submit(
             }
             return;
         };
-        let needs_permission = first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED;
+        let needs_permission = matches!(
+            first.0.data["code"].as_str(),
+            Some(
+                crate::protocol::ERROR_PERMISSION_REQUIRED
+                    | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+            )
+        );
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
