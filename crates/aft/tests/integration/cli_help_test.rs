@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use aft_tools::cli::help::COMMANDS;
+use aft_tools::cli::help::{Command as CliCommand, COMMANDS};
 
 use crate::test_helpers::aft_binary;
 
@@ -133,6 +133,13 @@ fn assert_usage(text: &str) {
     }
 }
 
+fn aft_owned_commands() -> impl Iterator<Item = &'static CliCommand> {
+    // The GitHub shim handles its own help and forwards upstream flags.
+    COMMANDS
+        .iter()
+        .filter(|level| !level.path.starts_with("gh-shim"))
+}
+
 #[test]
 fn help_flags_print_usage_without_startup_files() {
     let mut previous = None;
@@ -152,7 +159,7 @@ fn help_flags_print_usage_without_startup_files() {
 
 #[test]
 fn cli_help_walks_every_command_without_startup_files() {
-    for level in COMMANDS {
+    for level in aft_owned_commands() {
         let aliases: &[&str] = match level.path {
             "--version" => &["-V"],
             "--subc" => &["--subc=connection.json"],
@@ -189,7 +196,7 @@ fn cli_help_walks_every_command_without_startup_files() {
 
 #[test]
 fn unknown_option_at_each_command_level_is_refused_before_startup() {
-    for level in COMMANDS {
+    for level in aft_owned_commands() {
         // With a valid connection file, --subc starts module mode and the
         // launcher owns the remaining arguments; without one, AFT owns argv.
         let args: Vec<_> = level
@@ -271,11 +278,6 @@ fn invalid_options_name_the_offender_and_the_command_help() {
             &["--probe-login-shell-path", "--json"],
             "--json",
             "aft --probe-login-shell-path",
-        ),
-        (
-            &["gh-shim", "--status", "--unknown"],
-            "--unknown",
-            "aft gh-shim --status",
         ),
         (
             &["grammar-smoke", "--storage-dir"],

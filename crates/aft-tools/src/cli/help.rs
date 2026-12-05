@@ -87,7 +87,6 @@ enum Operand {
     One(&'static str),
     Roots,
     SandboxTarget,
-    UpstreamGh,
 }
 
 macro_rules! command {
@@ -272,7 +271,7 @@ pub const COMMANDS: &[Command] = &[
     ], code: 1),
     command!("doctor-disk-space", "[<root> ...] [--help|-h]", "Report free disk space for the given paths as JSON.", operands: Operand::Roots, code: 1),
     command!("doctor-index-pauses", "[--help|-h]", "Report index work paused for low disk space as JSON.", code: 1),
-    command!("gh-shim", "[<gh-command> [args...]] [options]", "Run GitHub CLI commands through AFT.", operands: Operand::UpstreamGh, options: &[
+    command!("gh-shim", "[<gh-command> [args...]] [options]", "Run GitHub CLI commands through AFT.", options: &[
         OptionSpec::flag(&["--version"], "Show the upstream GitHub CLI version."),
     ]),
     command!("gh-shim --status", "[options]", "Report GitHub CLI shim status as JSON.", options: &[
@@ -341,20 +340,13 @@ pub struct Invocation<'a> {
     help: bool,
     inline_selector: Option<&'a str>,
     subc_connection_file: Option<&'a Path>,
-    upstream_gh: bool,
-    gh_symlink: bool,
 }
 
 impl<'a> Invocation<'a> {
-    // Only scan as far as AFT's own arguments. A command launched by the sandbox
-    // or GitHub shim still owns its flags, including its help flag.
-    pub fn parse(mut args: &'a [OsString], gh_symlink: bool) -> Self {
+    // A command launched by the sandbox owns its flags, including help.
+    pub fn parse(mut args: &'a [OsString]) -> Self {
         let all_args = args;
-        let mut level = if gh_symlink {
-            command("gh-shim")
-        } else {
-            command("")
-        };
+        let mut level = command("");
         let mut help = false;
         let mut inline_selector = None;
         loop {
@@ -389,30 +381,20 @@ impl<'a> Invocation<'a> {
         if subc_connection_file.is_some() {
             level = command("--subc");
         }
-        let owned_len = match level.operands {
-            Operand::SandboxTarget => args
-                .iter()
+        let owned_len = if level.operands == Operand::SandboxTarget {
+            args.iter()
                 .position(|arg| arg == "--")
-                .unwrap_or(args.len()),
-            Operand::UpstreamGh => args
-                .iter()
-                .take_while(|arg| is_help(arg) || looks_like_option(arg))
-                .count(),
-            _ => args.len(),
+                .unwrap_or(args.len())
+        } else {
+            args.len()
         };
-        let upstream_gh = level.operands == Operand::UpstreamGh
-            && (gh_symlink || args.first().is_none_or(|arg| !looks_like_option(arg)));
-        if !upstream_gh {
-            help |= args[..owned_len].iter().any(|arg| is_help(arg));
-        }
+        help |= args[..owned_len].iter().any(|arg| is_help(arg));
         Self {
             level,
             args,
             help,
             inline_selector,
             subc_connection_file,
-            upstream_gh,
-            gh_symlink,
         }
     }
 
@@ -450,16 +432,8 @@ impl<'a> Invocation<'a> {
         })
     }
 
-    fn name(&self) -> String {
-        if self.gh_symlink {
-            self.level.name().replacen("aft gh-shim", "gh", 1)
-        } else {
-            self.level.name()
-        }
-    }
-
     pub fn report_error(&self, error: impl std::fmt::Display, usage: bool) {
-        let help = format!("{} --help", self.name());
+        let help = format!("{} --help", self.level.name());
         if self.json() {
             let error = error.to_string();
             if usage {
@@ -477,15 +451,10 @@ impl<'a> Invocation<'a> {
     /// Help and structural argument validation run before any command startup.
     pub fn early_exit(&self) -> Option<i32> {
         if self.help {
-            let text = self.level.usage();
-            if self.gh_symlink {
-                print!("{}", text.replacen("aft gh-shim", "gh", 1));
-            } else {
-                print!("{text}");
-            }
+            print_usage(self.path());
             return Some(0);
         }
-        if self.upstream_gh || self.subc_connection_file.is_some() {
+        if self.subc_connection_file.is_some() {
             return None;
         }
         if matches!(self.path(), "backups" | "cache") && self.args.is_empty() {
@@ -514,7 +483,7 @@ impl<'a> Invocation<'a> {
             if self.level.option(&raw).is_none() {
                 return Err(format!(
                     "{}: unknown option '{}'",
-                    self.name(),
+                    self.level.name(),
                     raw.escape_debug()
                 ));
             }
@@ -551,8 +520,8 @@ impl<'a> Invocation<'a> {
                     Operand::One(_) if operands == 0 && !arg.is_empty() => operands += 1,
                     Operand::Roots => {}
                     _ if self.path() == "index" => return Err(format!("index is a bare snapshot operation and accepts no root or index filter flags (unexpected argument: {raw})")),
-                    _ if self.level.children().next().is_some() => return Err(format!("{}: unknown command '{}'", self.name(), raw.escape_debug())),
-                    _ => return Err(format!("{}: unexpected argument '{raw}'", self.name())),
+                    _ if self.level.children().next().is_some() => return Err(format!("{}: unknown command '{}'", self.level.name(), raw.escape_debug())),
+                    _ => return Err(format!("{}: unexpected argument '{raw}'", self.level.name())),
                 }
             }
         }
@@ -586,7 +555,7 @@ mod tests {
                 &["cache", "prune-legacy", "--yes", flag],
             ] {
                 let args = os_args(args);
-                let invocation = Invocation::parse(&args, false);
+                let invocation = Invocation::parse(&args);
                 assert!(invocation.version_requested(), "{args:?}");
                 assert_eq!(invocation.early_exit(), None, "{args:?}");
             }
@@ -596,14 +565,14 @@ mod tests {
     #[test]
     fn native_version_does_not_override_help_or_hide_unknown_options() {
         let args = os_args(&["--subc", "connection.json", "-V", "-h"]);
-        assert_eq!(Invocation::parse(&args, false).early_exit(), Some(0));
+        assert_eq!(Invocation::parse(&args).early_exit(), Some(0));
 
         for args in [
             &["--version", "--stray"][..],
             &["warmup", "--root", "-V", "--stray"],
         ] {
             let args = os_args(args);
-            let invocation = Invocation::parse(&args, false);
+            let invocation = Invocation::parse(&args);
             assert!(invocation.version_requested());
             assert!(invocation
                 .validate()
@@ -613,16 +582,10 @@ mod tests {
     }
 
     #[test]
-    fn native_version_does_not_consume_delegated_flags() {
-        for (args, gh_symlink) in [
-            (&["sandbox-launch", "--", "target", "--version"][..], false),
-            (&["gh-shim", "--version"][..], false),
-            (&["--version"][..], true),
-        ] {
-            let args = os_args(args);
-            let invocation = Invocation::parse(&args, gh_symlink);
-            assert!(!invocation.version_requested(), "{args:?}");
-            assert_eq!(invocation.early_exit(), None, "{args:?}");
-        }
+    fn native_version_does_not_consume_sandbox_target_flags() {
+        let args = os_args(&["sandbox-launch", "--", "target", "--version"]);
+        let invocation = Invocation::parse(&args);
+        assert!(!invocation.version_requested());
+        assert_eq!(invocation.early_exit(), None);
     }
 }

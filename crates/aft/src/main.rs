@@ -278,23 +278,29 @@ fn main() {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
-    let invoked_as_gh = aft::gh_shim::is_shim_invocation(&executable, &[]);
-    let invocation = cli::help::Invocation::parse(&args, invoked_as_gh);
-    if let Some(code) = invocation.early_exit() {
-        std::process::exit(code);
-    }
-    if invocation.version_requested() {
-        println!("aft {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    if invocation.path() == "--manifest" {
-        let manifest = aft::subc::manifest::build_manifest();
-        println!(
-            "{}",
-            serde_json::to_string(&manifest).expect("serialize AFT manifest")
-        );
-        return;
-    }
+    // Both GitHub CLI entry points give the shim the entire argument list,
+    // including help and flags that look like AFT options.
+    let invocation = if aft::gh_shim::is_shim_invocation(&executable, &args) {
+        None
+    } else {
+        let invocation = cli::help::Invocation::parse(&args);
+        if let Some(code) = invocation.early_exit() {
+            std::process::exit(code);
+        }
+        if invocation.version_requested() {
+            println!("aft {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        if invocation.path() == "--manifest" {
+            let manifest = aft::subc::manifest::build_manifest();
+            println!(
+                "{}",
+                serde_json::to_string(&manifest).expect("serialize AFT manifest")
+            );
+            return;
+        }
+        Some(invocation)
+    };
 
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -307,7 +313,8 @@ fn main() {
     // Take the daemon handoff before any threads or children start. Standalone
     // mode never touches the inherited descriptors.
     let subc_connection_file = invocation
-        .subc_connection_file()
+        .as_ref()
+        .and_then(cli::help::Invocation::subc_connection_file)
         .map(std::path::Path::to_path_buf);
     // Startup can stop before the logger exists. Opt-in test diagnostics go
     // straight to stderr so the supervisor fixture can retain the last phase.
@@ -360,10 +367,9 @@ fn main() {
     // override of the ONNX Runtime library pin.
     aft::ort_pin::capture_spawn_ort_dylib_path();
 
-    // The remaining arguments to the GitHub CLI belong to the shim, not to AFT.
-    if invoked_as_gh || invocation.path().starts_with("gh-shim") {
+    let Some(invocation) = invocation else {
         std::process::exit(aft::gh_shim::run_from_env());
-    }
+    };
 
     // Confinement must be installed before logging, PATH discovery, or
     // application threads. Target arguments such as
