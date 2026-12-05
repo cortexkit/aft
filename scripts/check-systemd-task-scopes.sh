@@ -2,12 +2,14 @@
 set -euo pipefail
 
 cargo --version
-for selection in aft-engine:1 aft-shell:20 aft-tools:1; do
+# The bubblewrap memory case also matches `task_scope`, but it needs active
+# bubblewrap and a built launcher; the sandbox acceptance workflow runs it.
+for selection in aft-engine:1 aft-shell:19 aft-tools:1; do
   package=${selection%:*}
   expected=${selection#*:}
   inventory="$RUNNER_TEMP/task-scope-$package-inventory.txt"
   output="$RUNNER_TEMP/task-scope-$package-tests.txt"
-  args=(--features test-hooks -p "$package" --lib -- task_scope --ignored)
+  args=(--features test-hooks -p "$package" --lib -- task_scope --ignored --skip bwrap_composition_memory_uses_the_real_task_scope)
   cargo test "${args[@]}" --list > "$inventory"
   python3 - "$package" "$expected" "$inventory" <<'PY'
 import pathlib, sys
@@ -34,6 +36,11 @@ summary = summaries[-1] if summaries else ''
 wanted = f'test result: ok. {expected} passed; 0 failed; 0 ignored;'
 if not summary.startswith(wanted):
     raise SystemExit(f'{package}: expected {expected} passed and zero skipped; got {summary or "no summary"}')
+# A test that returns early on a missing prerequisite still counts as passed,
+# so its skip line is the only sign it checked nothing.
+skips = re.findall(r'^skipped .*$', output, re.M)
+if skips:
+    raise SystemExit(f'{package}: a selected test skipped its check: {skips}')
 PY
 done
-echo 'Systemd task-scope gate passed: 22 tests ran, zero skipped'
+echo 'Systemd task-scope gate passed: 21 tests ran, zero skipped'
