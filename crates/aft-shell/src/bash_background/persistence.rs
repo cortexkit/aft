@@ -557,6 +557,10 @@ pub struct PersistedTask {
     /// Caller-side removals, names only; never environment values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stripped_env_names: Vec<String>,
+    /// Sibling checkouts left out of a Windows build job, which can't carry
+    /// them; each is named in the job's execution note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) omitted_windows_siblings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_fallback_started: bool,
     /// The call that was waiting on this task was cancelled (client cancel,
@@ -732,6 +736,7 @@ impl PersistedTask {
             memory_policy: None,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
+            omitted_windows_siblings: Vec::new(),
             local_fallback_started: false,
             cancelled_call_unannounced: false,
             runner_completion_offers: 0,
@@ -942,6 +947,7 @@ impl From<BashTaskRow> for PersistedTask {
             memory_policy: None,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
+            omitted_windows_siblings: Vec::new(),
             local_fallback_started: false,
             cancelled_call_unannounced: false,
             runner_completion_offers: 0,

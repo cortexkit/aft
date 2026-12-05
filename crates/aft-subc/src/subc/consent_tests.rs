@@ -4690,21 +4690,21 @@ fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
         kind: GrantKind::File,
         operation: AccessOperation::Read,
     };
+    let mut sibling = grant.clone();
+    sibling.path.set_file_name("second.txt");
+    let mut other = grant.clone();
+    other.path = dir.path().join("another-removed-scratch/first.txt");
+
+    // Check the real missing-directory result without racing the probe deadline.
+    let answer = probe_directory_scope_at_home(&parent, dir.path(), |_, _| unreachable!());
+    let missing_probe = |_: &Path, _| answer;
     let (_, lines) = crate::logging::capture_log_lines(|| {
-        assert_eq!(directory_scope_with(&grant, |_, _| Some(false)), grant);
+        assert_eq!(directory_scope_with_probe(&grant, missing_probe), grant);
         let mut state = DIRECTORY_SCOPE_PROBES.lock().unwrap();
         state.last_pruned = Some(Instant::now() - DIRECTORY_SCOPE_MEMO_TTL);
         drop(state);
-        let sibling = AccessGrant {
-            path: parent.join("second.txt"),
-            ..grant.clone()
-        };
-        assert_eq!(directory_scope_with(&sibling, |_, _| Some(false)), sibling);
-        let other = AccessGrant {
-            path: dir.path().join("another-removed-scratch/first.txt"),
-            ..grant.clone()
-        };
-        assert_eq!(directory_scope_with(&other, |_, _| Some(false)), other);
+        assert_eq!(directory_scope_with_probe(&sibling, missing_probe), sibling);
+        assert_eq!(directory_scope_with_probe(&other, missing_probe), other);
     });
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(

@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) fn is_occipital(principal: Option<&Principal>) -> bool {
+    matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "occipital")
+}
+
+/// Occipital binds its own management route, even when it is also the
+/// discovered display reader. A display read admitted here must still pass
+/// the reader authorization in `rich_ui::display::read`.
+pub(super) fn admit_occipital_route(body: Option<&Value>) -> Result<(), ErrorBody> {
+    let admitted = body.is_some_and(|body| {
+        matches!(
+            body.get("op")
+                .or_else(|| body.get("name"))
+                .and_then(Value::as_str),
+            Some(
+                "role.describe"
+                    | "tool.views"
+                    | "tool.catalog"
+                    | cortexkit_role_tool_display::DISPLAY_READ
+            )
+        )
+    });
+    if admitted {
+        Ok(())
+    } else {
+        Err(ErrorBody::new(
+            "route_not_admitted",
+            "Occipital's AFT management route serves only display reads and provider metadata",
+        ))
+    }
+}
+
 pub(super) fn log_management_refusal(
     identity: &ManagementIdentity,
     frame: &Frame,
