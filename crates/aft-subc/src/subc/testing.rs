@@ -390,7 +390,7 @@ pub mod provider {
 
     pub mod fixtures {
         pub use super::super::super::consent_fixtures::test_root;
-        pub use super::super::super::provider_fixtures::{bind_config_without_indexes, test_request_meta};
+        pub use super::super::super::provider_fixtures::{bind_config_without_indexes, test_ctx, test_request_meta};
         pub use super::super::super::route_test_fixtures::{route_identity, route_identity_with_trust};
     }
 
@@ -509,15 +509,6 @@ pub mod provider {
         pub use super::super::super::codemode_owners::{admit_frame, save, FrameAdmission};
     }
 
-    pub mod rich_ui {
-        pub mod notices {
-            pub use super::super::super::super::rich_ui::notices::view;
-        }
-        pub mod records {
-            pub use super::super::super::super::rich_ui::records::{bash_schema, files_schema};
-        }
-    }
-
     pub mod scope_describe {
         pub use super::super::super::scope_describe::{describe_timeout, finish_confirmed_end};
         pub use super::super::super::testing::scope_describe::*;
@@ -561,3 +552,5 @@ pub mod provider {
         pub use super::super::super::permissions::{LIST_OPERATION, REVOKE_OPERATION};
     }
 }
+
+pub mod views;

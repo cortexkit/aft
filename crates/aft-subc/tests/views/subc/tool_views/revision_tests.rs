@@ -7,12 +7,9 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 const BASH_DIGEST: &str = "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629";
-const BASELINE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src/subc/tool_views/published_fingerprints.json"
-));
+const BASELINE: &str = include_str!("../../../../src/subc/tool_views/published_fingerprints.json");
 const REGENERATE: &str =
-    "cargo test -p aft-subc --test tool_provider --features test-hooks regenerate_tool_view_fingerprints -- --ignored";
+    "cargo test -p aft-subc --test views --features test-hooks regenerate_tool_view_fingerprints -- --ignored";
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Fingerprint {
@@ -122,10 +119,9 @@ fn regenerate_tool_view_fingerprints() {
 #[test]
 fn remote_bash_wire_views_can_replace_kept_declarations() {
     // These pins were published before the runon description documented Windows memory.
-    let mut kept: ViewManifest = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/subc/tool_views/kept_remote_bash.json"
-    )))
+    let mut kept: ViewManifest = serde_json::from_str(include_str!(
+        "../../../../src/subc/tool_views/kept_remote_bash.json"
+    ))
     .unwrap();
     let schema = kept.tool.as_ref().unwrap().input_schema.clone();
     let mut errors = Vec::new();

@@ -1,6 +1,13 @@
-//! Bind configuration and request metadata shared by the library and integration harnesses.
+//! Context, bind configuration, and request metadata shared by the test harnesses.
 
 use super::*;
+
+pub fn test_ctx() -> Arc<AppContext> {
+    Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config::default(),
+    ))
+}
 
 /// Write user configuration with indexes and views disabled for transport tests.
 /// Default configure can start index builds that these tests do not exercise.

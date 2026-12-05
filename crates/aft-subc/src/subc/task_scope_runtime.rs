@@ -1,8 +1,37 @@
 use super::*;
 
-#[cfg(test)]
-#[path = "task_scope_runtime/display_hook_tests.rs"]
-mod display_hook_tests;
+#[cfg(feature = "test-hooks")]
+pub(super) mod display_startup_observer {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        Registered,
+        StartingBus,
+        StartedDisplay,
+    }
+
+    type Observer = (
+        mpsc::UnboundedSender<SubcLifecycleEvent>,
+        mpsc::UnboundedSender<Step>,
+    );
+    static OBSERVER: StdMutex<Option<Observer>> = StdMutex::new(None);
+
+    pub fn install_startup_observer(
+        lifecycle: mpsc::UnboundedSender<SubcLifecycleEvent>,
+        order: mpsc::UnboundedSender<Step>,
+    ) {
+        *OBSERVER.lock().unwrap() = Some((lifecycle, order));
+    }
+
+    pub(super) fn observe(probe: Option<&SubcTestLifecycleProbe>, step: Step) {
+        if let Some((invocation, order)) = OBSERVER.lock().unwrap().as_ref() {
+            if probe.is_some_and(|probe| probe.events_tx.same_channel(invocation)) {
+                order.send(step).expect("startup order receiver");
+            }
+        }
+    }
+}
 
 /// Entry point for `aft --subc <connection-file>`. Synchronous on the outside;
 /// owns an isolated current-thread tokio runtime on a dedicated, explicitly
@@ -49,7 +78,7 @@ pub fn run_subc_mode_with_registration(
     )
 }
 
-pub(super) fn run_subc_mode_with_probe(
+pub fn run_subc_mode_with_probe(
     connection_file_path: &Path,
     ctx: Arc<AppContext>,
     executor: Arc<Executor>,
@@ -59,10 +88,10 @@ pub(super) fn run_subc_mode_with_probe(
     registration: Option<AdoptedRegistration>,
 ) -> Result<(), SubcError> {
     lower_hooks::register();
-    #[cfg(test)]
-    display_hook_tests::observe(
+    #[cfg(feature = "test-hooks")]
+    display_startup_observer::observe(
         lifecycle_probe.as_ref(),
-        display_hook_tests::Step::Registered,
+        display_startup_observer::Step::Registered,
     );
     // This entry point accepts only tools AFT advertises in its HELLO manifest.
     // A separate test entry point can also dispatch synthetic native commands.
@@ -88,8 +117,8 @@ pub(super) fn start_publication_services(
     Option<crate::late_result_bus::Worker>,
     crate::late_result_bus::ConnectionHealth,
 ) {
-    #[cfg(test)]
-    display_hook_tests::observe(_probe, display_hook_tests::Step::StartingBus);
+    #[cfg(feature = "test-hooks")]
+    display_startup_observer::observe(_probe, display_startup_observer::Step::StartingBus);
     let bus_health = crate::late_result_bus::ConnectionHealth::connecting();
     let bus = crate::late_result_bus::start(
         Arc::clone(app),
@@ -100,8 +129,8 @@ pub(super) fn start_publication_services(
     #[cfg(target_os = "macos")]
     consent::start_macos_permission_cleanup(Arc::clone(app), storage_dir.join("aft.db"));
     rich_ui::display::start(connection, app, storage_dir);
-    #[cfg(test)]
-    display_hook_tests::observe(_probe, display_hook_tests::Step::StartedDisplay);
+    #[cfg(feature = "test-hooks")]
+    display_startup_observer::observe(_probe, display_startup_observer::Step::StartedDisplay);
     (bus, bus_health)
 }
 

@@ -63,13 +63,6 @@ mod subc {
 
     mod test_support {
         pub use aft_subc::testing::provider::fixtures::*;
-
-        pub fn test_ctx() -> std::sync::Arc<aft_engine::context::AppContext> {
-            std::sync::Arc::new(crate::test_context(
-                Box::new(crate::parser::TreeSitterProvider::new()),
-                crate::config::Config::default(),
-            ))
-        }
     }
 
     mod manifest {
@@ -119,20 +112,7 @@ mod subc {
     }
 
     mod tool_views {
-        use super::{rich_ui::notices, tool_provider::versions};
         pub(super) use aft_subc::testing::provider::tool_views::*;
-        use cortexkit_role_tool_provider::{
-            call::{SchemaPin, ToolMajorPin},
-            catalog::{CatalogTool, ToolVersion},
-            views::ViewManifest,
-        };
-        use serde_json::Value;
-        use std::collections::{BTreeMap, BTreeSet};
-        #[path = "tool_views_bus_tests.rs"]
-        mod bus_tests;
-        mod checker;
-        mod revision_tests;
-        mod tests;
     }
 
     mod remote_calls {

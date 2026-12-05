@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 macro_rules! counters {
     ($($name:ident => $label:literal),+ $(,)?) => {
         #[derive(Clone, Copy)]
-        pub(in crate::subc::rich_ui) enum Counter { $($name),+ }
+        pub enum Counter { $($name),+ }
         static COUNTS: [AtomicU64; counters!(@count $($name),+)] =
             [const { AtomicU64::new(0) }; counters!(@count $($name),+)];
-        pub(super) fn snapshot() -> serde_json::Value {
+        pub fn snapshot() -> serde_json::Value {
             let mut counts = serde_json::Map::new();
             $(let value = COUNTS[Counter::$name as usize].load(Ordering::Relaxed);
               if value != 0 { counts.insert($label.into(), value.into()); })+
@@ -97,11 +97,11 @@ counters! {
     WriterStopped => "writer_stopped",
 }
 
-pub(in crate::subc::rich_ui) fn count(counter: Counter) {
+pub fn count(counter: Counter) {
     COUNTS[counter as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(test)]
-pub(in crate::subc::rich_ui) fn value_for_test(counter: Counter) -> u64 {
+#[cfg(feature = "test-hooks")]
+pub fn value_for_test(counter: Counter) -> u64 {
     COUNTS[counter as usize].load(Ordering::Relaxed)
 }

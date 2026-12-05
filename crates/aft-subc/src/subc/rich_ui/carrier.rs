@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::{operations, schema};
 use crate::protocol::Response;
 
-pub(crate) const ANSWER_BYTES: usize = 1_048_576;
+pub const ANSWER_BYTES: usize = 1_048_576;
 
 fn error_schema() -> Value {
     json!({"type":"record", "fields": {
@@ -16,7 +16,7 @@ fn error_schema() -> Value {
     }})
 }
 
-pub(crate) fn result_schema(entry: &Value) -> Value {
+pub fn result_schema(entry: &Value) -> Value {
     if entry["kind"] == "page" {
         json!({"type":"record", "fields": {
             "items": {"type":"list", "items":entry["item"], "maxItems":entry["page"]["limitMax"]},
@@ -27,7 +27,7 @@ pub(crate) fn result_schema(entry: &Value) -> Value {
     }
 }
 
-pub(crate) fn error_body(code: &str) -> Value {
+pub fn error_body(code: &str) -> Value {
     json!({
         "content": [{"type":"text", "text":code}], "isError":true,
         "structuredContent": {"success":false, "code":code, "message":operations::fixed_message(code)}
@@ -36,7 +36,7 @@ pub(crate) fn error_body(code: &str) -> Value {
 
 /// Projection precedes validation and the compact answer cap. Errors bypass
 /// the success schema and keep only the code plus a fixed, request-free text.
-pub(crate) fn response_body(entry: &Value, response: &Response) -> Value {
+pub fn response_body(entry: &Value, response: &Response) -> Value {
     if !response.success {
         return error_body(response.data["code"].as_str().unwrap_or("unknown"));
     }
@@ -60,7 +60,7 @@ pub(crate) fn response_body(entry: &Value, response: &Response) -> Value {
 
 /// Check both the rich-UI schema and the exact carrier body, not the ordinary
 /// tool-result/v1 conformance case (which adds fields to structuredContent).
-pub(crate) fn validate_body(entry: Option<&Value>, body: &Value) -> Result<(), &'static str> {
+pub fn validate_body(entry: Option<&Value>, body: &Value) -> Result<(), &'static str> {
     let fields = body.as_object().ok_or("body is not a record")?;
     if fields.len() != 3
         || !["content", "isError", "structuredContent"]
@@ -91,7 +91,3 @@ pub(crate) fn validate_body(entry: Option<&Value>, body: &Value) -> Result<(), &
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "carrier/tests.rs"]
-mod tests;

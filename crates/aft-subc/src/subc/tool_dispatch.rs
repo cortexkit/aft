@@ -26,32 +26,32 @@ pub static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
 /// Everything one plain (non-deferred) tool-call run needs, kept so a call
 /// held for a consent answer can run again with the approved capabilities.
 #[derive(Clone)]
-pub(super) struct PlainToolRun {
-    pub(super) progress: Option<crate::tool_progress::Progress>,
-    pub(super) speech_seed: Option<speech_startup::Launch>,
-    pub(super) bare_name: String,
-    pub(super) arguments: Value,
-    pub(super) format_context: crate::subc_format::FormatContext,
-    pub(super) tool_call_context: ToolCallContext,
-    pub(super) dispatch: DispatchFn,
-    pub(super) identity: RouteIdentity,
-    pub(super) bind_trust: BindTrust,
-    pub(super) request_id: String,
-    pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
-    pub(super) io_budget: crate::bounded_io::Budget,
+pub struct PlainToolRun {
+    pub progress: Option<crate::tool_progress::Progress>,
+    pub speech_seed: Option<speech_startup::Launch>,
+    pub bare_name: String,
+    pub arguments: Value,
+    pub format_context: crate::subc_format::FormatContext,
+    pub tool_call_context: ToolCallContext,
+    pub dispatch: DispatchFn,
+    pub identity: RouteIdentity,
+    pub bind_trust: BindTrust,
+    pub request_id: String,
+    pub ledger_key: Option<crate::db::call_ledger::Key>,
+    pub io_budget: crate::bounded_io::Budget,
     /// Approved work gets this allowance at executor admission, not while it
     /// is still queued. The caller's absolute reply deadline remains the cap.
-    pub(super) approved_io_window: Option<Duration>,
+    pub approved_io_window: Option<Duration>,
     /// When the caller stops waiting for this call's reply. A call held for an
     /// approval can wait past `io_budget`, so a rerun gets a fresh I/O budget
     /// that ends no later than this.
-    pub(super) reply_deadline: Instant,
+    pub reply_deadline: Instant,
 }
 
 impl PlainToolRun {
     /// The executor job for one run under `ask_route`. The formatted text and
     /// phase trace go to `done`; the job returns the native response.
-    pub(super) fn job(
+    pub fn job(
         &self,
         ask_route: crate::access_policy::AskRoute,
         mut phase_trace: PhaseTrace,
@@ -539,7 +539,7 @@ pub async fn handle_tool_call(
 /// the sync command core → wrap the structured Response in a CallToolResult
 /// `{content, isError}`. Tool-result mapping: the whole `{success, ...}` Response
 /// serialized into ONE text block; `isError` carries `success == false`.
-pub(super) async fn handle_tool_call_with_capabilities(
+pub async fn handle_tool_call_with_capabilities(
     tx: &WriterSender,
     frame: &Frame,
     parsed_body: Option<Result<Value, serde_json::Error>>,
@@ -2187,7 +2187,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
 /// manifest check and dispatch only know `outline`. `confinement` is the saved
 /// policy read off the frame loop for this call, if memory could not answer
 /// (see `DecodedFrame::confinement`).
-pub(super) fn admit_confined_call_name(
+pub fn admit_confined_call_name(
     executor: &Executor,
     identity: &RouteIdentity,
     name: &mut String,

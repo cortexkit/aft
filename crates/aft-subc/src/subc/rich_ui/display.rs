@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub(crate) mod bash_tail;
-pub(super) mod counters;
+pub(in crate::subc) mod counters;
 mod diagnostics;
-mod edit_hunks;
-mod notice_pull;
+pub(in crate::subc) mod edit_hunks;
+pub(in crate::subc) mod notice_pull;
 mod store;
 use counters::{count, Counter::*};
 pub(crate) use notice_pull::publish_awaited_notice;
@@ -29,54 +29,67 @@ pub(crate) use notice_pull::publish_awaited_notice;
 pub(in crate::subc) use notice_pull::TestAwaitedCards;
 pub(in crate::subc) use notice_pull::{stage_notice, AwaitedCards};
 
-struct Writer {
-    outbox: parking_lot::Mutex<Outbox>,
-    wake: tokio::sync::mpsc::Sender<()>,
-    limits: parking_lot::Mutex<cortexkit_role_tool_display::DisplayLimits>,
-    store: store::Store,
+pub struct Writer {
+    pub outbox: parking_lot::Mutex<Outbox>,
+    pub wake: tokio::sync::mpsc::Sender<()>,
+    pub limits: parking_lot::Mutex<cortexkit_role_tool_display::DisplayLimits>,
+    pub store: store::Store,
 }
-const ADMISSION_WAIT: Duration = Duration::from_millis(50);
+
+#[cfg(any(all(test, unix), feature = "test-hooks"))]
+impl Writer {
+    pub fn for_test(app: Arc<crate::context::App>, database: PathBuf) -> Self {
+        let (wake, _receiver) = tokio::sync::mpsc::channel(1);
+        Self {
+            outbox: parking_lot::Mutex::new(Outbox::new()),
+            wake,
+            limits: parking_lot::Mutex::new(outbox::ceilings()),
+            store: store::Store::new(app, database),
+        }
+    }
+}
+pub const ADMISSION_WAIT: Duration = Duration::from_millis(50);
 static SENDER: OnceLock<Writer> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 static EMPTY_OUTBOX_SCANNED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-#[cfg(test)]
-pub(crate) async fn wait_for_empty_outbox_scan_for_test() {
+#[cfg(feature = "test-hooks")]
+pub async fn wait_for_empty_outbox_scan_for_test() {
     EMPTY_OUTBOX_SCANNED.notified().await;
 }
 
-type Captures = Mutex<HashMap<String, Arc<Mutex<Capture>>>>;
-static CALLS: LazyLock<Captures> = LazyLock::new(Default::default);
-thread_local! { static ACTIVE: RefCell<Option<Arc<Mutex<Capture>>>> = const { RefCell::new(None) }; }
+pub type Captures = Mutex<HashMap<String, Arc<Mutex<Capture>>>>;
+pub static CALLS: LazyLock<Captures> = LazyLock::new(Default::default);
+thread_local! { pub static ACTIVE: RefCell<Option<Arc<Mutex<Capture>>>> = const { RefCell::new(None) }; }
 
-pub(crate) fn key(key: &crate::db::call_ledger::Key) -> String {
+pub fn key(key: &crate::db::call_ledger::Key) -> String {
     format!("{}:{}{}", key.carrier.len(), key.carrier, key.call_key)
 }
 
-pub(crate) struct Capture {
-    identity: Identity,
+pub struct Capture {
+    pub identity: Identity,
     capture_key: String,
     tool: String,
     root: PathBuf,
     write_input_path: Option<PathBuf>,
-    began: Option<Instant>,
-    processing_ms: u64,
-    held_at: Option<Instant>,
-    held_ms: Option<u64>,
+    pub began: Option<Instant>,
+    pub processing_ms: u64,
+    pub held_at: Option<Instant>,
+    pub held_ms: Option<u64>,
     record_sent: bool,
     launch_admitted: bool,
     deferred_persisted: bool,
-    finished: bool,
-    files: Vec<FileChange>,
+    pub finished: bool,
+    pub files: Vec<FileChange>,
     page_failure: Option<&'static str>,
     patch_misses: HashMap<usize, Value>,
     patch_miss_bytes: usize,
-    file_snapshot: Option<(Value, Option<Value>)>,
+    pub file_snapshot: Option<(Value, Option<Value>)>,
     bash: Option<BashBodies>,
     terminal_bash: Option<BashBodies>,
     deferred: bool,
-    terminal: bool,
+    pub terminal: bool,
     // A bash task can exit before its launch reply is sent. The cached exit
     // facts are published only once this is true: the task's stored record
     // shows a reply was produced for a deferred call and no completion was
@@ -85,7 +98,7 @@ pub(crate) struct Capture {
 }
 
 #[derive(Clone)]
-struct FileChange {
+pub struct FileChange {
     path: PathBuf,
     initial_path: PathBuf,
     old_path: Option<PathBuf>,
@@ -98,18 +111,18 @@ struct FileChange {
     exists_after: bool,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone)]
-struct Publication {
-    identity: Identity,
-    kind: DisplayKind,
-    body: Value,
-    batch_start: usize,
+pub struct Publication {
+    pub identity: Identity,
+    pub kind: DisplayKind,
+    pub body: Value,
+    pub batch_start: usize,
 }
-#[cfg(test)]
-thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
-pub(crate) fn enabled() -> bool {
-    #[cfg(test)]
+#[cfg(feature = "test-hooks")]
+thread_local! { pub static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
+pub fn enabled() -> bool {
+    #[cfg(feature = "test-hooks")]
     if TEST_SINK.with(|sink| sink.borrow().is_some()) {
         return true;
     }
@@ -155,7 +168,7 @@ pub fn health() -> Value {
         "counters": counters::snapshot()})
 }
 
-pub(in crate::subc) fn register(
+pub fn register(
     ledger_key: &crate::db::call_ledger::Key,
     route: &crate::subc::RouteIdentity,
     call: &subc_protocol::tool_call::ToolCallRequest,
@@ -163,7 +176,7 @@ pub(in crate::subc) fn register(
     register_in(&CALLS, ledger_key, route, call);
 }
 
-fn register_in(
+pub fn register_in(
     registry: &Captures,
     ledger_key: &crate::db::call_ledger::Key,
     route: &crate::subc::RouteIdentity,
@@ -293,7 +306,7 @@ fn register_in(
     }
 }
 
-pub(crate) struct Guard(Option<Arc<Mutex<Capture>>>);
+pub struct Guard(pub Option<Arc<Mutex<Capture>>>);
 impl Drop for Guard {
     fn drop(&mut self) {
         ACTIVE.with(|slot| {
@@ -302,7 +315,7 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
+pub fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
     crate::subc::lower_hooks::register();
     let capture = key_value.and_then(|key_value| CALLS.lock().ok()?.get(&key(key_value)).cloned());
     if let Some(capture) = &capture {
@@ -314,7 +327,7 @@ pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
     Guard(ACTIVE.with(|slot| slot.replace(capture)))
 }
 
-pub(crate) fn file(
+pub fn file(
     file: &str,
     old_path: Option<&str>,
     before: Option<&str>,
@@ -387,7 +400,7 @@ fn absolute_input_path(path: Option<&str>) -> Option<PathBuf> {
     path.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
-fn relative(root: &Path, path: &Path) -> Option<String> {
+pub fn relative(root: &Path, path: &Path) -> Option<String> {
     // Resolve the nearest existing ancestor too: a newly created file can live
     // under a symlink, and a deleted file no longer canonicalizes by itself.
     let mut ancestor = path;
@@ -414,7 +427,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     cortexkit_role_tool_display::schema::validate_project_path(&relative).then_some(relative)
 }
 
-fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
+pub fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
     let mut record = json!({"outcome": if success {"success"} else if capture.files.is_empty() {"error"} else {"partial"}, "fileCount":0,"modifiedCount":0,"createdCount":0,"deletedCount":0,"movedCount":0});
     let mut files = Vec::new();
     let mut hunks = edit_hunks::Hunks::default();
@@ -584,7 +597,7 @@ fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
     emit_batch(capture, vec![(kind, body)])
 }
 
-fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
+pub fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
     let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
         count(EmitUnknownView);
         return false;
@@ -613,7 +626,7 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     if snapshots.is_empty() {
         return false;
     }
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if TEST_SINK.with(|sink| {
         if let Some(sink) = sink.borrow_mut().as_mut() {
             let batch_start = sink.len();
@@ -644,7 +657,7 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     admitted != 0
 }
 
-fn enqueue_batch(
+pub fn enqueue_batch(
     writer: &Writer,
     identity: Identity,
     mut snapshots: Vec<(DisplayKind, Value)>,
@@ -701,7 +714,7 @@ fn enqueue_batch(
 }
 
 /// Called only for newly executed keyed calls, never for ledger replays.
-pub(crate) fn reply(
+pub fn reply(
     ledger_key: &crate::db::call_ledger::Key,
     held: bool,
     error: bool,
@@ -710,7 +723,7 @@ pub(crate) fn reply(
     reply_in(&CALLS, ledger_key, held, error, reason);
 }
 
-fn reply_in(
+pub fn reply_in(
     registry: &Captures,
     ledger_key: &crate::db::call_ledger::Key,
     held: bool,
@@ -907,7 +920,7 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
     }
 }
 
-pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, storage_dir: &Path) {
+pub fn start(connection_file: &Path, app: &Arc<crate::context::App>, storage_dir: &Path) {
     if display_switch().is_err() {
         count(StartDisabled);
         return;
@@ -1066,7 +1079,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     }
 }
 
-async fn next_display_entry(
+pub async fn next_display_entry(
     outbox: &parking_lot::Mutex<Outbox>,
     receiver: &mut tokio::sync::mpsc::Receiver<()>,
 ) -> Option<outbox::Entry> {
@@ -1080,7 +1093,7 @@ async fn next_display_entry(
         };
         // The guard from the empty scan is no longer held. The isolated
         // startup fixture can admit its own record before the sender wakes.
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if next.is_none() {
             EMPTY_OUTBOX_SCANNED.notify_one();
         }
@@ -1100,7 +1113,7 @@ async fn next_display_entry(
     }
 }
 
-fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLimits> {
+pub fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLimits> {
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(_) => {
@@ -1121,7 +1134,7 @@ fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLi
     }
 }
 
-fn retry_reply(bytes: &[u8]) -> bool {
+pub fn retry_reply(bytes: &[u8]) -> bool {
     let Ok(reply) = serde_json::from_slice::<Value>(bytes) else {
         count(WriterReplyJson);
         return true;
@@ -1153,7 +1166,7 @@ fn retry_reply(bytes: &[u8]) -> bool {
 
 pub(crate) use crate::bash_background::frames::TaskDisplay;
 
-pub(crate) fn current_task() -> Option<TaskDisplay> {
+pub fn current_task() -> Option<TaskDisplay> {
     ACTIVE.with(|slot| {
         let active = slot.borrow();
         let capture = active.as_ref()?.lock().ok()?;
@@ -1168,10 +1181,7 @@ pub(crate) fn current_task() -> Option<TaskDisplay> {
     })
 }
 
-#[cfg(test)]
-pub(crate) use aft_engine::test_bridge::bash_remote::bash_bodies;
-
-pub(in crate::subc) fn bash_tail(
+pub(crate) fn bash_tail(
     metadata: &crate::bash_background::persistence::PersistedTask,
     stdout: &str,
     stderr: &str,
@@ -1188,11 +1198,16 @@ pub(in crate::subc) fn bash_tail(
     }
 }
 
-pub(crate) fn bash_reply(display: &mut TaskDisplay, body: BashBodies, deferred: bool) {
+pub fn bash_reply(display: &mut TaskDisplay, body: BashBodies, deferred: bool) {
     bash_reply_in(&CALLS, display, body, deferred);
 }
 
-fn bash_reply_in(registry: &Captures, display: &mut TaskDisplay, body: BashBodies, deferred: bool) {
+pub fn bash_reply_in(
+    registry: &Captures,
+    display: &mut TaskDisplay,
+    body: BashBodies,
+    deferred: bool,
+) {
     let capture = registry
         .lock()
         .ok()
@@ -1219,11 +1234,11 @@ fn bash_reply_in(registry: &Captures, display: &mut TaskDisplay, body: BashBodie
     }
 }
 
-pub(crate) fn bash_reply_persisted(display: &TaskDisplay) {
+pub fn bash_reply_persisted(display: &TaskDisplay) {
     bash_reply_persisted_in(&CALLS, display);
 }
 
-fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
+pub fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
     if display.reply_produced && display.deferred {
         retire_capture(registry, &display.capture_key, true);
     }
@@ -1283,7 +1298,7 @@ fn emit_bash_completion(capture: &mut Capture) {
     capture.finished = true;
 }
 
-pub(crate) fn bash_terminal(
+pub fn bash_terminal(
     display: &TaskDisplay,
     mut bodies: BashBodies,
     task_id: &str,
@@ -1375,7 +1390,7 @@ pub(crate) fn mark_read_published(id: &str, published: bool) {
     });
 }
 
-pub(crate) fn with_outbox<T>(f: impl FnOnce(&mut Outbox) -> T) -> Option<T> {
+pub fn with_outbox<T>(f: impl FnOnce(&mut Outbox) -> T) -> Option<T> {
     let writer = SENDER.get()?;
     let mut outbox = writer.outbox.try_lock()?;
     Some(f(&mut outbox))
@@ -1390,7 +1405,7 @@ pub(crate) async fn announce(
     announce_retained(writer, id, bytes, publish).await
 }
 
-async fn announce_retained(
+pub async fn announce_retained(
     writer: &Writer,
     id: String,
     bytes: Vec<u8>,
@@ -1403,7 +1418,7 @@ async fn announce_retained(
     writer.store.acknowledged(id).await
 }
 
-pub(crate) fn check_reader(
+pub fn check_reader(
     principal: Option<&Principal>,
     discovered: Option<&str>,
 ) -> Result<(), subc_protocol::ErrorBody> {
@@ -1418,7 +1433,7 @@ pub(crate) fn check_reader(
     }
 }
 
-pub(crate) async fn read(
+pub async fn read(
     principal: Option<&Principal>,
     arguments: Value,
 ) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
@@ -1452,7 +1467,7 @@ pub(crate) async fn read(
     .await
 }
 
-async fn read_for_reader(
+pub async fn read_for_reader(
     writer: &Writer,
     principal: Option<&Principal>,
     discovered: Option<&str>,
@@ -1483,13 +1498,6 @@ fn read_request(
     Ok(request)
 }
 
-#[cfg(test)]
-#[path = "display/scheduler_tests.rs"]
-mod scheduler_tests;
-#[cfg(test)]
-#[path = "display/tests.rs"]
-mod tests;
-
 fn end_person_wait(capture: &mut Capture) {
     if let Some(held_at) = capture.held_at.take() {
         capture.held_ms = Some(
@@ -1501,7 +1509,7 @@ fn end_person_wait(capture: &mut Capture) {
     }
 }
 
-pub(crate) fn person_answered(ledger_key: &crate::db::call_ledger::Key) {
+pub fn person_answered(ledger_key: &crate::db::call_ledger::Key) {
     let capture = CALLS
         .lock()
         .ok()
@@ -1513,7 +1521,7 @@ pub(crate) fn person_answered(ledger_key: &crate::db::call_ledger::Key) {
     }
 }
 
-pub(crate) fn handler_ready(
+pub fn handler_ready(
     ledger_key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
 ) {

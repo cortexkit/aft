@@ -14,8 +14,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::ErrorBody;
 
-#[cfg(test)]
-pub(super) mod checker;
 pub(super) mod current;
 use super::rich_ui::notices;
 use super::tool_provider::versions;

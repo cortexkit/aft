@@ -48,7 +48,7 @@ pub(super) fn preflight(
     Ok(())
 }
 
-fn file_kind(path: &Path) -> std::io::Result<Option<&'static str>> {
+pub fn file_kind(path: &Path) -> std::io::Result<Option<&'static str>> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(None);
     }
@@ -80,8 +80,8 @@ fn scan_kind(file: &mut impl Read, size: u64) -> std::io::Result<Option<&'static
     let mut bytes = [0u8; 8192];
     let len = size.min(bytes.len() as u64) as usize;
     file.read_exact(&mut bytes[..len])?;
-    #[cfg(test)]
-    SCANNED_BYTES.with(|count| count.set(count.get() + len));
+    #[cfg(feature = "test-hooks")]
+    note_scanned_bytes(len);
     let prefix = &bytes[..len];
     // Match the native read handler's content signatures, not extensions:
     // even a text-looking GIF or PDF must not become a text-only success.
@@ -113,8 +113,8 @@ fn scan_kind(file: &mut impl Read, size: u64) -> std::io::Result<Option<&'static
         match file.read(&mut bytes[carry..]) {
             Ok(0) => return Ok((carry != 0).then_some("binary")),
             Ok(read) => {
-                #[cfg(test)]
-                SCANNED_BYTES.with(|count| count.set(count.get() + read));
+                #[cfg(feature = "test-hooks")]
+                note_scanned_bytes(read);
                 len = carry + read;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => len = carry,
@@ -173,32 +173,16 @@ mod versions {
     }
 }
 
-#[cfg(test)]
-thread_local! { static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    pub static SCANNED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pipeline_review_session_read_preflight_reuses_only_the_same_file_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("range.txt");
-        let mut contents = b"app range-read fixture\n".repeat(8 * 1024);
-        std::fs::write(&path, &contents).unwrap();
-        SCANNED_BYTES.with(|count| count.set(0));
-        assert_eq!(file_kind(&path).unwrap(), None);
-        assert_eq!(SCANNED_BYTES.with(|count| count.replace(0)), contents.len());
-        assert_eq!(file_kind(&path).unwrap(), None);
-        assert_eq!(SCANNED_BYTES.with(|count| count.replace(0)), 0);
-
-        let replacement = dir.path().join("replacement.txt");
-        *contents.last_mut().unwrap() = 0xff;
-        std::fs::write(&replacement, &contents).unwrap();
-        let modified =
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap());
-        filetime::set_file_mtime(&replacement, modified).unwrap();
-        std::fs::rename(replacement, &path).unwrap();
-        assert_eq!(file_kind(&path).unwrap(), Some("binary"));
-    }
+#[cfg(feature = "test-hooks")]
+fn note_scanned_bytes(bytes: usize) {
+    SCANNED_BYTES.with(|count| {
+        if let Some(total) = count.get() {
+            count.set(Some(total + bytes));
+        }
+    });
 }

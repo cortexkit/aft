@@ -6,7 +6,7 @@ use subc_protocol::ErrorBody;
 use super::RouteIdentity;
 use crate::sandbox_spawn::AuthenticatedPrincipal;
 
-pub(super) const ALLOWED_TOOLS: &[&str] = &[
+pub const ALLOWED_TOOLS: &[&str] = &[
     "read",
     "aft_outline",
     "aft_zoom",

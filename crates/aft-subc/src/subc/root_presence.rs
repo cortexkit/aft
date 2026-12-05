@@ -10,7 +10,7 @@ pub(super) enum Observation {
 /// Completed directory checks. A failed stat is evidence of deletion only
 /// if the filesystem explicitly reports that the path does not exist.
 #[derive(Clone, Debug, Default)]
-pub(super) struct RootPresence {
+pub struct RootPresence {
     /// Increases with every probe; zero means no probe has finished.
     pub(super) generation: u64,
     pub(super) observations: HashMap<ProjectRootId, Observation>,

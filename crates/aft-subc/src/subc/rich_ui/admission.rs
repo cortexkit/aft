@@ -7,16 +7,16 @@ use subc_protocol::ErrorBody;
 use super::{authorization, schema};
 
 #[derive(Debug)]
-pub(crate) struct Operation {
-    pub(crate) entry: Value,
-    pub(crate) arguments: Value,
-    pub(crate) task: Option<String>,
+pub struct Operation {
+    pub entry: Value,
+    pub arguments: Value,
+    pub task: Option<String>,
 }
 
 impl Operation {
     /// Query translation runs after the policy route and viewed task have been
     /// resolved. Pages use their dedicated backend, not bash_status rendering.
-    pub(crate) fn translate_query(
+    pub fn translate_query(
         &self,
         task_id: Option<&str>,
         watch_sync_max_ms: u64,
@@ -69,12 +69,12 @@ impl Operation {
 
 /// Parse and validate the operation and arguments before looking up the
 /// session's policy route or consulting its database.
-pub(crate) fn prepare(name: &str, arguments: &Value) -> Result<Operation, ErrorBody> {
+pub fn prepare(name: &str, arguments: &Value) -> Result<Operation, ErrorBody> {
     let manifest = authorization::operation_policy();
     prepare_with_manifest(name, arguments, manifest.as_ref())
 }
 
-fn prepare_with_manifest(
+pub fn prepare_with_manifest(
     name: &str,
     arguments: &Value,
     manifest: Option<&Value>,
@@ -169,7 +169,7 @@ fn remote_target(name: &str, arguments: &Value) -> bool {
 }
 
 /// Ordinary v1 calls keep their shell, confinement and call-mode precedence.
-pub(crate) fn reject_non_carrier(arguments: &Value) -> Result<(), ErrorBody> {
+pub fn reject_non_carrier(arguments: &Value) -> Result<(), ErrorBody> {
     if arguments
         .as_object()
         .is_some_and(|args| args.contains_key("rich_ui_op"))
@@ -182,7 +182,3 @@ pub(crate) fn reject_non_carrier(arguments: &Value) -> Result<(), ErrorBody> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "admission/tests.rs"]
-mod tests;

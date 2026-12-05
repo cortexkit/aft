@@ -6,12 +6,12 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod admission;
 pub(crate) mod authorization;
-mod bash_output;
-mod bash_watch;
+pub(in crate::subc) mod bash_output;
+pub(in crate::subc) mod bash_watch;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod carrier;
 pub(crate) mod display;
-mod jcs_number;
+pub(in crate::subc) mod jcs_number;
 pub(crate) mod notices;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod operations;
@@ -20,4 +20,4 @@ pub(crate) mod records;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod schema;
 pub(super) mod session;
-mod session_reads;
+pub(in crate::subc) mod session_reads;

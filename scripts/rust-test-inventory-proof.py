@@ -404,16 +404,31 @@ def require_tool_provider_suite(entries: list[NextestEntry]) -> None:
         "subc::tool_provider::metadata_lane_tests::",
         "subc::tool_provider::tests::",
         "subc::tool_provider::versions::tests::",
-        "subc::tool_views::bus_tests::",
-        "subc::tool_views::checker::",
-        "subc::tool_views::revision_tests::",
-        "subc::tool_views::tests::",
     )
     names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "tool_provider"}
     missing = [family for family in families if not any(name.startswith(family) for name in names)]
     if missing:
         raise ValueError(f"aft-subc tool_provider integration inventory is missing families: {', '.join(missing)}")
     print(f"aft-subc tool_provider integration inventory lists {len(names)} tests.")
+
+
+def require_views_suite(entries: list[NextestEntry]) -> None:
+    # The source and archived inventories can agree even if both omitted an integration target.
+    families = (
+        "subc::rich_ui::",
+        "subc::task_scope_runtime::display_hook_tests::",
+        "subc::tool_provider::route_tests::",
+        "subc::tool_views::bus_tests::",
+        "subc::tool_views::checker::",
+        "subc::tool_views::revision_tests::",
+        "subc::tool_views::tests::",
+        "subc::views_idle_checkout_tests::",
+    )
+    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "views"}
+    missing = [family for family in families if not any(name.startswith(family) for name in names)]
+    if missing:
+        raise ValueError(f"aft-subc views integration inventory is missing families: {', '.join(missing)}")
+    print(f"aft-subc views integration inventory lists {len(names)} tests.")
 
 
 def verify_split_archives(
@@ -451,6 +466,7 @@ def verify_split_archives(
     require_health_status_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
     require_shells_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
     require_tool_provider_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
+    require_views_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
 
     lib_archive_all = parse_nextest_list(
         run_command(archive_command(lib_archive_path)),
@@ -846,6 +862,7 @@ require_consent_suite(nextest_shardable_entries)
 require_health_status_suite(nextest_shardable_entries)
 require_shells_suite(nextest_shardable_entries)
 require_tool_provider_suite(nextest_shardable_entries)
+require_views_suite(nextest_shardable_entries)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None

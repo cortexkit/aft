@@ -82,7 +82,7 @@ pub(super) fn program_reply_deadline() -> Instant {
     Instant::now() + RUN_PERMISSION_ALLOWANCE + UNDECLARED_REPLY_BUDGET
 }
 
-pub(super) fn held_frame(
+pub fn held_frame(
     ver: u8,
     route: RouteChannel,
     corr: u64,

@@ -131,7 +131,7 @@ impl DatabaseWaits {
             .is_some_and(|order| arrival < *order)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
 
@@ -375,7 +375,7 @@ impl DatabaseWaits {
     /// persist access settings, or a scoped worker's request whose saved
     /// confinement is not yet known. Failure and overflow are answered by the
     /// request's readiness refusal path without waiting.
-    pub(super) fn defer(
+    pub fn defer(
         &mut self,
         decoded: DecodedFrame,
         routes: &HashMap<RouteChannel, RouteIdentity>,

@@ -1,13 +1,6 @@
 //! Fixtures shared by daemon-edge unit tests.
 
-pub(super) use super::provider_fixtures::{bind_config_without_indexes, test_request_meta};
-
-pub(super) fn test_ctx() -> Arc<AppContext> {
-    Arc::new(crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        crate::config::Config::default(),
-    ))
-}
+pub(super) use super::provider_fixtures::{bind_config_without_indexes, test_ctx, test_request_meta};
 use super::*;
 use crate::protocol::{
     BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,

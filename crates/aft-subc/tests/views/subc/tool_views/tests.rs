@@ -84,17 +84,11 @@ fn patch_views_use_the_same_current_templates_as_opencode_one() {
     for (slot, source) in [
         (
             "row",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/subc/tool_views/patch.row.ui"
-            )),
+            include_str!("../../../../src/subc/tool_views/patch.row.ui"),
         ),
         (
             "page",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/subc/tool_views/patch.page.ui"
-            )),
+            include_str!("../../../../src/subc/tool_views/patch.page.ui"),
         ),
     ] {
         assert_eq!(
@@ -125,10 +119,9 @@ fn versioned_views_include_the_current_hashline_edit_schema() {
 
 #[test]
 fn every_shipped_pin_remains_servable() {
-    let baseline: BTreeMap<String, Shipped> = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../aft/tests/fixtures/tool_views/shipped-v1.json"
-    )))
+    let baseline: BTreeMap<String, Shipped> = serde_json::from_str(include_str!(
+        "../../../../../aft/tests/fixtures/tool_views/shipped-v1.json"
+    ))
     .unwrap();
     assert!(!baseline.is_empty());
     let pins: Vec<_> = baseline.keys().collect();
@@ -245,14 +238,12 @@ fn latest_views_use_the_current_catalog_and_preserve_the_record_schema() {
         );
         let mut history = entry.history.as_slice();
         let revised_page = match entry.tool.name.as_str() {
-            "write" => Some(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/subc/tool_views/write-rev8.page.ui"
-            ))),
-            "apply_patch" => Some(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/subc/tool_views/patch-rev8.page.ui"
-            ))),
+            "write" => Some(include_str!(
+                "../../../../src/subc/tool_views/write-rev8.page.ui"
+            )),
+            "apply_patch" => Some(include_str!(
+                "../../../../src/subc/tool_views/patch-rev8.page.ui"
+            )),
             _ => None,
         };
         if let Some(old_page) = revised_page {
@@ -357,18 +348,9 @@ fn latest_views_use_the_current_catalog_and_preserve_the_record_schema() {
         assert_eq!(
             revision7.template["page"]["source"],
             match entry.tool.name.as_str() {
-                "edit" => include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/src/subc/tool_views/edit.page.ui"
-                )),
-                "write" => include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/src/subc/tool_views/write-rev7.page.ui"
-                )),
-                _ => include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/src/subc/tool_views/patch-rev7.page.ui"
-                )),
+                "edit" => include_str!("../../../../src/subc/tool_views/edit.page.ui"),
+                "write" => include_str!("../../../../src/subc/tool_views/write-rev7.page.ui"),
+                _ => include_str!("../../../../src/subc/tool_views/patch-rev7.page.ui"),
             }
         );
     }
@@ -389,15 +371,13 @@ fn bash_views_keep_current_and_historical_pins_without_changing_record_schemas()
     ];
     let current_row = "1a2a68046bc6c164df66ec44b26680b7f250904b46bedf6df78f775491b359c5";
 
-    let base: BTreeMap<String, Shipped> = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../aft/tests/fixtures/tool_views/shipped-v1.json"
-    )))
+    let base: BTreeMap<String, Shipped> = serde_json::from_str(include_str!(
+        "../../../../../aft/tests/fixtures/tool_views/shipped-v1.json"
+    ))
     .unwrap();
-    let sample: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../aft/tests/fixtures/tool_views/phone-reader-tool-tail-v3/02-views.json"
-    )))
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../../aft/tests/fixtures/tool_views/phone-reader-tool-tail-v3/02-views.json"
+    ))
     .unwrap();
     let sample_schema = &sample["result"]["views"]
         .as_object()

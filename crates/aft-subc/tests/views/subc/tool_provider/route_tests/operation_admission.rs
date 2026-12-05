@@ -3,14 +3,14 @@ use crate::subc::persistence::DatabaseWaits;
 use crate::subc::rich_ui::{authorization, carrier};
 
 const MANIFEST: &[u8] =
-    include_bytes!("../../../../../aft/tests/fixtures/rich_ui/manifest.jcs.json");
+    include_bytes!("../../../../../../aft/tests/fixtures/rich_ui/manifest.jcs.json");
 
 #[tokio::test]
 async fn session_read_targets_keep_frozen_gate_and_step_five_refusals() {
     let _manifest = authorization::set_test_manifest_for_test(Some(MANIFEST.to_vec()));
     let (_dir, root) = test_support::test_root("session-read-targets");
     let cases: Vec<Value> = serde_json::from_slice(include_bytes!(
-        "../../../../../aft/tests/fixtures/rich_ui/target-arguments.json"
+        "../../../../../../aft/tests/fixtures/rich_ui/target-arguments.json"
     ))
     .unwrap();
     for case in cases {

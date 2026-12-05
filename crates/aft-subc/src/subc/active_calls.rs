@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) struct ToolCallCompletion {
+pub struct ToolCallCompletion {
     pub(super) text: String,
     pub(super) phase_trace: PhaseTrace,
 }
