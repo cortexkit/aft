@@ -69,6 +69,8 @@ try {
     & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
     Require-NativeSuccess 'Windows PowerShell host control'
+    $env:MXC_PROBE_PWSH = Join-Path $PSHOME 'pwsh.exe'
+    Write-Host "PowerShell runner shell: $($PSVersionTable.PSVersion); path=$env:MXC_PROBE_PWSH"
 
     # Compile both examples of the checked source release with its existing lockfile.
     $source = Join-Path $scratch 'mxc-1.2.0\src'

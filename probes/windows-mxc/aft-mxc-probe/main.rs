@@ -10,6 +10,7 @@ use mxc_sdk::v1::{
 
 mod lifecycle;
 mod memory;
+mod powershell;
 #[path = "../aft-mxc-guest/protocol.rs"]
 mod protocol;
 
@@ -196,6 +197,7 @@ fn suite(f: &Fixture) -> Result<i32> {
         return Ok(1);
     }
 
+    let mut peak_within_limit = None;
     let results = [
         check("cmd", || {
             expect(
@@ -278,10 +280,29 @@ fn suite(f: &Fixture) -> Result<i32> {
         check("foreground exit reaps its own descendant", || {
             lifecycle::foreground_exit(f)
         }),
-        check("job-object memory limit", || memory::verify(f)),
+        check("job-object memory limit", || {
+            peak_within_limit = Some(memory::verify(f)?);
+            Ok(())
+        }),
         check("kill MXC process tree", || lifecycle::kill_tree(f)),
     ];
-    Ok(i32::from(results.into_iter().any(|passed| !passed)))
+    let peak_ok = match peak_within_limit {
+        Some(within_limit) => check("job-object peak memory counter", || {
+            anyhow::ensure!(
+                within_limit,
+                "reported peak exceeded the configured job limit"
+            );
+            Ok(())
+        }),
+        None => {
+            println!("NOT RUN job-object peak memory counter: memory-limit check did not establish the observation");
+            false
+        }
+    };
+    let powershell_ok = !f.win32k_diagnostic || powershell::diagnose(f, &ps);
+    Ok(i32::from(
+        !peak_ok || !powershell_ok || results.into_iter().any(|passed| !passed),
+    ))
 }
 
 fn unchanged(f: &Fixture, file: &Path) -> Result<()> {
@@ -301,7 +322,7 @@ fn dispatch() -> Result<i32> {
             match s(0) {
                 "background-starter" => lifecycle::starter(&f)?,
                 "background-launcher" => lifecycle::launcher(&f)?,
-                _ => memory::launcher(&f)?,
+                _ => return memory::launcher(&f),
             }
             Ok(0)
         }
