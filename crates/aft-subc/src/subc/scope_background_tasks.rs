@@ -135,8 +135,8 @@ impl Observation {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Params {
-    scope: Selector,
+pub struct Params {
+    pub scope: Selector,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,7 +148,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn incomplete(reason: impl Into<String>) -> Self {
+    pub fn incomplete(reason: impl Into<String>) -> Self {
         Self {
             running: Vec::new(),
             complete: false,
@@ -243,7 +243,7 @@ pub fn authorize(params: &Value, principal: Option<&Principal>) -> Result<(), Re
 
 #[derive(Default)]
 pub struct Expected {
-    roots: Vec<ProjectRootId>,
+    pub roots: Vec<ProjectRootId>,
     sessions: Vec<PathBuf>,
 }
 

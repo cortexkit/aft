@@ -194,17 +194,45 @@ pub mod shells_bash {
         pub fn snapshot_without_pending_binds_for_test(&self) -> serde_json::Value {
             self.snapshot(&std::collections::HashMap::new())
         }
+
+        #[cfg(unix)]
+        pub fn register_completion_registry_for_test(
+            &self,
+            root: aft_engine::path_identity::ProjectRootId,
+            registry: aft_engine::bash_background::BgTaskRegistry,
+        ) {
+            self.completion_delivery
+                .registries
+                .lock()
+                .unwrap()
+                .insert(root, registry);
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn shipped_bash_pin_for_test() -> String {
+        implementation::tool_views::SHIPPED
+            .keys()
+            .find(|pin| pin.starts_with("tp1:bash:"))
+            .unwrap()
+            .clone()
     }
 
     pub use implementation::active_calls::RouteDetachPolicy;
+    pub use implementation::bash_elicitation::{
+        bash_elicitation_request_body, handle_bash_elicitation_reply, PendingBashAsk,
+        ReverseCorrKey,
+    };
     pub use implementation::bash_route_fixture::call_v1_bash;
     pub use implementation::detached_replay::{PushBuffer, SessionIdentities};
     pub use implementation::management::ManagementIdentity;
-    pub use implementation::management_dispatch::send_provider_error;
+    pub use implementation::management_dispatch::{management_response_body, send_provider_error};
+    pub use implementation::root_maintenance::RootMeta;
     pub use implementation::shell_route_fixtures::{
         completion_task, push_frame_task_id, route_identity, route_identity_with_harness,
         route_identity_with_trust,
     };
+    pub use implementation::writer::write_frame_contiguous;
     pub mod bash_wait_fixture {
         pub use super::implementation::bash::wait_fixture::{
             assert_deferred_wait_entrypoint, running_bash_stub,
@@ -213,6 +241,7 @@ pub mod shells_bash {
 
     pub mod bash {
         pub use super::super::bash::*;
+        pub use super::implementation::bash::handoff::build_detached_frame;
         #[cfg(unix)]
         pub use super::implementation::bash::stateful_module_drain_reply_for_test;
         pub use super::implementation::bash::timing_hooks::*;
@@ -221,12 +250,17 @@ pub mod shells_bash {
             bash_result_from_response, blocking_cap_handoff_response, cached_runon_launch_reply,
             copy_response, detach_held_bash_in_background, detach_held_bash_sync,
             foreground_runon_reply, held_bash_handoff_action, log_runon_refusal,
-            observe_completed_bash_result, observe_deferred_bash_wait, recheck_runon_capture,
+            observe_completed_bash_result, observe_deferred_bash_wait,
+            prepare_bash_elicitation_plan, provider_shell_selector, recheck_runon_capture,
             refuse_run_permission_ask, run_deferred_bash_wait, runner_head_route,
             send_ready_bash_result, settled_runon_launch_reply, startup_deadline_response,
             submit_deferred_bash, wait_for_bash_reply_deadline, BashDeferredCompletion,
             RouteBashCancel, REMOTE_ADMISSION_PENDING_NOTE,
         };
+    }
+
+    pub mod call_yield {
+        pub use super::implementation::call_yield::NotYieldable;
     }
 
     pub mod drain {

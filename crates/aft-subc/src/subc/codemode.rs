@@ -68,7 +68,7 @@ pub struct RunOwner {
 impl RunOwner {
     /// The carrier this call's call-ledger rows are recorded
     /// under: the run route's, never the owner route's.
-    pub(super) fn ledger_carrier(&self) -> String {
+    pub fn ledger_carrier(&self) -> String {
         tool_provider::ledger_carrier(&self.run_principal)
     }
 

@@ -168,7 +168,7 @@ pub struct BashCallClaim {
 impl BashCallClaim {
     /// Reserves the answer for deadline handoff. Queued polls must not finalize
     /// a second result after the handoff has observed and answered the call.
-    pub(super) fn claim_for_deadline_handoff(&self) -> bool {
+    pub fn claim_for_deadline_handoff(&self) -> bool {
         self.state
             .compare_exchange(
                 CLAIM_UNCLAIMED,
@@ -224,7 +224,7 @@ impl BashCallClaim {
         claimed
     }
 
-    pub(super) fn claimed_by_module_loop(&self) -> bool {
+    pub fn claimed_by_module_loop(&self) -> bool {
         self.state.load(Ordering::SeqCst) == CLAIM_MODULE_LOOP
     }
 

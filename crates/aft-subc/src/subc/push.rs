@@ -929,7 +929,7 @@ pub(super) fn coalesce_push_batch(
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct FanOutResult {
+pub struct FanOutResult {
     /// Channels matching the frame's project/session scope. Reliable Push frames
     /// that match a channel but hit writer backpressure are held in retry_buffer
     /// instead of being mistaken for detach replay.

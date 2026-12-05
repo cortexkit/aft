@@ -131,7 +131,7 @@ pub(super) struct FrameWriteTiming {
 /// Encode one complete frame into the existing reusable buffer and write it
 /// without interleaving bytes from another channel. Timing is collected only
 /// for tool responses, so Push and control frames add no clock reads.
-pub(super) async fn write_frame_contiguous<W>(
+pub async fn write_frame_contiguous<W>(
     writer: &mut W,
     frame: &Frame,
     body: &[u8],

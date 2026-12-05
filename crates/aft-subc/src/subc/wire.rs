@@ -252,7 +252,7 @@ impl WriterFrame {
         true
     }
 
-    pub(super) fn finish_ack_write(&mut self, written: bool) {
+    pub fn finish_ack_write(&mut self, written: bool) {
         let retracted = self
             .ack_receipt
             .as_ref()
@@ -284,7 +284,7 @@ impl WriterFrame {
         drop(self.finish_cancelled_call_notices(written));
     }
 
-    pub(super) fn finish_cancelled_call_notices(
+    pub fn finish_cancelled_call_notices(
         &mut self,
         written: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
@@ -658,11 +658,11 @@ impl WriterFrame {
         Ok(Some((projected.0, projected.1, policy, limit)))
     }
 
-    pub(super) fn frame(&self) -> &Frame {
+    pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
-    pub(super) fn body(&self) -> &[u8] {
+    pub fn body(&self) -> &[u8] {
         match &self.body_storage {
             WriterFrameBody::Owned => &self.frame.body,
             WriterFrameBody::SharedPush(body) => body,

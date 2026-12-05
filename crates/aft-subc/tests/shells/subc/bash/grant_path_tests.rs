@@ -132,11 +132,7 @@ async fn bash_progress_reaches_subc_origin_before_command_finishes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn deferred_bash_dispatch_records_the_call_schema_pin() {
-    let pin = super::super::tool_views::SHIPPED
-        .keys()
-        .find(|pin| pin.starts_with("tp1:bash:"))
-        .unwrap()
-        .clone();
+    let pin = aft_subc::testing::shells_bash::shipped_bash_pin_for_test();
     let (dir, root) = super::super::test_support::test_root("dispatch-schema-pin");
     let ctx = super::super::test_support::test_ctx();
     ctx.update_config(|config| {

@@ -42,7 +42,7 @@ impl State {
         }
     }
 
-    fn push(&mut self, change: Change) {
+    pub fn push(&mut self, change: Change) {
         self.sequence += 1;
         self.events.push_back(Event {
             sequence: self.sequence,

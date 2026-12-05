@@ -4,13 +4,17 @@ use aft_base::config::Config;
 use aft_base::protocol::{PushFrame, RawRequest, Response};
 use aft_base::subc_fake;
 use aft_engine::bash_background::notice_text as bash_notice_text;
-use aft_engine::context::{App, AppContext, Executor};
+use aft_engine::context::{App, AppContext, Executor, ProgressSender};
 use aft_engine::executor::{JobCancellation, Lane, PreExecutionCancelOutcome};
 use aft_engine::path_identity::ProjectRootId;
 use aft_engine::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};
-use aft_subc::subc::{run_subc_mode_for_test, SubcError, SubcTestLifecycleProbe};
+use aft_subc::subc::{
+    run_subc_mode_for_test, SubcError, SubcLifecycleEvent, SubcTestLifecycleProbe,
+};
 use aft_subc::testing::shells_bash::{
-    drain, send_provider_error, step_order, ManagementIdentity, PushBuffer, RouteDetachPolicy,
+    bash_elicitation_request_body, call_yield, drain, handle_bash_elicitation_reply,
+    management_response_body, send_provider_error, step_order, write_frame_contiguous,
+    ManagementIdentity, PendingBashAsk, PushBuffer, ReverseCorrKey, RootMeta, RouteDetachPolicy,
     SessionIdentities,
 };
 use aft_subc::testing::{
@@ -46,6 +50,9 @@ mod bash {
     use super::*;
     use aft_engine::bash_background::TaskIdentityAuth;
     pub(super) use aft_subc::testing::shells_bash::bash::*;
+    use aft_tools::commands::bash_orchestrate::{
+        with_capture_warning, REMOTE_INPUT_CAPTURE_WARNING,
+    };
 
     mod default_kill_tests;
     #[cfg(unix)]

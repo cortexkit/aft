@@ -626,7 +626,7 @@ impl StepOrder {
         registry.checks.contains_key(&request) || registry.waiters.contains_key(&request)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn next_ready(&self) -> DecodedFrame {
         self.next_dispatch().await.frame
     }

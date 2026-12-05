@@ -13,7 +13,7 @@ use retained_handoff::background_handoff_frame;
 pub(super) use retained_handoff::{background_handoff_result, person_detach_message};
 
 use super::*;
-mod handoff;
+pub(super) mod handoff;
 use self::handoff::build_detached_frame;
 pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
     matches!(tool, "bash" | "powershell")
@@ -61,10 +61,10 @@ pub struct RouteBashCancel {
     pub active_waits: usize,
 }
 
-pub(super) struct BashElicitationPlan {
-    pub(super) command: String,
-    pub(super) asks: Vec<crate::bash_permissions::PermissionAsk>,
-    pub(super) grants: Vec<String>,
+pub struct BashElicitationPlan {
+    pub command: String,
+    pub asks: Vec<crate::bash_permissions::PermissionAsk>,
+    pub grants: Vec<String>,
 }
 
 pub struct BashDeferredCompletion {
@@ -640,7 +640,7 @@ fn bash_settings_from_translated(args: &serde_json::Map<String, Value>) -> BashT
     }
 }
 
-pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<String, Value>) {
+pub fn provider_shell_selector(name: &str, args: &mut serde_json::Map<String, Value>) {
     // The public selector distinguishes PowerShell from the default bash;
     // `shell: "bash"` is not part of the bash tool's argument grammar.
     if name == "powershell" {
@@ -650,7 +650,7 @@ pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<Str
     }
 }
 
-pub(super) fn prepare_bash_elicitation_plan(
+pub fn prepare_bash_elicitation_plan(
     arguments: &Value,
     project_root: &Path,
 ) -> Result<BashElicitationPlan, crate::subc_translate::TranslateError> {

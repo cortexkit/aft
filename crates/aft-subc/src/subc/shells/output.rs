@@ -64,7 +64,7 @@ impl Chunker {
     pub fn read_offset(&self) -> u64 {
         self.offset + self.pending.len() as u64
     }
-    pub(super) fn append(&mut self, bytes: &[u8]) {
+    pub fn append(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
     }
 
@@ -104,7 +104,7 @@ impl Chunker {
     /// The mask callback reads surrounding bytes from the task's own file. Holding
     /// back the longest exact secret prevents a growing value from leaking
     /// before the halo contains its complete spelling.
-    pub(super) fn next<E>(
+    pub fn next<E>(
         &mut self,
         stream: &str,
         terminal: bool,

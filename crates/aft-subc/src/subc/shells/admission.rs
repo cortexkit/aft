@@ -4,8 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::{ErrorBody, Principal};
 
-pub(super) const OPERATIONS: [&str; 4] =
-    ["shells.list", "shells.watch", "shells.output", "aft.status"];
+pub const OPERATIONS: [&str; 4] = ["shells.list", "shells.watch", "shells.output", "aft.status"];
 
 pub fn is_request(body: &Value) -> bool {
     method(body).is_some_and(|method| OPERATIONS.contains(&method))
