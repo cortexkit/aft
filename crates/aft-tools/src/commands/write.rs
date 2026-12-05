@@ -270,9 +270,8 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     // GitHub #45.
     let rolled_back = write_result.rolled_back;
     let rollback_skipped = write_result.rollback_skipped_reason().is_some();
-    let final_content = write_result
-        .final_content(path.as_path())
-        .unwrap_or(content);
+    let observed_content = write_result.final_content(path.as_path());
+    let final_content = observed_content.unwrap_or(content);
     if existed && !rollback_skipped && original_bytes.as_ref() == final_content.as_bytes() {
         result["no_op"] = serde_json::json!(true);
     }
@@ -282,7 +281,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             &path.to_string_lossy(),
             None,
             if existed { original } else { Some("") },
-            Some(final_content),
+            observed_content,
             if existed { "modified" } else { "created" },
         );
     }

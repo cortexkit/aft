@@ -64,7 +64,7 @@ pub(super) fn append_bash_neutral_stop(entry: &mut Shipped) {
 }
 
 /// Adds the revision that moves a view onto the current catalog. Write and
-/// patch pages take their current sources in the same revision, since they use
+/// patch pages changed in the same revision, since they use
 /// parts only this catalog has: a write page shows the written file with
 /// `FileContent`, and a page about two or more files names each file in its
 /// `Diff`.
@@ -74,13 +74,25 @@ pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
         redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
     }
     let page = match entry.tool.name.as_str() {
-        "write" => Some(include_str!("write.page.ui")),
-        "apply_patch" => Some(include_str!("patch.page.ui")),
+        "write" => Some(include_str!("write-rev8.page.ui")),
+        "apply_patch" => Some(include_str!("patch-rev8.page.ui")),
         _ => None,
     };
     if let Some(page) = page {
         manifest.template["page"]["source"] = json!(page);
     }
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
+pub(super) fn append_current_file_page(entry: &mut Shipped) {
+    let page = match entry.tool.name.as_str() {
+        "write" => include_str!("write.page.ui"),
+        "patch" | "apply_patch" => include_str!("patch.page.ui"),
+        _ => return,
+    };
+    let mut manifest = entry.history.last().expect("shipped file view").clone();
+    manifest.template["page"]["source"] = json!(page);
     manifest.template_revision += 1;
     entry.history.push(manifest);
 }
