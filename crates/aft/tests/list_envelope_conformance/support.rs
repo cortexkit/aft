@@ -2675,6 +2675,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let subc_dir = manifest_path("../aft-subc/src");
     let parse_dir = manifest_path("../aft-parse/src");
     let compress_dir = manifest_path("../aft-compress/src");
+    let net_dir = manifest_path("../aft-net/src");
     let shell_dir = manifest_path("../aft-shell/src");
     let index_dir = manifest_path("../aft-index/src");
     let edit_dir = manifest_path("../aft-edit/src");
@@ -2687,6 +2688,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     paths.push(tools_dir.join("run_tool_call.rs"));
     paths.push(tools_dir.join("subc_format.rs"));
     paths.push(tools_dir.join("tool_output.rs"));
+    paths.push(net_dir.join("url_fetch.rs"));
     paths.push(shell_dir.join("output_store.rs"));
     paths.push(edit_dir.join("file_read_exact.rs"));
     paths.push(subc_dir.join("subc/bind_log.rs"));
@@ -2725,6 +2727,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| path.strip_prefix(&index_dir))
                 .or_else(|_| path.strip_prefix(&edit_dir))
                 .or_else(|_| path.strip_prefix(&compress_dir))
+                .or_else(|_| path.strip_prefix(&net_dir))
                 .unwrap_or(&path),
         );
         let lines = source.lines().collect::<Vec<_>>();

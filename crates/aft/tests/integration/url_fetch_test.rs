@@ -2,7 +2,7 @@ use super::helpers::AftProcess;
 use aft::context::AppContext;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
-use aft::url_fetch::{
+use aft_net::url_fetch::{
     cache_content_path_for_url, cache_meta_path_for_url, fetch_url_to_cache,
     is_private_ip_for_test, UrlFetchOptions,
 };

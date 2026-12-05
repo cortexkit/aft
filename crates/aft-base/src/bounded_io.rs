@@ -182,7 +182,9 @@ impl Budget {
         budget.deadline = budget.deadline.min(deadline);
         budget
     }
-    pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
+    // Public only so the aft-net URL fetcher can leave time for the caller to reply.
+    #[doc(hidden)]
+    pub fn deadline_before_reply(&self, margin: Duration) -> Instant {
         if self.reply_margin_kept {
             self.deadline
         } else {
