@@ -646,6 +646,12 @@ pub struct ResolvedRoot {
 #[derive(Clone)]
 struct HeldTextSource(crate::data_layer::host::TextSource);
 
+impl ResolvedRoot {
+    pub(crate) fn uses_held_checkout(&self) -> bool {
+        self.held_source.is_some()
+    }
+}
+
 impl std::fmt::Debug for HeldTextSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("HeldTextSource")

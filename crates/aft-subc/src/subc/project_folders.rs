@@ -62,6 +62,14 @@ fn approved_paths(
             (path.is_absolute()
                 && crate::path_identity::normalize_path(path) == canonical
                 && canonical.is_dir()
+                && record.file_id.as_deref().is_none_or(|approved| {
+                    aft_base::dir_identity::dir_identity(canonical).is_some_and(
+                        |(volume, index)| {
+                            let platform = if cfg!(windows) { "windows" } else { "unix" };
+                            approved == format!("{platform}:{volume}:{index}")
+                        },
+                    )
+                })
                 && home != Some(canonical)
                 && !aft_base::git_root_resolution::project_root_is_too_broad(
                     canonical,
@@ -137,6 +145,22 @@ pub(super) struct Projects {
 
 pub(super) type Holds = HashMap<ProjectRootId, HashSet<RouteChannel>>;
 
+#[derive(Debug)]
+pub(super) struct Bind {
+    id: u64,
+    cancellation: JobCancellation,
+    revoked: bool,
+}
+
+impl Bind {
+    pub(super) fn revoke(&mut self, root: &ProjectRootId, executor: &Executor) {
+        if !self.revoked {
+            self.revoked = true;
+            executor.cancel_job(root, &self.cancellation);
+        }
+    }
+}
+
 const INDEX_SESSION: &str = "aft-project-folder-index";
 
 pub(super) struct Runtime<'a> {
@@ -181,7 +205,7 @@ impl Drop for MeaningHold {
 pub(super) fn remove_route_hold(
     channel: RouteChannel,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    root_channels: &RootChannels,
+    root_channels: &mut RootChannels,
     pending: &HashMap<RouteChannel, PendingBind>,
     executor: &Arc<Executor>,
 ) {
@@ -195,15 +219,12 @@ pub(super) fn remove_route_hold(
 fn release(
     root: &ProjectRootId,
     meta: &mut RootMeta,
-    root_channels: &RootChannels,
+    root_channels: &mut RootChannels,
     pending: &HashMap<RouteChannel, PendingBind>,
     executor: &Arc<Executor>,
 ) {
-    meta.project_meaning = None;
-    if let Some((_, cancel)) = &meta.project_bind {
-        executor.cancel_job(root, cancel);
-    }
     if !root_channels.contains_key(root) && !root_quiesce::has_live_route_bind(root, pending) {
+        root_channels.remove(root);
         meta.note_activity();
         root_quiesce::quiesce_root(
             root,
@@ -212,6 +233,11 @@ fn release(
             QuiescedLsp::ReapInBackground,
             "project_folder_unheld",
         );
+    } else {
+        meta.project_meaning = None;
+        if let Some(bind) = &mut meta.project_bind {
+            bind.revoke(root, executor);
+        }
     }
 }
 
@@ -230,9 +256,13 @@ impl Projects {
         mut holds: Holds,
         routes: &HashMap<RouteChannel, RouteIdentity>,
         live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-        root_channels: &RootChannels,
+        root_channels: &mut RootChannels,
         pending: &HashMap<RouteChannel, PendingBind>,
     ) {
+        holds.retain(|_, channels| {
+            channels.retain(|channel| routes.contains_key(channel));
+            !channels.is_empty()
+        });
         let executor = runtime.executor;
         for (root, meta) in live_roots.iter_mut() {
             if !meta.project_holds.is_empty() && !holds.contains_key(root) {
@@ -248,15 +278,16 @@ impl Projects {
             let Some(meta) = live_roots.get_mut(&root) else {
                 continue;
             };
-            if !meta
-                .project_bind
-                .as_ref()
-                .is_some_and(|(current, _)| *current == id)
-            {
+            if !meta.project_bind.as_ref().is_some_and(|bind| bind.id == id) {
                 continue;
             }
-            meta.project_bind = None;
-            if meta.project_holds.is_empty() {
+            let bind = meta
+                .project_bind
+                .take()
+                .expect("completion matched the active job");
+            // A new hold can arrive after this configure lost its own hold.
+            // Only a new configure may let its actor start indexing again.
+            if bind.revoked || meta.project_holds.is_empty() {
                 if meta.unbound_quiesced && !root_quiesce::has_live_route_bind(&root, pending) {
                     root_quiesce::quiesce_unbound_root(&root, live_roots, executor);
                 }
@@ -272,11 +303,13 @@ impl Projects {
                 continue;
             }
             if let Some(ctx) = executor.actor_context(&root) {
-                let restore = meta.unbound_quiesced || meta.idle_artifacts_evicted;
+                let restore = ctx.subc_unbound_quiesced() || meta.idle_artifacts_evicted;
                 ctx.mark_subc_bound();
                 meta.reactivate_bound();
                 if restore {
                     crate::commands::configure::fence_subc_watcher_gap(&ctx);
+                }
+                if ctx.watcher_gap_pending() {
                     crate::commands::configure::restore_subc_watcher(ctx.clone());
                 }
                 if crate::commands::configure::ignore_rules_load_pending(&ctx) {
@@ -366,6 +399,9 @@ impl Projects {
         let (rx, cancel) = runtime.executor.submit_bind_cancellable_async(
             root.clone(), request_id.clone(), Arc::new(move |ctx| {
                 let error = |message: String| Response::error(&response_id, "config_divergence", message);
+                if ProjectRootId::from_path(target.as_path()).as_ref().ok() != Some(&target) {
+                    return error("project folder no longer names the approved directory".into());
+                }
                 let Ok(parsed) = harness.parse::<crate::harness::Harness>() else {
                     return error("invalid project folder harness".to_owned());
                 };
@@ -392,7 +428,11 @@ impl Projects {
                 response
             }),
         );
-        meta.project_bind = Some((id, cancel));
+        meta.project_bind = Some(Bind {
+            id,
+            cancellation: cancel,
+            revoked: false,
+        });
         let root = root.clone();
         self.binds
             .spawn(async move { (root, id, await_executor_response(rx, request_id).await) });

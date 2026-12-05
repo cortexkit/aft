@@ -1587,7 +1587,7 @@ struct RootMeta {
     /// cancels a route's own pending bind.
     identity_replay: Option<JobCancellation>,
     project_holds: HashSet<RouteChannel>,
-    project_bind: Option<(u64, JobCancellation)>,
+    project_bind: Option<project_folders::Bind>,
     project_meaning: Option<project_folders::MeaningHold>,
     project_retry_at: Option<Instant>,
 }
@@ -2285,7 +2285,6 @@ fn reap_idle_roots_with_presence(
             && !root_quiesce::has_live_route_bind(root_id, pending_binds)
         {
             meta.project_holds.clear();
-            meta.project_meaning = None;
             root_quiesce::quiesce_root(
                 root_id,
                 meta,
@@ -6226,6 +6225,7 @@ async fn run_module_loop_with_task_scopes(
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
+                let mut holds = project_folders.observe(&routes, connection_file_path);
                 let reap = reap_idle_roots_with_presence(
                     now,
                     &mut live_roots,
@@ -6238,6 +6238,7 @@ async fn run_module_loop_with_task_scopes(
                 root_presence.request(&live_roots);
                 for root_id in &reap.forgotten_deleted_roots {
                     project_folders.forget(root_id);
+                    holds.remove(root_id);
                     dispatch_path_metrics.mark_frame_loop_step("purge_deleted_root_residents", "", 0);
                     bg_unacked_keys_by_root.remove(root_id);
                     let reclaim_frames = purge_deleted_root_residents(
@@ -6282,12 +6283,11 @@ async fn run_module_loop_with_task_scopes(
                 if reap.evicted > 0 {
                     log::debug!("subc attach: reaped {} idle root(s)", reap.evicted);
                 }
-                let holds = project_folders.observe(&routes, connection_file_path);
                 project_folders.reconcile(project_folders::Runtime {
                     app: &shared_app, executor: &executor, dispatch, push: &push_senders,
                     standing: &standing_actor, storage: storage_dir,
                     user_config: user_config_path.as_deref(), settings: session.as_deref(),
-                }, holds, &routes, &mut live_roots, &root_channels, &pending_binds);
+                }, holds, &routes, &mut live_roots, &mut root_channels, &pending_binds);
                 dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
                 record_bg_runtime_from_snapshots(
                     &dispatch_path_metrics,

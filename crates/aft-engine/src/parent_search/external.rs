@@ -64,10 +64,7 @@ impl ExternalSearch {
         root: &Path,
     ) -> Option<Self> {
         let dispatch = SEARCH.get().copied()?;
-        if reader.watcher_gap_pending() {
-            return None;
-        }
-        let checkout = reader.data_checkout()?;
+        let checkout = reader.project_folder_checkout()?;
         checkout.view()?;
         Some(Self::query_engine(ctx, root, checkout, dispatch, true))
     }

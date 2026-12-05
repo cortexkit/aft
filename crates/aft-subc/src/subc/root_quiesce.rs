@@ -195,8 +195,8 @@ pub(super) fn quiesce_root(
             root_id.as_path().display()
         );
     }
-    if let Some((_, cancel)) = &meta.project_bind {
-        executor.cancel_job(root_id, cancel);
+    if let Some(bind) = &mut meta.project_bind {
+        bind.revoke(root_id, executor);
     }
     meta.project_meaning = None;
     let cancelled = if root_id.as_path().is_dir() {

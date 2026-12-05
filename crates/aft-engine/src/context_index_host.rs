@@ -20,16 +20,11 @@ impl IndexHost for AppContext {
         let Some(checkout) = self.data_checkout() else {
             return TextView::Unavailable;
         };
-        let (status, view) = checkout.checkout().status_view();
-        match (status.text, view) {
-            (PlaneStatus::Ready, Some(view)) => TextView::Ready(TextSource { view, checkout }),
-            (PlaneStatus::Building { .. }, _) => TextView::Building,
-            _ => TextView::Unavailable,
-        }
+        text_view(checkout)
     }
     fn held_text_source(&self, session: &str, path: &Path) -> Option<(PathBuf, TextSource)> {
         let (root, reader) = self.held_project_folder(session, path)?;
-        match reader.text_view() {
+        match text_view(reader.project_folder_checkout()?) {
             TextView::Ready(source) => Some((root, source)),
             _ => None,
         }
@@ -125,6 +120,15 @@ impl IndexHost for AppContext {
     }
     fn symbol_cache(&self) -> SharedSymbolCache {
         self.symbol_cache()
+    }
+}
+
+fn text_view(checkout: Arc<crate::data_layer::runtime::DataCheckout>) -> TextView {
+    let (status, view) = checkout.checkout().status_view();
+    match (status.text, view) {
+        (PlaneStatus::Ready, Some(view)) => TextView::Ready(TextSource { view, checkout }),
+        (PlaneStatus::Building { .. }, _) => TextView::Building,
+        _ => TextView::Unavailable,
     }
 }
 

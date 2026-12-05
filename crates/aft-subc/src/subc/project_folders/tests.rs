@@ -109,16 +109,27 @@ fn approved_records_only_and_no_home_or_volume_root() {
     let approved = make("approved");
     let unapproved = make("unapproved");
     let missing_record = make("missing-record");
+    let replaced = make("replaced");
     let home = make("home");
     let volume = ProjectRootId::from_path(approved.ancestors().last().unwrap())
         .unwrap()
         .into_path_buf();
-    let roots = [&*approved, &*unapproved, &*missing_record, &*home, &*volume];
+    let roots = [
+        &*approved,
+        &*unapproved,
+        &*missing_record,
+        &*replaced,
+        &*home,
+        &*volume,
+    ];
+    let mut stale = record(&replaced, "approved");
+    stale["fileId"] = json!("stale-filesystem-identity");
     let reply = catalog(
         &roots,
         &[
             record(&approved, "approved"),
             record(&unapproved, "unapproved"),
+            stale,
             record(&home, "approved"),
             record(&volume, "approved"),
         ],
@@ -214,7 +225,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         identity
     };
     let mut routes = HashMap::from([(channel_a, make("first")), (channel_b, make("second"))]);
-    let primary_channels = RootChannels::from(HashMap::from([(
+    let mut primary_channels = RootChannels::from(HashMap::from([(
         primary.clone(),
         HashSet::from([channel_a, channel_b]),
     )]));
@@ -254,7 +265,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         holds.clone(),
         &routes,
         &mut live,
-        &primary_channels,
+        &mut primary_channels,
         &pending,
     );
     let reader = executor.actor_context(&side).unwrap();
@@ -270,7 +281,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
             holds.clone(),
             &routes,
             &mut live,
-            &primary_channels,
+            &mut primary_channels,
             &pending,
         );
     }
@@ -279,7 +290,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     assert_eq!(projects.next_bind, 1, "the two chats share one configure");
     run_configure_tail_maintenance(&reader);
     while reader
-        .data_checkout()
+        .project_folder_checkout()
         .and_then(|checkout| checkout.view())
         .is_none()
     {
@@ -374,12 +385,85 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         .iter()
         .any(|row| row["root_id"] == json!(side.as_path()) && row["route_count"] == 2));
 
+    let added = create("added");
+    let entry = |root: &ProjectRootId| record(root.as_path(), "approved");
+    for (generation, keep_added) in [(2, true), (3, false)] {
+        let project = projects.projects.get_mut("project-one").unwrap();
+        let previous = project.snapshot.take().unwrap();
+        let reply = if keep_added {
+            catalog(
+                &[side.as_path(), added.as_path()],
+                &[entry(&side), entry(&added)],
+                generation,
+            )
+        } else {
+            catalog(&[side.as_path()], &[entry(&side)], generation)
+        };
+        let Change::Replace(snapshot) = refresh(
+            "project-one",
+            Some(previous.version),
+            std::future::ready(Ok(resolution(primary.as_path(), generation, "fixture"))),
+            std::future::ready(Ok(reply)),
+        )
+        .await
+        else {
+            panic!("a new generation must replace the hold set")
+        };
+        project.snapshot = snapshot;
+        let changed = projects.observe(&routes, Path::new("no-live-registry"));
+        projects.reconcile(
+            runtime(),
+            changed,
+            &routes,
+            &mut live,
+            &mut primary_channels,
+            &pending,
+        );
+        assert_eq!(
+            live[&added].project_holds.len(),
+            if keep_added { 2 } else { 0 }
+        );
+    }
+    while live[&added].project_bind.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "released configure did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        projects.reconcile(
+            runtime(),
+            holds.clone(),
+            &routes,
+            &mut live,
+            &mut primary_channels,
+            &pending,
+        );
+    }
+    assert!(live[&added].unbound_quiesced && live[&added].project_meaning.is_none());
+
     for (channel, is_last) in [(channel_a, false), (channel_b, true)] {
         routes.remove(&channel);
-        remove_route_hold(channel, &mut live, &primary_channels, &pending, &executor);
+        remove_route_hold(
+            channel,
+            &mut live,
+            &mut primary_channels,
+            &pending,
+            &executor,
+        );
         assert_eq!(live[&side].unbound_quiesced, is_last);
     }
     assert!(!reader.has_meaning_opener());
+    assert!(reader.project_folder_checkout().is_none());
+    let released = crate::commands::grep::handle_grep(
+        &req(
+            "grep",
+            json!({
+                "pattern": "held_folder_witness", "path": side.as_path(),
+            }),
+        ),
+        &caller,
+    );
+    assert_eq!(released.data["index_status"], "Fallback", "{released:?}");
     let after_idle = Instant::now() + IDLE_ROOT_TTL + Duration::from_secs(1);
     while !live[&side].idle_artifacts_evicted {
         assert!(
