@@ -966,9 +966,7 @@ pub struct RawIndexRoot {
 /// `invalid_index_roots` warning. Listing the names here only lets the
 /// Settings page show a fixed choice; parsing keeps the raw strings so
 /// resolution keeps its warn-and-ignore behavior.
-fn index_root_indexes_schema(
-    generator: &mut schemars::SchemaGenerator,
-) -> schemars::Schema {
+fn index_root_indexes_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let mut schema = <Vec<String> as schemars::JsonSchema>::json_schema(generator);
     let allowed: Vec<serde_json::Value> = crate::config::IndexKind::ALL
         .iter()
