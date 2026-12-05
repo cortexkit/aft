@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::Tier1FileMemo;
-use crate::parser::{detect_language, LangId};
+use crate::parser::{detect_language_any, downloaded, LangId};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct MetricCounts {
@@ -155,17 +155,20 @@ fn scan_file(path: &Path) -> (Option<FileFreshness>, CachedFileMetric) {
         super::source_text::source_scan_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
     let mut metric = CachedFileMetric {
         path: path.to_path_buf(),
-        language: language_key(path),
+        language: "unknown",
         loc: 0,
         skipped_reason: None,
         vanished: false,
     };
-    // Only a file whose bytes were read is memoised. A skip or a vanished file
-    // is rechecked on the next scan: a permission change alters neither mtime
-    // nor size, so a memoised failure would outlive the fix.
+    // Only successful reads with a definitive language verdict are memoised.
+    // Read access and grammar availability can change without a file edit.
     let freshness = match read_file_bytes(path) {
         MetricRead::Bytes(bytes) => {
             metric.loc = line_count_bytes(&bytes);
+            let Some(language) = language_key(path, &bytes) else {
+                return (None, metric);
+            };
+            metric.language = language;
             metadata
                 .as_ref()
                 .map(|metadata| freshness_from_metadata(metadata, Some(&bytes)))
@@ -326,8 +329,24 @@ fn display_path(project_root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn language_key(path: &Path) -> &'static str {
-    match detect_language(path) {
+/// `None` means classification could not finish, not that the language is unknown.
+fn language_key(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    let lang = detect_language_any(path, cfg!(feature = "wasm-grammars"));
+    if lang == Some(LangId::SystemVerilog) && downloaded::ambiguous_hdl_path(path) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Some("unknown");
+        };
+        return downloaded::confirm_hdl_source(path, text)
+            .ok()
+            .map(|confirmed| {
+                if confirmed {
+                    "systemverilog"
+                } else {
+                    "unknown"
+                }
+            });
+    }
+    Some(match lang {
         Some(LangId::TypeScript) => "typescript",
         Some(LangId::Tsx) => "tsx",
         Some(LangId::JavaScript) => "javascript",
@@ -356,6 +375,7 @@ fn language_key(path: &Path) -> &'static str {
         Some(LangId::Php) => "php",
         Some(LangId::Lua) => "lua",
         Some(LangId::Luau) => "luau",
+        Some(LangId::SystemVerilog) => "systemverilog",
         Some(LangId::Perl) => "perl",
         Some(LangId::Pascal) => "pascal",
         Some(LangId::R) => "r",
@@ -364,7 +384,7 @@ fn language_key(path: &Path) -> &'static str {
         Some(LangId::Toml) => "toml",
         Some(LangId::Nix) => "nix",
         None => "unknown",
-    }
+    })
 }
 
 #[cfg(debug_assertions)]
