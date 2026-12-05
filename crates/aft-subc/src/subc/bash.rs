@@ -5805,9 +5805,8 @@ mod grant_path_tests {
     fn foreground_background_and_pty_share_submit_deferred_spawn_path() {
         let source = include_str!("bash.rs");
         let submit = source
-            .split("pub(super) fn submit_deferred_bash")
-            .nth(1)
-            .and_then(|source| source.split("async fn run_deferred_bash_wait").next())
+            .split_once("fn submit_deferred_bash(")
+            .and_then(|(_, source)| source.split("async fn run_deferred_bash_wait").next())
             .expect("submit_deferred_bash source");
         assert_eq!(
             submit.matches("dispatch(raw_req, ctx)").count(),
