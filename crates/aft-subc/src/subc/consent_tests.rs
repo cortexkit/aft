@@ -4824,7 +4824,8 @@ async fn consent_scope_timed_out_probe_is_not_memoized() {
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     assert_eq!(directory_scope_probe_budget(), Duration::from_millis(250));
-    let dir = tempfile::tempdir().unwrap();
+    // macOS can put TMPDIR under /var/tmp, which cannot offer a folder grant.
+    let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
@@ -4834,24 +4835,23 @@ async fn consent_scope_timed_out_probe_is_not_memoized() {
     };
     let probes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&probes);
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let first = grant.clone();
-    let scope = tokio::task::spawn_blocking(move || {
-        directory_scope_with(&first, move |_, _| {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                release_rx.lock().unwrap().recv().unwrap();
-            }
-            Some(false)
-        })
-    })
-    .await
-    .unwrap();
-    assert_eq!(scope, grant, "timeout must fail toward the file-only grant");
-    assert_eq!(probes.load(Ordering::SeqCst), 1, "the timed-out probe ran");
-    release_tx.send(()).unwrap();
+    // Stall the filesystem helper before its checks, not the alias callback.
+    let gate = crate::bounded_io::stall_running_helper(&parent);
+    let scope = directory_scope_with(&grant, move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(false)
+    });
+    gate.reached
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the filesystem helper started before the scope deadline");
+    assert_eq!(scope, grant, "stalled probes must fail closed");
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    drop(gate);
     wait_for_scope_probe_idle().await;
     let count_before = probes.load(Ordering::SeqCst);
+    assert!(count_before > 0, "the late helper reached the alias check");
+    // The retry checks memoization, not helper scheduling or filesystem speed.
+    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let counter = Arc::clone(&probes);
     let sibling = AccessGrant {
         path: parent.join("sibling.txt"),
