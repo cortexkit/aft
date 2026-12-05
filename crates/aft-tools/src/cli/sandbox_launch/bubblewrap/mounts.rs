@@ -39,11 +39,40 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub fn take(profile: &SandboxProfile, executable: &Path) -> Result<Self, String> {
         let policy = profile.linux_mounts.as_ref().expect("local mount policy");
-        let mut snapshot = Self::from_policy(policy)?;
+        let (mut snapshot, credentials) = Self::from_policy(policy)?;
         if profile.mode != SandboxMode::Credentials {
             snapshot.add_role_mounts(profile, policy)?;
         }
-        snapshot.check_symlinked_controls(policy, &profile.writable_roots)?;
+        let check_mask_and_deferred_links =
+            matches!(profile.mode, SandboxMode::Standard | SandboxMode::Strict);
+        let credential_masks = if check_mask_and_deferred_links {
+            &credentials
+        } else {
+            &policy.credential_masks
+        };
+        let masks = credential_masks
+            .iter()
+            .chain(&policy.read_masks)
+            .collect::<BTreeSet<_>>();
+        let roots = &profile.writable_roots;
+        let unmasked = |path: &&PathBuf| !masks.contains(path);
+        snapshot.check_symlinked_paths(
+            policy.read_only.iter().filter(unmasked),
+            roots,
+            "control_symlink_replaceable_on_bwrap",
+        )?;
+        if check_mask_and_deferred_links {
+            snapshot.check_symlinked_paths(
+                policy.deferred_read_only.iter().filter(unmasked),
+                roots,
+                "deferred_read_only_symlink_replaceable_on_bwrap",
+            )?;
+            snapshot.check_symlinked_paths(
+                credential_masks,
+                roots,
+                "credential_symlink_replaceable_on_bwrap",
+            )?;
+        }
         if let Some(alias) = &policy.task_executable_alias {
             snapshot.add_task_executable_bind(profile, alias, executable)?;
         }
@@ -53,7 +82,7 @@ impl Snapshot {
         snapshot.finish()
     }
 
-    fn from_policy(policy: &LinuxMountPolicy) -> Result<Self, String> {
+    fn from_policy(policy: &LinuxMountPolicy) -> Result<(Self, Vec<PathBuf>), String> {
         let mut snapshot = Self {
             mounts: BTreeMap::new(),
             task_executable_bind: None,
@@ -83,7 +112,7 @@ impl Snapshot {
             }
             snapshot.add(path, false, "standard_control_target_absent_on_bwrap")?;
         }
-        Ok(snapshot)
+        Ok((snapshot, credentials))
     }
 
     fn finish(mut self) -> Result<Self, String> {
@@ -95,7 +124,7 @@ impl Snapshot {
 
     #[cfg(test)]
     pub fn take_policy(policy: &LinuxMountPolicy) -> Result<Self, String> {
-        Self::from_policy(policy)?.finish()
+        Self::from_policy(policy)?.0.finish()
     }
 
     fn add_task_executable_bind(
@@ -360,6 +389,7 @@ impl Snapshot {
         if target == Path::new("/") {
             return Err("cannot mask or make the bubblewrap root read-only".into());
         }
+        // Masks cover pathnames, not every name that refers to the same file.
         let mount = match (mask, metadata.is_dir()) {
             (true, true) => Mount::EmptyDir,
             // Sockets, like regular files, can be covered by a file mount.
@@ -388,26 +418,17 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Bubblewrap binds follow symlinks, so a protected path reached through a
-    /// symlink is mounted read-only at the link's target. The link itself stays
-    /// an ordinary entry in its directory. When that directory is writable, the
-    /// command can delete the link and put its own file or folder in its place,
-    /// which Git and later launches would then read. A bind mount cannot cover
-    /// the link without also making its whole directory read-only (Git still has
-    /// to write `.git/index` and its lock files), so refuse the launch inside
-    /// writable roots and report the gap for paths elsewhere, such as dotfiles
-    /// that a dotfile manager links into the home directory.
-    fn check_symlinked_controls(
+    /// Mounts protect the resolved target, not the symlink's directory entry.
+    /// Read-only controls and credential masks also need to prevent changing
+    /// which file the name refers to. A pure read mask only hides the original
+    /// content, so changing the name does not undo that mask.
+    fn check_symlinked_paths<'a>(
         &mut self,
-        policy: &LinuxMountPolicy,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
         writable_roots: &[PathBuf],
+        report: &str,
     ) -> Result<(), String> {
-        let masks = policy
-            .credential_masks
-            .iter()
-            .chain(&policy.read_masks)
-            .collect::<BTreeSet<_>>();
-        for path in policy.read_only.iter().filter(|path| !masks.contains(path)) {
+        for path in paths {
             let root = writable_roots
                 .iter()
                 .filter(|root| path.starts_with(root))
@@ -421,10 +442,7 @@ impl Snapshot {
                     link.display()
                 ));
             }
-            self.unenforced.push(format!(
-                "control_symlink_replaceable_on_bwrap:{}",
-                link.display()
-            ));
+            self.unenforced.push(format!("{report}:{}", link.display()));
         }
         Ok(())
     }

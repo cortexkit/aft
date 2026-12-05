@@ -1871,6 +1871,77 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_nested_denies_and_masks_render_rules_for_both_paths() {
+        use aft::config::SandboxMode;
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let task = root.join("task");
+        let tree = root.join("tree");
+        let tree_link = project.join("tree-link");
+        let credential = root.join("credential");
+        let credential_link = project.join("credential-link");
+        let read_mask = root.join("read-mask");
+        let read_mask_link = project.join("read-mask-link");
+        for dir in [&project, &task, &tree] {
+            fs::create_dir(dir).unwrap();
+        }
+        for file in [&credential, &read_mask] {
+            fs::write(file, b"seed").unwrap();
+        }
+        symlink(&tree, &tree_link).unwrap();
+        symlink(&credential, &credential_link).unwrap();
+        symlink(&read_mask, &read_mask_link).unwrap();
+
+        for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+            let mut profile = SandboxProfile::build(
+                vec![project.clone()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                task.clone(),
+            )
+            .unwrap();
+            profile.mode = mode;
+            profile.write_deny_nested.push(tree_link.clone());
+            profile.write_deny.push(credential_link.clone());
+            profile.read_deny = vec![credential_link.clone(), read_mask_link.clone()];
+            let source = render_profile(&profile.canonicalize_for_launch().unwrap()).unwrap();
+
+            for path in [&tree, &tree_link, &credential, &credential_link] {
+                let filter = match mode {
+                    SandboxMode::Standard if path == &tree || path == &tree_link => {
+                        format!("(require-all {})", relaxed_filter(path, false).unwrap())
+                    }
+                    SandboxMode::Standard => relaxed_filter(path, false).unwrap(),
+                    _ => format!("(subpath \"{}\")", escape_path(path).unwrap()),
+                };
+                assert!(
+                    source.contains(&format!("(deny file-write* {filter})\n")),
+                    "{mode}: {path:?}\n{source}"
+                );
+            }
+            for path in [&credential, &credential_link, &read_mask, &read_mask_link] {
+                let filter = if mode == SandboxMode::Standard {
+                    relaxed_filter(path, false).unwrap()
+                } else {
+                    format!("(literal \"{}\")", escape_path(path).unwrap())
+                };
+                assert!(
+                    source.contains(&format!("(deny file-read* {filter})\n")),
+                    "{mode}: {path:?}\n{source}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn secret_floor_denies_follow_enclosing_write_allow() {
         let root = tempfile::tempdir().expect("temp root");
