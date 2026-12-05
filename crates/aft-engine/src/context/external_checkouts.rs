@@ -59,12 +59,19 @@ impl AppContext {
         path: &Path,
         tool: super::WorkerSearchTool,
     ) -> Result<PathBuf, crate::protocol::Response> {
+        // A plugin can allocate an approval ticket during validation. Other
+        // routes only return a refusal to their dispatcher, so the caller
+        // can honor an existing allow-once grant without issuing a new ask.
+        let allow_approval = !matches!(
+            crate::access_policy::current_ask_route(),
+            crate::access_policy::AskRoute::Plugin { .. }
+        );
         self.validate_read_path_with_approval(
             request,
             session,
             path,
             super::ReadPathPurpose::Search(tool),
-            false,
+            allow_approval,
         )
     }
 
