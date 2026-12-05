@@ -2,7 +2,7 @@ use super::fake::golden;
 use super::*;
 
 #[allow(unused_imports)]
-pub(crate) use aft_base::secret::transport::tests::*;
+pub(crate) use aft_net::secret::transport::tests::*;
 
 #[test]
 fn secret_use_standalone_cannot_construct_a_module_transport_and_keeps_unavailable_vault() {

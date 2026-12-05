@@ -168,10 +168,6 @@ pub(crate) use aft_engine::sandbox_spawn;
 pub(crate) use aft_engine::scoped_key;
 #[cfg(test)]
 pub(crate) use aft_engine::search_index;
-pub(crate) use aft_engine::secret;
-#[cfg(test)]
-#[cfg(not(all(test, unix)))]
-pub(crate) use aft_engine::secret_proxy;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
 pub(crate) use aft_engine::standing_roots;
@@ -182,10 +178,14 @@ pub(crate) use aft_engine::test_bridge::test_env;
 #[cfg(test)]
 pub(crate) use aft_engine::test_bridge::test_storage;
 #[cfg(test)]
-pub(crate) use aft_engine::url_fetch;
-#[cfg(test)]
 pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_ledger;
+pub(crate) use aft_net::secret;
+#[cfg(test)]
+#[cfg(not(all(test, unix)))]
+pub(crate) use aft_net::secret_proxy;
+#[cfg(test)]
+pub(crate) use aft_net::url_fetch;
 pub(crate) use aft_tools::{
     commands, data_layer, response_finalize, run_tool_call, subc_format, subc_translate,
     tool_output,
@@ -202,13 +202,13 @@ pub(crate) mod fake_lsp_test_helper;
 
 #[cfg(all(test, unix))]
 mod secret_proxy {
-    pub(crate) use aft_engine::secret_proxy::*;
+    pub(crate) use aft_net::secret_proxy::*;
 
     mod tests {
         // The proxy client starts the current harness with this exact test name.
         #[test]
         fn client_child() {
-            aft_base::secret_proxy::tests::client_child();
+            aft_net::secret_proxy::tests::client_child();
         }
     }
 }

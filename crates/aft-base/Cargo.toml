@@ -20,7 +20,6 @@ secret-test-fake = []
 
 [dependencies]
 aft-store = { path = "../aft-store", version = "0.69.0" }
-secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -38,31 +37,18 @@ blake3 = "1"
 tempfile = "3"
 filetime = { version = "0.2", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-zeroize = "1"
 bytes = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
-tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
-futures-util = "0.3"
-async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
-rcgen = "0.13"
 cortexkit-paths = "0.1"
 cortexkit-store-types = "=0.2.2"
 glob = "0.3"
 which = "7"
 url = "2"
-base64 = "0.22"
 memchr = "2"
 rayon = "1"
 reqwest.workspace = true
-tower-layer = "0.3"
-tower-service = "0.3"
 rustls.workspace = true
 rustls-platform-verifier = "0.6"
-htmd = "0.5.4"
-markup5ever_rcdom = "0.38"
 cortexkit-role-tool-provider = "=0.15.26"
 schemars = "1"
 subc-protocol = "=0.39.2"
@@ -83,9 +69,6 @@ tikv-jemallocator = { version = "=0.6.1", features = ["background_threads", "unp
 tikv-jemalloc-ctl = { version = "=0.6.1", features = ["stats"] }
 tikv-jemalloc-sys = "=0.6.1"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-libproc = "0.14"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -103,7 +86,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 crc32fast = "1"
-flate2 = "1.1"
 tempfile = "3"
 filetime = "0.2"
 subc-transport = "=0.19.0"

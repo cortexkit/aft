@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)'
 
 [features]
 test-timing-hooks = ["aft-base/test-timing-hooks", "aft-engine/test-timing-hooks"]
-test-hooks = ["aft-base/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks"]
+test-hooks = ["aft-base/test-hooks", "aft-net/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks"]
 # Lets the facade's test executable exercise runner notice delivery and recovery.
 test-runner-notice-fixtures = []
 
@@ -25,6 +25,7 @@ test-runner-notice-fixtures = []
 aft-tools = { path = "../aft-tools", version = "=0.69.0" }
 aft-engine = { path = "../aft-engine", version = "=0.69.0" }
 aft-base = { path = "../aft-base", version = "0.69.0" }
+aft-net = { path = "../aft-net", version = "0.69.0" }
 aft-compress = { path = "../aft-compress", version = "0.69.0" }
 aft-db = { path = "../aft-db", version = "0.69.0" }
 aft-store = { path = "../aft-store", version = "0.69.0" }
@@ -112,6 +113,7 @@ cortexkit-occipital-registry = "=0.1.8"
 aft-tools = { path = "../aft-tools", version = "=0.69.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.69.0", features = ["test-support"] }
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.69.0", features = ["test-support"] }
 aft-compress = { path = "../aft-compress", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"

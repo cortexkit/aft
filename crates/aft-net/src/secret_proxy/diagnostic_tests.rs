@@ -62,7 +62,7 @@ macro_rules! reason_test {
                 SecretProxy::start(config(Vault::new(), 443, &[("hetzner", Location::Bearer)]))
                     .unwrap();
             proxy.state.install("hetzner", K1).unwrap();
-            let (_, lines) = crate::logging::capture_log_lines(|| {
+            let (_, lines) = aft_base::logging::capture_log_lines(|| {
                 log_refusal(
                     &proxy.state,
                     Reason::$reason,
@@ -130,7 +130,7 @@ fn diagnostic_metadata_is_scrubbed_and_quoted() {
         SecretProxy::start(config(Vault::new(), 443, &[("hetzner", Location::Bearer)])).unwrap();
     proxy.state.install("hetzner", K1).unwrap();
     let key = std::str::from_utf8(K1).unwrap();
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_base::logging::capture_log_lines(|| {
         log_refusal(
             &proxy.state,
             Reason::HostMismatch,

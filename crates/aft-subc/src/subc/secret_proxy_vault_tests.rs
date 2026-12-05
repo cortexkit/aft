@@ -4,10 +4,10 @@
 use crate::secret::transport::fake::FakeClaustrum;
 use crate::secret::ConsentOutcome;
 use crate::secret_proxy::SecretProxy;
-use aft_base::secret_proxy::tests::{Client, Server, K1, MARKER};
+use aft_net::secret_proxy::tests::{Client, Server, K1, MARKER};
 use serde_json::json;
 
-use aft_base::secret_proxy::tests::vault_tests::{
+use aft_net::secret_proxy::tests::vault_tests::{
     condition, live_config, record, Clock, PhoneGuard,
 };
 

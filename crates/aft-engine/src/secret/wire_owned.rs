@@ -1,4 +1,4 @@
-pub use aft_base::secret::wire_owned::*;
+pub use aft_net::secret::wire_owned::*;
 
 #[cfg(test)]
 #[allow(unused_imports)]

@@ -432,7 +432,7 @@ impl Drop for Waiter<'_> {
             }
         }
         if !self.card.cancel.is_cancelled() {
-            crate::slog_info!(
+            slog_info_at!("aft_base::secret::consent",
                 "secret consent waiter dropped; card kept until expiry: request_id={:?} expires_at_ms={}",
                 self.request_id,
                 self.card.expires,
@@ -442,7 +442,7 @@ impl Drop for Waiter<'_> {
 }
 
 fn scope_inventory_changed() {
-    crate::scope_watch_events::changed(crate::scope_watch_events::Source::Parked);
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Parked);
 }
 
 async fn run_card(
@@ -544,7 +544,8 @@ pub(crate) async fn wait_consent_with_code(
                     return (ConsentOutcome::Expired, None);
                 }
                 if card.is_pending() {
-                    crate::slog_info!(
+                    slog_info_at!(
+                        "aft_base::secret::consent",
                         "secret consent retry attached to existing card: request_id={:?}",
                         request.request_id,
                     );

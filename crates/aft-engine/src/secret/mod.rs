@@ -1,4 +1,4 @@
-pub use aft_base::secret::*;
+pub use aft_net::secret::*;
 
 #[cfg(test)]
 pub mod transport;

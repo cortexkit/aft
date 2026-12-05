@@ -16,8 +16,9 @@ crates/aft-index/      Search, indexes, embeddings and file watchers
 crates/aft-inspect/    Inspection, language servers and alert state
 crates/aft-github/     GitHub reads, the gh shim and the worker broker client and protocol
 crates/aft-shell/      Shell tasks, sandbox spawning, remote execution and worker broker provisioning
-crates/aft-base/       Shared foundation: protocol, config, executor, secrets and locks
+crates/aft-base/       Shared foundation: protocol, config, executor and locks
 crates/aft-compress/   Shell output compressors, filter registry and built-in TOML filters
+crates/aft-net/        URL fetching, secret consent and the local secret proxy
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
 crates/aft-store/      Index store formats: segments, family lifecycle, text, content records, call graph, vectors
@@ -86,7 +87,7 @@ at their existing `aft_engine::` paths:
   rewrites, `bash_changed_files.rs` connects shell changes to file watchers, and
   `data_layer/` connects index exactness checks to the context.
 - Runtime features: `parent_search/` coordinates child repositories,
-  `page_collect/` builds page snapshots, and `secret/` connects secret handling
+  `page_collect/` builds page snapshots, and `secret/` re-exports secret handling
   to the project runtime.
 
 The engine tests composed area behavior. Dependency-direction and source-input
@@ -104,7 +105,8 @@ Area implementations and their unit tests live below the engine, in:
 | `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/` and `synapse_embed/` for embeddings; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
 | `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for alerts |
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs` and the broker client in `gh_shim_worker_broker.rs` |
-| `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from the base crate |
+| `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` |
+| `crates/aft-net/src/` | `url_fetch.rs` and its fetch and HTML helpers, `secret/` for vault and consent, `secret_proxy/` for the local proxy |
 
 ## `packages/`
 

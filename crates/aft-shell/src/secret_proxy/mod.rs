@@ -1,4 +1,4 @@
-pub use aft_base::secret_proxy::*;
+pub use aft_net::secret_proxy::*;
 
 #[cfg(test)]
 #[allow(unused_imports)]

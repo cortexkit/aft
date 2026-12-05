@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::lang_id::language_by_extension;
+use aft_base::lang_id::language_by_extension;
 
 #[path = "url_html_refresh.rs"]
 mod html_refresh;
@@ -265,7 +265,7 @@ impl FetchDeadline {
     fn for_current_call() -> Self {
         let now = Instant::now();
         let ceiling = now + URL_FETCH_CEILING;
-        let at = match crate::bounded_io::current() {
+        let at = match aft_base::bounded_io::current() {
             Some(budget) => budget
                 .deadline_before_reply(URL_REPLY_MARGIN)
                 .checked_sub(URL_READ_BACK_RESERVE)
@@ -273,7 +273,7 @@ impl FetchDeadline {
                 .clamp(now, ceiling),
             None => ceiling,
         };
-        let at = crate::work_deadline::current().map_or(at, |work_deadline| {
+        let at = aft_base::work_deadline::current().map_or(at, |work_deadline| {
             let reserved = work_deadline
                 .checked_sub(URL_READ_BACK_RESERVE)
                 .unwrap_or(now);
@@ -350,8 +350,8 @@ struct CacheMeta {
 /// Keep room to send the reply, including when the caller's reply window is
 /// shorter than its filesystem budget. Batch calls reserve the margin once.
 pub fn document_work_deadline() -> Option<Instant> {
-    let filesystem =
-        crate::bounded_io::current().map(|budget| budget.deadline_before_reply(URL_REPLY_MARGIN));
+    let filesystem = aft_base::bounded_io::current()
+        .map(|budget| budget.deadline_before_reply(URL_REPLY_MARGIN));
     let reply = crate::secret::call_context::current_fetch_reply_deadline()
         .map(|at| at.checked_sub(URL_REPLY_MARGIN).unwrap_or(at));
     filesystem.into_iter().chain(reply).min()
@@ -578,7 +578,7 @@ fn cache_checks() -> &'static std::sync::Mutex<HashMap<FailureKey, Arc<CacheChec
 fn cache_check_deadline() -> Instant {
     let now = Instant::now();
     let ceiling = now + URL_FETCH_CEILING;
-    match crate::bounded_io::current() {
+    match aft_base::bounded_io::current() {
         Some(budget) => budget
             .deadline_before_reply(URL_REPLY_MARGIN)
             .clamp(now, ceiling),
@@ -685,7 +685,7 @@ fn download_to_cache(
     }
 
     let dir = cache_dir(storage_dir);
-    crate::private_storage::open_dir(storage_dir, &dir).map_err(|error| {
+    aft_base::private_storage::open_dir(storage_dir, &dir).map_err(|error| {
         UrlFetchError::new(format!(
             "Failed to create URL cache directory {}: {error}",
             dir.display()
@@ -908,10 +908,10 @@ pub fn create_secret_fetch_dir(storage_dir: &Path) -> Result<PathBuf, UrlFetchEr
             parent.display()
         ))
     };
-    crate::private_storage::open_dir(storage_dir, &parent).map_err(failed)?;
+    aft_base::private_storage::open_dir(storage_dir, &parent).map_err(failed)?;
     let dir = parent.join(random_nonce());
     // `create_dir` fails when the folder exists, so no other call shares it.
-    crate::private_storage::create_dir(&dir).map_err(failed)?;
+    aft_base::private_storage::create_dir(&dir).map_err(failed)?;
     Ok(dir)
 }
 
@@ -959,7 +959,7 @@ impl SecretFetch {
 
 #[derive(Clone, Default)]
 pub struct SecretFetchCancellation {
-    job: Option<crate::executor::JobCancellation>,
+    job: Option<aft_base::executor::JobCancellation>,
     deadline: Option<Instant>,
     #[cfg(all(unix, any(test, feature = "test-support")))]
     clock: Option<ReplyClock>,
@@ -967,7 +967,7 @@ pub struct SecretFetchCancellation {
 impl SecretFetchCancellation {
     pub fn for_current_call(_options: &UrlFetchOptions) -> Self {
         Self {
-            job: crate::executor::current_job_cancellation(),
+            job: aft_base::executor::current_job_cancellation(),
             deadline: crate::secret::call_context::current_fetch_reply_deadline(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             clock: _options.reply_clock_for_test.clone(),
@@ -1187,11 +1187,11 @@ fn fetch_with_secrets(
         // Approval is a separate person-wait budget, not network time.
         let waited = waiting.elapsed();
         deadline.at += waited;
-        crate::bounded_io::exclude_secret_approval_wait(waited);
-        if crate::work_deadline::current().is_some() {
+        aft_base::bounded_io::exclude_secret_approval_wait(waited);
+        if aft_base::work_deadline::current().is_some() {
             // Credit the approval wait to the active work budget without
             // extending the absolute reply window or an enclosing deadline.
-            crate::work_deadline::exclude_wait(waited, document_work_deadline());
+            aft_base::work_deadline::exclude_wait(waited, document_work_deadline());
             check_document_work_deadline()?;
         }
         let sent = send_request(
@@ -1394,7 +1394,7 @@ fn fetch_with_secrets(
 }
 
 fn write_secret_document(path: &Path, bytes: &[u8]) -> Result<(), UrlFetchError> {
-    crate::private_storage::write(path, bytes).map_err(|error| {
+    aft_base::private_storage::write(path, bytes).map_err(|error| {
         UrlFetchError::new(format!(
             "Failed to write placeholder fetch document {}: {error}",
             path.display()
@@ -2084,7 +2084,7 @@ pub fn html_refresh_target(path: &Path) -> Option<String> {
     // Read the sidecar through the isolated bounded helper. A read that marks
     // the folder as safe for direct reads would let the document read that
     // follows skip its own protection against a stalled filesystem.
-    let contents = crate::bounded_io::run(&path.with_extension("meta.json"), None, |meta| {
+    let contents = aft_base::bounded_io::run(&path.with_extension("meta.json"), None, |meta| {
         fs::read(meta)
     })
     .ok()?;
@@ -2182,6 +2182,7 @@ fn rewrite_url_for_fetch(url: &Url) -> Url {
         .expect("raw content host should be a valid URL host");
     rewritten.set_path(&raw_path);
     log::debug!(
+        target: "aft_base::url_fetch",
         "url_fetch: rewriting web-view URL to raw content: {} -> {}",
         original,
         rewritten
@@ -2550,7 +2551,7 @@ fn build_client(
 
     let tls_config = match &options.tls_config {
         Some(config) => config.clone(),
-        None => crate::platform_tls::client_config().map_err(|error| {
+        None => aft_base::platform_tls::client_config().map_err(|error| {
             UrlFetchError::new(format!("Failed to configure URL fetch TLS: {error}"))
         })?,
     };
@@ -3168,7 +3169,7 @@ fn convert_html_body_to_markdown(
 }
 
 fn check_document_work_deadline() -> Result<(), UrlFetchError> {
-    if crate::work_deadline::expired() {
+    if aft_base::work_deadline::expired() {
         return Err(UrlFetchError::new(
             "URL document processing deadline elapsed",
         ));
@@ -3661,7 +3662,7 @@ fn atomic_write(
     options: &UrlFetchOptions,
 ) -> Result<(), UrlFetchError> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    crate::private_storage::create_dir_all(parent).map_err(|error| {
+    aft_base::private_storage::create_dir_all(parent).map_err(|error| {
         UrlFetchError::new(format!(
             "Failed to create URL cache parent {}: {error}",
             parent.display()
@@ -3681,7 +3682,7 @@ fn atomic_write(
     ));
 
     let write_result = (|| -> io::Result<()> {
-        let mut file = crate::private_storage::create(&tmp_path)?;
+        let mut file = aft_base::private_storage::create(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         Ok(())
@@ -4432,7 +4433,7 @@ mod tests {
             drop(accepted);
         });
         let url = format!("http://{addr}/v1?key=fetch-secret-key%2F0123456789%2Babc");
-        crate::platform_tls::install_default_provider();
+        aft_base::platform_tls::install_default_provider();
         let error = Client::builder()
             .timeout(Duration::from_millis(300))
             .build()
@@ -4531,7 +4532,7 @@ mod fetch_times_tests {
         url: &str,
         storage: &Path,
     ) -> (Result<PathBuf, UrlFetchError>, UrlFetchTimes) {
-        let _call = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(budget)));
+        let _call = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(budget)));
         let scope = timing::begin();
         let result = fetch_url_to_cache(url, storage, local());
         let times = scope.finish().expect("the fetch was counted");
@@ -4659,15 +4660,15 @@ mod secret_audit_regressions {
     }
     #[test]
     fn approval_wait_preserves_the_fetch_and_read_back_network_budget() {
-        let _scope = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
+        let _scope = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(
             Duration::from_secs(25),
         )));
-        let before = crate::bounded_io::current().unwrap().deadline;
+        let before = aft_base::bounded_io::current().unwrap().deadline;
         let deadline = FetchDeadline::for_current_call();
         let person_wait = Duration::from_secs(360);
-        crate::bounded_io::exclude_secret_approval_wait(person_wait);
+        aft_base::bounded_io::exclude_secret_approval_wait(person_wait);
         assert_eq!(
-            crate::bounded_io::current().unwrap().deadline,
+            aft_base::bounded_io::current().unwrap().deadline,
             before + person_wait
         );
         assert_eq!(deadline.allowed, URL_FETCH_CEILING);

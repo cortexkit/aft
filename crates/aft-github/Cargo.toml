@@ -13,11 +13,12 @@ autotests = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 
 [features]
-test-support = ["aft-base/test-support", "aft-db/test-support", "dep:tempfile"]
+test-support = ["aft-base/test-support", "aft-net/test-support", "aft-db/test-support", "dep:tempfile"]
 test-hooks = []
 
 [dependencies]
 aft-base = { path = "../aft-base", version = "0.69.0" }
+aft-net = { path = "../aft-net", version = "0.69.0" }
 aft-db = { path = "../aft-db", version = "0.69.0" }
 aft-edit = { path = "../aft-edit", version = "0.69.0" }
 aft-store = { path = "../aft-store", version = "0.69.0" }
@@ -49,6 +50,7 @@ which = "7"
 
 [dev-dependencies]
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
 graphql-parser = "0.4.1"
 tempfile = "3"

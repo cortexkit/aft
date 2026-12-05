@@ -11,15 +11,16 @@ import sys
 
 ENGINE_AND_UPPER = {"aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
 LOWER_FORBIDDEN_TARGETS = ENGINE_AND_UPPER | {"aft-edit", "aft-github", "aft-index", "aft-inspect", "aft-shell"}
-BASE_FORBIDDEN_TARGETS = LOWER_FORBIDDEN_TARGETS | {"aft-compress"}
+BASE_FORBIDDEN_TARGETS = LOWER_FORBIDDEN_TARGETS | {"aft-compress", "aft-net"}
 LEAF_FORBIDDEN_TARGETS = LOWER_FORBIDDEN_TARGETS | {
-    "aft-base", "aft-compress", "aft-db", "aft-parse", "aft-store", "aft-tokenizer",
+    "aft-base", "aft-compress", "aft-db", "aft-net", "aft-parse", "aft-store", "aft-tokenizer",
     "aft-secret-rules", "aft-test-fake-lsp-server",
 }
 
 FORBIDDEN_TARGETS = {
     "aft-base": BASE_FORBIDDEN_TARGETS,
-    "aft-compress": LOWER_FORBIDDEN_TARGETS | {"aft-db", "aft-parse", "aft-tokenizer"},
+    "aft-compress": LOWER_FORBIDDEN_TARGETS | {"aft-db", "aft-net", "aft-parse", "aft-tokenizer"},
+    "aft-net": LOWER_FORBIDDEN_TARGETS | {"aft-db", "aft-parse", "aft-tokenizer", "aft-test-fake-lsp-server"},
     "aft-db": BASE_FORBIDDEN_TARGETS,
     "aft-parse": BASE_FORBIDDEN_TARGETS,
     "aft-store": LEAF_FORBIDDEN_TARGETS - {"aft-store"},

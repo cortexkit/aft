@@ -180,5 +180,5 @@ pub(super) fn log_approval_refusal(
     }
     #[cfg(any(test, feature = "test-support"))]
     state.test_refusals.lock().push(line.clone());
-    crate::slog_warn!("{line}");
+    slog_warn_at!("aft_base::secret_proxy::diagnostics", "{line}");
 }

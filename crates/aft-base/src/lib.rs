@@ -158,8 +158,6 @@ pub mod read_policy;
 pub mod remote_shell_marker;
 pub mod runner_status_state;
 pub mod scope_watch_events;
-pub mod secret;
-pub mod secret_proxy;
 #[doc(hidden)]
 pub mod semantic_status;
 pub mod shared_timer;
@@ -194,7 +192,6 @@ pub mod tool_call_result;
 pub mod tool_gate;
 pub mod tool_path;
 pub mod tool_progress;
-pub mod url_fetch;
 pub mod view_disk_full;
 pub mod volume;
 pub mod walk_boundary;

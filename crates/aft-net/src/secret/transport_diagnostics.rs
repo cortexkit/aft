@@ -112,7 +112,7 @@ impl Failure {
     }
 
     pub(super) fn unavailable(self) -> String {
-        crate::slog_warn!("{self}");
+        slog_warn_at!("aft_base::secret::transport::diagnostics", "{self}");
         super::UNAVAILABLE.to_owned()
     }
 }

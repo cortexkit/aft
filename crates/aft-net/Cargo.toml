@@ -1,0 +1,58 @@
+[package]
+name = "aft-net"
+version = "0.69.0"
+edition = "2021"
+rust-version.workspace = true
+license = "MIT"
+repository = "https://github.com/cortexkit/aft"
+description = "URL fetching, secret consent, and secret proxy for Agent Foundational Toolkit"
+autotests = false
+
+[features]
+test-support = ["aft-base/test-support", "dep:subc-transport", "tokio/test-util"]
+test-hooks = []
+secret-test-fake = []
+callgraph-shape-census = []
+
+[dependencies]
+aft-base = { path = "../aft-base", version = "0.69.0" }
+secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
+async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+getrandom = { version = "0.3", features = ["std"] }
+htmd = "0.5.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+libc = "0.2"
+log = "0.4"
+markup5ever_rcdom = "0.38"
+parking_lot = "0.12"
+rcgen = "0.13"
+reqwest.workspace = true
+rustls.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.10", features = ["compress"] }
+subc-client-rs = ">=0.47.3, <0.48"
+subc-protocol = "=0.39.2"
+subc-transport = { version = "=0.19.0", optional = true }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+tower-layer = "0.3"
+tower-service = "0.3"
+url = "2"
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.14"
+
+[dev-dependencies]
+aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+flate2 = "1.1"
+subc-transport = "=0.19.0"
+tokio = { version = "1", features = ["test-util"] }

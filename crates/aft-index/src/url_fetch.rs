@@ -1,4 +1,4 @@
-pub use aft_base::url_fetch::*;
+pub use aft_net::url_fetch::*;
 
 #[cfg(test)]
 #[allow(unused_imports)]

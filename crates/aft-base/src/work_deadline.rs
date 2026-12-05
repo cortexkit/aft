@@ -26,7 +26,9 @@ pub fn expired() -> bool {
 
 /// Give a separate wait back to the active work budget, subject to both the
 /// supplied cap and any enclosing work deadline.
-pub(crate) fn exclude_wait(elapsed: Duration, limit: Option<Instant>) {
+// Public only so the aft-net URL fetcher can exclude secret-approval time from the caller's work deadline.
+#[doc(hidden)]
+pub fn exclude_wait(elapsed: Duration, limit: Option<Instant>) {
     if let Some(mut deadline) = DEADLINE.get() {
         let extended = deadline.at + elapsed;
         deadline.at = limit
