@@ -983,6 +983,8 @@ mod tests {
     #[test]
     fn shell_env_provider_timeout_trust_and_exit_reasons() {
         let project = tempfile::tempdir().unwrap();
+        // Only the timeout case uses a short limit; the others must finish on a
+        // loaded runner, so they get a limit they can't reach by accident.
         for (kind, script, reason) in [
             (
                 ShellEnvProviderKind::Custom,
@@ -1008,7 +1010,7 @@ mod tests {
             let provider = ShellEnvProvider {
                 kind,
                 command: Some(vec!["sh".into(), "-c".into(), script.into()]),
-                timeout_ms: 100,
+                timeout_ms: if script == "sleep 5" { 100 } else { 30_000 },
                 watch: vec![],
             };
             assert_eq!(
