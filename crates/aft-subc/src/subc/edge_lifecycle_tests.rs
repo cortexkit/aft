@@ -64,11 +64,11 @@ impl Daemon {
                 );
                 let connection_path = root.join("missing-subc.json");
                 let serving = run_module_loop_with_task_scopes(
-                    read,
-                    GatedWriter {
+                    Box::new(read),
+                    Box::new(GatedWriter {
                         inner: write,
                         gate: writer_gate,
-                    },
+                    }),
                     &connection_path,
                     app,
                     workers,

@@ -139,7 +139,7 @@ pub(super) fn start_for_speech(
         control,
         executor.clone(),
         poll_interval(),
-        move || work_scopes(executor.clone(), watched_runs.clone()),
+        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
         Some(speech),
         Some(run_scopes),
         #[cfg(test)]
@@ -213,7 +213,7 @@ pub(super) fn start(
         control,
         executor.clone(),
         poll_interval(),
-        move || work_scopes(executor.clone(), watched_runs.clone()),
+        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
         None,
         Some(run_scopes),
         None,
@@ -233,8 +233,8 @@ fn start_with_scope_source<F, Fut>(
     JoinHandle<()>,
 )
 where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send + 'static,
 {
     start_with_scope_source_and_notifier(control, executor, interval, scope_source, None)
 }
@@ -252,21 +252,21 @@ fn start_with_scope_source_and_notifier<F, Fut>(
     JoinHandle<()>,
 )
 where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send + 'static,
 {
     start_with_scope_source_impl(
         control,
         executor,
         interval,
-        move || {
+        erase_scope_source(move || {
             let source = scope_source();
             async move {
                 let mut inventory = scope_watch::Inventory::default();
                 inventory.add(scope_watch::Source::Shell, source.await);
                 inventory
             }
-        },
+        }),
         None,
         None,
         None,
@@ -274,12 +274,24 @@ where
     )
 }
 
+type InventoryFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = scope_watch::Inventory> + Send + 'static>>;
+type ScopeSource = Arc<dyn Fn() -> InventoryFuture + Send + Sync>;
+
+fn erase_scope_source<F, Fut>(source: F) -> ScopeSource
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = scope_watch::Inventory> + Send + 'static,
+{
+    Arc::new(move || Box::pin(source()))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn start_with_scope_source_impl<F, Fut>(
+fn start_with_scope_source_impl(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     interval: Duration,
-    scope_source: F,
+    scope_source: ScopeSource,
     speech: Option<super::speech_startup::Readiness>,
     run_scopes: Option<Arc<super::run_scope::RunScopes>>,
     #[cfg(test)] test_grant_sweep: Option<TestGrantSweep>,
@@ -288,11 +300,7 @@ fn start_with_scope_source_impl<F, Fut>(
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
     JoinHandle<()>,
-)
-where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = scope_watch::Inventory> + Send,
-{
+) {
     let (goodbye, mut closes) = mpsc::unbounded_channel();
     let (observed, mut observations) = mpsc::unbounded_channel();
     let (ended, receiver) = mpsc::unbounded_channel();

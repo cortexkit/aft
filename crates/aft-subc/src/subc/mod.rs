@@ -3894,8 +3894,8 @@ fn run_subc_mode_on_runtime_thread(
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
             run_module_loop_with_task_scopes(
-                read_half,
-                write_half,
+                Box::new(read_half),
+                Box::new(write_half),
                 connection_file_path,
                 shared_app,
                 executor_for_loop,
@@ -4399,9 +4399,9 @@ pub use registration::AdoptedRegistration;
 
 /// Runs the `ModuleHello` → `HelloAck` sequence and the control/route loop.
 /// Stops on connection EOF, channel-0 Goodbye, or an executor response that requests whole-connection teardown.
-async fn run_module_loop_with_task_scopes<R, W>(
-    mut read: R,
-    mut write: W,
+async fn run_module_loop_with_task_scopes(
+    mut read: Box<dyn AsyncRead + Unpin + Send>,
+    mut write: Box<dyn AsyncWrite + Unpin + Send>,
     connection_file_path: &Path,
     shared_app: Arc<App>,
     executor: Arc<Executor>,
@@ -4417,11 +4417,7 @@ async fn run_module_loop_with_task_scopes<R, W>(
     using_registration: bool,
     #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
     #[cfg(test)] mut watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
-) -> Result<ModuleLoopExit, SubcError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<ModuleLoopExit, SubcError> {
     let spawn_role = readiness::SpawnRole::from_process_env();
     let manage_settings = startup_ctx.is_some();
     let hello = settings::negotiate(
@@ -21750,7 +21746,7 @@ mod compile_fence_tests {
     fn frame_loop_contains_no_direct_stderr_io() {
         let source = include_str!("mod.rs");
         let body = source
-            .split_once("async fn run_module_loop_with_task_scopes<")
+            .split_once("async fn run_module_loop_with_task_scopes(")
             .unwrap()
             .1
             .split_once("fn classify_connection_end(")
@@ -22103,7 +22099,7 @@ mod writer_setup_tests {
         let reader = include_str!("reader.rs");
         assert!(!reader.contains("tool_received"));
         let loop_source = source
-            .split("async fn run_module_loop_with_task_scopes<")
+            .split("async fn run_module_loop_with_task_scopes(")
             .nth(1)
             .unwrap()
             .split("fn classify_connection_end")
