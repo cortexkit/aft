@@ -144,8 +144,8 @@ mod tests {
             .find("aft::reader_floor::register_cache_hooks();")
             .unwrap();
         for entry in [
-            "if aft::gh_shim::is_shim_invocation_from_env()",
-            "parse_subc_arg(std::env::args_os()",
+            "aft::gh_shim::run_from_env()",
+            "aft::subc::AdoptedRegistration::adopt()",
             "cli::index::run(args)",
             "Config::default()",
         ] {

@@ -13,7 +13,11 @@ import sys
 import tempfile
 from typing import Any
 
-SKIP_DIRS = {".git", "node_modules", "target"}
+# Build output folders hold copies of downloaded packages whose manifests may
+# name paths outside the repository; they are not this repository's
+# dependencies. DerivedData is Xcode's build folder (the iOS app keeps an
+# identical copy of this script).
+SKIP_DIRS = {".git", "node_modules", "target", "DerivedData"}
 NPM_DEPENDENCY_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 
 

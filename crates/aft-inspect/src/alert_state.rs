@@ -7,11 +7,11 @@ use unicode_normalization::UnicodeNormalization;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 use crate::lsp::roots::ServerKey;
 
-/// Idle alert sessions are reaped when the next accepted observation arrives;
-/// sessions with a live alert that has not been rendered remain protected. The
-/// duration is a product constant, and injected time keeps lifecycle tests
-/// deterministic.
+/// Normal idle timeout, applied when the next accepted observation arrives.
 pub const ALERT_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+// Give undelivered alerts more time without keeping a session forever when no
+// response arrives to deliver them.
+const MAX_UNDELIVERED_IDLE_TTLS: u32 = 10;
 const MAX_CLOSED_EPISODES_PER_PARTITION: usize = 128;
 
 /// A stable identifier for the server partition that produced a diagnostic
@@ -405,10 +405,12 @@ impl AlertDeltaState {
         touched || self.partitions.len() != before
     }
 
-    /// Reap all state belonging to sessions idle for at least `idle_for`.
+    /// Reap all state belonging to sessions idle for at least `idle_for`,
+    /// allowing a longer but bounded timeout for undelivered alerts.
     /// `now` is injected by the runtime to make the lifecycle independently
     /// testable without pinning the product duration.
     pub fn reap_idle_sessions_at(&mut self, now: Instant, idle_for: Duration) -> Vec<String> {
+        let max_undelivered_idle = idle_for.saturating_mul(MAX_UNDELIVERED_IDLE_TTLS);
         let sessions_with_undelivered_alerts = self
             .partitions
             .iter()
@@ -424,8 +426,10 @@ impl AlertDeltaState {
             .session_last_touched
             .iter()
             .filter_map(|(session_id, last_touched)| {
-                (now.saturating_duration_since(*last_touched) >= idle_for
-                    && !sessions_with_undelivered_alerts.contains(session_id))
+                let idle = now.saturating_duration_since(*last_touched);
+                (idle >= idle_for
+                    && (idle >= max_undelivered_idle
+                        || !sessions_with_undelivered_alerts.contains(session_id)))
                 .then(|| session_id.clone())
             })
             .collect::<Vec<_>>();
@@ -600,7 +604,7 @@ mod growth_tests {
             .accept_batch_at(&batch("alert-pending", vec![diagnostic()]), start)
             .expect("new alert observation");
         assert_eq!(pending[0].entered.len(), 1);
-        for index in 0..128 {
+        for index in 0..5 {
             let session = format!("alert-growth-{index}");
             let now = start + ALERT_SESSION_IDLE_TTL * index;
             state
@@ -609,7 +613,7 @@ mod growth_tests {
             assert!(state.partitions.len() <= 2);
         }
 
-        let current_key = batch("alert-growth-127", Vec::new()).observations()[0].partition_key();
+        let current_key = batch("alert-growth-4", Vec::new()).observations()[0].partition_key();
         let current = state
             .partition(&current_key)
             .expect("current session remains");
@@ -626,6 +630,49 @@ mod growth_tests {
             .expect("an undelivered alert must survive idle-session pruning");
         assert_eq!(pending_partition.live.len(), 1);
         assert!(pending_partition.rendered.is_empty());
+    }
+
+    fn seed_undelivered_alert(state: &mut AlertDeltaState, start: Instant) -> AlertPartitionKey {
+        state
+            .accept_batch_at(&batch("pending", Vec::new()), start)
+            .expect("silent baseline");
+        let error = batch("pending", vec![diagnostic()]);
+        let result = state.accept_batch_at(&error, start).expect("new error");
+        assert_eq!(result[0].entered.len(), 1);
+        error.observations()[0].partition_key()
+    }
+
+    #[test]
+    fn undelivered_alert_survives_normal_idle_ttl() {
+        let mut state = AlertDeltaState::default();
+        let start = Instant::now();
+        let key = seed_undelivered_alert(&mut state, start);
+
+        let reaped =
+            state.reap_idle_sessions_at(start + ALERT_SESSION_IDLE_TTL, ALERT_SESSION_IDLE_TTL);
+
+        assert!(reaped.is_empty());
+        assert!(state.partition(&key).is_some());
+    }
+
+    #[test]
+    fn undelivered_alert_expires_at_hard_idle_cap_on_next_observation() {
+        let mut state = AlertDeltaState::default();
+        let start = Instant::now();
+        let key = seed_undelivered_alert(&mut state, start);
+        let cap = start + Duration::from_secs(5 * 60 * 60);
+        let next = batch("another-session", Vec::new());
+
+        state
+            .accept_batch_at(&next, cap - Duration::from_secs(1))
+            .expect("observation before cap");
+        assert!(state.partition(&key).is_some());
+
+        state
+            .accept_batch_at(&next, cap)
+            .expect("observation at cap");
+        assert!(state.partition(&key).is_none());
+        assert!(!state.session_last_touched.contains_key("pending"));
     }
 
     #[test]
