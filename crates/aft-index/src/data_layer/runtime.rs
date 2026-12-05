@@ -3044,7 +3044,8 @@ impl DataCheckout {
     }
 
     /// Explicit censuses refresh invalidated figures immediately. Only the
-    /// background health rollup may defer a dirty walk to protect its CPU budget.
+    /// background health rollup may defer a dirty walk or substitute an older
+    /// figure when the current walk is incomplete.
     pub(crate) fn current_memory_figure(
         &self,
         counted_elsewhere: Option<usize>,
@@ -3100,16 +3101,19 @@ impl DataCheckout {
         MEMORY_FIGURE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let figure = walk();
         if figure.shared.status == "busy" || !figure.shared.not_estimated.is_empty() {
-            // Keep a prior complete figure instead of discarding its bytes or
-            // extending busy. Rate-limit incomplete map walks too; their age
-            // and gaps remain visible until the next attempt can measure more.
+            // Preserve the last good figure for health and rate-limit its next
+            // attempt. An explicit census reports what this walk could read,
+            // including current edits even if it could not measure the engine.
             if let Some(previous) = slot.as_mut() {
                 previous.attempted_at = now;
                 previous.incomplete_attempt = true;
-                return previous.figure.clone().with_measurement_age(
-                    now.saturating_duration_since(previous.measured_at),
-                    true,
-                );
+                if reuse_dirty {
+                    return previous.figure.clone().with_measurement_age(
+                        now.saturating_duration_since(previous.measured_at),
+                        true,
+                    );
+                }
+                return figure.with_measurement_age(Duration::ZERO, version() != epoch);
             }
             if figure.shared.status == "busy" {
                 return figure;
@@ -4243,6 +4247,53 @@ pub(crate) mod tests {
                 "health reuses the current census"
             );
         });
+    }
+
+    #[test]
+    fn memory_figure_explicit_census_counts_edits_while_the_engine_slot_is_held() {
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let handle = &fixture.handle;
+        handle.set_background_refresh(false);
+        let checkout = handle.checkout();
+        let _keeper = checkout.hold_engine_keeper_for_test();
+        let walk = || {
+            let mut seen = aft_store::heap::Seen::new();
+            let memory = checkout.memory(&mut seen);
+            super::super::surfaces::checkout_estimate(memory, Some(0), seen.contended())
+        };
+
+        let before = handle.current_memory_figure(None, walk);
+        assert_eq!(before.shared.bytes_status, "estimated");
+        assert_eq!(before.shared.counts["changed_paths"], 0);
+        fixture.add("edited", 1);
+        let refresh = checkout.refresh_callgraph().unwrap().unwrap();
+        assert!(!refresh.cold_build);
+        assert_eq!(checkout.changed_paths(), 1);
+
+        // A keeper probe can hold the engine mutex without touching the live
+        // text overlay. Hold the same mutex across the entire census walk.
+        let current =
+            checkout.with_engine_lock_for_test(|| handle.current_memory_figure(None, walk));
+        assert_eq!(current.shared.counts["changed_paths"], 1, "{current:?}");
+        assert!(current.shared.counts["text_overlay_bytes"] > 0);
+        assert_eq!(current.shared.bytes_status, "partial");
+        assert_eq!(current.shared.not_estimated, ["callgraph_engine_busy"]);
+
+        checkout.with_live_write_lock_for_test(|| {
+            let busy = handle.current_memory_figure(None, walk);
+            assert_eq!(busy.shared.status, "busy");
+            assert_eq!(busy.shared.not_estimated, ["checkout_state_busy"]);
+            assert!(!busy.shared.counts.contains_key("changed_paths"));
+        });
+        let health =
+            handle.memory_figure(None, || panic!("health should reuse its last good walk"));
+        assert_eq!(health.shared.counts["changed_paths"], 0);
+        assert_eq!(health.shared.not_estimated, ["checkout_memory_stale"]);
+
+        let settled = handle.current_memory_figure(None, walk);
+        assert_eq!(settled.shared.counts["changed_paths"], 1);
+        assert!(settled.shared.counts["callgraph_engine_bytes"] > 0);
+        assert_eq!(settled.shared.bytes_status, "estimated");
     }
 
     #[test]
