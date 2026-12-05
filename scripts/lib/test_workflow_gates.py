@@ -1880,16 +1880,22 @@ set -euo pipefail
 if [[ $1 == --version ]]; then echo 'cargo fixture'; exit 0; fi
 case "$*" in
   *' -p aft-engine --lib '*) count=1 ;;
-  *' -p aft-shell --lib '*) count=20 ;;
+  *' -p aft-shell --lib '*) count=19 ;;
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
+if [[ $* == *' -p aft-shell --lib '* && $* != *'--skip bwrap_composition_memory_uses_the_real_task_scope'* ]]; then
+  echo 'bubblewrap memory case must be skipped here' >&2; exit 9
+fi
 if [[ $* == *' --list' ]]; then
   if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $* == *' -p aft-tools --lib '* ]]; then count=0; fi
   for ((i=0; i<count; i++)); do printf 'task_scope_case_%s: test\n' "$i"; done
 else
-  if [[ $count == 20 ]]; then
-    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out'
+  if [[ ${SKIP_LINE_FIXTURE:-0} == 1 && $* == *' -p aft-engine --lib '* ]]; then
+    echo 'skipped active composition oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary'
+  fi
+  if [[ $count == 19 ]]; then
+    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
   printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$count"
 fi
@@ -1900,11 +1906,15 @@ fi
             command = ["bash", "-c", step["run"]]
             result = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Systemd task-scope gate passed: 22 tests ran, zero skipped", result.stdout)
+            self.assertIn("Systemd task-scope gate passed: 21 tests ran, zero skipped", result.stdout)
             result = subprocess.run(command, cwd=REPO_ROOT, env={**env, "EMPTY_TASK_SCOPE_FIXTURE": "1"},
                                     capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("aft-tools: expected 1 systemd user-manager tests, found 0", result.stderr)
+            result = subprocess.run(command, cwd=REPO_ROOT, env={**env, "SKIP_LINE_FIXTURE": "1"},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("aft-engine: a selected test skipped its check", result.stderr)
 
     def test_proof_remaps_every_archive_list_and_partition_to_the_consumer(self) -> None:
         import ast
