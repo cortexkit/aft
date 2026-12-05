@@ -1,6 +1,11 @@
 name: Probe Windows MXC
 
-on: workflow_dispatch
+# workflow_dispatch only works once a workflow is on the default branch, so the
+# probe also runs on pushes to its own branch.
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/windows-mxc]
 
 permissions:
   contents: read
