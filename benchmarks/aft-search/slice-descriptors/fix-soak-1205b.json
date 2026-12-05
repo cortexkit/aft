@@ -3,7 +3,8 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "harness-goldens",
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
   "fenced_files": [
     "crates/aft-tools/src/commands/semantic_search/mod.rs"
