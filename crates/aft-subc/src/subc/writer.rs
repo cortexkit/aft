@@ -121,7 +121,7 @@ where
     })
 }
 
-pub(super) struct FrameWriteTiming {
+pub struct FrameWriteTiming {
     write_started: Instant,
     write_started_cpu: Option<crate::clock::ThreadCpuSample>,
     write_finished: Instant,

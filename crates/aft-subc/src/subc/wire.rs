@@ -1439,11 +1439,11 @@ const LLM_RUNNER_PRINCIPALS: &[&str] = &[
 
 #[derive(Clone)]
 pub struct ToolResponsePolicy {
-    pub(super) trust: BindTrust,
-    pub(super) tool_result_body: bool,
-    pub(super) model_only: bool,
-    pub(super) codemode: bool,
-    pub(super) output_scope: Option<Arc<crate::output_store::OutputScope>>,
+    pub trust: BindTrust,
+    pub tool_result_body: bool,
+    pub model_only: bool,
+    pub codemode: bool,
+    pub output_scope: Option<Arc<crate::output_store::OutputScope>>,
 }
 
 impl ToolResponsePolicy {
