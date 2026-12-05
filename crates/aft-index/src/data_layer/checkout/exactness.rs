@@ -570,8 +570,8 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
         &root,
     )?;
     let action = match mode.as_str() {
-        "cold-folded" => "cold",
-        "snapshot-folded" => "snapshot",
+        "cold-folded" | "cold-graph" => "cold",
+        "snapshot-folded" | "snapshot-graph" => "snapshot",
         _ => mode.strip_prefix("step-").unwrap_or(mode),
     };
     let mut refresh = None;
@@ -646,7 +646,8 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
         super::Folded::Done(_) => {}
         other => return Err(format!("fold did not finish: {other:?}").into()),
     }
-    if matches!(mode.as_str(), "cold-folded" | "snapshot-folded") {
+    let graph_mode = matches!(mode.as_str(), "cold-graph" | "snapshot-graph");
+    if graph_mode || matches!(mode.as_str(), "cold-folded" | "snapshot-folded") {
         // The fold no longer needs the files it copied. These modes compare
         // the new publication, so reclaim the retired files before export.
         if let Some(mut writer) = checkout.family.try_write()? {
@@ -654,7 +655,7 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
         }
     }
     let count = export(&checkout, out, reference)?;
-    if !graph_only {
+    if !graph_only && !graph_mode {
         if reference.is_none() {
             native_plan(&checkout.view().ok_or("no published view")?, out)?;
         }

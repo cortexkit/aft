@@ -70,6 +70,24 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "damaged publication"):
                 RUN.compare(a, b)
 
+    def test_graph_only_skips_queries_but_still_checks_bytes_and_health(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            self.fixture(a)
+            self.fixture(b)
+            (b / "queries.jsonl").unlink()
+            RUN.compare(a, b, graph_only=True)
+            with self.assertRaises(FileNotFoundError):
+                RUN.compare(a, b)
+            for name in ("resolutions.bin", "sections/0304-0008.bin"):
+                (b / name).write_bytes(b"incorrect bytes")
+                with self.assertRaisesRegex(ValueError, "bytes differ"):
+                    RUN.compare(a, b, graph_only=True)
+                (b / name).write_bytes(b"reference bytes")
+            RUN.save(b / "health.json", {"stored_slices_failures": ["bad a.ts"], "full_resolutions": 1})
+            with self.assertRaisesRegex(ValueError, "damaged publication"):
+                RUN.compare(a, b, graph_only=True)
+
     def test_island_second_edit_changes_noncalled_interface_member(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
