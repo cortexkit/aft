@@ -1,7 +1,7 @@
 //! Search list surface adapter.
 
-pub use crate::list_envelope::skipped_files_envelope;
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+pub use aft_base::list_envelope::skipped_files_envelope;
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 /// Command name associated with search in the surface registry.
 pub const SEARCH_COMMAND: &str = "search";
@@ -85,7 +85,7 @@ pub fn attach_projected_search_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list_envelope::render_trailer;
+    use aft_base::list_envelope::render_trailer;
 
     #[test]
     fn capped_search_trailer_keeps_the_producer_unit() {

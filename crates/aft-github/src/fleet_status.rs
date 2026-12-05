@@ -38,7 +38,9 @@ const DISCOVERY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const DISCOVERY_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const STATUS_PUBLISH_TTL_MS: u64 = 7_500;
 const STATUS_MODULE: &str = "aft";
-const STATUS_HOLDER_MODULE: &str = crate::prefrontal::MODULE_ID;
+const STATUS_HOLDER_MODULE: &str = aft_base::prefrontal::MODULE_ID;
+// Keep existing log filters working after fleet status changed crates.
+const LOG_TARGET: &str = "aft_base::fleet_status";
 const STATUS_LINE_OPERATION: &str = "status.line";
 
 #[cfg(any(test, feature = "test-support"))]
@@ -171,7 +173,7 @@ impl FleetStatusInner {
     }
 }
 
-test_support_visibility! {
+aft_base::test_support_visibility! {
 /// A holder route the status dial will not open again for one session,
 /// because the holder (or the daemon) refused the open with a code that
 /// subc-protocol classes as terminal: asking again gets the same answer.
@@ -237,7 +239,7 @@ pub fn stopped_routes_snapshot() -> Value {
     )
 }
 
-test_support_visibility! {
+aft_base::test_support_visibility! {
 /// Why opening the holder route failed, as far as retrying it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RouteOpenFailure {
@@ -281,7 +283,7 @@ impl FleetStatusClient {
     }
 
     #[rustfmt::skip]
-    test_support_visibility! {
+    aft_base::test_support_visibility! {
 
     pub(crate) fn dial_channel(capacity: usize) -> (Self, mpsc::Receiver<StatusWireRequest>) {
         Self::channel_with_liveness(capacity, false)
@@ -304,7 +306,7 @@ impl FleetStatusClient {
         }
     }
 
-    test_support_visibility! {
+    aft_base::test_support_visibility! {
     /// The status destination this client has stopped retrying, if one was recorded.
         #[cfg(any(test, feature = "test-support"))]
         /// The most recently stopped route.
@@ -377,7 +379,7 @@ impl FleetStatusClient {
         let Some(wire_tx) = self.inner.wire_tx.as_ref() else {
             return false;
         };
-        crate::runner_status_state::publish(session, aft_text);
+        aft_base::runner_status_state::publish(session, aft_text);
         let route_live = self.inner.route_live.load(Ordering::Acquire);
         let scope = status_scope(project_root);
         let now = Instant::now();
@@ -426,7 +428,7 @@ impl FleetStatusClient {
 }
 
 #[rustfmt::skip]
-test_support_visibility! {
+aft_base::test_support_visibility! {
 pub(crate) struct StatusWireRequest {
     body: Value,
     project_root: String,
@@ -436,7 +438,7 @@ pub(crate) struct StatusWireRequest {
 }
 }
 
-test_support_visibility! {
+aft_base::test_support_visibility! {
 #[derive(Clone, PartialEq, Eq)]
 struct FleetRouteIdentity {
     project_root: String,
@@ -482,14 +484,14 @@ impl StatusWireRequest {
         &self.harness
     }
 
-    test_support_visibility! {
+    aft_base::test_support_visibility! {
         pub(crate) fn session(&self) -> &str {
             &self.session
         }
     }
 
     #[rustfmt::skip]
-    test_support_visibility! {
+    aft_base::test_support_visibility! {
 
     pub(crate) fn body(&self) -> &Value {
         &self.body
@@ -516,7 +518,7 @@ impl StatusWireRequest {
     }
 
     #[rustfmt::skip]
-    test_support_visibility! {
+    aft_base::test_support_visibility! {
 
     pub(crate) fn complete_unavailable(self) {
         if let Some(client) = self.client.upgrade() {
@@ -549,14 +551,14 @@ pub async fn connect_subc_consumer(
     connection_file: &Path,
     options: ConsumerOptions,
 ) -> Result<SubcConsumer, subc_client_rs::ConsumerError> {
-    crate::registration::connect_consumer(owner, connection_file, options).await
+    aft_base::registration::connect_consumer(owner, connection_file, options).await
 }
 
 pub fn spawn_fleet_status_dial(
     connection_file: &Path,
     capacity: usize,
 ) -> (FleetStatusClient, JoinHandle<()>) {
-    if !crate::registration::module_consumer_allowed() {
+    if !aft_base::registration::module_consumer_allowed() {
         return (FleetStatusClient::dormant(), tokio::spawn(async {}));
     }
     let (client, wire_rx) = FleetStatusClient::dial_channel(capacity);
@@ -591,7 +593,7 @@ async fn run_fleet_status_dial(
                 if let Some(request) = pending_request.take() {
                     request.complete_unavailable();
                 }
-                log::debug!("fleet status dial: consumer connect unavailable: {error}");
+                log::debug!(target: LOG_TARGET, "fleet status dial: consumer connect unavailable: {error}");
                 tokio::time::sleep(connect_backoff).await;
                 connect_backoff = next_discovery_backoff(connect_backoff);
             }
@@ -603,7 +605,7 @@ async fn run_fleet_status_dial(
 
 // Keep the dial's discovery and publish loop identical for the real transport and
 // the clock-driven test consumer; the latter can return actual bind errors.
-test_support_visibility! {
+aft_base::test_support_visibility! {
 #[cfg_attr(any(test, feature = "test-support"), allow(async_fn_in_trait))]
 trait StatusConsumer {
     type Route;
@@ -629,7 +631,7 @@ trait StatusConsumer {
 }
 }
 
-test_support_visibility! {
+aft_base::test_support_visibility! {
 #[cfg_attr(any(test, feature = "test-support"), allow(async_fn_in_trait))]
 trait StatusCatalogWatch {
     async fn next_generation(&mut self) -> Result<Option<u64>, String>;
@@ -707,7 +709,7 @@ impl StatusConsumer for SubcConsumer {
     }
 }
 
-test_support_visibility! {
+aft_base::test_support_visibility! {
 async fn run_connected_status_dial<C: StatusConsumer>(
     consumer: C,
     client: FleetStatusClient,
@@ -758,7 +760,7 @@ async fn run_connected_status_dial<C: StatusConsumer>(
                     next_discovery_at = tokio::time::Instant::now();
                 }
                 Err(error) => {
-                    log::debug!("fleet status dial: catalog watch unavailable: {error}");
+                    log::debug!(target: LOG_TARGET, "fleet status dial: catalog watch unavailable: {error}");
                     next_watch_at = tokio::time::Instant::now() + STATUS_CADENCE;
                 }
             }
@@ -803,6 +805,7 @@ async fn run_connected_status_dial<C: StatusConsumer>(
                                 }
                                 Err(error) => {
                                     log::debug!(
+                                        target: LOG_TARGET,
                                         "fleet status dial: route event registration unavailable: {error}"
                                     );
                                     client.set_route_live(false);
@@ -810,6 +813,7 @@ async fn run_connected_status_dial<C: StatusConsumer>(
                             },
                             Err(RouteOpenFailure::Refused { code, message }) => {
                                 log::warn!(
+                                    target: LOG_TARGET,
                                     "fleet status dial: {holder} refused the status route for session {} (harness {}, project {}): {code}: {message}; not reopening it for this session",
                                     route_identity.session,
                                     route_identity.harness,
@@ -836,11 +840,12 @@ async fn run_connected_status_dial<C: StatusConsumer>(
                                 // after it log at debug.
                                 if discovery_backoff == DISCOVERY_INITIAL_BACKOFF {
                                     log::info!(
+                                        target: LOG_TARGET,
                                         "fleet status dial: {holder} route unavailable for session {}: {error}; retrying with backoff",
                                         route_identity.session,
                                     );
                                 } else {
-                                    log::debug!("fleet status dial: route unavailable: {error}");
+                                    log::debug!(target: LOG_TARGET, "fleet status dial: route unavailable: {error}");
                                 }
                                 client.set_route_live(false);
                             }
@@ -874,7 +879,7 @@ async fn run_connected_status_dial<C: StatusConsumer>(
                     route = None;
                     route_events = None;
                     client.set_route_live(false);
-                    log::debug!("fleet status dial: catalog unavailable: {error}");
+                    log::debug!(target: LOG_TARGET, "fleet status dial: catalog unavailable: {error}");
                     next_discovery_at = tokio::time::Instant::now() + discovery_backoff;
                     discovery_backoff = next_discovery_backoff(discovery_backoff);
                 }
@@ -912,7 +917,7 @@ async fn run_connected_status_dial<C: StatusConsumer>(
             let route_live = match consumer.request(opened_route, body).await {
                 Ok(response) => complete_status_publish_call(request, &response),
                 Err(error) => {
-                    log::debug!("fleet status dial: publish unavailable: {error}");
+                    log::debug!(target: LOG_TARGET, "fleet status dial: publish unavailable: {error}");
                     request.complete_unavailable();
                     false
                 }
@@ -1126,7 +1131,7 @@ fn record_forbidden_reopen(
         .body
         .get("module_id")
         .and_then(Value::as_str)
-        .is_some_and(crate::prefrontal::is_module)
+        .is_some_and(aft_base::prefrontal::is_module)
     {
         return false;
     }
@@ -1142,7 +1147,7 @@ fn record_forbidden_reopen(
     if !close_forbids_reopen(reason) {
         return false;
     }
-    log::info!("fleet status dial: holder route closed ({reason}); not reopening it");
+    log::info!(target: LOG_TARGET, "fleet status dial: holder route closed ({reason}); not reopening it");
     *reopen_forbidden = Some(reason.to_owned());
     true
 }
@@ -1997,7 +2002,7 @@ pub mod tests {
                     {
                         return;
                     }
-                    while let Ok(Some(frame)) = crate::subc_fake::read_frame(&mut stream).await {
+                    while let Ok(Some(frame)) = aft_base::subc_fake::read_frame(&mut stream).await {
                         let header = frame.header;
                         let reply = match header.ty {
                             FrameType::Hello => Frame::build(

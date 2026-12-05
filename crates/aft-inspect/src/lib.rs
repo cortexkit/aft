@@ -9,6 +9,8 @@ pub mod alert_state;
 pub mod inspect;
 pub mod lsp;
 pub mod lsp_hints;
+#[doc(hidden)]
+pub mod process;
 
 use aft_base::interrupted_storage;
 use aft_base::{

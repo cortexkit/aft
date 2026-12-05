@@ -87,8 +87,8 @@ at their existing `aft_engine::` paths:
   rewrites, `bash_changed_files.rs` connects shell changes to file watchers, and
   `data_layer/` connects index exactness checks to the context.
 - Runtime features: `parent_search/` coordinates child repositories,
-  `page_collect/` builds page snapshots, and `secret/` re-exports secret handling
-  to the project runtime.
+  `page_collect/` builds page snapshots, `engram_catalog.rs` describes the
+  storage root, and `secret/` re-exports secret handling to the project runtime.
 
 The engine tests composed area behavior. Dependency-direction and source-input
 checks live in `crates/aft-engine/checks/`. Upper-crate tests reach engine
@@ -102,9 +102,9 @@ Area implementations and their unit tests live below the engine, in:
 | Source directory | Main modules (relative to the source directory) |
 |---|---|
 | `crates/aft-edit/src/` | `edit/`, `format.rs`, `patch/`, `hashline/`, `backup/`, `checkpoint.rs` and `agent_data/` for session data; `imports/` re-exports the parser and keeps edit-side tests |
-| `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/` and `synapse_embed/` for embeddings; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
-| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for alerts |
-| `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs` and the broker client in `gh_shim_worker_broker.rs` |
+| `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `query_shape.rs`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/`, `synapse_embed/` and `ort_pin.rs` for embeddings; `list_surfaces.rs` and `list_surfaces/` for list envelopes; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
+| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `process.rs` for shared process lifecycle; `alert_state.rs` for alerts |
+| `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs`, the broker client in `gh_shim_worker_broker.rs`, `fleet_status.rs` and `worker_jail_canary.rs` |
 | `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` |
 | `crates/aft-net/src/` | `url_fetch.rs` and its fetch and HTML helpers, `secret/` for vault and consent, `secret_proxy/` for the local proxy |
 
@@ -151,7 +151,7 @@ tests use the `.test.ts` suffix.
 - **Agent child environment, git hooks:** `crates/aft-shell/src/agent_child_env.rs`.
 - **`gh` shim routing:** `crates/aft-github/src/gh_shim.rs`. GitHub read rendering: `crates/aft-github/src/github_read/`.
 - **Alerts:** `crates/aft-inspect/src/alert_state.rs` (ingest), `crates/aft-tools/src/alert_render.rs` (reminder text), `crates/aft-base/src/alert_records.rs` (SQLite records).
-- **List truncation surface:** add it under `crates/aft-base/src/list_surfaces/` and register it in `crates/aft-base/src/list_surfaces.rs`.
+- **List truncation surface:** add it under `crates/aft-index/src/list_surfaces/` and register it in `crates/aft-index/src/list_surfaces.rs`.
 - **Semantic embedding backend:** `crates/aft-index/src/semantic_index.rs`, `crates/aft-index/src/synapse_embed.rs`, and the backend config in `crates/aft-base/src/config.rs`.
 - **Index store format (a section, record or lifecycle rule):** `crates/aft-store/src/`. How AFT builds, refreshes or reads it: `crates/aft-index/src/data_layer/` and `crates/aft-inspect/src/inspect/data_sources.rs`; command read adapters: `crates/aft-tools/src/commands/data_callgraph.rs` and `crates/aft-tools/src/commands/data_search.rs`.
 - **Call-graph resolution rule:** `crates/aft-parse/src/callgraph_store/` (dispatch, bindings, facts); bump `EXTRACTOR_VERSION` in `crates/aft-index/src/data_layer/content.rs` when stored records change.

@@ -16,17 +16,17 @@ use aft::commands::semantic_search::paging::StopState;
 use aft::commands::semantic_search::trailer::{SearchTotal, SearchTrailer};
 use aft::commands::trace_to::trace::{build_trace_data_envelope, build_trace_to_envelope};
 use aft::list_envelope::{derive_wire_key, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::bash::{
+use aft_index::list_surfaces::bash::{
     append_envelope_trailer, build_bash_output_envelope, produce_bash_reply_data,
 };
-use aft::list_surfaces::glob::{build_glob_envelope, build_glob_envelope_with_time_limit};
-use aft::list_surfaces::grep::{
+use aft_index::list_surfaces::glob::{build_glob_envelope, build_glob_envelope_with_time_limit};
+use aft_index::list_surfaces::grep::{
     build_grep_envelope_from_parts, build_grep_envelope_with_counted, GrepPageCounts,
 };
-use aft::list_surfaces::inspect::build_inspect_envelope;
-use aft::list_surfaces::outline::build_outline_files_envelope;
-use aft::list_surfaces::search::attach_projected_search_envelope;
-use aft::list_surfaces::{ExclusionEntry, ReasonKind, EXCLUSIONS, LIST_SURFACES};
+use aft_index::list_surfaces::inspect::build_inspect_envelope;
+use aft_index::list_surfaces::outline::build_outline_files_envelope;
+use aft_index::list_surfaces::search::attach_projected_search_envelope;
+use aft_index::list_surfaces::{ExclusionEntry, ReasonKind, EXCLUSIONS, LIST_SURFACES};
 
 #[path = "../list_envelope/test_source_exclusions.rs"]
 mod test_source_exclusions;
@@ -462,7 +462,7 @@ fn sorted_causes(causes: &[Reason]) -> Vec<Reason> {
 
 fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnvelope> {
     if surface.list_id == "payload.ignored_entries" {
-        return aft::list_surfaces::grep::build_ignored_entries_envelope(&json!({
+        return aft_index::list_surfaces::grep::build_ignored_entries_envelope(&json!({
             "ignored_entries": if fired.contains(&Reason::Cap) { json!(["a/", "b/", "c/"]) } else { json!(["a/"]) },
             "ignored_entries_total": if fired.contains(&Reason::Walk) { Value::Null } else { json!(6) },
         }));
@@ -479,13 +479,15 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
         });
     }
     if surface.list_id == "payload.skipped_files" {
-        return Some(aft::list_surfaces::search::skipped_files_envelope(20, 23));
+        return Some(aft_index::list_surfaces::search::skipped_files_envelope(
+            20, 23,
+        ));
     }
     let has = |reason| fired.contains(&reason);
     match (surface.command, surface.mode) {
-        ("ast_search", "matches") => {
-            Some(aft::list_surfaces::ast_search_envelope(15, 24000, false))
-        }
+        ("ast_search", "matches") => Some(aft_index::list_surfaces::ast_search_envelope(
+            15, 24000, false,
+        )),
         ("callgraph", "impact") => {
             let total = if has(Reason::Cap) { 21 } else { 15 };
             build_impact_envelope(
@@ -516,7 +518,7 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
         // An exhausted list is cut only when the page shows part of it; the
         // whole list on one page is complete and carries no reason.
         ("search", "") if has(Reason::Walk) => {
-            aft::list_surfaces::search::build_fallback_search_envelope(10, true, true, false)
+            aft_index::list_surfaces::search::build_fallback_search_envelope(10, true, true, false)
         }
         ("search", "") if has(Reason::Depth) => Some(
             SearchTrailer {
@@ -547,7 +549,9 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
                 build_grep_envelope_with_counted(page(2, 2), false, false, 0)
             }
         }
-        ("conflicts", "") => aft::list_surfaces::conflicts::build_conflict_lines_envelope(15, 21),
+        ("conflicts", "") => {
+            aft_index::list_surfaces::conflicts::build_conflict_lines_envelope(15, 21)
+        }
         ("glob", "") if has(Reason::TimeLimit) => {
             let total = if has(Reason::Cap) { 2 } else { 1 };
             build_glob_envelope_with_time_limit(
@@ -567,7 +571,7 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
         // A deadline stop comes from the structure map's envelope; the
         // files-mode table has no time bound.
         ("outline", "files") if has(Reason::TimeLimit) => {
-            aft::list_surfaces::outline::build_outline_structure_envelope(
+            aft_index::list_surfaces::outline::build_outline_structure_envelope(
                 412,
                 1980,
                 has(Reason::Budget),
@@ -583,14 +587,14 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
             false,
             0,
         ),
-        ("read", "directory") => aft::list_surfaces::read::build_directory_envelope(
+        ("read", "directory") => aft_index::list_surfaces::read::build_directory_envelope(
             10,
             if has(Reason::Cap) { 20 } else { 10 },
             has(Reason::Walk),
         ),
         ("inspect", "") => build_inspect_envelope(2, 4),
         ("bash", "changed_files" | "diff_lines") => Some(
-            aft::list_surfaces::bash::build_changed_files_envelope_with_time_limit(
+            aft_index::list_surfaces::bash::build_changed_files_envelope_with_time_limit(
                 2,
                 if has(Reason::Cap) { 4 } else { 2 },
                 surface.mode == "diff_lines",
@@ -1023,7 +1027,7 @@ fn push_root_fixture(
 }
 
 fn skipped_files_fixture() -> Value {
-    let envelope = aft::list_surfaces::search::skipped_files_envelope(20, 23);
+    let envelope = aft_index::list_surfaces::search::skipped_files_envelope(20, 23);
     let mut reply = json!({
         "complete": false,
         "skipped_files": (0..20).map(|at| json!({"file": format!("large-{at:02}.txt"), "reason": "Skipped: reading this file would exceed the 16 MiB in-memory read ceiling."})).collect::<Vec<_>>(),
@@ -1050,15 +1054,16 @@ fn ignored_entries_fixture() -> Value {
         "ignored_entries_total": 6, "ignored_entries_truncated": true,
     });
     reply["ignored_entries_list_envelope"] = serde_json::to_value(
-        aft::list_surfaces::grep::build_ignored_entries_envelope(&reply).unwrap(),
+        aft_index::list_surfaces::grep::build_ignored_entries_envelope(&reply).unwrap(),
     )
     .unwrap();
     reply
 }
 
 fn conflict_lines_fixture() -> Value {
-    let envelope = aft::list_surfaces::conflicts::build_conflict_lines_envelope(5, 8).unwrap();
-    let trailer = aft::list_surfaces::render_envelope_trailer(&envelope).unwrap();
+    let envelope =
+        aft_index::list_surfaces::conflicts::build_conflict_lines_envelope(5, 8).unwrap();
+    let trailer = aft_index::list_surfaces::render_envelope_trailer(&envelope).unwrap();
     json!({
         "text": format!("── src/lib.rs [1 conflict] ──\n   1: <<<<<<< HEAD\n   2: ours\n   5: =======\n   6: theirs\n   8: >>>>>>> branch\n\n{trailer}"),
         "lines_list_envelope": envelope,
@@ -1951,8 +1956,12 @@ pub struct CappedParityFixture {
 }
 
 fn changed_files_fixture(mode: &str) -> Value {
-    let envelope =
-        aft::list_surfaces::bash::build_changed_files_envelope(2, 4, mode == "diff_lines", false);
+    let envelope = aft_index::list_surfaces::bash::build_changed_files_envelope(
+        2,
+        4,
+        mode == "diff_lines",
+        false,
+    );
     let text = format!(
         "Observed changes\n{}",
         aft::list_envelope::render_trailer(&envelope).unwrap()
@@ -2578,6 +2587,7 @@ pub fn find_call_sites(function: &str) -> Vec<CallSite> {
         "../aft-base/src",
         "../aft-db/src",
         "../aft-engine/src",
+        "../aft-index/src",
         "../aft-parse/src",
         "../aft-subc/src",
         "../aft-tools/src",

@@ -6,7 +6,7 @@
 //! or the output byte budget), and lines grep counted instead of printing
 //! because of their file's kind (lockfiles, logs, generated files, ...).
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use serde_json::Value;
 
 pub const COMMAND: &str = "grep";

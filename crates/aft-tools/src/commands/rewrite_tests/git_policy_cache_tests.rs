@@ -183,7 +183,7 @@ fn worker_bash_git_policy_cost() {
                     }))
                     .unwrap();
                 let began = Instant::now();
-                let response = crate::worker_jail_canary::with_test_preparation_home(
+                let response = aft_github::worker_jail_canary::with_test_preparation_home(
                     account.path(),
                     1,
                     || with_worker_jail(true, || crate::commands::bash::handle(&request, &ctx)),

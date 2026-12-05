@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)'
 
 [features]
 test-timing-hooks = ["aft-base/test-timing-hooks", "aft-engine/test-timing-hooks"]
-test-hooks = ["aft-base/test-hooks", "aft-net/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks"]
+test-hooks = ["aft-base/test-hooks", "aft-net/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks", "aft-github/test-hooks"]
 # Lets the facade's test executable exercise runner notice delivery and recovery.
 test-runner-notice-fixtures = []
 
@@ -28,6 +28,7 @@ aft-base = { path = "../aft-base", version = "0.69.0" }
 aft-net = { path = "../aft-net", version = "0.69.0" }
 aft-compress = { path = "../aft-compress", version = "0.69.0" }
 aft-db = { path = "../aft-db", version = "0.69.0" }
+aft-github = { path = "../aft-github", version = "0.69.0" }
 aft-store = { path = "../aft-store", version = "0.69.0" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

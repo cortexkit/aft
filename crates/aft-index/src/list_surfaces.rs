@@ -1,4 +1,4 @@
-use crate::list_envelope::{Reason, Unit};
+use aft_base::list_envelope::{Reason, Unit};
 
 pub mod bash;
 pub mod call_tree;
@@ -17,8 +17,8 @@ pub mod trace_data;
 pub mod trace_to;
 
 /// Shared list-envelope rendering entry point for tool and daemon output.
-pub fn render_envelope_trailer(envelope: &crate::list_envelope::ListEnvelope) -> Option<String> {
-    crate::list_envelope::render_trailer(envelope)
+pub fn render_envelope_trailer(envelope: &aft_base::list_envelope::ListEnvelope) -> Option<String> {
+    aft_base::list_envelope::render_trailer(envelope)
 }
 
 #[cfg(test)]
@@ -56,8 +56,8 @@ pub fn ast_search_envelope(
     shown: usize,
     total: usize,
     skipped: bool,
-) -> crate::list_envelope::ListEnvelope {
-    use crate::list_envelope::{ListEnvelope, Total};
+) -> aft_base::list_envelope::ListEnvelope {
+    use aft_base::list_envelope::{ListEnvelope, Total};
     ListEnvelope::new(
         shown,
         if skipped {
@@ -293,7 +293,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         ],
     },
     SurfaceEntry {
-        requires: Some(crate::protocol::RESULT_FORMAT),
+        requires: Some(aft_base::protocol::RESULT_FORMAT),
         command: "ast_search",
         mode: "matches",
         list_id: "payload.matches",

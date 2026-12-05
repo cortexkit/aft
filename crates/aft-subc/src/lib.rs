@@ -58,7 +58,6 @@ pub(crate) use aft_base::environment;
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
 pub(crate) use aft_base::feature_config;
-pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::harness;
 pub(crate) use aft_base::host_tool_names;
 #[cfg(test)]
@@ -103,8 +102,6 @@ pub(crate) use aft_base::view_disk_full;
 pub(crate) use aft_base::walk_boundary;
 #[cfg(all(test, windows))]
 pub(crate) use aft_base::windows_path;
-#[cfg(all(test, unix))]
-pub(crate) use aft_base::worker_jail_canary;
 pub(crate) use aft_base::{slog_error, slog_info, slog_warn};
 #[cfg(unix)]
 pub(crate) use aft_db::sandbox_profile;
@@ -180,6 +177,9 @@ pub(crate) use aft_engine::test_bridge::test_storage;
 #[cfg(test)]
 pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_ledger;
+pub(crate) use aft_github::fleet_status;
+#[cfg(all(test, unix))]
+pub(crate) use aft_github::worker_jail_canary;
 pub(crate) use aft_net::secret;
 #[cfg(test)]
 #[cfg(not(all(test, unix)))]

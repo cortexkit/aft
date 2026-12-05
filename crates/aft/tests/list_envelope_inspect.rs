@@ -1,13 +1,13 @@
 use aft::list_envelope::{ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::find_surface;
-use aft::list_surfaces::inspect::{
-    attach_inspect_envelope, build_inspect_envelope, derive_inspect_wire_key,
-    render_inspect_envelope_trailer, trailer_from_details, COMMAND,
-};
-use aft::list_surfaces::ReasonKind;
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_index::list_surfaces::find_surface;
+use aft_index::list_surfaces::inspect::{
+    attach_inspect_envelope, build_inspect_envelope, derive_inspect_wire_key,
+    render_inspect_envelope_trailer, trailer_from_details, COMMAND,
+};
+use aft_index::list_surfaces::ReasonKind;
 use serde_json::{Map, Value};
 
 fn load_fixture(name: &str) -> Value {

@@ -48,7 +48,7 @@ const CANARY_CONTENTS: &[u8] =
 #[doc(hidden)]
 #[cfg(unix)]
 pub fn account_home() -> std::io::Result<PathBuf> {
-    crate::production_storage::account_home()
+    aft_base::production_storage::account_home()
 }
 
 /// The canary directory for one account home.
@@ -129,7 +129,7 @@ pub fn prepare(home: &Path) -> Result<PathBuf, String> {
 #[cfg(unix)]
 pub fn prepare_homes(daemon_home: &Path, fenced: bool) -> Result<Vec<PathBuf>, String> {
     #[cfg(not(any(test, feature = "test-support")))]
-    let account = crate::production_storage::account_home();
+    let account = aft_base::production_storage::account_home();
     #[cfg(any(test, feature = "test-support"))]
     let account = TEST_PREPARATION_HOME.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -138,7 +138,7 @@ pub fn prepare_homes(daemon_home: &Path, fenced: bool) -> Result<Vec<PathBuf>, S
                 *reads += 1;
                 Ok(home.clone())
             }
-            None => crate::production_storage::account_home(),
+            None => aft_base::production_storage::account_home(),
         }
     });
     prepare_homes_with_account(daemon_home, account, fenced)
@@ -432,7 +432,7 @@ pub fn inside_worker_jail() -> bool {
 }
 
 #[rustfmt::skip]
-test_support_visibility! {
+aft_base::test_support_visibility! {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn inside_worker_jail_with_no_new_privs(result: i32) -> bool {
@@ -463,7 +463,7 @@ fn candidate_homes() -> Vec<PathBuf> {
     }
     let mut homes = Vec::new();
     #[cfg(unix)]
-    if let Ok(home) = crate::production_storage::account_home() {
+    if let Ok(home) = aft_base::production_storage::account_home() {
         homes.push(home);
     }
     if let Some(home) = std::env::var_os("HOME")

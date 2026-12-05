@@ -1,5 +1,5 @@
 use aft::list_envelope::derive_wire_key;
-use aft::list_surfaces::LIST_SURFACES;
+use aft_index::list_surfaces::LIST_SURFACES;
 use serde_json::Value;
 
 #[test]

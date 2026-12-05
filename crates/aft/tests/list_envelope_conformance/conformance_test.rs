@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use aft::list_envelope::{Reason, Total, Unit};
-use aft::list_surfaces::EXCLUSIONS;
+use aft_index::list_surfaces::EXCLUSIONS;
 
 use super::support::{
     capped_fixtures, capped_parity_fixtures, complete_builder_results, complete_fixtures,

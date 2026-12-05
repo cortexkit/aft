@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use aft::list_envelope::{render_trailer, Reason};
-use aft::list_surfaces::find_surface;
+use aft_index::list_surfaces::find_surface;
 
 use aft::commands::semantic_search::{
     blocks, evidence_descriptor, paging, plan_table, scoring, trailer,

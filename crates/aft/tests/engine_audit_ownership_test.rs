@@ -39,7 +39,7 @@ const AUDIT_PATH: &str = "crates/aft/tests/engine_audit_ownership_test.rs";
 const FIRST_SLICE: &str = "A1-seam-comparator-descriptor";
 
 const B_OWNED_EXACT: &[&str] = &[
-    "crates/aft-base/src/query_shape.rs",
+    "crates/aft-index/src/query_shape.rs",
     "crates/aft-index/src/semantic_index.rs",
     "crates/aft-index/src/semantic_index/query_worker.rs",
     "crates/aft-index/src/semantic_index/root_state.rs",

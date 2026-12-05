@@ -35,6 +35,8 @@
 // Private fixture helpers can compile with test-support without their unit tests. Their local
 // non-test dead-code allowances keep them private while preserving diagnostics in the unit harness.
 // Keep one item body and its original production visibility while sharing it with higher-layer tests.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! test_support_visibility {
     ($(#[$attribute:meta])* $visibility:vis $keyword:ident $($item:tt)*) => {
         #[cfg(any(test, feature = "test-support"))]
@@ -68,7 +70,6 @@ pub mod disk_full;
 pub mod durability;
 pub mod durable_dir;
 pub mod effective_path;
-pub mod engram_catalog;
 #[doc(hidden)]
 pub mod environment;
 pub mod error;
@@ -79,7 +80,6 @@ pub mod executor;
 pub mod feature_config;
 pub mod file_identity;
 pub mod file_kind;
-pub mod fleet_status;
 pub mod fs_lock;
 pub mod gh_shim_paths;
 pub mod git_head;
@@ -104,7 +104,6 @@ pub mod large_read_counts;
 pub mod launch_fds;
 pub mod launch_nonce;
 pub mod list_envelope;
-pub mod list_surfaces;
 pub mod live_db_files;
 pub mod lock_diagnostics;
 pub mod log_ctx;
@@ -120,7 +119,6 @@ pub mod ndjson_text;
 pub mod no_follow_file;
 pub mod opened_floor;
 pub mod ort_lifecycle;
-pub mod ort_pin;
 pub mod os_metadata;
 pub mod path_identity;
 pub mod pattern_compile;
@@ -139,8 +137,6 @@ pub mod prefrontal;
 pub mod privacy_spawn;
 #[doc(hidden)]
 pub mod private_storage;
-#[doc(hidden)]
-pub mod process;
 pub mod process_group;
 pub mod process_identity;
 pub mod process_io;
@@ -152,7 +148,6 @@ pub mod project_content;
 pub mod project_walk;
 pub mod protocol;
 pub mod pty_render;
-pub mod query_shape;
 pub mod read_policy;
 #[doc(hidden)]
 pub mod remote_shell_marker;
@@ -201,7 +196,6 @@ pub mod watcher_markers;
 pub mod windows_command;
 pub mod windows_path;
 pub mod work_deadline;
-pub mod worker_jail_canary;
 pub mod write_counters;
 pub mod write_intent;
 

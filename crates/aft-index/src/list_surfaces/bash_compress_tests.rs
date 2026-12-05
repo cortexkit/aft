@@ -1,4 +1,4 @@
-use aft_base::list_surfaces::bash;
+use crate::list_surfaces::bash;
 use aft_compress::compress::{
     caps, compress_with_registry_exit_code,
     toml_filter::{apply_filter, parse_filter, FilterRegistry, FilterSource, TomlFilter},

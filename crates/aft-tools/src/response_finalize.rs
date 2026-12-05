@@ -884,10 +884,10 @@ mod tests {
     };
     use crate::config::Config;
     use crate::context::{AppContext, StatusBarCountValues, StatusBarCounts};
-    use crate::fleet_status::FleetStatusClient;
     use crate::harness::Harness;
     use crate::parser::TreeSitterProvider;
     use crate::protocol::Response;
+    use aft_github::fleet_status::FleetStatusClient;
 
     #[test]
     fn powershell_terminal_reply_is_acknowledged_only_with_inline_output() {

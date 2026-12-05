@@ -125,12 +125,12 @@ pub(crate) use aft_base::file_identity;
 pub use aft_edit::extract;
 pub use aft_index::feature_status;
 pub mod file_kind;
-pub use aft_base::fleet_status;
 pub use aft_base::gh_shim_paths;
 pub use aft_db::fs_lock;
 #[doc(hidden)]
 pub use aft_edit::file_read_exact;
 pub use aft_edit::format;
+pub use aft_github::fleet_status;
 pub use aft_github::gh_shim;
 #[cfg(all(test, unix))]
 mod gh_shim_cold_redemption_tests;
@@ -187,7 +187,7 @@ pub use aft_base::launch_nonce;
 #[doc(hidden)]
 pub mod lifecycle_census;
 pub use aft_base::list_envelope;
-pub use aft_base::list_surfaces;
+pub use aft_index::list_surfaces;
 pub mod live_db_files;
 pub use aft_base::log_ctx;
 pub use aft_base::log_redact;
@@ -239,8 +239,8 @@ pub use aft_base::protocol;
 #[doc(hidden)]
 pub mod provisional_identity_retry;
 pub use aft_base::pty_render;
-pub use aft_base::query_shape;
 pub use aft_base::read_policy;
+pub use aft_index::query_shape;
 #[doc(hidden)]
 pub mod read_trace;
 pub use aft_db::reader_floor;
@@ -307,7 +307,7 @@ pub mod write_ledger;
 #[allow(unused_imports)]
 pub(crate) use aft_base::windows_command;
 pub use aft_base::windows_path;
-pub use aft_base::worker_jail_canary;
+pub use aft_github::worker_jail_canary;
 pub use aft_shell::windows_shell;
 #[cfg(test)]
 mod gate_hermeticity_tests;

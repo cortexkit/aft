@@ -3,7 +3,7 @@
 //! Provides envelope construction and serialization for `trace_to` and
 //! `trace_data` callgraph surfaces.
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 /// Registered list ID for `trace_to` paths.
 ///

@@ -10,7 +10,7 @@
 
 /**
  * Opening words of every missing-runtime message the daemon produces
- * (`ONNX_RUNTIME_MISSING_PREFIX` in crates/aft-base/src/ort_pin.rs). It
+ * (`ONNX_RUNTIME_MISSING_PREFIX` in crates/aft-index/src/ort_pin.rs). It
  * arrives wrapped in other text — as a build stage, as a status error, inside a
  * search reply — so callers match it anywhere in the string.
  */

@@ -1,5 +1,5 @@
 use aft::list_envelope::{Reason, Unit};
-use aft::list_surfaces::{ReasonKind, LIST_SURFACES};
+use aft_index::list_surfaces::{ReasonKind, LIST_SURFACES};
 
 #[derive(Debug)]
 struct TableTestCase {

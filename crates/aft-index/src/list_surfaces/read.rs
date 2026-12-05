@@ -1,6 +1,6 @@
 //! Directory-read list surface adapter.
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 /// Distinguish incomplete enumeration from selecting a page of counted entries.
 pub fn build_directory_envelope(

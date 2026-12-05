@@ -39,7 +39,7 @@ pub(super) fn fetch_management(
         .build()
         .map_err(|error| format!("could not start daemon client: {error}"))?;
     runtime.block_on(async move {
-        let consumer = aft::fleet_status::connect_subc_consumer(
+        let consumer = aft_github::fleet_status::connect_subc_consumer(
             owner,
             &connection_file,
             ConsumerOptions::default(),
