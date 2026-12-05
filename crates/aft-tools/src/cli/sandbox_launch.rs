@@ -84,7 +84,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
     {
         let args = LaunchArgs::parse(args)?;
         if args.help {
-            print_usage();
+            super::help::print_usage("sandbox-launch");
             return Ok(());
         }
         if args.support {
@@ -211,14 +211,14 @@ impl LaunchArgs {
                 let value = args.next().ok_or_else(|| {
                     SandboxLaunchError::usage("--profile-fd requires an integer value")
                 })?;
-                parsed.profile_fd = Some(parse_fd(&value)?);
+                parsed.profile_fd = Some(parse_fd("--profile-fd", &value)?);
                 continue;
             }
             if let Some(value) = arg
                 .to_str()
                 .and_then(|value| value.strip_prefix("--profile-fd="))
             {
-                parsed.profile_fd = Some(parse_fd(&OsString::from(value))?);
+                parsed.profile_fd = Some(parse_fd("--profile-fd", &OsString::from(value))?);
                 continue;
             }
             if arg == "--profile-file" {
@@ -250,7 +250,7 @@ impl LaunchArgs {
                 let value = args.next().ok_or_else(|| {
                     SandboxLaunchError::usage("--failure-fd requires an integer value")
                 })?;
-                parsed.failure_fd = Some(parse_fd(&value)?);
+                parsed.failure_fd = Some(parse_fd("--failure-fd", &value)?);
                 continue;
             }
             if arg == "--failure-marker" {
@@ -277,17 +277,17 @@ impl LaunchArgs {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn parse_fd(value: &OsString) -> Result<i32, SandboxLaunchError> {
+fn parse_fd(flag: &str, value: &OsString) -> Result<i32, SandboxLaunchError> {
     let value = value
         .to_str()
-        .ok_or_else(|| SandboxLaunchError::usage("--profile-fd must be valid UTF-8"))?;
+        .ok_or_else(|| SandboxLaunchError::usage(format!("{flag} must be valid UTF-8")))?;
     let fd = value
         .parse::<i32>()
-        .map_err(|_| SandboxLaunchError::usage("--profile-fd must be a non-negative integer"))?;
+        .map_err(|_| SandboxLaunchError::usage(format!("{flag} must be a non-negative integer")))?;
     if fd < 0 {
-        return Err(SandboxLaunchError::usage(
-            "--profile-fd must be a non-negative integer",
-        ));
+        return Err(SandboxLaunchError::usage(format!(
+            "{flag} must be a non-negative integer"
+        )));
     }
     Ok(fd)
 }
@@ -295,7 +295,7 @@ fn parse_fd(value: &OsString) -> Result<i32, SandboxLaunchError> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_profile_json(value: &str) -> Result<SandboxProfile, SandboxLaunchError> {
     serde_json::from_str(value).map_err(|error| {
-        SandboxLaunchError::usage(format!("invalid sandbox profile JSON: {error}"))
+        SandboxLaunchError::usage(format!("invalid --profile-json value: {error}"))
     })
 }
 
@@ -683,14 +683,6 @@ fn print_json(value: serde_json::Value) -> Result<(), SandboxLaunchError> {
         })?
     );
     Ok(())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn print_usage() {
-    println!("Usage: aft sandbox-launch --profile-fd <fd> -- <command> [args...]");
-    println!("       aft sandbox-launch --profile-file <path> -- <command> [args...]");
-    println!("       aft sandbox-launch --profile-json <json> -- <command> [args...]");
-    println!("       aft sandbox-launch --support");
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

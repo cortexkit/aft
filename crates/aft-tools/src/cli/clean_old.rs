@@ -2,15 +2,20 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-const HELP: &str = "usage: aft cache clean-old [--yes]\n\nExplicit legacy exception: remove only views/, blobs/, callgraph/, semantic/, index/, symbols/ and inspect/ directly under the resolved, proven AFT storage root (aft.db or its owner marker). Harness folders and durable state are never selected. An active enrolled cache root on a separate device is required. Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup. The prompt lists the exact folders and sizes and requires delete, or explicit --yes.";
-
 pub fn run(args: Vec<OsString>) -> i32 {
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
-        println!("{HELP}");
+        super::help::print_usage("cache clean-old");
         return 0;
     }
-    if args.iter().any(|arg| arg != "--yes") || args.len() > 1 {
-        eprintln!("{HELP}");
+    if let Some(arg) = args
+        .iter()
+        .enumerate()
+        .find_map(|(index, arg)| (arg != "--yes" || index > 0).then_some(arg))
+    {
+        eprintln!(
+            "Unexpected argument: {}\nRun aft cache clean-old --help for usage.",
+            arg.to_string_lossy()
+        );
         return 2;
     }
     let cwd = match std::env::current_dir() {
@@ -208,6 +213,18 @@ mod tests {
             "pi/callgraph/old",
         ] {
             assert!(storage.join(path).is_file());
+        }
+    }
+
+    #[test]
+    fn help_names_the_refusal_conditions() {
+        let help = crate::cli::help::usage_for("cache clean-old");
+        for expected in [
+            "An active enrolled cache root on a separate device is required.",
+            "Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup.",
+            "requires delete, or explicit --yes.",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
         }
     }
 }

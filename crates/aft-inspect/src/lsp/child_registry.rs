@@ -18,6 +18,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::initialize_cancellation::InitializeCancellation;
 use crate::lsp::registry::ServerKind;
 
 mod process_group;
@@ -87,6 +88,7 @@ pub struct LspChildHealth {
 #[derive(Clone, Debug, Default)]
 struct TrackedChild {
     process: TrackedProcess,
+    initialize_cancellation: Option<Arc<InitializeCancellation>>,
     /// Keep a detached child's slot until its tracked process disappears.
     _capacity_slot: Option<Arc<super::manager::ServerCapacitySlot>>,
     health_probe: Arc<health_probes::HealthProbeCache>,
@@ -157,6 +159,7 @@ impl LspChildRegistry {
                 pid,
                 TrackedChild {
                     process: TrackedProcess::new(pid, kind),
+                    initialize_cancellation: None,
                     _capacity_slot: None,
                     health_probe: Arc::default(),
                     root: root.map(Path::to_path_buf),
@@ -210,6 +213,7 @@ impl LspChildRegistry {
             child.id(),
             TrackedChild {
                 process: process.clone(),
+                initialize_cancellation: None,
                 _capacity_slot: None,
                 health_probe: Arc::default(),
                 root: root.map(Path::to_path_buf),
@@ -234,6 +238,21 @@ impl LspChildRegistry {
                 .filter(|child| child.process.same_entry(process))
             {
                 child._capacity_slot = Some(slot);
+            }
+        }
+    }
+
+    pub(super) fn set_initialize_cancellation(
+        &self,
+        process: &TrackedProcess,
+        cancellation: Option<Arc<InitializeCancellation>>,
+    ) {
+        if let Ok(mut children) = self.inner.lock() {
+            if let Some(child) = children
+                .get_mut(&process.pid())
+                .filter(|child| child.process.same_entry(process))
+            {
+                child.initialize_cancellation = cancellation;
             }
         }
     }
@@ -366,6 +385,22 @@ impl LspChildRegistry {
         self.tracked_children()
             .into_iter()
             .map(|(_, child)| child.process)
+            .collect()
+    }
+
+    /// Shorten startup waits, including workers detached when their workspace root was released.
+    pub(super) fn tracked_processes_for_exit(
+        &self,
+        initialize_cutoff: Instant,
+    ) -> Vec<TrackedProcess> {
+        self.tracked_children()
+            .into_iter()
+            .map(|(_, child)| {
+                if let Some(cancellation) = child.initialize_cancellation {
+                    cancellation.cancel(Some(initialize_cutoff));
+                }
+                child.process
+            })
             .collect()
     }
 

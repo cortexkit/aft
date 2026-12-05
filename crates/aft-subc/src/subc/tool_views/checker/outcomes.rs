@@ -158,6 +158,56 @@ fn bash_terminal_notices_paint_stops_neutral_but_keep_errors_red() {
     }
 }
 
+fn assert_edit_page_does_not_infer_expiry(record: Value) {
+    let pin = SHIPPED
+        .keys()
+        .find(|pin| pin.starts_with("tp1:edit:"))
+        .unwrap();
+    let view = view(pin).unwrap();
+    let tool = view.tool.as_ref().unwrap();
+    let sample = json!({
+        "input":{"path":"a.txt","edits":[{"oldString":"old","newString":"new"}]},
+        "record":record
+    });
+    let page = evaluate(
+        pin,
+        &view.template["page"],
+        &view.record_schema,
+        &tool.input_schema,
+        &sample,
+        Profile::ToolPage,
+    );
+    assert!(page.blocks.iter().any(|node| {
+        string_prop(node, "ToolText", "text").is_some_and(|text| text.starts_with("Applied"))
+    }));
+    assert!(
+        !page.blocks.iter().any(|node| {
+            string_prop(node, "ToolText", "text")
+                .is_some_and(|text| text.contains("no longer kept"))
+        }),
+        "absence of hunks is not evidence that a diff was previously kept: {page:?}"
+    );
+}
+
+#[test]
+#[ignore = "wording approval pending: a changed edit's detail may be unavailable under best-effort delivery"]
+fn edit_display_missing_detail_page_infers_expiry_for_changed_edit() {
+    assert_edit_page_does_not_infer_expiry(json!({
+        "outcome":"success","durationMs":8,"fileCount":1,"modifiedCount":1,
+        "createdCount":0,"movedCount":0,"deletedCount":0,
+        "location":"outside_project","addedLines":1,"removedLines":2
+    }));
+}
+
+#[test]
+#[ignore = "wording approval pending: a successful edit with no net changes has no diff to expire"]
+fn edit_display_missing_detail_page_infers_expiry_without_net_changes() {
+    assert_edit_page_does_not_infer_expiry(json!({
+        "outcome":"success","durationMs":8,"fileCount":0,"modifiedCount":0,
+        "createdCount":0,"movedCount":0,"deletedCount":0
+    }));
+}
+
 fn render(
     pin: &str,
     template: &Value,

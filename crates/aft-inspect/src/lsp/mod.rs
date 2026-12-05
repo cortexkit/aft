@@ -15,6 +15,7 @@ mod edit_diagnostics;
 pub mod environmental;
 pub(crate) mod event_ingress;
 pub mod fresh_wait;
+mod initialize_cancellation;
 pub mod jsonrpc;
 pub mod manager;
 pub mod pending_changes;

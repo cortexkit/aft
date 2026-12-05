@@ -2077,28 +2077,30 @@ fn shim_invoked_as_gh_skips_its_managed_path_entry_and_execs_upstream_once() {
     )
     .expect("build shim PATH");
 
-    let output = Command::new(shims.join("gh"))
-        .args(["issue", "list"])
-        .current_dir(project)
-        .env("PATH", path)
-        .env("AFT_GH_SHIMS_DIR", &shims)
-        .env(
-            "AFT_GH_SHIM_STATE_DIR",
-            temp.path().join("state/cortexkit/aft/gh-shim"),
-        )
-        .env("GH_SHIM_TEST_RECORD", &recorder)
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
-        .env("XDG_STATE_HOME", temp.path().join("state"))
-        .env("HOME", temp.path().join("home"))
-        .output()
-        .expect("spawn managed gh entry");
+    for args in [["issue", "list"], ["--help", "--status"]] {
+        let output = Command::new(shims.join("gh"))
+            .args(args)
+            .current_dir(&project)
+            .env("PATH", &path)
+            .env("AFT_GH_SHIMS_DIR", &shims)
+            .env(
+                "AFT_GH_SHIM_STATE_DIR",
+                temp.path().join("state/cortexkit/aft/gh-shim"),
+            )
+            .env("GH_SHIM_TEST_RECORD", &recorder)
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .env("HOME", temp.path().join("home"))
+            .output()
+            .expect("spawn managed gh entry");
 
-    assert_eq!(output.status.code(), Some(73));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "r2-passthrough\n");
-    assert!(output.stderr.is_empty());
+        assert_eq!(output.status.code(), Some(73), "{args:?}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "r2-passthrough\n");
+        assert!(output.stderr.is_empty());
+    }
     assert_eq!(
         fs::read_to_string(recorder).expect("read upstream invocation record"),
-        "issue list\n"
+        "issue list\n--help --status\n"
     );
 }
 
