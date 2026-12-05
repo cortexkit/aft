@@ -3,8 +3,8 @@ use super::*;
 #[cfg_attr(test, derive(Default))]
 pub(super) enum Delivery {
     Queued(mpsc::UnboundedSender<PreparedReply>),
-    #[cfg(test)]
-    #[default]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(test, default)]
     Inline,
 }
 
@@ -33,7 +33,7 @@ impl Delivery {
     pub(super) async fn closed(&self) {
         match self {
             Self::Queued(sender) => sender.closed().await,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Inline => std::future::pending().await,
         }
     }
@@ -64,7 +64,7 @@ impl Delivery {
         };
         match self {
             Self::Queued(sender) => sender.send(reply).map_err(|_| SubcError::WriterClosed),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Inline => reply.send(_tx, _metrics, _shutdown).await,
         }
     }
@@ -245,8 +245,8 @@ fn prepare(
     }))
 }
 
-#[cfg(test)]
-pub(super) async fn deliver_resolved_subc_response(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn deliver_resolved_subc_response(
     tx: &WriterSender,
     resolved: ResolvedSubcResponse,
     routes: &HashMap<RouteChannel, RouteIdentity>,

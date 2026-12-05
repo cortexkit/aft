@@ -389,7 +389,7 @@ fn display_versioned_bash_pin_publishes_the_legacy_rich_record_and_tail() {
         metadata.exit_code = Some(0);
         metadata.display = Some(display.clone());
         let mut bodies = bash_bodies(&metadata, Some(3), Some(("ok\n".into(), "".into())));
-        bodies.tail = bash_tail(&metadata, "ok\n", "", &|text| Some(text.into()));
+        bodies.tail = render_bash_tail(&metadata, "ok\n", "", &|text| Some(text.into()));
         bash_reply(&mut display, bodies, false);
         f.capture.lock().unwrap().processing_ms = 12;
         reply(&f.key, false, false, None);
@@ -413,7 +413,7 @@ fn display_versioned_bash_pin_publishes_the_legacy_rich_record_and_tail() {
 #[test]
 fn bash_tail_matches_occipital_line_bytes_without_inferring_tone_from_text() {
     let fixture = include_bytes!(
-        "../../../../../aft/tests/fixtures/tool_views/phone-reader-tool-tail-v3/03-records.json"
+        "../../../../../../aft/tests/fixtures/tool_views/phone-reader-tool-tail-v3/03-records.json"
     );
     let mut expected: Value = serde_json::from_slice(fixture).unwrap();
     let mut metadata = task();
@@ -1707,13 +1707,7 @@ fn a_running_hold_preserves_observed_remote_execution() {
 }
 
 pub(super) fn test_writer(database: PathBuf) -> Writer {
-    let (wake, _receiver) = tokio::sync::mpsc::channel(1);
-    Writer {
-        outbox: parking_lot::Mutex::new(Outbox::new()),
-        wake,
-        limits: parking_lot::Mutex::new(outbox::ceilings()),
-        store: store::Store::new(crate::test_app(), database),
-    }
+    Writer::for_test(crate::test_app(), database)
 }
 
 #[tokio::test]

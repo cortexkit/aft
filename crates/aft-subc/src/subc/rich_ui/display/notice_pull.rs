@@ -92,7 +92,7 @@ pub(in crate::subc) struct TestAwaitedCards {
 impl TestAwaitedCards {
     pub(in crate::subc) fn new(path: std::path::PathBuf) -> Self {
         Self {
-            writer: super::tests::test_writer(path),
+            writer: Writer::for_test(crate::test_app(), path),
             pause_rename: Default::default(),
             rename_pending: Default::default(),
             allow_rename: Default::default(),
@@ -110,7 +110,7 @@ impl TestAwaitedCards {
     }
 }
 
-async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<String> {
+pub async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<String> {
     let PullRecord { id, bytes } = record;
     let stored = writer
         .store
@@ -120,8 +120,8 @@ async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<Stri
     stored.then_some(id)
 }
 
-#[cfg(test)]
-async fn stage_for_display(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn stage_for_display(
     writer: &Writer,
     record: PullRecord,
     budget: Duration,
@@ -164,7 +164,7 @@ where
     publish_awaited_with(writer, publish).await
 }
 
-async fn publish_awaited_with<F>(
+pub async fn publish_awaited_with<F>(
     writer: &Writer,
     publish: impl FnOnce(String) -> F,
 ) -> Result<Option<String>, &'static str>
@@ -185,7 +185,7 @@ where
     Ok(Some(id))
 }
 
-async fn stage_after_views(
+pub async fn stage_after_views(
     writer: &Writer,
     record: PullRecord,
     views: &NoticeViewsReady,
@@ -203,7 +203,7 @@ pub(super) async fn flush_pending() {
     while stage_pending(writer, &NOTICE_VIEWS_READY, WRITE_BUDGET).await {}
 }
 
-async fn stage_pending(writer: &Writer, views: &NoticeViewsReady, budget: Duration) -> bool {
+pub async fn stage_pending(writer: &Writer, views: &NoticeViewsReady, budget: Duration) -> bool {
     let Some(record) = views.next_pending().await else {
         return false;
     };
@@ -211,11 +211,11 @@ async fn stage_pending(writer: &Writer, views: &NoticeViewsReady, budget: Durati
     true
 }
 
-async fn stage(writer: &Writer, record: PullRecord, deadline: Duration) {
+pub async fn stage(writer: &Writer, record: PullRecord, deadline: Duration) {
     stage_with_contention(writer, record, deadline, || {}).await;
 }
 
-async fn stage_with_contention(
+pub async fn stage_with_contention(
     writer: &Writer,
     PullRecord { id, bytes }: PullRecord,
     deadline: Duration,
@@ -259,6 +259,3 @@ async fn stage_with_contention(
     drop(outbox);
     crate::late_result_bus::display_committed();
 }
-
-#[cfg(test)]
-mod tests;

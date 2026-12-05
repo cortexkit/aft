@@ -93,7 +93,7 @@ pub(crate) fn recovered_bash_frame(
     ))
 }
 
-pub(crate) fn project_held_ledger_result(
+pub fn project_held_ledger_result(
     frame: &crate::db::call_ledger::RecordedFrame,
     source: Option<&[u8]>,
     include_structured: bool,

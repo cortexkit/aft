@@ -19,7 +19,7 @@ pub(super) const CLIENT_REPLY_BODY_LIMIT: usize = MAX_DELIVERED_FRAME_LEN as usi
 
 pub type WriterSender = mpsc::Sender<WriterFrame>;
 
-pub(super) struct ToolResponseWriteTrace {
+pub struct ToolResponseWriteTrace {
     phase_trace: PhaseTrace,
     name: String,
     caller: ToolCallCaller,
@@ -86,7 +86,7 @@ impl ToolResponseWriteTrace {
         self.writer_active_at_enqueue = writer_active;
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         self,
         dequeued: std::time::Instant,
         write_started: std::time::Instant,
@@ -118,14 +118,14 @@ impl ToolResponseWriteTrace {
     }
 }
 
-pub(super) struct CompletedToolResponseTrace {
+pub struct CompletedToolResponseTrace {
     pub(super) name: String,
     pub(super) caller: ToolCallCaller,
     pub(super) root: PathBuf,
-    pub(super) session: String,
+    pub session: String,
     pub(super) channel: u16,
     pub(super) corr: u64,
-    pub(super) phases: ToolCallPhaseDurations,
+    pub phases: ToolCallPhaseDurations,
 }
 
 enum WriterFrameBody {
@@ -145,7 +145,7 @@ pub struct WriterFrame {
     /// The route-specific header. Shared Push bodies remain outside this frame.
     pub frame: Frame,
     body_storage: WriterFrameBody,
-    pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
+    pub tool_response_trace: Option<ToolResponseWriteTrace>,
     pub held_reply: bool,
     /// Set with `held_reply` by [`WriterFrame::held`].
     pub(super) held_mark: Option<HeldMark>,
@@ -453,9 +453,7 @@ impl WriterFrame {
     /// Retain a bounded trust-independent source, not the first consumer's view.
     /// Rendered text is inherited from the unchanged legacy frame where possible;
     /// each image payload is stored once, with raw JSON fields preserved exactly.
-    pub(super) fn tool_result_source_for_retention(
-        &mut self,
-    ) -> Result<Option<Vec<u8>>, SubcError> {
+    pub fn tool_result_source_for_retention(&mut self) -> Result<Option<Vec<u8>>, SubcError> {
         let Some((mut projected, result, policy, body_limit)) = self.take_projected_result()?
         else {
             return Ok(None);
@@ -658,7 +656,7 @@ impl WriterFrame {
         Ok(Some((projected.0, projected.1, policy, limit)))
     }
 
-    pub(super) fn frame(&self) -> &Frame {
+    pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
@@ -1457,7 +1455,7 @@ impl ToolResponsePolicy {
 
     /// Retain the complete native result when the original route is gone.
     /// Delivery must instead derive its policy from the receiving route.
-    pub(super) fn for_retention() -> Self {
+    pub fn for_retention() -> Self {
         Self {
             trust: BindTrust::FirstParty,
             tool_result_body: true,
@@ -1558,7 +1556,7 @@ pub fn build_tool_response_frame(
 
 /// Carrier bodies are already closed and validated. Keep them out of the
 /// ordinary serializer, which adds id, success and rendered text fields.
-pub(super) fn build_carrier_response_frame(
+pub fn build_carrier_response_frame(
     request: &Frame,
     entry: Option<&Value>,
     body: Value,

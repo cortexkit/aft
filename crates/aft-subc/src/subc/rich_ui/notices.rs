@@ -8,10 +8,10 @@ use subc_protocol::Principal;
 use crate::bash_background::persistence::PersistedTask;
 use crate::protocol::PushFrame;
 
-mod views;
+pub(in crate::subc) mod views;
 pub(in crate::subc) use views::{view, view_pins};
 
-pub(crate) const WRITER_CAPABILITY: Option<&str> =
+pub const WRITER_CAPABILITY: Option<&str> =
     Some(cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY);
 const RECORD_ID_PREFIX: &str = "notice:";
 
@@ -51,11 +51,11 @@ fn bounded_prefix(text: &str, cap: usize) -> &str {
     &text[..text.floor_char_boundary(cap.min(text.len()))]
 }
 
-fn bounded_tail(text: &str, cap: usize) -> &str {
+pub fn bounded_tail(text: &str, cap: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(cap))..]
 }
 
-fn body(
+pub fn body(
     frame: &PushFrame,
     metadata: &PersistedTask,
     now_ms: u64,
@@ -157,7 +157,7 @@ fn body(
     )
 }
 
-fn fit_preview(mut body: NoticeBody, preview: &str, cut: bool) -> Option<NoticeBody> {
+pub fn fit_preview(mut body: NoticeBody, preview: &str, cut: bool) -> Option<NoticeBody> {
     let mut cap = 300;
     loop {
         let tail = bounded_tail(preview, cap);
@@ -179,14 +179,9 @@ fn fit_preview(mut body: NoticeBody, preview: &str, cut: bool) -> Option<NoticeB
     }
 }
 
-pub(crate) use crate::late_result_bus::PullRecord;
+pub use crate::late_result_bus::PullRecord;
 
-pub(super) fn pull(
-    runner: &str,
-    session: &str,
-    send_id: &str,
-    body: NoticeBody,
-) -> Option<PullRecord> {
+pub fn pull(runner: &str, session: &str, send_id: &str, body: NoticeBody) -> Option<PullRecord> {
     pull_inner(runner, session, send_id, body, false)
 }
 
@@ -226,7 +221,7 @@ fn pull_inner(
     Some(PullRecord { id, bytes })
 }
 
-pub(in crate::subc) fn for_awaited_work(
+pub fn for_awaited_work(
     registry: &crate::bash_background::BgTaskRegistry,
     frame: &PushFrame,
     metadata: &PersistedTask,
@@ -241,7 +236,7 @@ pub(in crate::subc) fn for_awaited_work(
     pull_inner(runner, &owner.session, &send_id, body, true)
 }
 
-pub(in crate::subc) fn for_send(
+pub fn for_send(
     registry: &crate::bash_background::BgTaskRegistry,
     frame: &PushFrame,
     metadata: &PersistedTask,
@@ -259,6 +254,3 @@ pub(in crate::subc) fn for_send(
     })?;
     pull(runner, session, send_id, body)
 }
-
-#[cfg(test)]
-mod tests;

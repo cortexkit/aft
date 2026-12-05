@@ -86,7 +86,7 @@ pub(crate) const FIXED_MESSAGES: &[(&str, &str)] = &[
     ),
 ];
 
-pub(crate) fn fixed_message(code: &str) -> &'static str {
+pub fn fixed_message(code: &str) -> &'static str {
     FIXED_MESSAGES
         .iter()
         .find(|(key, _)| *key == code)
@@ -120,7 +120,7 @@ fn enumeration(values: &[&str]) -> Value {
     json!({"type": "string", "maxBytes": 64, "enum": values})
 }
 
-pub(crate) fn operations() -> Vec<Value> {
+pub fn operations() -> Vec<Value> {
     let text_result = || record(json!({"text": string(1_048_576)}));
     let mut entries = vec![
         query(

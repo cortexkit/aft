@@ -612,7 +612,7 @@ fn worker_without_candidate_is_unbound_even_without_database() {
 }
 
 const MANIFEST: &[u8] =
-    include_bytes!("../../../../../aft/tests/fixtures/rich_ui/manifest.jcs.json");
+    include_bytes!("../../../../../../aft/tests/fixtures/rich_ui/manifest.jcs.json");
 
 async fn exchange(f: &Fixture, name: &str, args: Value, preset: &str) -> Frame {
     exchange_keyed(f, name, args, preset, None, 71).await
@@ -1044,13 +1044,13 @@ async fn unresolved_policy_is_typed_and_database_and_preset_errors_precede_mode(
     }
 }
 
-#[path = "bash_tests.rs"]
+#[path = "tests/bash_tests.rs"]
 mod bash_tests;
 
-#[path = "read_tests.rs"]
+#[path = "tests/read_tests.rs"]
 mod read_tests;
 
-#[path = "samples.rs"]
+#[path = "tests/samples.rs"]
 mod samples;
 
 /// A carried head scope gets head calls only when AFT's HELLO manifest

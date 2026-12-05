@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 const MAX_LINES: usize = 3;
 const MAX_CHARS: usize = 200;
 
-pub(crate) fn from_streams(
+pub fn from_streams(
     metadata: &crate::bash_background::persistence::PersistedTask,
     stdout: &str,
     stderr: &str,

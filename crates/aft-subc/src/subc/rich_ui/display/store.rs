@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use crate::context::App;
 use crate::db::display_records;
 
-pub(super) struct Store {
+pub struct Store {
     app: Arc<App>,
     database: PathBuf,
     pending_awaited: Arc<AtomicUsize>,
@@ -88,7 +88,7 @@ impl Store {
             .await
     }
 
-    pub(super) async fn restore_awaited_count(&self) -> Result<usize, &'static str> {
+    pub async fn restore_awaited_count(&self) -> Result<usize, &'static str> {
         let pending = self.pending_awaited.clone();
         self.run(move |conn| {
             let count =
@@ -154,11 +154,7 @@ impl Store {
         entry.1 = (entry.1 * 2).min(Duration::from_secs(5));
     }
 
-    pub(super) async fn read(
-        &self,
-        id: String,
-        at_ms: i64,
-    ) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
+    pub async fn read(&self, id: String, at_ms: i64) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
         match self
             .run(move |conn| display_records::read(conn, &id, at_ms))
             .await

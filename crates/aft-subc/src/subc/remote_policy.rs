@@ -514,7 +514,7 @@ fn catalog_inner(
 /// catalog. Do not apply `HarnessId::storage_segment`, which identifies bash
 /// task storage rather than catalog attestations. Carrier policy-route lookup
 /// must construct the same key as catalog recording.
-pub(super) fn session_preset_key(
+pub fn session_preset_key(
     identity: &RouteIdentity,
     preset: &str,
 ) -> Option<crate::db::rich_ui::PresetKey> {
@@ -622,7 +622,7 @@ pub(super) fn confined_tool(name: &str) -> bool {
 /// [`confinement_from_memory`] or
 /// has `persistence::DatabaseWaits::read_confinement` run this on a blocking
 /// thread first (see [`admit_confined_on_frame_loop`]).
-pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> ConfinementRead {
+pub fn confined(ctx: &AppContext, identity: &RouteIdentity) -> ConfinementRead {
     if let Some(known) = confinement_from_memory(ctx, identity) {
         return known;
     }
@@ -672,7 +672,7 @@ pub(super) type ConfinementRead = Result<bool, subc_protocol::ErrorBody>;
 /// unconfined answers for the later epoch too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedConfinement {
-    pub(super) read: ConfinementRead,
+    pub read: ConfinementRead,
     generation: u64,
 }
 
@@ -715,7 +715,7 @@ pub(super) fn policy_unavailable() -> subc_protocol::ErrorBody {
 /// read or saved, or a context with no database handle. `None` means the
 /// saved policy must be read from aft.db off the frame loop, including when
 /// the database handle slot is busy opening a database.
-pub(super) fn confinement_from_memory(
+pub fn confinement_from_memory(
     ctx: &AppContext,
     identity: &RouteIdentity,
 ) -> Option<ConfinementRead> {

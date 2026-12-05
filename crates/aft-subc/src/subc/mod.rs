@@ -85,8 +85,6 @@ mod stop_session;
 use stop_session::{cancel_active_tool_call, end_withdrawn_bash_ask};
 #[cfg(test)]
 mod straddling_tests;
-#[cfg(test)]
-use aft_base::subc_fake;
 pub use lower_hooks::register_tool_callbacks;
 #[cfg(test)]
 mod tool_result_tests;
@@ -146,8 +144,6 @@ use root_quiesce::{
 use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
 mod settings;
-#[cfg(test)]
-mod views_idle_checkout_tests;
 #[cfg(all(test, unix))]
 pub(crate) use secret_consent::with_secret_bound_identity_for_test;
 #[cfg(test)]

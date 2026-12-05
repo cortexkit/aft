@@ -159,7 +159,7 @@ pub(super) struct MaintenanceJobOutcome {
 }
 
 impl RootMeta {
-    pub(super) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             maintenance_pending: false,
             maintenance_jobs_in_flight: 0,

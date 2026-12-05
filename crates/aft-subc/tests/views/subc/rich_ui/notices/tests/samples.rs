@@ -12,20 +12,23 @@ fn read(bytes: &[u8], sha256: &str) -> Value {
 fn notice_records_match_occipital_phone_reader_sample_contract() {
     let sample = read(
         include_bytes!(
-            "../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-v2/02-wake-records-with-notices.json"
+            "../../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-v2/02-wake-records-with-notices.json"
         ),
         "f6a3c1c6df70a10a79b1abdbc2c4f59e17b8e6fc6edb3cf1c86719b7b233c0ae",
     );
     let sample_views = read(
-        include_bytes!("../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-v2/05-notice-views.json"),
+        include_bytes!("../../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-v2/05-notice-views.json"),
         "5c89690069f3fd28b054548f39aa572c9f9e54c8b6a2c1ebddc5ba9a20b342ad",
     );
     // Occipital's sample views own their names and data schemas. Compare the
     // shared shapes, not the sample's title fields or template digests.
     let samples = &sample["result"]["notices"];
-    let published: Value = serde_json::from_str(include_str!("../shipped.json")).unwrap();
+    let published: Value = serde_json::from_str(include_str!(
+        "../../../../../../src/subc/rich_ui/notices/shipped.json"
+    ))
+    .unwrap();
     let aft_samples = read(
-        include_bytes!("../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-aft-v2/04-notice-views.json"),
+        include_bytes!("../../../../../../../aft/tests/fixtures/notice-records/phone-reader-notice-records-aft-v2/04-notice-views.json"),
         "c603f584e840c3c759c24914c0ef1ada10e1a611e86a8326ed9f805878a9cc83",
     );
     assert_eq!(samples["msg_5"]["key"], samples["msg_6"]["key"]);

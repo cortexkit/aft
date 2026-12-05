@@ -1284,7 +1284,7 @@ impl DispatchPathMetrics {
         self.reap.snapshot()
     }
 
-    pub(super) fn snapshot(&self, pending_binds: &HashMap<RouteChannel, PendingBind>) -> Value {
+    pub fn snapshot(&self, pending_binds: &HashMap<RouteChannel, PendingBind>) -> Value {
         let now = Instant::now();
         let oldest_pending_age_ms = pending_binds
             .values()

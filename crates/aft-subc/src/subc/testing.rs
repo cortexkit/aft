@@ -185,3 +185,5 @@ pub mod standalone {
 }
 
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
+
+pub mod views;

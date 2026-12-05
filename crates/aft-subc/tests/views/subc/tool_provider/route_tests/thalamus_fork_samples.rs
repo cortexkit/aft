@@ -6,10 +6,10 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 const OPENCODE: &str =
-    include_str!("../../../../../aft/tests/fixtures/fork-tools-v1/opencode2.json");
-const PI: &str = include_str!("../../../../../aft/tests/fixtures/fork-tools-v1/pi.json");
+    include_str!("../../../../../../aft/tests/fixtures/fork-tools-v1/opencode2.json");
+const PI: &str = include_str!("../../../../../../aft/tests/fixtures/fork-tools-v1/pi.json");
 const CLAUDE: &str =
-    include_str!("../../../../../aft/tests/fixtures/fork-tools-v1/claude-code.json");
+    include_str!("../../../../../../aft/tests/fixtures/fork-tools-v1/claude-code.json");
 const IN_ROOT_TEXT: &str = "read from the fork's project";
 static DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 

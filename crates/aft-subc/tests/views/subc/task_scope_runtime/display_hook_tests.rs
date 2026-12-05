@@ -2,27 +2,7 @@ use super::*;
 use aft_engine::test_bridge::display_data::late_result_bus::{self, display, views};
 use cortexkit_role_tool_display::DisplayKind;
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Step {
-    Registered,
-    StartingBus,
-    StartedDisplay,
-}
-
-type StartupObserver = (
-    mpsc::UnboundedSender<SubcLifecycleEvent>,
-    mpsc::UnboundedSender<Step>,
-);
-static OBSERVER: StdMutex<Option<StartupObserver>> = StdMutex::new(None);
-
-pub(super) fn observe(probe: Option<&SubcTestLifecycleProbe>, step: Step) {
-    if let Some((invocation, order)) = OBSERVER.lock().unwrap().as_ref() {
-        if probe.is_some_and(|probe| probe.events_tx.same_channel(invocation)) {
-            order.send(step).expect("startup order receiver");
-        }
-    }
-}
+use tokio::io::AsyncWriteExt;
 
 #[derive(Default)]
 struct ReadyEvents(StdMutex<Vec<(String, Vec<u8>)>>);
@@ -101,7 +81,7 @@ fn daemon_startup_hooks_publish_display_and_shipped_views() {
     let (lifecycle, _events) = mpsc::unbounded_channel();
     let probe = SubcTestLifecycleProbe::new(lifecycle.clone());
     let (order, mut recorded) = mpsc::unbounded_channel();
-    *OBSERVER.lock().unwrap() = Some((lifecycle, order));
+    install_startup_observer(lifecycle, order);
 
     let daemon = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()

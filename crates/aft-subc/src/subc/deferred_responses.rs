@@ -47,12 +47,12 @@ pub struct PendingSubcResponse {
     pub(super) corr: u64,
     pub(super) flags: Flags,
     pub(super) ver: u8,
-    pub(super) root: ProjectRootId,
+    pub root: ProjectRootId,
     pub(super) session_id: String,
     pub(super) bare_name: String,
     pub(super) format_context: crate::subc_format::FormatContext,
     pub(super) bind_trust: BindTrust,
-    pub(super) pending: PendingResponse,
+    pub pending: PendingResponse,
     pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
     pub(super) surface_downgraded: bool,
     pub(super) phase_trace: PhaseTrace,
@@ -60,9 +60,9 @@ pub struct PendingSubcResponse {
     pub(super) held_since: Instant,
 }
 
-pub(super) struct ResolvedSubcResponse {
-    pub(super) entry: PendingSubcResponse,
-    pub(super) response: Response,
+pub struct ResolvedSubcResponse {
+    pub entry: PendingSubcResponse,
+    pub response: Response,
 }
 
 #[cfg_attr(test, derive(Default))]

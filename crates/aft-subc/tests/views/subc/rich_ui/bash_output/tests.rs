@@ -1,15 +1,6 @@
 use super::super::{carrier, operations};
 use super::*;
 
-thread_local! {
-    static ROW_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-pub(super) fn record_work(generated: usize, measured: usize) {
-    let (made, budgeted) = ROW_WORK.get();
-    ROW_WORK.set((made + generated, budgeted + measured));
-}
-
 #[test]
 fn output_budget_measures_each_visited_row_once_and_generation_stops_at_limit() {
     let cursor = cursor("session", "task");
@@ -18,10 +9,10 @@ fn output_budget_measures_each_visited_row_once_and_generation_stops_at_limit() 
     let data = backend(&bytes, &bytes, offsets, true, false);
     let mut work = Vec::new();
     for limit in [16, 1] {
-        ROW_WORK.set((0, 0));
+        ROW_WORK.set(Some((0, 0)));
         let result = page(&cursor, offsets, &data, limit).unwrap();
         assert_eq!(result["items"].as_array().unwrap().len(), limit);
-        work.push(ROW_WORK.get());
+        work.push(ROW_WORK.replace(None).unwrap());
     }
     assert_eq!(
         work,

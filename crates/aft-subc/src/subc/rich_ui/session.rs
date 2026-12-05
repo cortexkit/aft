@@ -4,13 +4,13 @@ use super::super::*;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::subc) struct ProofCapabilities {
-    call_modes: bool,
-    on_behalf_of: bool,
+pub struct ProofCapabilities {
+    pub call_modes: bool,
+    pub on_behalf_of: bool,
 }
 
 impl ProofCapabilities {
-    pub(in crate::subc) fn from_manifest(manifest: &ModuleManifest) -> Self {
+    pub fn from_manifest(manifest: &ModuleManifest) -> Self {
         let provides = manifest
             .capabilities
             .as_ref()
@@ -23,7 +23,7 @@ impl ProofCapabilities {
     }
 }
 
-fn principal(identity: &RouteIdentity) -> Option<&str> {
+pub fn principal(identity: &RouteIdentity) -> Option<&str> {
     match &identity.spawn_principal {
         AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.as_deref(),
         _ => None,
@@ -34,14 +34,14 @@ fn same_scope(a: &ScopeStamp, b: &ScopeStamp) -> bool {
     a.owner == b.owner && a.scope_ref == b.scope_ref && a.scope_epoch == b.scope_epoch
 }
 
-pub(super) struct Session {
-    pub(super) identity: RouteIdentity,
+pub struct Session {
+    pub identity: RouteIdentity,
     pub(super) role: tool_provider::CallerRole,
     scope_grants_denial: Option<crate::access_policy::ScopeGrantsDenial>,
 }
 
 /// Read catalog-preset rows without refreshing their retention timestamps.
-pub(super) fn resolve(
+pub fn resolve(
     ctx: &AppContext,
     carrier: &RouteIdentity,
     routes: &[RouteIdentity],
@@ -216,7 +216,7 @@ impl Session {
         .ok_or_else(|| refusal("task_not_found"))
     }
 
-    pub(super) fn admit(&self, ctx: &AppContext, name: &str) -> Result<(), ErrorBody> {
+    pub fn admit(&self, ctx: &AppContext, name: &str) -> Result<(), ErrorBody> {
         tool_provider::admit_call_mode(name, &self.identity.call_mode)?;
         remote_policy::admit_confined(ctx, &self.identity, name)?;
         tool_provider::admit_role_name(
@@ -232,7 +232,7 @@ impl Session {
 
     /// Install the rebuilt principal even for work that moves to another thread.
     /// A deferred handler must capture this principal before leaving the scope.
-    pub(super) fn with_policy<T>(
+    pub fn with_policy<T>(
         &self,
         ctx: &AppContext,
         id: &str,
@@ -492,7 +492,3 @@ pub(in crate::subc) async fn submit(
     });
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "session/tests.rs"]
-mod tests;

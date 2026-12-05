@@ -95,7 +95,7 @@ pub(in crate::subc) fn was_bash_1_1_legacy_pin(pin: &SchemaPin) -> bool {
 }
 
 /// Current schemas across presets, including schemas offered only on some routes.
-pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static CatalogTool> {
+pub fn current_pin_tools() -> impl Iterator<Item = &'static CatalogTool> {
     let head = [
         &super::RUNNER_HEAD_TOOLS.hashline_edit,
         &super::RUNNER_HEAD_TOOLS.bash_watch,

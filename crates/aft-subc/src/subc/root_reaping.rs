@@ -155,7 +155,7 @@ impl ReclaimedRoutes {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct IdleReapOutcome {
+pub struct IdleReapOutcome {
     pub(super) evicted: usize,
     pub(super) forgotten_deleted_roots: Vec<ProjectRootId>,
 }
@@ -239,7 +239,7 @@ pub(super) fn reap_idle_roots(
 /// (probed off the loop), every lock it reads is try-locked with contention
 /// treated as "busy, retry next sweep", and killing a deleted root's bash
 /// tasks runs on a background thread.
-pub(super) fn reap_idle_roots_with_presence(
+pub fn reap_idle_roots_with_presence(
     now: Instant,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &HashMap<RouteChannel, PendingBind>,

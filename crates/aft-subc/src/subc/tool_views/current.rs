@@ -3,13 +3,13 @@ use serde_json::json;
 use super::Shipped;
 
 /// The tool catalog the apps draw templates against. Every served view names it.
-pub(in crate::subc) const CATALOG_DIGEST: &str =
+pub const CATALOG_DIGEST: &str =
     "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654";
 
 /// The catalog the earlier revisions named. The apps no longer draw it, but the
 /// revisions built on it stay in each view's history unchanged, so every
 /// revision number keeps the exact template it was published with.
-pub(in crate::subc) const PREVIOUS_CATALOG_DIGEST: &str =
+pub const PREVIOUS_CATALOG_DIGEST: &str =
     "sha256:f144092fdccf4813f84f84f034356532bc6770e7ae63dce3bf0fc2f7600f20d3";
 
 pub(in crate::subc) fn redeclare(template: &mut serde_json::Value, digest: &str) {

@@ -11,8 +11,13 @@ use crate::{
     protocol::{RawRequest, Response},
 };
 
-const ITEM_BYTES: usize = 8192;
-const PAGE_BYTES: usize = 262_144;
+pub const ITEM_BYTES: usize = 8192;
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    pub static ROW_WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+pub const PAGE_BYTES: usize = 262_144;
 const CURSOR_VERSION: u8 = 1;
 const CURSOR_PAYLOAD_BYTES: usize = 25;
 const CURSOR_BYTES: usize = CURSOR_PAYLOAD_BYTES + 32;
@@ -21,17 +26,17 @@ const PAGE_WITH_CURSOR: usize = br#"{"items":[],"next":""}"#.len() + CURSOR_TEXT
 const PAGE_WITH_NULL: usize = br#"{"items":[],"next":null}"#.len();
 
 #[derive(Clone, Copy, Default)]
-struct Offsets {
-    stdout: u64,
-    stderr: u64,
-    read_sequence: u64,
+pub struct Offsets {
+    pub stdout: u64,
+    pub stderr: u64,
+    pub read_sequence: u64,
 }
 
-struct Cursor<'a> {
-    key: [u8; 32],
-    harness: &'a str,
-    session: &'a str,
-    task: &'a str,
+pub struct Cursor<'a> {
+    pub key: [u8; 32],
+    pub harness: &'a str,
+    pub session: &'a str,
+    pub task: &'a str,
 }
 
 impl Cursor<'_> {
@@ -56,7 +61,7 @@ impl Cursor<'_> {
         outer.finalize().into()
     }
 
-    fn encode(&self, offsets: Offsets) -> String {
+    pub fn encode(&self, offsets: Offsets) -> String {
         let mut payload = vec![CURSOR_VERSION];
         payload.extend(offsets.stdout.to_be_bytes());
         payload.extend(offsets.stderr.to_be_bytes());
@@ -65,7 +70,7 @@ impl Cursor<'_> {
         URL_SAFE_NO_PAD.encode(payload)
     }
 
-    fn decode(&self, cursor: &str) -> Option<Offsets> {
+    pub fn decode(&self, cursor: &str) -> Option<Offsets> {
         if cursor.len() > 1024 {
             return None;
         }
@@ -151,7 +156,7 @@ struct Stream {
     more: bool,
 }
 
-fn page(
+pub fn page(
     cursor: &Cursor<'_>,
     mut offsets: Offsets,
     data: &Value,
@@ -203,8 +208,12 @@ fn page(
             let item = json!({"stream":stream.name, "text":text, "bytes":bytes,
                 "continued":false, "firstAvailableOffset":if prefix_unknown { None } else { Some(0) },
                 "prefixDropped":prefix_unknown});
-            #[cfg(test)]
-            tests::record_work(1, 1);
+            #[cfg(feature = "test-hooks")]
+            ROW_WORK.with(|work| {
+                if let Some((made, budgeted)) = work.get() {
+                    work.set(Some((made + 1, budgeted + 1)));
+                }
+            });
             let row_bytes = match serde_json::to_vec(&item) {
                 Ok(encoded) => encoded.len(),
                 Err(_) => return ControlFlow::Break(Err("result_schema_mismatch")),
@@ -251,7 +260,12 @@ fn page(
     Ok(envelope(cursor, offsets, items, drained))
 }
 
-fn envelope(cursor: &Cursor<'_>, mut offsets: Offsets, items: Vec<Value>, drained: bool) -> Value {
+pub fn envelope(
+    cursor: &Cursor<'_>,
+    mut offsets: Offsets,
+    items: Vec<Value>,
+    drained: bool,
+) -> Value {
     // Advance the read sequence even when a running task has no new output,
     // so each read gets a distinct cursor.
     offsets.read_sequence = offsets.read_sequence.wrapping_add(1);
@@ -305,7 +319,3 @@ fn visit_stream_items<B>(
     }
     ControlFlow::Continue(())
 }
-
-#[cfg(test)]
-#[path = "bash_output/tests.rs"]
-mod tests;
