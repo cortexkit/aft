@@ -1956,7 +1956,8 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
     assert!(rx.try_recv().is_ok(), "the warning pass must publish");
     // The streaming pass interleaves Biome discovery with the walk. Root
     // lookups also include walk setup, which is independent of file count.
-    calls.retain(|path| path != &root);
+    // Other tests can use the same path tracer, so count only this fixture.
+    calls.retain(|path| path.starts_with(&root) && path != &root);
     calls.sort();
     assert_eq!(
         calls,
