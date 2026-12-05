@@ -245,7 +245,8 @@ def member_descriptor(head: str, branch: str, group_head: str) -> tuple[str, dic
     return path, descriptor
 
 
-def queue_members(base: str, head: str, head_ref: str | None, repository: str) -> list[dict]:
+def queue_pull_requests(base: str, head: str, head_ref: str | None, repository: str) -> list[dict]:
+    """GitHub PR records for the queue's exact second-parent heads, oldest first."""
     for sha in (base, head):
         if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
             raise InputFault("queue_requires_full_base_and_head_shas")
@@ -270,11 +271,16 @@ def queue_members(base: str, head: str, head_ref: str | None, repository: str) -
         pr = member_pr(repository, parents[1], queue_ref_pr_number=queue_ref_pr_number)
         if any(member["number"] == pr["number"] for member in members):
             raise InputFault(f"duplicate_queue_member:{pr['number']}")
-        members.append({"number": pr["number"], "branch": pr["head"]["ref"], "head": parents[1]})
+        members.append(pr)
         previous = commit
     if not members or (tail is not None and members[-1]["number"] != int(tail[1])):
         raise InputFault("queue_ref_member_mismatch")
     return members
+
+
+def queue_members(base: str, head: str, head_ref: str | None, repository: str) -> list[dict]:
+    return [{"number": pr["number"], "branch": pr["head"]["ref"], "head": pr["head"]["sha"]}
+            for pr in queue_pull_requests(base, head, head_ref, repository)]
 
 
 def plan(base: str, head: str, head_ref: str, repository: str) -> dict:
