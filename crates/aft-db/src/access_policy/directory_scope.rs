@@ -229,17 +229,7 @@ pub(crate) fn directory_scope_with<F>(grant: &AccessGrant, root_alias_check: F) 
 where
     F: Fn(&Path, &Path) -> Option<bool> + Send + Sync + 'static,
 {
-    let deadline = Instant::now() + directory_scope_probe_budget();
-    if grant.kind != GrantKind::File {
-        return grant.clone();
-    }
-    let Some(parent) = grant.path.parent() else {
-        return grant.clone();
-    };
-    // One eligibility answer per directory serves read and write asks alike:
-    // the directory either may be offered as a whole or it may not.
-    let (probe, leader) = DIRECTORY_SCOPE_PROBES.lock().unwrap().get(parent);
-    let answer = if leader {
+    directory_scope_with_probe(grant, |parent, deadline| {
         let result = if let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) {
             // Keep the slot with filesystem work even after its caller times
             // out, so stalled probes cannot exhaust the shared helper pool.
@@ -255,11 +245,33 @@ where
         };
         // Only an answer delivered within this request's budget is memoized;
         // a helper completing after timeout cannot populate the memo later.
-        let result = if Instant::now() <= deadline {
+        if Instant::now() <= deadline {
             result
         } else {
             Err("directory probe timed out")
-        };
+        }
+    })
+}
+}
+
+#[rustfmt::skip]
+test_support_visibility! {
+pub(crate) fn directory_scope_with_probe(
+    grant: &AccessGrant,
+    run_probe: impl FnOnce(&Path, Instant) -> DirectoryScopeAnswer,
+) -> AccessGrant {
+    let deadline = Instant::now() + directory_scope_probe_budget();
+    if grant.kind != GrantKind::File {
+        return grant.clone();
+    }
+    let Some(parent) = grant.path.parent() else {
+        return grant.clone();
+    };
+    // One eligibility answer per directory serves read and write asks alike:
+    // the directory either may be offered as a whole or it may not.
+    let (probe, leader) = DIRECTORY_SCOPE_PROBES.lock().unwrap().get(parent);
+    let answer = if leader {
+        let result = run_probe(parent, deadline);
         probe.finish(result);
         result
     } else {

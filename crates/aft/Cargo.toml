@@ -197,7 +197,7 @@ cortexkit-role-tool-provider = "=0.15.26"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.39.2"
+subc-protocol = "=0.39.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
