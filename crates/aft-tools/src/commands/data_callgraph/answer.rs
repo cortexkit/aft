@@ -444,8 +444,20 @@ pub(in crate::commands) fn folder_readable(
         unsettled_live_check: Cell::new(false),
         tally: OnceCell::new(),
     };
-    let tally = policy.tally();
-    tally.denied == 0 && !tally.unsettled
+    let admission = policy.admission();
+    admission.static_denied == 0
+        && admission.uncheckable == 0
+        && admission
+            .dynamic
+            .iter()
+            .map(Vec::as_slice)
+            .chain(policy.registered().iter().map(String::as_bytes))
+            .all(|path| {
+                std::str::from_utf8(path).is_ok_and(|path| {
+                    let decision = policy.live(path);
+                    decision.admitted && decision.settled
+                })
+            })
 }
 
 fn file_identity(record: &PathRecord) -> (u64, u64) {

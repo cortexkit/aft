@@ -305,6 +305,10 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     while reader
         .project_folder_checkout()
         .and_then(|checkout| checkout.view())
+        .filter(|view| {
+            !view.rescanning()
+                && view.status().text == crate::data_layer::checkout::PlaneStatus::Ready
+        })
         .is_none()
     {
         assert!(
@@ -324,6 +328,25 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         },
     );
     caller.set_canonical_cache_root(primary.as_path().to_path_buf());
+    let _approval =
+        crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+            once: vec![crate::access_policy::AccessGrant {
+                path: side.as_path().to_path_buf(),
+                kind: crate::access_policy::GrantKind::Subtree,
+                operation: crate::access_policy::AccessOperation::Read,
+            }],
+            launch: None,
+        }));
+    caller
+        .validate_index_member(
+            "project-folder-clean-read",
+            "first",
+            side.as_path(),
+            crate::context::WorkerSearchTool::Grep,
+        )
+        .expect(
+            "an existing subtree grant covers the clean held folder without requesting approval",
+        );
     let req = |command: &str, params: Value| RawRequest {
         id: format!("project-folder-{command}"),
         command: command.into(),
