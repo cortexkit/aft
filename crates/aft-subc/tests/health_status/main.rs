@@ -23,15 +23,8 @@ mod subc {
     mod test_support {
         pub use aft_subc::testing::{
             health_status::{route_identity, route_identity_with_harness},
-            test_root,
+            test_ctx, test_root,
         };
-
-        pub fn test_ctx() -> std::sync::Arc<crate::context::AppContext> {
-            std::sync::Arc::new(crate::test_context(
-                Box::new(crate::parser::TreeSitterProvider::new()),
-                crate::config::Config::default(),
-            ))
-        }
     }
 
     mod health {

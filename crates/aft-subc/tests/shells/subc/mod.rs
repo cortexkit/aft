@@ -97,12 +97,5 @@ mod test_support {
         completion_task, push_frame_task_id, route_identity, route_identity_with_harness,
         route_identity_with_trust,
     };
-    pub(super) use aft_subc::testing::test_root;
-
-    pub(super) fn test_ctx() -> std::sync::Arc<crate::context::AppContext> {
-        std::sync::Arc::new(crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config::default(),
-        ))
-    }
+    pub(super) use aft_subc::testing::{test_ctx, test_root};
 }

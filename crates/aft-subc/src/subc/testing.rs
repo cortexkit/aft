@@ -11,6 +11,7 @@ pub use super::daemon_attach::{DispatchFn, HELLO_CORR};
 pub use super::deferred_responses::{DeferredResponseSender, PendingDeferredSetups};
 pub use super::health::DispatchPathMetrics;
 pub use super::installed_routes::RouteIdentity;
+pub use super::provider_fixtures::test_ctx;
 pub use super::request_decode::DecodedFrame;
 pub use super::root_quiesce::QuiescedLsp;
 pub use super::root_reaping::ReclaimedRoutes;
