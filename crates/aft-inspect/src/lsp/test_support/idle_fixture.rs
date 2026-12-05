@@ -311,10 +311,7 @@ pub fn drain_flycheck_end_for_maintenance_test(
     };
     client.completed_rust_check = Some(cache);
     manager.clients.insert(key.clone(), client);
-    finish_flycheck_for_maintenance_test(manager, &key, 1);
-    let settle_at = manager.clients[&key]
-        .rust_publish_settle_deadline()
-        .unwrap();
+    let settle_at = finish_flycheck_for_maintenance_test(manager, &key, 1);
     (key, settle_at)
 }
 
@@ -337,7 +334,7 @@ pub fn finish_flycheck_for_maintenance_test(
     manager: &mut LspManager,
     key: &ServerKey,
     begin_order: u64,
-) {
+) -> Instant {
     // Stamp BEGIN three seconds in the future, so the check counts as
     // starting after the Cargo inputs this test just wrote.
     manager.clients[key].receive_flycheck_begin_for_test(
@@ -351,12 +348,21 @@ pub fn finish_flycheck_for_maintenance_test(
     // The overflow fixture injects orders ahead of the fake server's wire
     // counter. Finish the synthetic END's barrier without a lower-order
     // wire reply that the manager would have to discard.
-    manager
-        .clients
-        .get_mut(key)
-        .unwrap()
-        .complete_rust_check_barrier_for_test();
+    let client = manager.clients.get_mut(key).unwrap();
+    client.complete_rust_check_barrier_for_test();
+    let settle_at = client.rust_publish_settle_deadline().unwrap();
+    // The fake emits custom/initialized after replying to initialize. The
+    // reader can also have taken the handler for the wire barrier reply before
+    // we discarded it. Wait for a later reply so both earlier messages have
+    // passed through the reader before the final drain.
+    let hover = client
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(
+            &key.root.join("lib.rs"),
+        ))
+        .unwrap();
+    assert!(hover.is_some());
     manager.drain_events();
+    settle_at
 }
 
 #[cfg(unix)]
