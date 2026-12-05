@@ -4,6 +4,7 @@ use std::hash::Hash;
 
 /// A byte-accounted cache that evicts least recently used entries first.
 /// Callers supply the charge for each entry, including any heap it owns.
+#[derive(Debug)]
 pub struct ByteLru<K, V> {
     entries: HashMap<K, Entry<V>>,
     by_use: BTreeMap<u64, K>,
@@ -13,6 +14,7 @@ pub struct ByteLru<K, V> {
     evictions: u64,
 }
 
+#[derive(Debug)]
 struct Entry<V> {
     value: V,
     bytes: usize,
