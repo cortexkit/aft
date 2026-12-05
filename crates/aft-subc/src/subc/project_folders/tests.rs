@@ -548,3 +548,230 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+// Review demonstrations. Each test states the property the change should keep
+// and is ignored because it currently fails; run with `--ignored`.
+
+/// An approval is bound to one checkout. A record whose identity says the
+/// checkout at that path was replaced (or retired, or cannot be verified) and
+/// that carries no file identity must not make the folder a held index root.
+#[test]
+#[ignore = "review finding: approved_paths ignores the record's identity"]
+fn approved_record_whose_checkout_was_replaced_is_not_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("replaced-checkout");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = ProjectRootId::from_path(&folder).unwrap().into_path_buf();
+    let mut stale = record(&folder, "approved");
+    stale["identity"] = json!("replaced");
+    let reply = catalog(&[&*folder], &[stale], 1);
+    assert!(
+        approved_paths(&reply, "project-one", None, None).is_empty(),
+        "an approval for a replaced checkout was treated as current"
+    );
+}
+
+/// A chat whose read rules refuse a file in a project folder must not get an
+/// index answer for that folder. The held path falls back to the plain scan;
+/// the published-only lookup must not answer from the publication the hold
+/// built, neither for another session nor after the hold is released.
+#[tokio::test]
+#[ignore = "review finding: published-only lookup serves the held folder's publication unfenced"]
+async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
+    crate::subc::lower_hooks::register();
+    let tmp = tempfile::tempdir().unwrap();
+    let create = |name| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let primary = create("origin");
+    let side = create("side");
+    let storage = tmp.path().join("storage");
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(side.as_path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        side.as_path().join("src/lib.rs"),
+        "pub fn held_folder_witness() {}\n",
+    )
+    .unwrap();
+    let blocked = side.as_path().join("src/blocked.rs");
+    std::fs::write(&blocked, "pub fn denied_witness_token() {}\n").unwrap();
+    let user_config = tmp.path().join("aft.jsonc");
+    std::fs::write(
+        &user_config,
+        r#"{"indexes":{"trigram":true,"callgraph":false,"semantic":false}}"#,
+    )
+    .unwrap();
+
+    let app = crate::test_app();
+    let executor = Arc::new(Executor::new());
+    let standing = Arc::new(standing::StandingActor::new(app.clone(), executor.clone()));
+    let (lossy_tx, _lossy) = mpsc::channel(8);
+    let (reliable_tx, _reliable) = push::ReliableIngress::channel(Arc::default());
+    let senders = PushSenders {
+        lossy_tx,
+        reliable_tx,
+        lossy_overflow: Arc::default(),
+        lossy_seq: Arc::default(),
+        fleet_status_client: FleetStatusClient::channel(1).0,
+    };
+    let runtime = || Runtime {
+        app: &app,
+        executor: &executor,
+        standing: &standing,
+        push: &senders,
+        storage: &storage,
+        user_config: Some(&user_config),
+        settings: None,
+        dispatch: |req, ctx| crate::commands::configure::handle_configure(&req, ctx),
+    };
+    let channel = route_key(7, 1);
+    let mut identity = test_support::route_identity(&primary, "first");
+    let mut stamp = ScopeStamp::new(
+        subc_protocol::Principal::Direct,
+        "first",
+        1,
+        ScopeKind::Head,
+    );
+    stamp.project_id = Some("project-one".into());
+    Arc::get_mut(&mut identity.0).unwrap().scope = Some(stamp);
+    let mut routes = HashMap::from([(channel, identity)]);
+    let mut primary_channels =
+        RootChannels::from(HashMap::from([(primary.clone(), HashSet::from([channel]))]));
+    let pending = HashMap::new();
+    let mut live = HashMap::new();
+    let mut projects = Projects::default();
+    let Change::Replace(Some(snapshot)) = refresh(
+        "project-one",
+        None,
+        std::future::ready(Ok(resolution(primary.as_path(), 1, "fixture"))),
+        std::future::ready(Ok(catalog(
+            &[side.as_path()],
+            &[record(side.as_path(), "approved")],
+            1,
+        ))),
+    )
+    .await
+    else {
+        panic!("the fake registry must resolve the chat's project")
+    };
+    projects.projects.insert(
+        "project-one".into(),
+        Project {
+            snapshot: Some(snapshot),
+            routes: HashSet::from([channel]),
+            next_check: Some(Instant::now() + CHECK_INTERVAL),
+            checking: false,
+        },
+    );
+    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        projects.reconcile(
+            runtime(),
+            holds.clone(),
+            &routes,
+            &mut live,
+            &mut primary_channels,
+            &pending,
+        );
+        if live[&side].project_bind.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "configure did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let reader = executor.actor_context(&side).unwrap();
+    run_configure_tail_maintenance(&reader);
+    while reader
+        .project_folder_checkout()
+        .and_then(|checkout| checkout.view())
+        .filter(|view| {
+            !view.rescanning()
+                && view.status().text == crate::data_layer::checkout::PlaneStatus::Ready
+        })
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "held index did not publish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_configure_tail_maintenance(&reader);
+    }
+
+    let caller = AppContext::from_app(
+        Arc::clone(&app),
+        Config {
+            project_root: Some(primary.as_path().to_path_buf()),
+            storage_dir: Some(storage.clone()),
+            ..Default::default()
+        },
+    );
+    caller.set_canonical_cache_root(primary.as_path().to_path_buf());
+    // The chat may read the folder, but its rules refuse one file in it.
+    caller.update_config(|config| config.sandbox.read_deny.push(blocked.clone()));
+    let _approval =
+        crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+            once: vec![crate::access_policy::AccessGrant {
+                path: side.as_path().to_path_buf(),
+                kind: crate::access_policy::GrantKind::Subtree,
+                operation: crate::access_policy::AccessOperation::Read,
+            }],
+            launch: None,
+        }));
+    let search = |session: &str| {
+        crate::commands::semantic_search::handle_semantic_search(
+            &RawRequest {
+                id: format!("review-{session}"),
+                command: "semantic_search".into(),
+                session_id: Some(session.into()),
+                lsp_hints: None,
+                params: json!({"pattern": "denied_witness_token", "path": side.as_path()}),
+            },
+            &caller,
+        )
+    };
+    // (answered from an index, names the refused file)
+    let outcome = |response: &Response| {
+        (
+            response.data["unindexed_scan"].is_null(),
+            response.data.to_string().contains("blocked.rs"),
+        )
+    };
+    let leaked = |response: &Response| outcome(response) != (false, false);
+
+    let holder = search("first");
+    assert!(
+        !response_failed(&holder) && !leaked(&holder),
+        "control: the holding chat takes the plain scan: {:?} {holder:?}",
+        outcome(&holder)
+    );
+    // Same folder, same rules, a session that holds nothing.
+    let other = search("other-session");
+    // The holding chat after its hold is released.
+    routes.remove(&channel);
+    remove_route_hold(
+        channel,
+        &mut live,
+        &mut primary_channels,
+        &pending,
+        &executor,
+    );
+    assert!(reader.project_folder_checkout().is_none());
+    let released = search("first");
+    assert!(
+        !leaked(&other) && !leaked(&released),
+        "the publication the hold built answered a chat the read fence refuses \
+         (indexed, names blocked.rs): other session {:?}, after release {:?};\n\
+         other session: {other:?}\nafter release: {released:?}",
+        outcome(&other),
+        outcome(&released)
+    );
+}
+
+fn response_failed(response: &Response) -> bool {
+    !response.success
+}
