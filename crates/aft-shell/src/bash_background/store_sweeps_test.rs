@@ -142,7 +142,16 @@ fn bash_task_store_sweeps_count_opens_at_fleet_shape() {
         );
         let directory = paths.layout == TaskLayout::Directory;
         assert_eq!(counts.metadata_reads, 1, "resolved the artifact twice");
-        assert_eq!(open_attempts(counts), if directory { 8 } else { 5 });
+        // Windows reopens the pinned parent to verify its identity before and
+        // after each path-based child open. The missing alternate layout only
+        // reaches the first check. Unix opens relative to the parent handle.
+        let expected_opens = match (cfg!(windows), paths.layout) {
+            (true, TaskLayout::Directory) => 21,
+            (true, TaskLayout::Flat) => 12,
+            (false, TaskLayout::Directory) => 8,
+            (false, TaskLayout::Flat) => 5,
+        };
+        assert_eq!(open_attempts(counts), expected_opens);
         assert_eq!(page.removed_prefix, if directory { 8 } else { 0 });
         assert_eq!(page.bytes, b"retained\n");
         assert_eq!(page.next_offset, 9);
