@@ -212,6 +212,12 @@ impl super::Checkout {
     pub fn hold_engine_keeper_for_test(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
         self.engine.keeper_access.write()
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_engine_lock_for_test<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _slot = self.engine.lock().expect("no panics while holding it");
+        run()
+    }
 }
 
 /// Every engine slot of one data layer, the thread that lets idle engines
