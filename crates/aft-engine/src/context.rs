@@ -6168,8 +6168,10 @@ impl AppContext {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let generation = todos.generation.wrapping_add(1);
+            let observation = todos.observation.wrapping_add(1);
             *todos = StatusBarTodos {
                 generation,
+                observation,
                 ..StatusBarTodos::default()
             };
             self.status_bar_last_emitted.clear();

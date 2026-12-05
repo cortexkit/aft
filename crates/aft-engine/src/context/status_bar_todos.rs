@@ -5,7 +5,12 @@ use super::AppContext;
 #[derive(Debug, Clone, Default)]
 pub(super) struct StatusBarTodos {
     pub(super) todos: Option<usize>,
+    /// Changes only when `todos` changes; the status-count cache keys on it,
+    /// so an unchanged count doesn't force a diagnostics recount.
     pub(super) generation: u64,
+    /// Changes on every observation, even an unchanged one. A background
+    /// sample commits only if this hasn't moved since it started.
+    pub(super) observation: u64,
 }
 
 impl AppContext {
@@ -22,12 +27,12 @@ impl AppContext {
         // Only the background path rereads the shared aggregate cache. A
         // request can publish its own verified count between that read and
         // the drain's write, so don't let the drain replace that observation.
-        let generation = self
+        let observation = self
             .status_bar_todos
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation;
-        self.store_status_bar_todos(sample(), Some(generation));
+            .observation;
+        self.store_status_bar_todos(sample(), Some(observation));
     }
 
     fn store_status_bar_todos(&self, todos: Option<usize>, sampled_at: Option<u64>) {
@@ -38,12 +43,41 @@ impl AppContext {
             .status_bar_todos
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sampled_at.is_some_and(|generation| generation != cached.generation) {
+        if sampled_at.is_some_and(|observation| observation != cached.observation) {
             return;
         }
-        cached.todos = Some(todos);
         // A new observation supersedes an in-flight sample even if the
         // observed count hasn't changed.
-        cached.generation = cached.generation.wrapping_add(1);
+        cached.observation = cached.observation.wrapping_add(1);
+        if cached.todos != Some(todos) {
+            cached.todos = Some(todos);
+            cached.generation = cached.generation.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_count_keeps_the_cache_generation_but_rejects_older_samples() {
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        ctx.update_status_bar_todos(Some(2));
+        let before = ctx.status_bar_todos.read().unwrap().clone();
+
+        // The same count again must not invalidate the status-count cache.
+        ctx.refresh_background_status_bar_todos(|| {
+            ctx.update_status_bar_todos(Some(2));
+            Some(1)
+        });
+
+        let after = ctx.status_bar_todos.read().unwrap().clone();
+        assert_eq!(after.todos, Some(2), "the older sample must be rejected");
+        assert_eq!(after.generation, before.generation);
+        assert_ne!(after.observation, before.observation);
     }
 }
