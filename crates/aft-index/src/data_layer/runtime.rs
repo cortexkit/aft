@@ -3186,14 +3186,13 @@ pub(crate) mod tests {
 
     use super::*;
 
-    #[test]
-    fn grep_status_does_not_wait_for_a_meaning_fingerprint_probe() {
-        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
-        let checkout = &fixture.handle;
-        checkout.configure_meaning_without_fill_for_test(Some(&Default::default()));
+    fn while_meaning_probe_is_blocked<T: Send>(
+        checkout: &DataCheckout,
+        concurrent: impl FnOnce() -> T + Send,
+    ) -> (Result<T, std::sync::mpsc::RecvTimeoutError>, bool) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         std::thread::scope(move |scope| {
             let release = release_tx;
@@ -3207,19 +3206,54 @@ pub(crate) mod tests {
                     })
             });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            scope.spawn(move || {
-                // Grep's trigram disclosure reads the text field of the composed report.
-                let report = super::super::surfaces::report_of(checkout);
-                report_tx.send(report.text.status).unwrap();
-            });
-            let status = report_rx.recv_timeout(Duration::from_secs(2));
+            scope.spawn(move || done_tx.send(concurrent()).unwrap());
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
             release.send(()).unwrap();
-            assert!(probe.join().unwrap());
-            assert_eq!(
-                status.expect("grep status waited for the embedding probe"),
-                super::super::surfaces::READY,
-            );
+            (result, probe.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn grep_status_does_not_wait_for_a_meaning_fingerprint_probe() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (status, installed) = while_meaning_probe_is_blocked(checkout, || {
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+            // Grep reads the text field of the checkout status report.
+            super::super::surfaces::report_of(checkout).text.status
         });
+        assert_eq!(
+            status.expect("grep status waited for the embedding probe"),
+            super::super::surfaces::READY,
+        );
+        assert!(installed);
+        assert!(checkout
+            .work
+            .meaning
+            .probe_plane_for_test(&checkout.work.checkout, || {
+                panic!("a plane with a known dimension must not probe again");
+            }));
+    }
+
+    #[test]
+    fn a_meaning_fingerprint_probe_cannot_install_after_reconfigure() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (changed, installed) = while_meaning_probe_is_blocked(checkout, || {
+            // Restore the same config so comparing backend values alone cannot detect the change.
+            checkout.configure_meaning_without_fill_for_test(None);
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+        });
+        changed.expect("meaning configuration waited for the embedding probe");
+        assert!(
+            !installed,
+            "the old probe installed a plane after reconfigure"
+        );
+        assert!(matches!(checkout.meaning_status(), MeaningState::Starting));
     }
 
     #[test]
