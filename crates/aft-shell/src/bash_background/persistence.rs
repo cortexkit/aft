@@ -1176,6 +1176,8 @@ pub(crate) fn lock_session_directories(session_dirs: &[&Path]) -> io::Result<Vec
     storage_roots
         .into_iter()
         .map(|storage_root| {
+            #[cfg(test)]
+            work_counts::record_session_lock_open();
             let lock = crate::private_storage::options()
                 .create(true)
                 .read(true)

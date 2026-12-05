@@ -2288,6 +2288,8 @@ pub mod work_counts {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Counts {
         pub opens: usize,
+        pub private_directory_opens: usize,
+        pub session_lock_opens: usize,
         pub metadata_opens: usize,
         pub metadata_writes: usize,
         pub metadata_reads: usize,
@@ -2324,6 +2326,12 @@ pub mod work_counts {
 
     pub fn record_open() {
         record(|counts| counts.opens += 1);
+    }
+    pub(crate) fn record_private_directory_open() {
+        record(|counts| counts.private_directory_opens += 1);
+    }
+    pub fn record_session_lock_open() {
+        record(|counts| counts.session_lock_opens += 1);
     }
     pub fn record_metadata_open() {
         record(|counts| counts.metadata_opens += 1);
