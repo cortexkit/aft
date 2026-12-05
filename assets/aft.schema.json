@@ -233,7 +233,12 @@
               "indexes": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "enum": [
+                    "search",
+                    "semantic",
+                    "callgraph"
+                  ]
                 }
               }
             },
@@ -1150,7 +1155,12 @@
                     "indexes": {
                       "type": "array",
                       "items": {
-                        "type": "string"
+                        "type": "string",
+                        "enum": [
+                          "search",
+                          "semantic",
+                          "callgraph"
+                        ]
                       }
                     }
                   },
