@@ -507,4 +507,17 @@ mod tests {
         assert_eq!(sized(3 * 1024 * 1024 * 1024 / 2, true), "1.5 GB");
         assert_eq!(sized(2048, false), "at least 2.0 KB");
     }
+
+    #[test]
+    fn help_says_what_is_deleted_kept_and_what_exit_codes_mean() {
+        let help = crate::cli::help::usage_for("cache prune-legacy");
+        for expected in [
+            "Without --yes, it only lists the folders and their sizes.",
+            "If a run stops early, the next run deletes what it\nleft behind.",
+            "It\nnever deletes data/",
+            "3 refused (not an AFT\nstorage folder, or another cleanup is running), 5 a folder was skipped.",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+        }
+    }
 }

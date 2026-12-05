@@ -215,4 +215,16 @@ mod tests {
             assert!(storage.join(path).is_file());
         }
     }
+
+    #[test]
+    fn help_names_the_refusal_conditions() {
+        let help = crate::cli::help::usage_for("cache clean-old");
+        for expected in [
+            "An active enrolled cache root on a separate device is required.",
+            "Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup.",
+            "requires delete, or explicit --yes.",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+        }
+    }
 }
