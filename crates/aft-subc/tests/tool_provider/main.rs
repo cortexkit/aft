@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use aft_base::executable_cache;
 use aft_base::protocol;
 use aft_base::{

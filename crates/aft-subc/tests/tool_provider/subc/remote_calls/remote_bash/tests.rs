@@ -1,4 +1,3 @@
-
 use super::{check_remote_arguments, json, BACKGROUND};
 
 #[test]
