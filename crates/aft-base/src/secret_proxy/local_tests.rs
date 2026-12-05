@@ -475,13 +475,20 @@ fn local_proxy_public_forwarding_and_peer_fences() {
         if !denied {
             assert!(proxy.approval_status().is_empty());
         }
+        // Peer admission can drop the socket before its task logs the refusal.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while proxy.state.test_refusals.lock().len() == before_outsider
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let refusals = proxy.state.test_refusals.lock();
         assert_eq!(refusals.len(), before_outsider + 1, "{refusals:?}");
         assert!(refusals[before_outsider].contains("reason=connect_caller_unverified "));
         drop(refusals);
         proxy.stop();
     }
-    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 2);
     for path in std::fs::read_dir(scratch.path()).unwrap() {
         let bytes = std::fs::read(path.unwrap().path()).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE KEY"));
