@@ -153,6 +153,9 @@ that source tree before compiling it.
 `step.json` times binding and publication, not Git checkout, export or folding.
 The result reports the Git edit time and the kept graph and manifest lengths
 separately.
+For disk-constrained runs, use `--discard-artifacts` to retain the JSON
+summaries but discard stores, exports and checkouts as soon as the comparison
+no longer needs them. Both sides still compare all folded sections.
 
 ## Knobs and evidence
 
