@@ -7,7 +7,7 @@ use subc_protocol::{ErrorBody, Principal};
 pub(super) const OPERATIONS: [&str; 4] =
     ["shells.list", "shells.watch", "shells.output", "aft.status"];
 
-pub(in crate::subc) fn is_request(body: &Value) -> bool {
+pub fn is_request(body: &Value) -> bool {
     method(body).is_some_and(|method| OPERATIONS.contains(&method))
 }
 
@@ -28,7 +28,7 @@ pub(super) fn operation(body: &Value) -> &'static str {
     }
 }
 
-pub(super) fn caller_kind(identity: &ManagementIdentity) -> &'static str {
+pub fn caller_kind(identity: &ManagementIdentity) -> &'static str {
     match identity.harness.as_deref() {
         Some(harness) if harness.starts_with("fed-phone:") => "phone",
         Some(harness) if harness.starts_with("fed-sim:") => "simulator",
@@ -42,14 +42,14 @@ pub(super) fn log_refusal(op: &'static str, error: &ErrorBody) {
     crate::slog_info!("shells/v1 refusal: op={} code={}", op, error.code);
 }
 
-pub(in crate::subc) fn operator_refusal(body: &Value) -> ErrorBody {
+pub fn operator_refusal(body: &Value) -> ErrorBody {
     let error = operator_required();
     log_refusal(operation(body), &error);
     error
 }
 
 /// A federated agent must not inherit the authority of the person's paired devices.
-pub(in crate::subc) fn federated_operator(
+pub fn federated_operator(
     principal: Option<&Principal>,
     harness: Option<&str>,
     scoped: bool,
@@ -61,7 +61,10 @@ pub(in crate::subc) fn federated_operator(
         })
 }
 
-fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result<(), ErrorBody> {
+pub fn admit_operator(
+    identity: &ManagementIdentity,
+    method: &'static str,
+) -> Result<(), ErrorBody> {
     if matches!(identity.principal, Some(Principal::Direct)) {
         return identity.require_desktop_operator(method);
     }
@@ -78,7 +81,7 @@ fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result
     }
 }
 
-pub(in crate::subc) fn operator_required() -> ErrorBody {
+pub fn operator_required() -> ErrorBody {
     super::wire::error(
         "shells_operator_required",
         "shells operations require an operator route",
@@ -89,14 +92,14 @@ pub(super) fn invalid(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new("invalid_params", message)
 }
 
-pub(super) enum Request {
+pub enum Request {
     List(ListParams),
     Watch(WatchParams),
     Output(OutputParams),
     Status { agent_ids: Option<Vec<String>> },
 }
 
-pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Request, ErrorBody> {
+pub fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Request, ErrorBody> {
     admit_operator(identity, operation(body))?;
     let params = body
         .get("params")
@@ -141,149 +144,5 @@ pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Reque
             })
         }
         _ => Err(invalid("unknown shells operation")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use subc_protocol::{
-        peer::OperatorApp,
-        scope::{ScopeKind, ScopeStamp},
-    };
-
-    fn desktop() -> ManagementIdentity {
-        ManagementIdentity {
-            principal: Some(Principal::Direct),
-            operator_app: Some(OperatorApp::new("alfonso-desktop", 42)),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn shells_v1_federated_operator_gate_checks_principal_and_harness() {
-        let callosum = Principal::Reserved {
-            module_id: "callosum".into(),
-        };
-        for (principal, harness, expected) in [
-            (Some(&callosum), Some("fed-phone:person"), true),
-            (Some(&callosum), Some("fed-sim:person"), true),
-            (Some(&callosum), Some("fed-app:person"), true),
-            (Some(&callosum), Some("fed-computer:person"), false),
-            (Some(&callosum), Some("fed-unknown:person"), false),
-            (Some(&callosum), Some("fed-application:person"), false),
-            (Some(&callosum), Some("callosum-self"), false),
-            (Some(&callosum), None, false),
-            (None, Some("fed-phone:person"), false),
-        ] {
-            assert_eq!(federated_operator(principal, harness, false), expected);
-            assert!(!federated_operator(principal, harness, true));
-            let mut identity = ManagementIdentity {
-                principal: principal.cloned(),
-                harness: harness.map(str::to_owned),
-                ..Default::default()
-            };
-            for method in OPERATIONS {
-                let request = serde_json::json!({"method":method, "params":{"task_id":"bg_1"}});
-                if !expected {
-                    assert_eq!(
-                        admit(&identity, &request).err().unwrap().code,
-                        "shells_operator_required"
-                    );
-                }
-            }
-            identity.scope = Some(ScopeStamp::new(
-                callosum.clone(),
-                "test",
-                1,
-                ScopeKind::Head,
-            ));
-            assert_eq!(
-                admit_operator(&identity, "shells.list").unwrap_err().code,
-                "shells_operator_required"
-            );
-        }
-        for principal in [
-            Principal::Direct,
-            Principal::Unverified,
-            Principal::Reserved {
-                module_id: "prefrontal-core".into(),
-            },
-            Principal::Reserved {
-                module_id: "cingulate".into(),
-            },
-        ] {
-            assert!(!federated_operator(
-                Some(&principal),
-                Some("fed-phone:person"),
-                false
-            ));
-        }
-    }
-
-    #[test]
-    fn shells_v1_direct_operator_requires_the_desktop_stamp_on_an_unscoped_local_route() {
-        assert!(admit_operator(&desktop(), "shells.list").is_ok());
-        for identity in [
-            ManagementIdentity {
-                operator_app: None,
-                ..desktop()
-            },
-            ManagementIdentity {
-                operator_app: Some(OperatorApp::new("other-app", 42)),
-                ..desktop()
-            },
-            ManagementIdentity {
-                harness: Some("fed:facade".into()),
-                ..desktop()
-            },
-            ManagementIdentity {
-                scope: Some(ScopeStamp::new(
-                    Principal::Direct,
-                    "test",
-                    1,
-                    ScopeKind::Head,
-                )),
-                ..desktop()
-            },
-        ] {
-            assert_eq!(
-                admit_operator(&identity, "shells.list").unwrap_err().code,
-                "operator_carrier_required"
-            );
-        }
-    }
-
-    #[test]
-    fn shells_v1_rejects_malformed_parameters_before_registry_access() {
-        for (method, params) in [
-            ("shells.list", serde_json::json!({"agent_ids":7})),
-            ("shells.watch", serde_json::json!({"status":"yes"})),
-            ("shells.output", serde_json::json!({})),
-            (
-                "shells.output",
-                serde_json::json!({"task_id":"bg_1","ansi":"base64"}),
-            ),
-            (
-                "shells.output",
-                serde_json::json!({"task_id":"bg_1","max_chunk_bytes":65537}),
-            ),
-            (
-                "shells.output",
-                serde_json::json!({"task_id":"bg_1","max_chunk_bytes":63}),
-            ),
-            ("aft.status", serde_json::json!({"agent_ids":[7]})),
-        ] {
-            assert_eq!(
-                admit(
-                    &desktop(),
-                    &serde_json::json!({"method":method,"params":params})
-                )
-                .err()
-                .unwrap()
-                .code,
-                "invalid_params"
-            );
-        }
     }
 }

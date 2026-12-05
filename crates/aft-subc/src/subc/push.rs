@@ -1734,7 +1734,7 @@ fn send_progress_chunks(
     sent
 }
 
-fn fan_out_reliable_push_frame(
+pub fn fan_out_reliable_push_frame(
     writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -1838,7 +1838,7 @@ fn fan_out_reliable_push_frame(
     }
 }
 
-fn process_reliable_push_frame(
+pub fn process_reliable_push_frame(
     writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -2451,10 +2451,6 @@ pub(super) fn process_lossy_push_envelope_batch(
         );
     }
 }
-
-#[cfg(all(test, unix))]
-#[path = "runner_head_background_tests.rs"]
-mod runner_head_background_tests;
 
 #[cfg(all(test, unix))]
 #[path = "codemode_worker_task_tests.rs"]

@@ -410,21 +410,21 @@ fn shrink_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
 }
 
 #[derive(Default)]
-pub(super) struct StepOrder {
+pub struct StepOrder {
     registry: Mutex<Registry>,
     changed: Notify,
     #[cfg(test)]
     waiter_added: Notify,
 }
 
-pub(super) enum Admission {
+pub enum Admission {
     Ready(DecodedFrame),
     Wait,
     Invalid(DecodedFrame, ErrorBody),
 }
 
 impl StepOrder {
-    pub(super) fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
+    pub fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
         let Some(owner) = owner.filter(|owner| owner.role == RouteRole::ToolProviderV1) else {
             return Admission::Ready(frame);
         };
@@ -627,7 +627,7 @@ impl StepOrder {
     }
 
     #[cfg(test)]
-    pub(super) async fn next_ready(&self) -> DecodedFrame {
+    pub async fn next_ready(&self) -> DecodedFrame {
         self.next_dispatch().await.frame
     }
 
@@ -748,7 +748,7 @@ impl StepOrder {
         true
     }
 
-    pub(super) fn terminal_reply(&self, route: RouteChannel, corr: u64) {
+    pub fn terminal_reply(&self, route: RouteChannel, corr: u64) {
         self.finish_if(route, corr, |call| !call.handed_off);
     }
 

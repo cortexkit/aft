@@ -183,7 +183,7 @@ impl YieldAnswer {
 ///
 /// A pending stop keeps the signal alive until it has checked for completion.
 /// Other dead entries are pruned whenever a new watch registers.
-pub(super) struct WatchYields {
+pub struct WatchYields {
     state: Mutex<WatchState>,
     recovery_until: Instant,
 }

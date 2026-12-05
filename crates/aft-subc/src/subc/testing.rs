@@ -185,3 +185,74 @@ pub mod standalone {
 }
 
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
+
+// Shells and bash integration harness.
+pub mod shells_bash {
+    use super::super as implementation;
+
+    pub use implementation::active_calls::RouteDetachPolicy;
+    pub use implementation::bash_route_fixture::call_v1_bash;
+    pub use implementation::detached_replay::{PushBuffer, SessionIdentities};
+    pub use implementation::installed_routes::remove_route_channel;
+    pub use implementation::management::ManagementIdentity;
+    pub use implementation::management_dispatch::send_provider_error;
+    pub use implementation::shell_route_fixtures::{
+        completion_task, push_frame_task_id, route_identity, route_identity_with_harness,
+        route_identity_with_trust,
+    };
+    pub mod bash_wait_fixture {
+        pub use super::implementation::bash::wait_fixture::{
+            assert_deferred_wait_entrypoint, running_bash_stub,
+        };
+    }
+
+    pub mod bash {
+        pub use super::super::bash::*;
+        #[cfg(unix)]
+        pub use super::implementation::bash::stateful_module_drain_reply_for_test;
+        pub use super::implementation::bash::timing_hooks::*;
+        pub use super::implementation::bash::{
+            accepted_runon_launch_reply, answer_yielded_bash_call, await_runon_launch_reply,
+            bash_result_from_response, blocking_cap_handoff_response, cached_runon_launch_reply,
+            copy_response, detach_held_bash_in_background, detach_held_bash_sync,
+            foreground_runon_reply, held_bash_handoff_action, log_runon_refusal,
+            observe_completed_bash_result, observe_deferred_bash_wait, recheck_runon_capture,
+            refuse_run_permission_ask, run_deferred_bash_wait, runner_head_route,
+            send_ready_bash_result, settled_runon_launch_reply, startup_deadline_response,
+            submit_deferred_bash, wait_for_bash_reply_deadline, BashDeferredCompletion,
+            BashPollControl, BashSpawnControl, BashTranslatedSettings, RouteBashCancel,
+            REMOTE_ADMISSION_PENDING_NOTE,
+        };
+    }
+
+    pub mod drain {
+        pub use super::super::drain::*;
+        pub use super::implementation::drain::{BashDetachTarget, HeldBashCalls};
+    }
+
+    pub mod push {
+        #[cfg(unix)]
+        pub use super::implementation::push::{
+            fan_out_reliable_push_frame, process_reliable_push_frame,
+        };
+    }
+
+    pub mod stop_session {
+        pub use super::super::stop_session::*;
+        #[cfg(unix)]
+        pub use super::implementation::stop_session::stop_shells;
+        pub use super::implementation::stop_session::{stop_shells_before_saved, StopWitnesses};
+    }
+
+    pub mod step_order {
+        pub use super::implementation::step_order::Admission;
+    }
+
+    pub mod scope_background_tasks {
+        pub use super::implementation::scope_background_tasks::*;
+    }
+
+    pub mod shells {
+        pub use super::implementation::shells::{admission, capture, output, runtime, state, wire};
+    }
+}

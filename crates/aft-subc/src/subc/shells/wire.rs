@@ -4,15 +4,15 @@
 //! treating a newer provider as a protocol error. Missing facts are omitted.
 use serde::{Deserialize, Serialize};
 
-pub(in crate::subc) const CAPABILITY: &str = "shells/v1";
-pub(super) const PAGE_SIZE: usize = 50;
-pub(super) const RETENTION_MS: u64 = 30 * 60 * 1000;
-pub(super) const DEFAULT_CHUNK_BYTES: usize = 16 * 1024;
-pub(super) const MAX_CHUNK_BYTES: usize = 64 * 1024;
-pub(super) const BACKFILL_BYTES: u64 = 64 * 1024;
+pub const CAPABILITY: &str = "shells/v1";
+pub const PAGE_SIZE: usize = 50;
+pub const RETENTION_MS: u64 = 30 * 60 * 1000;
+pub const DEFAULT_CHUNK_BYTES: usize = 16 * 1024;
+pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
+pub const BACKFILL_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Holder {
+pub struct Holder {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -25,7 +25,7 @@ pub(super) struct Holder {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Remote {
+pub struct Remote {
     pub job_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -33,13 +33,13 @@ pub(super) struct Remote {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Offsets {
+pub struct Offsets {
     pub stdout: u64,
     pub stderr: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Exit {
+pub struct Exit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,7 +47,7 @@ pub(super) struct Exit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Row {
+pub struct Row {
     pub task_id: String,
     pub revision: u64,
     pub holder: Holder,
@@ -79,7 +79,7 @@ pub(super) struct Row {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Filter {
+pub struct Filter {
     pub agent_ids: Option<Vec<String>>,
     pub include_workers: Option<bool>,
     pub cursor: Option<String>,
@@ -87,7 +87,7 @@ pub(super) struct Filter {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ListParams {
+pub struct ListParams {
     pub agent_ids: Option<Vec<String>>,
     pub include_workers: Option<bool>,
     pub states: Option<Vec<String>>,
@@ -96,7 +96,7 @@ pub(super) struct ListParams {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WatchParams {
+pub struct WatchParams {
     pub agent_ids: Option<Vec<String>>,
     pub include_workers: Option<bool>,
     pub cursor: Option<String>,
@@ -105,7 +105,7 @@ pub(super) struct WatchParams {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct OutputParams {
+pub struct OutputParams {
     pub task_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_offset: Option<Offsets>,
@@ -116,7 +116,7 @@ pub(super) struct OutputParams {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ListReply {
+pub struct ListReply {
     pub rows: Vec<Row>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -125,14 +125,14 @@ pub(super) struct ListReply {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Readiness {
+pub struct Readiness {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Lsp {
+pub struct Lsp {
     pub server: String,
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ pub(super) struct Lsp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct RootStatus {
+pub struct RootStatus {
     pub root: String,
     pub agent_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,20 +159,20 @@ pub(super) struct RootStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Aft {
+pub struct Aft {
     pub version: String,
     pub card: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Status {
+pub struct Status {
     pub aft: Aft,
     pub roots: Vec<RootStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum WatchFrame {
+pub enum WatchFrame {
     Resync {
         reason: String,
         part: u64,
@@ -199,14 +199,14 @@ pub(super) enum WatchFrame {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ScreenCursor {
+pub struct ScreenCursor {
     pub row: usize,
     pub col: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum OutputFrame {
+pub enum OutputFrame {
     Start {
         task_id: String,
         ansi: String,
@@ -230,6 +230,6 @@ pub(super) enum OutputFrame {
     },
 }
 
-pub(super) fn error(code: &str, message: &str) -> subc_protocol::ErrorBody {
+pub fn error(code: &str, message: &str) -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new(code, message.to_owned())
 }

@@ -56,6 +56,11 @@ class MacOSIntegrationArchiveTests(unittest.TestCase):
         data["packages"][0]["targets"].append({"name": "new_suite", "kind": ["test"]})
         self.assertIn("new_suite", plan.integration_targets(data))
 
+    def test_shells_target_is_selected_with_test_hooks(self):
+        data = metadata()
+        data["packages"][1]["targets"].append({"name": "shells", "kind": ["test"], "required-features": ["test-hooks"]})
+        self.assertIn("shells", plan.integration_targets(data))
+
     def test_targets_whose_required_features_are_off_are_skipped(self):
         data = metadata()
         package = data["packages"][0]

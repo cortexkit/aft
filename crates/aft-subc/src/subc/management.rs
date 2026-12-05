@@ -8,7 +8,7 @@ const OPERATOR_CARRIER_MESSAGE: &str =
     "is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`";
 
 #[derive(Default)]
-pub(super) struct ManagementIdentity {
+pub struct ManagementIdentity {
     pub(super) principal: Option<Principal>,
     pub(super) harness: Option<String>,
     pub(super) operator_app: Option<OperatorApp>,

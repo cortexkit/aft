@@ -3,7 +3,7 @@ use crate::bash_background::persistence::TaskArtifact;
 use crate::bash_background::registry::{ShellReader, SHELL_MASK_WITHHELD};
 use std::time::{Duration, Instant};
 
-pub(super) struct Capture {
+pub struct Capture {
     reader: ShellReader,
     task_id: String,
     stdout: Chunker,
@@ -25,7 +25,7 @@ struct Screen {
 }
 
 impl Capture {
-    pub(super) fn open(
+    pub fn open(
         reader: ShellReader,
         row: &Row,
         params: OutputParams,
@@ -133,7 +133,7 @@ impl Capture {
         ))
     }
 
-    pub(super) fn read(mut self, row: Row) -> (Self, Vec<OutputFrame>, bool) {
+    pub fn read(mut self, row: Row) -> (Self, Vec<OutputFrame>, bool) {
         if self.reader.stopped() {
             return (self, Vec::new(), false);
         }

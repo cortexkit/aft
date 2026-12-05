@@ -24,7 +24,7 @@ pub struct RouteIdentity(
 );
 
 impl RouteIdentityData {
-    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+    pub fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         if let Some(identity) = self
             .run_owner
             .as_ref()
@@ -53,7 +53,7 @@ impl RouteIdentity {
         self.0.task_identity()
     }
 
-    pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
+    pub fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }
 

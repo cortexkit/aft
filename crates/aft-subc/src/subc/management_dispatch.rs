@@ -692,7 +692,7 @@ pub(super) fn management_response_body(operation: &str, result: Response) -> Val
     json!({ "op": operation, "status": status, "data": result.data })
 }
 
-pub(super) async fn send_provider_error(
+pub async fn send_provider_error(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: &Frame,
