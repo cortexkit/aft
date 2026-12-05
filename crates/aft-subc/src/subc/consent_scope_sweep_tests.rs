@@ -63,12 +63,7 @@ fn sibling_files(f: &Fixture) -> (PathBuf, PathBuf) {
 async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    // macOS runners can put TMPDIR under /private/var/tmp, where the scope
-    // probe deliberately offers files only. Use a user-owned subtree instead.
-    let f = fixture_in(
-        FakeCingulate::up(),
-        tempfile::tempdir_in(test_home()).unwrap(),
-    );
+    let f = fixture(FakeCingulate::up());
     // Let the test's event waits fail first. This race is about the recorded
     // denial, not expiry of the hold or the I/O budget.
     set_hold_budget_for_test(Some(Duration::from_secs(60)));

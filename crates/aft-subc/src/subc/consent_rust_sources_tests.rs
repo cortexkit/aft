@@ -8,7 +8,7 @@ fn in_rust_home(test: &str, overrides: bool) -> bool {
     if std::env::var("AFT_RUST_SOURCES_TEST").as_deref() == Ok(test) {
         return true;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let home = dir.path().join("home");
     let cargo = if overrides {
         dir.path().join("cargo-real")

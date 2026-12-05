@@ -242,7 +242,7 @@ mod program_approvals {
         let f = fixture(FakeCingulate::up());
         let controlled = Controlled::install(f.fake.clone());
         let run = program(&f, false, "run:budget");
-        // AFT names the resolved path (`/private/var/...` on macOS).
+        // AFT names the resolved path in consent requests.
         let path = std::fs::canonicalize(f.dir.path())
             .unwrap()
             .join("elsewhere.txt");
@@ -478,7 +478,7 @@ mod program_approvals {
         let f = fixture(FakeCingulate::up());
         let controlled = Controlled::install(f.fake.clone());
         let run = program(&f, false, "run:folder");
-        // Grants are stored for the resolved path (`/private/var/...` on macOS).
+        // Grants are stored for the resolved path.
         let path = std::fs::canonicalize(f.dir.path())
             .unwrap()
             .join("elsewhere.txt");
@@ -903,8 +903,13 @@ struct Fixture {
     deadlines: StdMutex<HashMap<u64, u64>>,
 }
 
+// Some macOS runners put TMPDIR in a system tree that only permits file grants.
+fn fixture_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(test_home()).unwrap()
+}
+
 fn fixture(fake: Arc<FakeCingulate>) -> Fixture {
-    fixture_in(fake, tempfile::tempdir().unwrap())
+    fixture_in(fake, fixture_dir())
 }
 
 fn fixture_in(fake: Arc<FakeCingulate>, dir: tempfile::TempDir) -> Fixture {
@@ -3537,7 +3542,7 @@ async fn worker_read_repository_scope_leaves_write_asks_at_the_folder() {
 fn worker_read_repository_scope_home_repository_falls_back_to_folder() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let outer = crate::policy_path::policy_path(dir.path());
     let home = outer.join("home");
     let parent = home.join("project/src");
@@ -3565,7 +3570,7 @@ fn worker_read_repository_scope_home_repository_falls_back_to_folder() {
 fn worker_read_repository_scope_without_repository_keeps_folder() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("plain/src"));
     std::fs::create_dir_all(&parent).unwrap();
     assert_eq!(repository_scope_with(&parent, |_| true), None);
@@ -3584,7 +3589,7 @@ fn worker_read_repository_scope_without_repository_keeps_folder() {
 fn worker_read_repository_scope_nested_submodule_uses_its_git_file() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let repo = crate::policy_path::policy_path(&dir.path().join("repo"));
     let submodule = repo.join("modules/inner");
     std::fs::create_dir_all(submodule.join("src")).unwrap();
@@ -3607,7 +3612,7 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let repo = crate::policy_path::policy_path(&dir.path().join("repo"));
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir(repo.join(".git")).unwrap();
@@ -3781,8 +3786,7 @@ async fn consent_scope_head_file_grant_allows_once_without_delegating_directory(
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_millis(100)));
-    // Cards and stored grants carry canonical policy paths. Temp directories can
-    // sit behind a symlink (macOS /var -> /private/var), so compare canonically.
+    // Consent requests and stored grants use canonical policy paths.
     let target = crate::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     {
         let db = f.ctx.db().unwrap();
@@ -3822,8 +3826,7 @@ async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_millis(100)));
-    // Cards and stored grants carry canonical policy paths. Temp directories can
-    // sit behind a symlink (macOS /var -> /private/var), so compare canonically.
+    // Consent requests and stored grants use canonical policy paths.
     let target = crate::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     let grant = AccessGrant {
         path: target.clone(),
@@ -4213,11 +4216,7 @@ fn consent_scope_home_file_stays_file_only() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let home = crate::environment::non_empty_os_var("HOME")
-        .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
-        .map(PathBuf::from)
-        .expect("the test runner supplies a home directory");
-    assert_file_only_read_scope(crate::policy_path::policy_path(&home).join("x"));
+    assert_file_only_read_scope(test_home().join("x"));
 }
 
 #[cfg(unix)]
@@ -4257,7 +4256,7 @@ fn assert_file_only_read_scope(path: PathBuf) {
 /// never offering a folder.
 #[cfg(unix)]
 fn assert_file_only_write_scope(path: PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let nested = crate::policy_path::policy_path(&dir.path().join("nested/src"));
     std::fs::create_dir_all(&nested).unwrap();
     let control = directory_scope(&AccessGrant {
@@ -4284,7 +4283,6 @@ fn assert_file_only_write_scope(path: PathBuf) {
     assert_eq!(pattern(&scope), original.path.to_string_lossy());
 }
 
-#[cfg(unix)]
 fn test_home() -> PathBuf {
     let home = crate::environment::non_empty_os_var("HOME")
         .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
@@ -4335,7 +4333,7 @@ fn consent_scope_nested_file_still_offers_directory() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = dir.path().join("nested/src");
     std::fs::create_dir_all(&parent).unwrap();
     let parent = crate::policy_path::policy_path(&parent);
@@ -4567,7 +4565,7 @@ fn consent_scope_sibling_card_reuses_memoized_probe() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let probes = Arc::new(AtomicUsize::new(0));
@@ -4605,7 +4603,7 @@ fn consent_scope_unknown_alias_answer_is_not_memoized() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let probes = Arc::new(AtomicUsize::new(0));
@@ -4641,7 +4639,7 @@ fn consent_scope_unknown_alias_answer_is_not_memoized() {
 #[test]
 fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = dir.path().join("removed-scratch");
     let grant = AccessGrant {
         path: parent.join("first.txt"),
@@ -4715,7 +4713,7 @@ fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
 #[test]
 fn consent_scope_memo_expires_and_unsafe_answers_keep_each_file() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
@@ -4754,7 +4752,7 @@ fn consent_scope_memo_expires_and_unsafe_answers_keep_each_file() {
 fn consent_scope_waits_for_other_directory_probe_permit() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let permit = DIRECTORY_SCOPE_PROBE_LIMITER.try_acquire().unwrap();
@@ -4782,8 +4780,7 @@ async fn consent_scope_timed_out_probe_is_not_memoized() {
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     assert_eq!(directory_scope_probe_budget(), Duration::from_millis(250));
-    // macOS can put TMPDIR under /var/tmp, which cannot offer a folder grant.
-    let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let dir = fixture_dir();
     let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
@@ -4833,7 +4830,7 @@ fn consent_stalled_root_alias_scan_is_single_flight_and_fails_closed() {
     use std::sync::mpsc;
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let parent = dir.path().join("nested/src");
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
@@ -4942,7 +4939,7 @@ fn consent_scope_rejects_canonical_root_alias() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let root = dir.path().join("root");
     let target = root.join("private/etc");
     std::fs::create_dir_all(&target).unwrap();
@@ -4959,7 +4956,7 @@ fn consent_scope_rejects_canonical_root_alias() {
 #[cfg(unix)]
 #[test]
 fn consent_scope_rejects_physical_directory_aliases() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     let volume = dir.path().join("volume");
     let home = volume.join("users/alice");
     std::fs::create_dir_all(&home).unwrap();
@@ -8209,7 +8206,7 @@ async fn standalone_late_approval_reruns_with_a_renewed_io_budget() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_with_executor(
         FakeCingulate::up(),
-        tempfile::tempdir().unwrap(),
+        fixture_dir(),
         Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
             pool_size: 2,
             read_cap: 1,
