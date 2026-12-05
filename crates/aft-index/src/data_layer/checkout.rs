@@ -83,7 +83,7 @@ mod grammar_parity_tests;
 pub(super) mod publication_tests;
 // CPU time comes from `getrusage`, which Windows lacks.
 #[cfg(all(test, unix))]
-mod refresh_cost_measure;
+pub(super) mod refresh_cost_measure;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

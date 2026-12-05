@@ -372,6 +372,20 @@ impl GraphOutput {
     }
 }
 
+macro_rules! slice_span {
+    ($part:ident, $work:expr) => {{
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        {
+            use super::checkout::refresh_cost_measure::slice_measure;
+            slice_measure::span(&slice_measure::$part, || $work)
+        }
+        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+        {
+            $work
+        }
+    }};
+}
+
 impl<'i> SectionsWriter<'i> {
     #[cfg(test)]
     pub(super) fn keys_for_test(&self) -> &BTreeMap<String, FragmentKey> {
@@ -481,14 +495,27 @@ impl<'i> SectionsWriter<'i> {
             .par_iter()
             .map_init(HashMap::new, |subjects, (file, resolution)| {
                 let _label = carry.enter();
-                this.built(inputs, file, resolution, subjects)
+                let build = || this.built(inputs, file, resolution, subjects);
+                #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+                return super::checkout::refresh_cost_measure::slice_measure::worker(build);
+                #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+                {
+                    let mut build = build;
+                    build()
+                }
             })
             .collect::<Result<Vec<_>, DataError>>()?;
-        for ((file, _), built) in files.iter().zip(built) {
-            self.insert(inputs, file, built)
-                .map_err(DataError::Damaged)?;
-        }
-        Ok(())
+        let insert = || {
+            for ((file, _), built) in files.iter().zip(built) {
+                self.insert(inputs, file, built)
+                    .map_err(DataError::Damaged)?;
+            }
+            Ok(())
+        };
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        return super::checkout::refresh_cost_measure::slice_measure::insert(insert);
+        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+        insert()
     }
 
     /// `file`'s fragment key, bytes and terms.
@@ -505,25 +532,31 @@ impl<'i> SectionsWriter<'i> {
         // even after a broad refresh had released its decoded parses.
         // A failed stored read returns an empty parse with an empty key. It
         // must fail publication, not serialize that fallback as a valid graph.
-        let (key, parse) = inputs
-            .parses
-            .read(file)
-            .filter(|(key, _)| !key.is_empty())
-            .ok_or_else(|| {
-                DataError::Damaged(format!(
-                    "parse of {file}: the stored parse could not be read"
-                ))
-            })?;
-        let slice = FileSlice::build(file, &key, &parse, resolution);
-        let mut terms = slice_terms(&slice);
+        let (key, parse) = slice_span!(
+            PARSE_READ,
+            inputs
+                .parses
+                .read(file)
+                .filter(|(key, _)| !key.is_empty())
+                .ok_or_else(|| {
+                    DataError::Damaged(format!(
+                        "parse of {file}: the stored parse could not be read"
+                    ))
+                })
+        )?;
+        let slice = slice_span!(
+            SLICE_BUILD,
+            FileSlice::build(file, &key, &parse, resolution)
+        );
+        let mut terms = slice_span!(SLICE_TERMS, slice_terms(&slice));
         let inputs_terms = {
             #[cfg(test)]
             let _phase = super::checkout::publication_tests::phase("sections.input_terms");
-            input_terms(resolution, &facts, subjects)
+            slice_span!(INPUT_TERMS, input_terms(resolution, &facts, subjects))
         };
         terms.extend(inputs_terms);
-        terms.extend(method_terms(&parse));
-        let bytes = super::fragment::encode(resolution);
+        terms.extend(slice_span!(METHOD_TERMS, method_terms(&parse)));
+        let bytes = slice_span!(FRAGMENT_ENCODE, super::fragment::encode(resolution));
         #[cfg(test)]
         let bytes = if self.legacy {
             super::fragment::encode_legacy(resolution)
@@ -538,37 +571,41 @@ impl<'i> SectionsWriter<'i> {
         } else {
             bytes
         };
-        let mut fact_subjects = terms
-            .iter()
-            .filter(|(kind, _)| *kind == TermKind::FactSubject)
-            .map(|(_, term)| term.as_slice())
-            .collect::<Vec<_>>();
-        fact_subjects.sort_unstable();
-        fact_subjects.dedup();
-        let fragment = fragment_key(&key, file, &bytes, &fact_subjects);
+        let fragment = slice_span!(FRAGMENT_KEY, {
+            let mut fact_subjects = terms
+                .iter()
+                .filter(|(kind, _)| *kind == TermKind::FactSubject)
+                .map(|(_, term)| term.as_slice())
+                .collect::<Vec<_>>();
+            fact_subjects.sort_unstable();
+            fact_subjects.dedup();
+            fragment_key(&key, file, &bytes, &fact_subjects)
+        });
         let mut built = BuiltFragment {
             fragment,
             bytes,
-            slice: slice.encode(),
+            slice: slice_span!(SLICE_ENCODE, slice.encode()),
             terms,
         };
         if let GraphOutput::Streamed(spill) = &self.graph {
-            let packed = PackedFragment::new(
-                &built.bytes,
-                &built.slice,
-                built
-                    .terms
-                    .iter()
-                    .map(|(kind, term)| (*kind, term.as_slice())),
+            let packed = slice_span!(
+                PACK,
+                PackedFragment::new(
+                    &built.bytes,
+                    &built.slice,
+                    built
+                        .terms
+                        .iter()
+                        .map(|(kind, term)| (*kind, term.as_slice())),
+                )
             );
-            built.bytes = Vec::new();
-            built.slice = Vec::new();
-            built.terms = Vec::new();
-            spill
-                .lock()
-                .expect("graph spill lock")
-                .add(fragment, packed)
-                .map_err(DataError::store)?;
+            slice_span!(PACK, {
+                built.bytes = Vec::new();
+                built.slice = Vec::new();
+                built.terms = Vec::new();
+            });
+            let mut spill = slice_span!(SPILL_LOCK, spill.lock().expect("graph spill lock"));
+            slice_span!(SPILL_ADD, spill.add(fragment, packed)).map_err(DataError::store)?;
         }
         Ok(built)
     }
