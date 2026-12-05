@@ -190,6 +190,48 @@ fn kept_graph_exact_restore_preserves_a_gap_without_reextracting_it() {
 }
 
 #[test]
+fn kept_graph_exact_restore_ignores_stat_only_text_members() {
+    let fixture = Fixture::new();
+    fixture.a();
+    let checkout = fixture.bind();
+    let binary = fixture.root.path().join("size-only.txt");
+    let create = || {
+        // This sparse file is too large for the scan to read. Its key is
+        // derived from stat evidence, not from its contents.
+        File::create_new(&binary)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+    };
+    create();
+    checkout.build().unwrap();
+    let old = checkout
+        .view()
+        .unwrap()
+        .published
+        .state
+        .get(b"size-only.txt")
+        .unwrap()
+        .clone();
+    assert_eq!(old.kind, PathKind::Oversize);
+    assert!(old.language.is_empty());
+
+    fixture.b();
+    // Keep the old inode alive so the replacement cannot reuse it.
+    fs::rename(&binary, fixture.store.path().join("size-only-original.txt")).unwrap();
+    checkout.build().unwrap();
+    fixture.a();
+    create();
+    checkout.rescan().unwrap();
+    let restored = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(restored.changed_paths, 0);
+    let view = checkout.view().unwrap();
+    let current = view.published.state.get(b"size-only.txt").unwrap();
+    assert_ne!(current.content, old.content);
+    assert_eq!(current.kind, PathKind::Oversize);
+}
+
+#[test]
 fn kept_graph_disk_cleanup_keeps_a_locked_copy_and_respects_reader_leases() {
     let fixture = Fixture::new();
     let checkout = fixture.cold_switch();
@@ -258,8 +300,8 @@ fn kept_graph_cannot_bypass_incremental_admission() {
     for ordinal in 0..1025 {
         write(
             fixture.root.path(),
-            &format!("extra-{ordinal}.txt"),
-            "an unrelated file\n",
+            &format!("extra-{ordinal}.ts"),
+            "export const value = 1;\n",
         );
     }
     checkout.rescan().unwrap();
