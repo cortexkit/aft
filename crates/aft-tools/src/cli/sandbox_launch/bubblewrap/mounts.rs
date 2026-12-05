@@ -418,10 +418,18 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Mounts protect the resolved target, not the symlink's directory entry.
-    /// Read-only controls and credential masks also need to prevent changing
-    /// which file the name refers to. A pure read mask only hides the original
-    /// content, so changing the name does not undo that mask.
+    /// Bubblewrap binds follow symlinks, so a protected path reached through a
+    /// symlink is mounted at the link's target. The link itself stays an
+    /// ordinary entry in its directory. When that directory is writable, the
+    /// command can delete the link and put its own file or folder in its place,
+    /// which Git, credential readers and later launches would then read. A bind
+    /// mount cannot cover the link without also making its whole directory
+    /// read-only (Git still has to write `.git/index` and its lock files), so
+    /// refuse the launch inside writable roots and report the gap for paths
+    /// elsewhere, such as dotfiles that a dotfile manager links into the home
+    /// directory. Read-only controls, deferred read-only paths and credential
+    /// masks need this check. A pure read mask does not: it hides the original
+    /// content, and pointing the name somewhere else doesn't undo that.
     fn check_symlinked_paths<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PathBuf>,
