@@ -1,7 +1,7 @@
 //! Standalone workloads for Windows MXC. This binary must
 //! not link the MXC SDK or depend on a shell to perform the checks.
 
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +15,15 @@ fn main() -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => { println!("READ_DENIED"); 31 }
             Err(error) => return Err(error),
         },
+        "escape-read" => {
+            // Count every invocation, even if a later assertion fails.
+            std::fs::OpenOptions::new().create(true).append(true).open(&args[2])?
+                .write_all(b"once\n")?;
+            assert_eq!(std::env::var("AFT_ESCAPE_TEST").as_deref(), Ok("approved"));
+            assert!(std::env::var_os("SUBC_CREDENTIAL_TEST").is_none());
+            println!("READ {}", std::fs::read_to_string(&args[1])?);
+            0
+        }
         "write" => match std::fs::write(&args[1], "changed") {
             Ok(()) => { println!("WRITE_OK"); 0 }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => { println!("WRITE_DENIED"); 31 }

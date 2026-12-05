@@ -360,11 +360,7 @@ fn windows_mxc_escape_runs_the_approved_command_outside_once() {
     std::fs::write(fixture.project.join("blocked.txt"), "blocked-content").unwrap();
     expect(&mut aft, r".\guest.exe read blocked.txt", "READ_DENIED", 31);
     let marker = fixture.project.join("escape-count.txt");
-    let command = concat!(
-        r"& .\guest.exe read blocked.txt; if ($LASTEXITCODE -ne 0) { exit 31 }; ",
-        r"if ($env:AFT_ESCAPE_TEST -ne 'approved' -or $env:SUBC_CREDENTIAL_TEST) { exit 32 }; ",
-        r"Add-Content -LiteralPath escape-count.txt -Value once"
-    );
+    let command = r".\guest.exe escape-read blocked.txt escape-count.txt";
     let first = escape(&mut aft, command, None);
     let grant = waiting_escape(&first);
     assert!(!marker.exists(), "unapproved command ran");

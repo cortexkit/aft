@@ -1,4 +1,4 @@
-//! Replay one approved shell invocation on the Windows host, outside MXC.
+//! Replay one approved shell invocation as an ordinary Windows process, outside the sandbox.
 
 use super::*;
 
