@@ -708,6 +708,158 @@ class MergedTreeTests(PRFixture):
         self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
         self.assertEqual(self.merges(), [])
 
+    def trial_candidate(self, *, tree=None, parents=None, message="Merge pull request #7", identity=()):
+        tree = tree or self.git("merge-tree", "--write-tree", self.base, self.head)
+        parents = (self.base, self.head) if parents is None else parents
+        return self.git(*identity, "commit-tree", tree, "-m", message,
+                        *(arg for parent in parents for arg in ("-p", parent)))
+
+    def maintainer_commit(self, parent, *, message="Regenerate checked-in list", identity=()):
+        self.git("read-tree", parent)
+        self.repo.joinpath("generated-list").write_text(parent + "\n")
+        self.git("add", "generated-list")
+        sha = self.git(*identity, "commit-tree", self.git("write-tree"), "-p", parent, "-m", message)
+        self.git("push", "-q", "origin", f"{sha}:refs/heads/maintainer-update/{sha}")
+        return sha
+
+    def assert_maintainer_refused(self, *commits, reason, check_tip=""):
+        result = self.merge(*(arg for sha in commits for arg in ("--with-commit", sha)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assertEqual(self.remote_ref("refs/heads/train/check-pr-7"), check_tip)
+        self.assertFalse(json.loads(self.state_path.read_text()).get("trial_polls"))
+        self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
+
+    def assert_landed_maintainer_chain(self, *commits):
+        result = self.merge(*(arg for sha in commits for arg in ("--with-commit", sha)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tip = self.remote_ref("refs/heads/main")
+        self.assertEqual(tip, commits[-1])
+        self.assertEqual(json.loads(self.state_path.read_text())["trial_sha"], tip)
+        self.assertEqual(self.git("merge-base", tip, self.head), self.head)
+        self.assertIn(f"maintainer commits: {', '.join(commits)}", result.stdout)
+        self.assert_cleaned()
+
+    def diverge(self, *, conflict=False):
+        for parent, branch in ((self.base, "main"), (self.head, "head")):
+            path = "conflict" if conflict else f"from-{branch}"
+            self.git("read-tree", parent)
+            self.repo.joinpath(path).write_text(branch + "\n")
+            self.git("add", path)
+            sha = self.git("commit-tree", self.git("write-tree"), "-p", parent, "-m", f"Change {branch}")
+            if branch == "main":
+                self.base = sha
+                self.git("push", "-q", "origin", f"{sha}:refs/heads/main")
+            else:
+                self.head = sha
+                self.git("push", "-q", "origin", f"{sha}:refs/pull/7/head", f"{sha}:refs/heads/land/delivery")
+
+    def test_prepare_only_then_lands_one_maintainer_commit(self):
+        self.diverge()
+        result = self.merge("--prepare-only", env={"GIT_AUTHOR_EMAIL": "ambient@example.test",
+                                                    "GIT_COMMITTER_EMAIL": "ambient@example.test"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trial = self.remote_ref("refs/heads/train/check-pr-7")
+        self.assertIn(f"pushed trial merge {trial}", result.stdout)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assertFalse(json.loads(self.state_path.read_text()).get("trial_polls"))
+        self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
+        self.git("fetch", "-q", "origin", trial)
+        update = self.maintainer_commit(trial)
+        self.assert_landed_maintainer_chain(update)
+        self.assertEqual(self.git("show", f"{update}:from-main"), "main")
+        self.assertEqual(self.git("show", f"{update}:from-head"), "head")
+        self.assertEqual(self.git("show", f"{update}:generated-list"), trial)
+
+    def test_lands_two_maintainer_commits_with_no_prepared_branch(self):
+        first = self.maintainer_commit(self.trial_candidate())
+        self.assert_landed_maintainer_chain(first, self.maintainer_commit(first))
+
+    def test_check_branch_can_point_at_a_different_verified_trial(self):
+        prepared = self.trial_candidate(identity=("-c", "user.name=Different display name"))
+        self.git("push", "-q", "origin", f"{prepared}:refs/heads/train/check-pr-7")
+        self.assert_landed_maintainer_chain(self.maintainer_commit(self.trial_candidate()))
+
+    def test_check_branch_at_an_unverified_commit_is_not_overwritten(self):
+        self.git("push", "-q", "origin", f"{self.head}:refs/heads/train/check-pr-7")
+        sha = self.maintainer_commit(self.trial_candidate())
+        self.assert_maintainer_refused(sha, reason="check branch train/check-pr-7", check_tip=self.head)
+
+    def test_wrong_parent_for_later_commit_refuses_with_exact_expected_parent(self):
+        trial = self.trial_candidate()
+        first = self.maintainer_commit(trial)
+        sibling = self.git("commit-tree", self.git("write-tree"), "-p", trial, "-m", "Sibling update")
+        self.git("push", "-q", "origin", f"{sibling}:refs/heads/sibling-update")
+        self.assert_maintainer_refused(first, sibling, reason=f"expected single parent {first}")
+
+    def test_wrong_maintainer_author_or_committer_refuses(self):
+        trial = self.trial_candidate()
+        for role in ("author", "committer"):
+            with self.subTest(role=role):
+                sha = self.maintainer_commit(trial, identity=("-c", f"{role}.email=other@example.test"))
+                self.assert_maintainer_refused(sha, reason=f"maintainer commit {sha} {role} email")
+
+    def test_closing_keyword_in_maintainer_commit_refuses(self):
+        sha = self.maintainer_commit(self.trial_candidate(), message="Regenerate list\n\nCloses #42")
+        self.assert_maintainer_refused(sha, reason=f"closing keyword in maintainer commit {sha}")
+
+    def test_maintainer_commit_and_prepare_only_refuse_head_gate(self):
+        self.write_state(config_by_ref={})
+        for options in (("--with-commit", self.head, "--legacy-merge"), ("--prepare-only",)):
+            with self.subTest(options=options):
+                result = self.merge(*options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{options[0]} requires ci_gate 'merged-tree'", result.stderr)
+                self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+                self.assert_cleaned()
+
+    def test_with_commit_refuses_partial_or_invalid_sha(self):
+        for sha in (self.head[:12], "g" * 40, ""):
+            with self.subTest(sha=sha):
+                result = self.merge("--with-commit", sha)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--with-commit requires a full 40-hex SHA", result.stderr)
+
+    def test_maintainer_commit_must_be_fetchable_from_the_remote(self):
+        sha = self.git("commit-tree", self.git("write-tree"), "-p", self.trial_candidate(), "-m", "Local update")
+        self.assert_maintainer_refused(sha, reason=f"could not fetch maintainer commit {sha}")
+
+    def test_base_moving_during_maintainer_ci_refuses_without_overwriting_new_base(self):
+        sha = self.maintainer_commit(self.trial_candidate())
+        new_base = self.git("commit-tree", "main^{tree}", "-p", "main", "-m", "Move base during CI")
+        self.git("push", "-q", "origin", f"{new_base}:refs/heads/movement")
+        self.write_state(move_base=True, movement_oid=new_base)
+        result = self.merge("--with-commit", sha)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("base branch 'main' moved", result.stderr)
+        self.assertEqual(json.loads(self.state_path.read_text())["trial_sha"], sha)
+        self.assertEqual(self.remote_ref("refs/heads/main"), new_base)
+        self.assert_cleaned()
+
+    def test_candidate_trial_refuses_wrong_parent_order(self):
+        trial = self.trial_candidate(parents=(self.head, self.base))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"expected parents {self.base} {self.head}")
+
+    def test_candidate_trial_refuses_wrong_tree(self):
+        self.repo.joinpath("unexpected").write_text("not in the merge\n")
+        self.git("add", "unexpected")
+        trial = self.trial_candidate(tree=self.git("write-tree"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} tree")
+
+    def test_candidate_trial_refuses_wrong_message(self):
+        trial = self.trial_candidate(message="Different message")
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} message")
+
+    def test_candidate_trial_refuses_wrong_identity(self):
+        trial = self.trial_candidate(identity=("-c", "committer.email=other@example.test"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} committer email")
+
+    def test_candidate_trial_cannot_hide_a_conflict(self):
+        self.diverge(conflict=True)
+        trial = self.trial_candidate(tree=self.git("write-tree"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason="could not verify a clean merged tree")
+
     def test_lands_exact_trial_after_all_workflows_and_rechecks_reviews(self):
         self.write_state(config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "check_branch_prefix": "trials/pr-",
                                                            "required_workflows": ["Tests", "Integration"]}},

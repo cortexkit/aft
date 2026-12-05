@@ -29,12 +29,18 @@
 # Usage: scripts/merge-pr.sh [-R owner/repo] <pr-number> [--settle-minutes N]
 #        [--ack-findings "reason"] [--ack-github-changes "name: reason"]
 #        [--force-reason "reason"] [--expected-head SHA] [--legacy-merge]
+#        [--prepare-only | --with-commit SHA [--with-commit SHA ...]]
 # Defaults to the current repository. Policy is read from .github/merge-pr.json
 # on its default branch, never from the PR. Without the file, the base is main,
 # the script waits for Greptile, and the head must settle for five minutes.
 # For merged-tree CI, required workflows must run on pushes to the configured
 # trial branch prefix. These pushes run PR code, so do not give them privileges
 # they would not have on a normal PR.
+# In merged-tree mode, --prepare-only pushes the trial and stops before CI and
+# landing. Build maintainer commits on that SHA and push them to another ref on
+# the target repository. Use --with-commit with their full 40-hex SHAs, oldest
+# first, to test and land the exact chain. Both emails must match user.email in
+# the operator checkout. Verifying a prepared trial requires Git 2.38 or newer.
 # Optional wait overrides (seconds): --review-wait-seconds, --review-poll-seconds,
 # --review-absent-grace-seconds, --mergeable-timeout-seconds, --mergeable-poll-seconds,
 # --queue-confirm-timeout-seconds, --queue-confirm-poll-seconds, --legacy-ci-timeout-seconds.
@@ -49,6 +55,8 @@ ACK_FINDINGS="${AFT_MERGE_PR_ACK_FINDINGS:-}"
 ACK_GITHUB=""
 LEGACY_MERGE=0
 EXPECTED_HEAD=""
+PREPARE_ONLY=0
+WITH_COMMITS=()
 ADMISSION_STARTED=$SECONDS
 REVIEW_TIMEOUT="${AFT_MERGE_PR_GREPTILE_TIMEOUT_SECONDS:-}"
 REVIEW_POLL="${AFT_MERGE_PR_GREPTILE_POLL_SECONDS:-15}"
@@ -60,7 +68,7 @@ CONFIRM_POLL="${AFT_MERGE_PR_QUEUE_CONFIRM_POLL_SECONDS:-5}"
 LEGACY_CI_TIMEOUT="${AFT_LAND_PR_LEGACY_CI_TIMEOUT_SECONDS:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
-    -R|--repo|--settle-minutes|--ack-findings|--ack-github-changes|--force-reason|--expected-head|\
+    -R|--repo|--settle-minutes|--ack-findings|--ack-github-changes|--force-reason|--expected-head|--with-commit|\
     --review-wait-seconds|--review-poll-seconds|--review-absent-grace-seconds|\
     --mergeable-timeout-seconds|--mergeable-poll-seconds|--queue-confirm-timeout-seconds|\
     --queue-confirm-poll-seconds|--legacy-ci-timeout-seconds)
@@ -72,6 +80,9 @@ while [ $# -gt 0 ]; do
         --ack-github-changes) ACK_GITHUB="$2" ;;
         --force-reason) FORCE_REASON="$2" ;;
         --expected-head) EXPECTED_HEAD="$2" ;;
+        --with-commit)
+          [[ "$2" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "merge-pr: --with-commit requires a full 40-hex SHA" >&2; exit 2; }
+          WITH_COMMITS+=("$2") ;;
         --review-wait-seconds) REVIEW_TIMEOUT="$2" ;;
         --review-poll-seconds) REVIEW_POLL="$2" ;;
         --review-absent-grace-seconds) REVIEW_GRACE="$2" ;;
@@ -83,6 +94,7 @@ while [ $# -gt 0 ]; do
       esac
       shift 2 ;;
     --legacy-merge) LEGACY_MERGE=1; shift ;;
+    --prepare-only) PREPARE_ONLY=1; shift ;;
     *)
       if [[ -z "$PR" && "$1" =~ ^[1-9][0-9]*$ ]]; then PR="$1"; shift
       else echo "unknown arg: $1" >&2; exit 2
@@ -684,7 +696,9 @@ submit_trial() {
   trap cleanup_trial EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trial_gate prepare "$REFUSE_CLOSING_KEYWORDS"
+  # Bash 3.2 treats an empty array as unset under set -u.
+  trial_gate prepare "$REFUSE_CLOSING_KEYWORDS" "$PREPARE_ONLY" ${WITH_COMMITS[@]+"${WITH_COMMITS[@]}"}
+  [[ "$PREPARE_ONLY" == 0 ]] || return 0
   deadline=$((SECONDS + timeout))
   while :; do
     status=0
@@ -720,6 +734,12 @@ fi
 
 FINDINGS_RERAN=0
 load_config
+if [[ "$CI_GATE" != merged-tree ]]; then
+  [[ -z "${WITH_COMMITS[0]:-}" ]] || hard_refuse "--with-commit requires ci_gate 'merged-tree'"
+  [[ "$PREPARE_ONLY" == 0 ]] || hard_refuse "--prepare-only requires ci_gate 'merged-tree'"
+elif [[ "$PREPARE_ONLY" == 1 && -n "${WITH_COMMITS[0]:-}" ]]; then
+  hard_refuse "--prepare-only cannot be combined with --with-commit"
+fi
 admit_and_submit
 [[ "$QUEUE_ENABLED" == true ]] || exit 0
 if confirm_queue_entry; then
