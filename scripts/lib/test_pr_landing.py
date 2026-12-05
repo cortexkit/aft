@@ -39,8 +39,11 @@ def answer(v, exit_code=0):
 def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def pr():
     return {'number': 7, 'state': 'closed' if s.get('merged') else 'open',
+            'merged_at': now() if s.get('merged') else None, 'merge_commit_sha': s.get('merge_oid'),
             'head': {'sha': head(), 'ref': s['branch'], 'repo': {'full_name': 'example/repo'}},
             'base': {'ref': 'main', 'repo': {'full_name': 'example/repo'}}}
+if s.get('release_pr_unreadable'):
+    raise SystemExit('HTTP 503: GitHub unavailable')
 if a == ['--status']:
     image = s.get('status_image', str(pathlib.Path(sys.argv[0]).resolve()))
     if s.get('wrong_gh_image'): image = '/untrusted/gh'
@@ -914,6 +917,81 @@ class LegacyMergeCITests(PRFixture):
         self.write_state(legacy_run_count=2)
         self.assert_refuses(f"could not verify all workflow runs for head {self.head}: partial workflow-run listing (1 of 2)")
 
+    def test_land_pr_waits_for_pending_workflows_on_the_pinned_head(self) -> None:
+        sleep = Path(self.env["AFT_GH_SHIMS_DIR"]) / "sleep"
+        sleep.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+assert sys.argv[1:] == ['300'], sys.argv
+path = pathlib.Path(os.environ['PR_TEST_STATE'])
+state = json.loads(path.read_text())
+state['legacy_run_pages'] = state.pop('legacy_run_pages_after_wait')
+path.write_text(json.dumps(state))
+with path.with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'args': ['sleep', '300']}) + '\n')
+''')
+        sleep.chmod(0o755)
+        running = self.run_result(101, "Tests", None, "in_progress")
+        for timeout, runs, diagnostic in (
+            ("600", [running, self.run_result(102, conclusion="failure")], "conclusion='failure'"),
+            ("0", [running], "timed out waiting for legacy CI"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.write_state(legacy_run_pages=[runs])
+                refused = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                          env={"LAND_PR_TIMEOUT_SECONDS": timeout})
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(diagnostic, refused.stderr)
+                self.assertEqual(self.merges(), [])
+                self.assertFalse(any(call["args"][0] == "sleep" for call in self.calls()))
+                self.state = json.loads(self.state_path.read_text())
+                self.state_path.with_suffix(".calls").unlink()
+
+        self.write_state(legacy_run_pages=[[running]],
+                         legacy_run_pages_after_wait=[[self.run_result(101, "Tests")]])
+
+        result = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                 env={"LAND_PR_TIMEOUT_SECONDS": "600"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        head = self.git("rev-parse", "HEAD")
+        calls = [call["args"] for call in self.calls()]
+        listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
+        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        self.assertEqual([args for args in calls if args in (listing, ["sleep", "300"], merge)],
+                         [listing, ["sleep", "300"], listing, merge])
+        first, second = [i for i, args in enumerate(calls) if args == listing]
+        self.assertTrue(any("reviewThreads(first:100" in arg for args in calls[first:second] for arg in args))
+
+    def test_land_pr_rechecks_workflows_after_a_final_short_wait(self) -> None:
+        # With under five minutes left, the only wait is shorter than the usual
+        # five minutes, and checks that pass during it must still be seen.
+        sleep = Path(self.env["AFT_GH_SHIMS_DIR"]) / "sleep"
+        sleep.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+assert len(sys.argv) == 2 and 0 < int(sys.argv[1]) <= 120, sys.argv
+path = pathlib.Path(os.environ['PR_TEST_STATE'])
+state = json.loads(path.read_text())
+state['legacy_run_pages'] = state.pop('legacy_run_pages_after_wait')
+path.write_text(json.dumps(state))
+with path.with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'args': ['sleep', sys.argv[1]]}) + '\n')
+''')
+        sleep.chmod(0o755)
+        self.write_state(legacy_run_pages=[[self.run_result(101, "Tests", None, "in_progress")]],
+                         legacy_run_pages_after_wait=[[self.run_result(101, "Tests")]])
+
+        result = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                 env={"LAND_PR_TIMEOUT_SECONDS": "120"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        head = self.git("rev-parse", "HEAD")
+        calls = [call["args"] for call in self.calls()]
+        listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
+        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        kept = [args for args in calls if args in (listing, merge) or args[0] == "sleep"]
+        self.assertEqual([args[0] for args in kept], ["api", "sleep", "api", "pr"])
+        self.assertEqual(kept[-1], merge)
+
 
 class DeliveryTests(PRFixture):
     def test_fake_gh_refuses_pr_text_edits_with_manifest_error(self) -> None:
@@ -1050,6 +1128,27 @@ sys.exit(2)
         self.assertIn("removed from queue", result.stdout)
         self.assertIn("exact failing group/run could not be established", result.stderr)
 
+    def test_merge_found_after_the_deadline_still_reports_its_commit(self) -> None:
+        # The last CI wait can use the whole budget before the merge command
+        # runs; the merged PR must still be read once and its commit saved.
+        script = r'''import json, sys, time
+from pathlib import Path
+sys.path.insert(0, 'scripts/lib')
+import land_pr
+head = 'a' * 40
+merged = {'state': 'MERGED', 'headRefOid': head, 'baseRefName': 'main',
+          'isInMergeQueue': False, 'autoMergeRequest': None, 'mergeQueueEntry': None,
+          'mergeCommit': {'oid': 'b' * 40}, 'timelineItems': {'nodes': []}}
+land_pr.snapshot = lambda repo, number: merged
+state = {'pr': 7, 'head': head}
+print(land_pr.wait_merged('example/repo', state, Path('land-state.json'), time.monotonic() - 1, 0))
+print(json.loads(Path('land-state.json').read_text())['merge_oid'])
+'''
+        result = subprocess.run([sys.executable, "-c", script], cwd=self.repo, env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(result.stdout.split(), ["b" * 40, "b" * 40])
+
     def test_landing_refuses_when_submission_never_enters_queue(self) -> None:
         self.write_state(ghost_enqueue=True)
         result = self.run_script("land-pr.sh", "delivery",
@@ -1169,6 +1268,134 @@ class ReleaseQueueTests(PRFixture):
                        env=self.env, check=True, capture_output=True)
         self.release_head = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "main")
+
+    def queue_release(self, *, number: bool = True) -> Path:
+        self.prepare()
+        branch = "land/release-1.0.1"
+        self.git("push", "-q", str(self.origin), branch)
+        path = self.repo / ".git/aft-land/release-1.0.1.json"
+        path.parent.mkdir()
+        delivery = {"repo": "example/repo", "branch": branch, "head": self.release_head,
+                    "seen_queued": True}
+        if number:
+            delivery["pr"] = 7
+        path.write_text(json.dumps(delivery))
+        self.write_state(exists=True, queued=True)
+        return path
+
+    def merge_queued_release(self) -> str:
+        self.git("merge", "--no-ff", "-qm", "GitHub integration", "land/release-1.0.1")
+        oid = self.git("rev-parse", "HEAD")
+        self.advance_origin_main()
+        self.write_state(merged=True, queued=False, merge_oid=oid)
+        return oid
+
+    def advance_origin_main(self) -> None:
+        # Move main from the bare repo, leaving the fixture's origin/main stale.
+        # Pushing to the fixture origin's path can update origin/main on Git 2.56 and later.
+        self.git("--git-dir", str(self.origin), "fetch", "-q", "--no-tags", str(self.repo),
+                 "refs/heads/main:refs/heads/main")
+
+    def test_release_recovers_merge_after_landing_was_interrupted_in_queue(self) -> None:
+        path = self.queue_release()
+        oid = self.merge_queued_release()
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
+
+        # Stop at setup to check the merge was already saved by preflight.
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+        self.assertIn("returned non-zero exit status 42", result.stderr)
+        self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
+        self.assertEqual([call["args"][:2] for call in self.calls()], [["api", "graphql"]])
+
+        result = self.run_script("release.sh", "1.0.1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), oid)
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertFalse(any(call["args"][0] == "pr" for call in self.calls()))
+
+    def test_release_recovers_merge_with_only_the_pr_branch_saved(self) -> None:
+        path = self.queue_release(number=False)
+        oid = self.merge_queued_release()
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertIn("returned non-zero exit status 42", result.stderr)
+        self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_release_refuses_stale_saved_base_when_queued_pr_is_unmerged(self) -> None:
+        path = self.queue_release()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.advance_origin_main()
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"saved release base {self.base} does not match origin/main {current_main}", result.stderr)
+        self.assertNotIn("merge_oid", json.loads(path.read_text()))
+        self.assertEqual([call["args"][:2] for call in self.calls()], [["api", "graphql"]])
+
+    def test_release_refuses_to_call_checkpoint_stale_when_github_is_unreadable(self) -> None:
+        path = self.queue_release()
+        self.merge_queued_release()
+        self.write_state(release_pr_unreadable=True)
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not read the saved release PR from GitHub", result.stderr)
+        self.assertNotIn("stale", result.stderr)
+        self.assertNotIn("merge_oid", json.loads(path.read_text()))
+
+    def test_release_does_not_save_recovered_oid_without_both_ancestry_checks(self) -> None:
+        path = self.queue_release()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.advance_origin_main()
+        self.git("merge", "--no-ff", "-qm", "unpublished merge", "land/release-1.0.1")
+        unpublished_merge = self.git("rev-parse", "HEAD")
+
+        for oid in (current_main, unpublished_merge):
+            with self.subTest(oid=oid):
+                self.write_state(merged=True, queued=False, merge_oid=oid)
+                result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"merge {oid} does not prove this release landed", result.stderr)
+                self.assertNotIn("merge_oid", json.loads(path.read_text()))
+
+    def test_release_refuses_stale_saved_base_before_setup(self) -> None:
+        self.prepare()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.advance_origin_main()
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"saved release base {self.base} does not match origin/main {current_main}", result.stderr)
+        self.assertIn("scripts/release.sh 1.0.1", result.stderr)
+        self.assertFalse(self.state_path.with_suffix(".calls").exists())
+        self.assertEqual(self.git("rev-parse", "land/release-1.0.1"), self.release_head)
+
+    def test_release_dry_run_checks_both_landing_preconditions(self) -> None:
+        self.prepare()
+        coauthor = self.env.pop("AFT_GIT_CO_AUTHOR")
+        self.write_state(rung="R2")
+
+        result = self.run_script("release.sh", "1.0.1", "--dry")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("AFT_GIT_CO_AUTHOR", result.stderr)
+        self.assertIn("last_rung R3", result.stderr)
+        self.assertNotIn("[DRY RUN]", result.stdout)
+
+        self.write_state(rung="R3")
+        result = self.run_script("release.sh", "1.0.1", "--dry", env={"AFT_GIT_CO_AUTHOR": coauthor})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[DRY RUN]", result.stdout)
+        self.assertEqual([call["args"] for call in self.calls()], [["--status"], ["--status"]])
 
     def test_release_tags_final_merge_oid_and_resumes_same_pr(self) -> None:
         self.prepare()

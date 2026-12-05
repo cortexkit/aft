@@ -633,7 +633,6 @@ dependencies = [
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
- "cortexkit-role-user-commands",
  "cortexkit-test-support",
  "crossbeam-channel",
  "filetime",
@@ -1767,9 +1766,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-occipital-lang"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb6da5d4babf1a8cd86d7d7c7dcd2a12eeab6d4450343a613b07d3b7134bbbd3"
+checksum = "2f192b0cf5575a451338b5e26d005f917cb6d9cb0da9cb13d59bb9319cd662bc"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "hmac-sha256",
@@ -1779,9 +1778,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-occipital-registry"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc77f669a928d1d642a2ebba22812d8c2b3bac3b6752d49fb41de7ab8391d5e1"
+checksum = "94632c6dd2ff2c72a5068e592beba3ac2933fe730469cf38b747c4b348f67241"
 dependencies = [
  "cortexkit-occipital-lang",
  "cortexkit-role-tool-display",
@@ -1915,19 +1914,6 @@ dependencies = [
  "serde_json",
  "subc-protocol",
  "tokio",
-]
-
-[[package]]
-name = "cortexkit-role-user-commands"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67afaa0c6e9f311e4eb096860b838eec35505c9c16c400f3c61b88e8d708d79"
-dependencies = [
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
- "subc-protocol",
 ]
 
 [[package]]
@@ -6117,9 +6103,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.39.2"
+version = "0.39.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa3e73fa15f2d0e89ce9edb60239b5bf1666d5236201dab4f87f3d4a2f5a0cd5"
+checksum = "826f0a8915000edddabfe5a801d298be139f8399bb47d2e274f78beb1d1f19ba"
 dependencies = [
  "base64 0.22.1",
  "serde",

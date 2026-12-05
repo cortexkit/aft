@@ -1,9 +1,9 @@
 //! Optional provider-owned display publication, isolated from runner replies.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     outbox::{self, Identity, Outbox},
@@ -30,11 +30,12 @@ pub(in crate::subc) use notice_pull::TestAwaitedCards;
 pub(in crate::subc) use notice_pull::{stage_notice, AwaitedCards};
 
 struct Writer {
-    outbox: Mutex<Outbox>,
+    outbox: parking_lot::Mutex<Outbox>,
     wake: tokio::sync::mpsc::Sender<()>,
-    limits: Mutex<cortexkit_role_tool_display::DisplayLimits>,
+    limits: parking_lot::Mutex<cortexkit_role_tool_display::DisplayLimits>,
     store: store::Store,
 }
+const ADMISSION_WAIT: Duration = Duration::from_millis(50);
 static SENDER: OnceLock<Writer> = OnceLock::new();
 
 #[cfg(test)]
@@ -68,6 +69,9 @@ pub(crate) struct Capture {
     deferred_persisted: bool,
     finished: bool,
     files: Vec<FileChange>,
+    page_failure: Option<&'static str>,
+    patch_misses: HashMap<usize, Value>,
+    patch_miss_bytes: usize,
     file_snapshot: Option<(Value, Option<Value>)>,
     bash: Option<BashBodies>,
     terminal_bash: Option<BashBodies>,
@@ -100,6 +104,7 @@ struct Publication {
     identity: Identity,
     kind: DisplayKind,
     body: Value,
+    batch_start: usize,
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
@@ -120,7 +125,6 @@ pub(crate) fn detail_byte_limit() -> u64 {
             writer
                 .limits
                 .try_lock()
-                .ok()
                 .map(|limits| limits.max_detail_bytes)
         })
         .unwrap_or_else(|| outbox::ceilings().max_detail_bytes)
@@ -273,6 +277,9 @@ fn register_in(
                 deferred_persisted: false,
                 finished: false,
                 files: Vec::new(),
+                page_failure: None,
+                patch_misses: HashMap::new(),
+                patch_miss_bytes: 0,
                 file_snapshot: None,
                 bash: None,
                 terminal_bash: None,
@@ -536,89 +543,161 @@ fn unified_diff(
 
 pub(crate) use edit_hunks::capture_no_match as edit_no_match;
 
+pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
+    use crate::commands::FilePageFailure;
+    ACTIVE.with(|slot| {
+        let active = slot.borrow();
+        let Some(mut capture) = active.as_ref().and_then(|capture| capture.lock().ok()) else {
+            return;
+        };
+        let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
+        match failure {
+            FilePageFailure::WriteDirectory if capture.tool == "write" => {
+                capture.page_failure = Some("write_directory");
+            }
+            FilePageFailure::PatchParse if patch => {
+                capture.page_failure = Some("patch_parse");
+            }
+            FilePageFailure::PatchMiss {
+                path,
+                failure_index,
+                miss,
+            } if patch && relative(&capture.root, path).is_some() => {
+                let mut diagnostic = edit_hunks::patch_miss(miss);
+                let bytes = serde_json::to_vec(&diagnostic["hunks"])
+                    .expect("patch hunks")
+                    .len();
+                if capture.patch_miss_bytes + bytes > crate::edit::DIFF_RESPONSE_BUDGET {
+                    diagnostic.as_object_mut().unwrap().remove("hunks");
+                    diagnostic["truncated"] = json!(true);
+                } else {
+                    capture.patch_miss_bytes += bytes;
+                }
+                capture.patch_misses.insert(failure_index, diagnostic);
+            }
+            _ => {}
+        }
+    });
+}
+
 fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
+    emit_batch(capture, vec![(kind, body)])
+}
+
+fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
     let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
         count(EmitUnknownView);
         return false;
     };
     let schema = &view.record_schema;
-    let Some(map) = body.as_object() else {
-        count(EmitNotObject);
-        return false;
-    };
-    let valid = match kind {
-        DisplayKind::Record => validate_record(map, schema),
-        DisplayKind::Completion => validate_completion(map, schema),
-        _ => cortexkit_role_tool_display::schema::validate_detail(map),
-    };
-    if valid.is_err() {
-        count(match kind {
-            DisplayKind::Record => EmitInvalidRecord,
-            DisplayKind::Completion => EmitInvalidCompletion,
-            _ => EmitInvalidDetail,
-        });
+    snapshots.retain(|(kind, body)| {
+        let Some(map) = body.as_object() else {
+            count(EmitNotObject);
+            return false;
+        };
+        let valid = match kind {
+            DisplayKind::Record => validate_record(map, schema),
+            DisplayKind::Completion => validate_completion(map, schema),
+            _ => cortexkit_role_tool_display::schema::validate_detail(map),
+        };
+        if valid.is_err() {
+            count(match kind {
+                DisplayKind::Record => EmitInvalidRecord,
+                DisplayKind::Completion => EmitInvalidCompletion,
+                _ => EmitInvalidDetail,
+            });
+            return false;
+        }
+        true
+    });
+    if snapshots.is_empty() {
         return false;
     }
     #[cfg(test)]
     if TEST_SINK.with(|sink| {
         if let Some(sink) = sink.borrow_mut().as_mut() {
-            sink.push(Publication {
+            let batch_start = sink.len();
+            sink.extend(snapshots.iter().map(|(kind, body)| Publication {
                 identity: capture.identity.clone(),
                 kind: kind.clone(),
                 body: body.clone(),
-            });
+                batch_start,
+            }));
             true
         } else {
             false
         }
     }) {
-        count(Emitted);
+        for _ in &snapshots {
+            count(Emitted);
+        }
         return true;
     }
     let Some(writer) = SENDER.get() else {
         count(EmitNoSender);
         return false;
     };
-    let admitted = enqueue_snapshot(writer, capture.identity.clone(), kind, body);
-    if admitted {
+    let admitted = enqueue_batch(writer, capture.identity.clone(), snapshots);
+    for _ in 0..admitted {
         count(Emitted);
     }
-    admitted
+    admitted != 0
 }
 
-fn enqueue_snapshot(
+fn enqueue_batch(
     writer: &Writer,
     identity: Identity,
-    kind: DisplayKind,
-    mut body: Value,
-) -> bool {
-    let Ok(limits) = writer.limits.try_lock() else {
-        count(EnqueueLimitsLock);
-        return false;
-    };
-    if kind == DisplayKind::Detail {
-        let Some(cut) = records::cut_detail(body, limits.max_detail_bytes as usize) else {
-            count(EnqueueDetailTooLarge);
-            return false;
-        };
-        body = cut;
-    }
-    // No database, network, lock wait or queue wait is on the reply path.
-    if let Ok(mut outbox) = writer.outbox.try_lock() {
-        let admitted = outbox.admit(identity, kind, body, &limits, Instant::now());
-        if admitted {
-            crate::late_result_bus::display_committed();
+    mut snapshots: Vec<(DisplayKind, Value)>,
+) -> usize {
+    let has_detail = snapshots
+        .iter()
+        .any(|(kind, _)| *kind == DisplayKind::Detail);
+    let lock_failed = |reason, has_detail| {
+        count(reason);
+        if has_detail {
+            count(EnqueueDetailWaitExpired);
         }
+        0
+    };
+    // Both admission locks share one deadline. Snapshot the limits and drop
+    // that guard before trying the outbox; no holder needs both locks at once.
+    let deadline = Instant::now() + ADMISSION_WAIT;
+    let limits = match writer.limits.try_lock_for(ADMISSION_WAIT) {
+        Some(guard) => guard.clone(),
+        None => return lock_failed(EnqueueLimitsLock, has_detail),
+    };
+    snapshots.retain_mut(|(kind, body)| {
+        if *kind == DisplayKind::Detail {
+            let Some(cut) = records::cut_detail(body.take(), limits.max_detail_bytes as usize)
+            else {
+                count(EnqueueDetailTooLarge);
+                return false;
+            };
+            *body = cut;
+        }
+        true
+    });
+    let Some(batch) = outbox::PreparedBatch::new(identity, snapshots, &limits) else {
+        return 0;
+    };
+    let has_detail = batch.contains_detail();
+    let Some(mut outbox) = writer
+        .outbox
+        .try_lock_for(deadline.saturating_duration_since(Instant::now()))
+    else {
+        return lock_failed(EnqueueOutboxLock, has_detail);
+    };
+    let admitted = outbox.admit_batch(batch, Instant::now());
+    drop(outbox);
+    if admitted != 0 {
+        crate::late_result_bus::display_committed();
         match writer.wake.try_send(()) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => count(WakeCoalesced),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => count(WakeClosed),
         }
-        admitted
-    } else {
-        count(EnqueueOutboxLock);
-        false
     }
+    admitted
 }
 
 /// Called only for newly executed keyed calls, never for ledger replays.
@@ -802,27 +881,25 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             }
         }
     }
-    let admitted = emit(
-        capture,
-        if completion {
-            DisplayKind::Completion
-        } else {
-            DisplayKind::Record
-        },
-        body,
-    );
+    let kind = if completion {
+        DisplayKind::Completion
+    } else {
+        DisplayKind::Record
+    };
+    let mut snapshots = vec![(kind, body)];
+    if let Some(mut detail) = detail.filter(|_| !capture.deferred) {
+        if capture.tool == "bash" {
+            detail.as_object_mut().unwrap().remove("taskId");
+        }
+        snapshots.push((DisplayKind::Detail, detail));
+    }
+    let admitted = emit_batch(capture, snapshots);
     capture.launch_admitted = capture.deferred && !completion && admitted;
     capture.record_sent = true;
     if capture.deferred && capture.terminal {
         emit_bash_completion(capture);
     }
     if !capture.deferred {
-        if let Some(mut detail) = detail {
-            if capture.tool == "bash" {
-                detail.as_object_mut().unwrap().remove("taskId");
-            }
-            emit(capture, DisplayKind::Detail, detail);
-        }
         if let Some(body) = foreground_completion {
             emit(capture, DisplayKind::Completion, body);
         }
@@ -846,9 +923,9 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
     let (wake, receiver) = tokio::sync::mpsc::channel(1);
     if SENDER
         .set(Writer {
-            outbox: Mutex::new(Outbox::new()),
+            outbox: parking_lot::Mutex::new(Outbox::new()),
             wake,
-            limits: Mutex::new(outbox::ceilings()),
+            limits: parking_lot::Mutex::new(outbox::ceilings()),
             store: store::Store::new(app.clone(), storage_dir.join("aft.db")),
         })
         .is_err()
@@ -934,11 +1011,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                             }
                         };
                         if let Some(limits) = limits {
-                            if let Ok(mut cached) = writer.limits.lock() {
-                                *cached = limits.clone();
-                            } else {
-                                count(WriterLimitsLock);
-                            }
+                            *writer.limits.lock() = limits.clone();
                             // An admitted body cannot be rebuilt for a smaller store.
                             // Lose that optional kind rather than change its first bytes.
                             if entry.body.len() as u64 <= limits.max_bytes(&entry.kind).unwrap_or(0)
@@ -982,35 +1055,28 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
             }
         }
         if retry {
-            if let Ok(mut outbox) = writer.outbox.lock() {
-                outbox.retry(entry, Instant::now());
-            } else {
-                count(WriterOutboxLock);
-            }
-        } else if let Ok(mut outbox) = writer.outbox.lock() {
-            outbox.reads.push_finished(&entry.record_id, Instant::now());
+            writer.outbox.lock().retry(entry, Instant::now());
         } else {
-            count(WriterOutboxLock);
+            writer
+                .outbox
+                .lock()
+                .reads
+                .push_finished(&entry.record_id, Instant::now());
         }
     }
 }
 
 async fn next_display_entry(
-    outbox: &Mutex<Outbox>,
+    outbox: &parking_lot::Mutex<Outbox>,
     receiver: &mut tokio::sync::mpsc::Receiver<()>,
 ) -> Option<outbox::Entry> {
     loop {
-        let next = match outbox.lock() {
-            Ok(mut outbox) => {
-                if let Some(entry) = outbox.pop_due(tokio::time::Instant::now().into_std()) {
-                    return Some(entry);
-                }
-                outbox.next_wake_at()
+        let next = {
+            let mut outbox = outbox.lock();
+            if let Some(entry) = outbox.pop_due(tokio::time::Instant::now().into_std()) {
+                return Some(entry);
             }
-            Err(_) => {
-                count(WriterOutboxLock);
-                return None;
-            }
+            outbox.next_wake_at()
         };
         // The guard from the empty scan is no longer held. The isolated
         // startup fixture can admit its own record before the sender wakes.
@@ -1275,6 +1341,9 @@ pub(crate) fn bash_terminal(
             deferred_persisted: true,
             finished: false,
             files: Vec::new(),
+            page_failure: None,
+            patch_misses: HashMap::new(),
+            patch_miss_bytes: 0,
             file_snapshot: None,
             bash: None,
             terminal_bash: Some(bodies),
@@ -1308,7 +1377,7 @@ pub(crate) fn mark_read_published(id: &str, published: bool) {
 
 pub(crate) fn with_outbox<T>(f: impl FnOnce(&mut Outbox) -> T) -> Option<T> {
     let writer = SENDER.get()?;
-    let mut outbox = writer.outbox.try_lock().ok()?;
+    let mut outbox = writer.outbox.try_lock()?;
     Some(f(&mut outbox))
 }
 
@@ -1397,12 +1466,7 @@ async fn read_for_reader(
         // Pending notices are not readable from memory before they reach the store.
         return writer.store.read(request.record_id, now_ms).await;
     }
-    let memory = writer
-        .outbox
-        .lock()
-        .map_err(|_| cortexkit_role_tool_display::not_ready())?
-        .reads
-        .read(&request.record_id, now);
+    let memory = writer.outbox.lock().reads.read(&request.record_id, now);
     if let Some(bytes) = memory {
         return Ok(bytes);
     }
@@ -1463,14 +1527,31 @@ pub(crate) fn handler_ready(
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
             if capture.tool != "bash" && capture.file_snapshot.is_none() {
-                let (mut record, detail) = file_bodies(&capture, response.success);
+                let (mut record, mut detail) = file_bodies(&capture, response.success);
+                let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
+                let misses = std::mem::take(&mut capture.patch_misses);
                 // When an edit skips files, it sets `complete: false` instead of `partial: true`.
-                if response.success
+                let partial = response.success
                     && (response.data["partial"].as_bool() == Some(true)
                         || (capture.tool == "edit"
-                            && response.data["complete"].as_bool() == Some(false)))
-                {
+                            && response.data["complete"].as_bool() == Some(false)));
+                if partial {
                     record["outcome"] = json!("partial");
+                } else if !response.success {
+                    if let Some(kind) = capture.page_failure {
+                        file_detail(&mut detail)["failureKind"] = json!(kind);
+                    }
+                } else if capture.tool == "write" {
+                    if let [file] = capture.files.as_slice() {
+                        if let Some(text) = file.after.as_deref() {
+                            if text.len() <= detail_byte_limit() as usize {
+                                file_detail(&mut detail)["savedText"] = json!(text);
+                            }
+                        }
+                    }
+                }
+                if patch && (partial || !response.success) {
+                    attach_patch_failures(&capture, &mut detail, &response.data, misses);
                 }
                 if capture.tool == "edit" && response.data["syntax_valid"].as_bool() == Some(false)
                 {
@@ -1480,4 +1561,53 @@ pub(crate) fn handler_ready(
             }
         }
     }
+}
+
+fn file_detail(detail: &mut Option<Value>) -> &mut Value {
+    detail.get_or_insert_with(|| json!({"schema":"aft/files-detail/1","revision":1,"files":[]}))
+}
+
+fn attach_patch_failures(
+    capture: &Capture,
+    detail: &mut Option<Value>,
+    data: &Value,
+    mut misses: HashMap<usize, Value>,
+) {
+    let Some(failures) = data["failures"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    else {
+        return;
+    };
+    let root = &capture.root;
+    let mut paths: HashSet<_> = capture
+        .files
+        .iter()
+        .map(|file| {
+            relative(root, &file.path)
+                .map(|name| root.join(name))
+                .unwrap_or_else(|| file.path.clone())
+        })
+        .collect();
+    let visible: Vec<_> = failures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, failure)| {
+            let attempted = root.join(failure["path"].as_str()?);
+            let path = relative(root, &attempted);
+            paths.insert(
+                path.as_ref()
+                    .map(|name| root.join(name))
+                    .unwrap_or(attempted),
+            );
+            let path = path?;
+            let mut item = misses.remove(&index).unwrap_or_else(|| json!({}));
+            item["path"] = json!(path);
+            Some(item)
+        })
+        .collect();
+    let detail = file_detail(detail);
+    detail["patchFailureCount"] = json!(failures.len());
+    detail["patchFileCount"] = json!(paths.len());
+    detail["patchFailures"] = json!(visible);
 }

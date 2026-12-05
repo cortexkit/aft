@@ -13,7 +13,8 @@
 #      author has not pushed over yet),
 #   3. the head was pushed very recently (author likely mid-iteration),
 #   4. CI on the head is red/pending (GitHub required checks for the queue,
-#      all workflow runs for a legacy merge).
+#      all workflow runs for a legacy merge). Land-pr can wait for pending
+#      legacy runs before a decision.
 # and, after a merge-queue submission, refuses (with auto-merge disarmed) when
 # GitHub does not list the PR in the queue within a bounded wait: gh can report
 # a submission as accepted while no queue entry is ever created.
@@ -30,6 +31,7 @@ SETTLE_MIN=5
 FORCE_REASON=""
 LEGACY_MERGE=0
 EXPECTED_HEAD=""
+ADMISSION_STARTED=$SECONDS
 while [ $# -gt 0 ]; do
   case "$1" in
     --settle-minutes) SETTLE_MIN="$2"; shift 2 ;;
@@ -62,10 +64,37 @@ hard_refuse() {
 }
 
 require_legacy_ci() {
-  local pages
-  pages=$("$OPERATOR_GH" api "repos/$OWNER_REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
-    --paginate --slurp) || hard_refuse "could not list all workflow runs for PR #$PR at $HEAD_SHA"
-  python3 "$SCRIPT_DIR/lib/legacy-ci-gate.py" "$HEAD_SHA" <<< "$pages" || exit 1
+  local pages status deadline remaining delay
+  local timeout="${AFT_LAND_PR_LEGACY_CI_TIMEOUT_SECONDS:-}"
+  local -a gate_args=("$HEAD_SHA")
+  if [[ -n "$timeout" && -n "$EXPECTED_HEAD" ]]; then
+    [[ "$timeout" =~ ^(0|[1-9][0-9]*)$ ]] || hard_refuse "invalid legacy CI wait timeout"
+    deadline=$((ADMISSION_STARTED + timeout))
+    gate_args+=(--report-pending)
+  fi
+  while :; do
+    pages=$("$OPERATOR_GH" api "repos/$OWNER_REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
+      --paginate --slurp) || hard_refuse "could not list all workflow runs for PR #$PR at $HEAD_SHA"
+    status=0
+    python3 "$SCRIPT_DIR/lib/legacy-ci-gate.py" "${gate_args[@]}" <<< "$pages" || status=$?
+    [[ "$status" == 0 ]] && return 0
+    [[ "$status" == 8 && -n "${deadline:-}" ]] || exit 1
+
+    remaining=$((deadline - SECONDS))
+    if (( remaining > 0 )); then
+      # To conserve the shared GitHub API budget, wait five minutes between
+      # listings; only the last wait before the deadline may be shorter.
+      delay=$((remaining < 300 ? remaining : 300))
+      echo "merge-pr: waiting ${delay}s for legacy CI on #$PR at $HEAD_SHA" >&2
+      sleep "$delay"
+      # List again after every wait, the last one included, so checks that
+      # finish during it still count. The head or its reviews may also have
+      # changed while sleeping, so admission is checked again first.
+      run_admission_gates
+      continue
+    fi
+    hard_refuse "timed out waiting for legacy CI on PR #$PR at $HEAD_SHA; rerun once checks finish"
+  done
 }
 
 # $1 says when the disarm happens, for the log lines; it defaults to the
@@ -452,11 +481,8 @@ run_admission_gates() {
   # required checks pass, so one read is enough: refuse a red check by name, and
   # otherwise submit. Without auto-merge, a merge request on a PR whose checks are
   # still running is refused by GitHub, so refuse here too and let the caller
-  # rerun once they pass. Never wait for checks inside this script: the review
-  # gates above would go stale. The only waits are short and bounded: for GitHub
-  # to compute mergeability before submitting (each followed by a fresh gate run),
-  # and for the queue entry to appear after submitting (the head stays pinned by
-  # --match-head-commit throughout).
+  # rerun once they pass. The legacy path waits only when land-pr supplies a
+  # timeout and reruns the review and admission gates after each wait.
   if [[ "$QUEUE_ENABLED" == true ]]; then
     read_required_checks
     [ -z "$REQUIRED_PROBLEM" ] || hard_refuse "$REQUIRED_PROBLEM"
@@ -467,8 +493,6 @@ run_admission_gates() {
         hard_refuse "required checks still running on PR #$PR and auto-merge is off; rerun once they pass: ${REQUIRED_PENDING[*]}"
       fi
     fi
-  else
-    require_legacy_ci
   fi
 }
 
@@ -478,7 +502,11 @@ run_admission_gates() {
 # follows the last gate run with no wait in between.
 admit_and_submit() {
   run_admission_gates
-  [[ "$QUEUE_ENABLED" == true ]] && wait_for_mergeable
+  if [[ "$QUEUE_ENABLED" == true ]]; then
+    wait_for_mergeable
+  else
+    require_legacy_ci
+  fi
   echo "merge-pr: admission gates satisfied (head ${AGE_MIN}m settled) - submitting #$PR at $HEAD_SHA"
   submit_merge
 }

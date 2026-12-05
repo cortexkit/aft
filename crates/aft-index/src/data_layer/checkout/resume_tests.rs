@@ -13,11 +13,15 @@ use std::sync::Arc;
 
 use aft_store::ids::{Digest128, FamilyId};
 
+use super::super::callgraph::with_test_batch_sizes;
 use super::{BuildReport, Checkout, DataError, DataLayer};
 
-/// Files in the generated part of the project: past the resolver's batch
-/// of 1,024, so passes 2-3 spool more than one range.
-const GENERATED: usize = 1_100;
+const GENERATED: usize = 17;
+const RANGE_FILES: usize = 8;
+const ASSEMBLY_CHUNK: usize = 4;
+// There is still a range left after passes.range:1 and another chunk in
+// the first range after the first sink call.
+const _: () = assert!(GENERATED > RANGE_FILES && RANGE_FILES > ASSEMBLY_CHUNK);
 
 const CHILD: &str = "data_layer::checkout::resume_tests::resume_child_build";
 
@@ -34,6 +38,10 @@ fn write(root: &Path, path: &str, text: &str) {
 /// A project with Rust modules, TypeScript calls across many files and
 /// configuration files.
 fn project(root: &Path) {
+    project_with_generated_files(root, GENERATED);
+}
+
+fn project_with_generated_files(root: &Path, generated: usize) {
     write(root, "Cargo.toml", "[package]\nname = \"demo\"\n");
     write(
         root,
@@ -46,7 +54,7 @@ fn project(root: &Path) {
         "pub fn callee() { other(); }\npub fn other() {}\n",
     );
     write(root, "package.json", "{\"name\": \"demo\"}\n");
-    for index in 0..GENERATED {
+    for index in 0..generated {
         let previous = index.saturating_sub(1);
         write(
             root,
@@ -72,9 +80,19 @@ fn layer() -> Arc<DataLayer> {
 
 fn build(store: &Path, root: &Path) -> (Checkout, BuildReport) {
     let checkout = Checkout::bind(layer(), store, family(), root).unwrap();
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert!(!report.superseded, "{report:?}");
     (checkout, report)
+}
+
+fn build_checkout(checkout: &Checkout) -> Result<BuildReport, DataError> {
+    // The opt-in measurement uses production sizes, not fixture sizes.
+    if std::env::var_os("AFT_TEST_RESUME_PROJECT")
+        .is_some_and(|root| Path::new(&root) == checkout.root)
+    {
+        return checkout.build();
+    }
+    with_test_batch_sizes(RANGE_FILES, ASSEMBLY_CHUNK, || checkout.build())
 }
 
 /// Everything the build published for the checkout: each path's content,
@@ -206,7 +224,7 @@ fn resume_child_build() {
     let store = PathBuf::from(std::env::var_os("AFT_TEST_RESUME_STORE").unwrap());
     let root = PathBuf::from(std::env::var_os("AFT_TEST_RESUME_ROOT").unwrap());
     let checkout = Checkout::bind(layer(), &store, family(), &root).unwrap();
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     eprintln!("CHILD BUILD FINISHED {report:?}");
 }
 
@@ -233,7 +251,12 @@ fn workspaces(dir: &Path) -> Vec<String> {
 
 fn check_kill_stage_publication(point: &str, records: bool, passes: bool) {
     let root = tempfile::tempdir().unwrap();
-    project(root.path());
+    if point == "records.append:50" {
+        // Only this case needs to stage 50 distinct records before it dies.
+        project_with_generated_files(root.path(), 50);
+    } else {
+        project(root.path());
+    }
     let reference_store = tempfile::tempdir().unwrap();
     let (reference, fresh) = build(reference_store.path(), root.path());
     assert_eq!(fresh.resumed_records, 0);
@@ -587,10 +610,10 @@ fn a_stage_that_fails_the_build_that_adopted_it_is_built_again() {
     let checkout = Checkout::bind(layer(), store.path(), family(), root.path()).unwrap();
     poison(&only_workspace(&builds(&checkout)));
     assert!(
-        checkout.build().is_err(),
+        build_checkout(&checkout).is_err(),
         "the damaged records fail the build"
     );
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert_eq!(report.resumed_records, 0, "{report:?}");
     assert!(!report.resumed_passes, "{report:?}");
     let reference_store = tempfile::tempdir().unwrap();
@@ -620,7 +643,7 @@ fn a_passes_stage_that_cannot_be_adopted_is_not_reported_resumed() {
     header.members[0] = b"gen/missing.ts".to_vec();
     super::resume::write_framed(&range, &header, &body).unwrap();
     bless(&workspace, super::resume::PASSES);
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert!(report.resumed_records > 0, "{report:?}");
     assert!(!report.resumed_passes, "{report:?}");
     let reference_store = tempfile::tempdir().unwrap();
@@ -648,7 +671,7 @@ fn a_text_only_publication_keeps_a_dead_build_s_workspace() {
         1,
         "kept while a cold build is needed"
     );
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert!(report.resumed_passes, "{report:?}");
 }
 
@@ -687,10 +710,10 @@ fn a_build_of_a_checkout_another_build_holds_is_busy() {
         .unwrap()
         .claim_scratch(checkout.checkout)
         .unwrap();
-    let error = checkout.build().unwrap_err();
+    let error = build_checkout(&checkout).unwrap_err();
     assert!(matches!(error, DataError::Busy(_)), "{error:?}");
     drop(held);
-    checkout.build().unwrap();
+    build_checkout(&checkout).unwrap();
 }
 
 /// Inputs that are not parsed files but that resolution reads, each
@@ -791,7 +814,7 @@ fn check_checkpoint_damage(what: &str, damage: fn(&Path, &Path), records: bool, 
     let checkout = Checkout::bind(layer(), store.path(), family(), root.path()).unwrap();
     let dir = builds(&checkout);
     damage(&only_workspace(&dir), &dir);
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert_eq!(report.resumed_records > 0, records, "{what}: {report:?}");
     assert_eq!(report.resumed_passes, passes, "{what}: {report:?}");
     assert_same(&expected, &published(&checkout), what);
@@ -885,7 +908,7 @@ fn a_build_from_another_executable_or_a_damaged_stage_is_not_reused() {
     let mut bytes = std::fs::read(&range).unwrap();
     bytes[10] ^= 1;
     std::fs::write(&range, bytes).unwrap();
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert!(report.resumed_records > 0, "{report:?}");
     assert!(!report.resumed_passes, "{report:?}");
     let reference_store = tempfile::tempdir().unwrap();
@@ -909,7 +932,7 @@ fn a_build_from_another_executable_or_a_damaged_stage_is_not_reused() {
         .replace("executable=", "executable=another-")
         .into_bytes();
     aft_store::family::workspace::write_identity(&workspace, &identity).unwrap();
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert_eq!(report.resumed_records, 0, "{report:?}");
     assert!(!report.resumed_passes, "{report:?}");
     assert!(!workspace.exists(), "the foreign workspace was deleted");
@@ -953,7 +976,7 @@ fn an_upgrade_from_record_13_rebuilds_once_and_never_adopts_its_workspace() {
         .into_bytes();
     aft_store::family::workspace::write_identity(&workspace, &identity).unwrap();
 
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert_eq!(report.resumed_records, 0, "{report:?}");
     assert!(!report.resumed_passes, "{report:?}");
     assert!(!workspace.exists(), "the record-13 workspace was deleted");
@@ -1044,7 +1067,7 @@ fn a_resumed_scan_with_nothing_new_keeps_the_records_marker() {
         long_ago,
         "the marker was not written again"
     );
-    let report = checkout.build().unwrap();
+    let report = build_checkout(&checkout).unwrap();
     assert!(
         report.resumed_records > 0 && report.resumed_passes,
         "{report:?}"

@@ -501,8 +501,8 @@ fn heredoc_in_a_substitution_ending_only_at_its_terminator_still_splits() {
 }
 
 // Masking one letter of a keyword (`else` to `xlse`) inside a `$(…)` in an
-// unquoted body changes the parse, so an unquoted body with any expansion
-// syntax is never masked. Each command runs `git stash show`.
+// unquoted body changes the parse, so bodies with these forms cannot be
+// masked. Each command runs `git stash show`.
 const KEYWORD_DELIMITER_BODIES: [&str; 8] = [
     "cat <<else\nelsex\n$(if false; then :\nelse git stash show\nfi)\nelse\n",
     "cat <<while\nwhilex\n$(\nwhile git stash show; do break; done\n)\nwhile\n",
@@ -515,7 +515,7 @@ const KEYWORD_DELIMITER_BODIES: [&str; 8] = [
 ];
 
 #[test]
-fn unquoted_body_with_expansion_syntax_is_never_masked() {
+fn unquoted_body_with_command_substitution_is_never_masked() {
     for command in KEYWORD_DELIMITER_BODIES {
         assert!(
             fails_closed(command),
@@ -523,24 +523,144 @@ fn unquoted_body_with_expansion_syntax_is_never_masked() {
             patterns(command)
         );
     }
-    for command in [
-        "cat <<E\nEffect $HOME\nE\ngit stash show",
-        "cat <<E\nEffect\nfoo\\\\\nE\ngit stash show",
-    ] {
-        assert!(
-            fails_closed(command),
-            "{command:?}: {:?}",
-            patterns(command)
-        );
-    }
-    // A literal unquoted body (no `$`, backtick or backslash) is still
-    // repaired.
+}
+
+#[test]
+fn literal_unquoted_body_can_be_masked() {
     let literal = "cat <<E\nEffect.forkScoped(x)\nE\ngit stash show";
     assert!(
         reaches(literal, "git stash show"),
         "{:?}",
         patterns(literal)
     );
+}
+
+#[test]
+fn unquoted_python_heredoc_with_plain_variable_can_be_masked() {
+    let heredoc = "python3 - <<E\nE_PATH = open('$B/x.json')\nE";
+    let command = format!("{heredoc}\ngit stash show");
+    assert_eq!(patterns(&command), [heredoc, "git stash show"]);
+}
+
+#[test]
+fn quoted_heredoc_then_fd_redirect_and_pipe_fails_closed() {
+    // The grammar can locate the body but cannot parse the combination of
+    // the following descriptor redirect and pipe on the opening line.
+    let unreadable = asks("cat <<'EOF' 2>&1 | grep text\nbody\nEOF\n");
+    assert!(matches!(unreadable.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]));
+    for suffix in [" 2>&1", " | grep text"] {
+        let control = asks(&format!("cat <<'EOF'{suffix}\nbody\nEOF\n"));
+        assert!(
+            !control.is_empty() && control.iter().all(|ask| !ask.unreadable),
+            "{suffix:?}: {control:?}"
+        );
+    }
+}
+
+#[test]
+fn unquoted_body_with_plain_parameter_forms_can_be_masked() {
+    for body in [
+        "$_xY9${_xY9}",
+        "$a[0] ${a}[0]",
+        "$0 $1 $2 $3 $4 $5 $6 $7 $8 $9 $10 ${0} ${12}",
+        "$# $? $$ $! $@ $* $-",
+        "${#} ${?} ${$} ${!} ${@} ${*} ${-}",
+    ] {
+        let heredoc = format!("cat <<E\nEffect {body}\nE");
+        let command = format!("{heredoc}\ngit stash show");
+        assert_eq!(
+            patterns(&command),
+            [heredoc.as_str(), "git stash show"],
+            "{body:?}"
+        );
+    }
+}
+
+fn assert_unreadable_body(body: &str) {
+    // The Effect line forces a boundary repair before the body can be read.
+    let command = format!("cat <<E\nEffect\n{body}\nE\ngit stash show");
+    let asks = asks(&command);
+    assert!(
+        matches!(asks.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+        "{body:?}: {asks:?}"
+    );
+}
+
+#[test]
+fn command_substitution_prevents_masking() {
+    assert_unreadable_body("$(id)");
+}
+
+#[test]
+fn arithmetic_expansion_prevents_masking() {
+    assert_unreadable_body("$((1))");
+}
+
+#[test]
+fn legacy_arithmetic_expansion_prevents_masking() {
+    assert_unreadable_body("$[1]");
+}
+
+#[test]
+fn braced_array_subscript_prevents_masking() {
+    for body in ["${a[0]}", "${a[i]}", "${a[@]}", "${a[*]}"] {
+        assert_unreadable_body(body);
+    }
+}
+
+#[test]
+fn braced_default_with_command_substitution_prevents_masking() {
+    assert_unreadable_body("${x:-$(id)}");
+}
+
+#[test]
+fn braced_parameter_operators_prevent_masking() {
+    for body in ["${x:-fallback}", "${x#p}", "${x%p}", "${x/p/q}", "${x:1}"] {
+        assert_unreadable_body(body);
+    }
+}
+
+#[test]
+fn braced_indirection_prevents_masking() {
+    assert_unreadable_body("${!p}");
+}
+
+#[test]
+fn braced_transformation_prevents_masking() {
+    assert_unreadable_body("${x@Q}");
+}
+
+#[test]
+fn backslash_prevents_masking() {
+    assert_unreadable_body("foo\\bar");
+    assert_unreadable_body("foo\\\\");
+}
+
+#[test]
+fn backtick_prevents_masking() {
+    assert_unreadable_body("`id`");
+}
+
+#[test]
+fn dollar_single_quote_prevents_masking() {
+    assert_unreadable_body("$'value'");
+}
+
+#[test]
+fn dollar_double_quote_prevents_masking() {
+    assert_unreadable_body("$\"value\"");
+}
+
+#[test]
+fn dangling_dollar_prevents_masking() {
+    assert_unreadable_body("$");
+}
+
+#[test]
+fn unclassified_or_malformed_parameter_prevents_masking() {
+    for body in ["$%", "$é", "${}", "${1x}", "${name"] {
+        assert_unreadable_body(body);
+    }
 }
 
 #[test]

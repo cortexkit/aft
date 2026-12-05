@@ -1,11 +1,15 @@
 //! Install the optional daemon services declared by lower layers before serving routes.
 
-/// Install the tool callbacks shared by standalone and attached startup. The
-/// edit reporter only captures details while a daemon display scope is active.
+/// Install the tool callbacks shared by standalone mode and by AFT running as a
+/// daemon module. A reporter records details only for the current tool call
+/// tracked for display.
 #[doc(hidden)]
 pub fn register_tool_callbacks() {
     crate::commands::edit_match::register_edit_no_match_reporter(
         super::rich_ui::display::edit_no_match,
+    );
+    crate::commands::register_file_page_failure_reporter(
+        super::rich_ui::display::file_page_failure,
     );
 }
 
@@ -140,8 +144,8 @@ mod tests {
             .find("aft::reader_floor::register_cache_hooks();")
             .unwrap();
         for entry in [
-            "if aft::gh_shim::is_shim_invocation_from_env()",
-            "parse_subc_arg(std::env::args_os()",
+            "aft::gh_shim::run_from_env()",
+            "aft::subc::AdoptedRegistration::adopt()",
             "cli::index::run(args)",
             "Config::default()",
         ] {

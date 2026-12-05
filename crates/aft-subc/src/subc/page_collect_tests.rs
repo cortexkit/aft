@@ -887,43 +887,63 @@ fn page_collect_base_leaving_the_root_is_denied_and_never_opened() {
 /// that waits for its reads (instead of bounding them) is late, not hung.
 const STALL_MAX: Duration = Duration::from_secs(4);
 
-/// Releases a stalled I/O helper when dropped.
-struct Stall(Arc<(Mutex<bool>, std::sync::Condvar)>);
+#[derive(Default)]
+struct StallState {
+    released: bool,
+    waiting: usize,
+}
+
+/// Releases stalled I/O helpers when dropped.
+struct Stall(Arc<(Mutex<StallState>, std::sync::Condvar)>);
+
+impl Stall {
+    fn waiting(&self) -> usize {
+        let (state, _) = &*self.0;
+        state.lock().unwrap().waiting
+    }
+}
 
 impl Drop for Stall {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = true;
-        self.0 .1.notify_all();
+        let (state, wake) = &*self.0;
+        state.lock().unwrap().released = true;
+        wake.notify_all();
     }
 }
 
 // With no fallback, the test controls release even if the collector's caller
 // is descheduled past its deadline before it can observe the result.
 fn stall_reads_of(name: &'static str, max_wait: Option<Duration>) -> (BeforeRead, Stall) {
-    let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let gate = Arc::clone(&released);
+    let stall = Stall(Arc::default());
+    let gate = Arc::clone(&stall.0);
     let hook: BeforeRead = Arc::new(move |path: &Path| {
         if path.ends_with(name) {
-            let (released, wake) = &*gate;
-            let guard = released.lock().unwrap();
-            if let Some(max_wait) = max_wait {
-                drop(
-                    wake.wait_timeout_while(guard, max_wait, |released| !*released)
-                        .unwrap(),
-                );
+            let (state, wake) = &*gate;
+            let mut state = state.lock().unwrap();
+            state.waiting += 1;
+            let mut state = if let Some(max_wait) = max_wait {
+                wake.wait_timeout_while(state, max_wait, |state| !state.released)
+                    .unwrap()
+                    .0
             } else {
-                drop(wake.wait_while(guard, |released| !*released).unwrap());
-            }
+                wake.wait_while(state, |state| !state.released).unwrap()
+            };
+            state.waiting -= 1;
         }
     });
-    (hook, Stall(released))
+    (hook, stall)
 }
 
-fn stalled_call(f: &Fixture, store: &Arc<SnapshotStore>, entry: &str) -> CollectCall {
+fn call_with_deadline(
+    f: &Fixture,
+    store: &Arc<SnapshotStore>,
+    entry: &str,
+    deadline_ms: u64,
+) -> CollectCall {
     CollectCall {
         params: json!({
             "harness": HARNESS, "session": SESSION, "entry": entry,
-            "limits": {"deadline_ms": 300},
+            "limits": {"deadline_ms": deadline_ms},
         }),
         principal: core(),
         routes: f.routes.clone(),
@@ -945,7 +965,7 @@ fn page_collect_stalled_read_is_a_deadline_omission() {
         ..ReadHooks::production()
     };
     let started = Instant::now();
-    let response = collect_with_hooks(stalled_call(&f, &store, "stall.html"), hooks);
+    let response = collect_with_hooks(call_with_deadline(&f, &store, "stall.html", 300), hooks);
     let elapsed = started.elapsed();
     assert!(response.success, "{:?}", response.data);
     assert_eq!(
@@ -967,13 +987,15 @@ fn page_collect_stalled_collections_free_their_snapshot_places() {
     let store = Arc::new(SnapshotStore::open(&f.ctx.storage_dir()));
     // Keep the reads blocked through the fifth collection. Each refused
     // collection must return its snapshot place before its helper can finish.
-    let (before_read, _stall) = stall_reads_of("stall.html", None);
+    let (before_read, stall) = stall_reads_of("stall.html", None);
     for attempt in 0..crate::page_collect::snapshot::MAX_LIVE {
         let hooks = ReadHooks {
             before_read: Some(Arc::clone(&before_read)),
             ..ReadHooks::production()
         };
-        let response = collect_with_hooks(stalled_call(&f, &store, "stall.html"), hooks);
+        // Give the file checks and open time to reach the intended read stall.
+        let response =
+            collect_with_hooks(call_with_deadline(&f, &store, "stall.html", 3_000), hooks);
         assert_eq!(
             response.data["code"], "entry_unreadable",
             "{attempt}: {:?}",
@@ -981,16 +1003,21 @@ fn page_collect_stalled_collections_free_their_snapshot_places() {
         );
         assert_eq!(response.data["detail"], json!({"reason": "deadline"}));
         assert_eq!(
+            stall.waiting(),
+            attempt + 1,
+            "{attempt}: read did not stall"
+        );
+        assert_eq!(
             store.live_count(),
             0,
             "{attempt}: a stalled collection kept its place"
         );
     }
-    let response = collect_with_hooks(
-        stalled_call(&f, &store, "index.html"),
-        ReadHooks::production(),
-    );
+    // The follow-up checks snapshot capacity, not how fast a healthy entry
+    // can get through the filesystem and policy checks on a slow runner.
+    let response = collect(call_with_deadline(&f, &store, "index.html", 30_000));
     assert!(response.success, "{:?}", response.data);
+    assert_eq!(stall.waiting(), crate::page_collect::snapshot::MAX_LIVE);
 }
 
 /// `page.read` and `page.release` name the session a snapshot is for. Under

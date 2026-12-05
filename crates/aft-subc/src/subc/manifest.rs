@@ -252,7 +252,7 @@ pub(super) fn preset_tool(preset: &str, name: &str) -> Option<(Value, Option<Str
 /// because the gateway adds any `aft_` prefix for agent-facing displays; AFT
 /// schedules concurrent calls itself; the gateway runs AFT directly without a
 /// sandbox. The manifest lists every tool an agent can call over subc.
-pub(super) fn build_manifest() -> ModuleManifest {
+pub fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
@@ -383,6 +383,8 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         // text within the protocol's bounds, so the builder cannot refuse it.
         .display_name(Some("Agent Foundational Toolkit".to_string()))
         .expect("AFT's display name is valid display text")
+        .module_name(Some("AFT".to_string()))
+        .expect("AFT's module name is valid display text")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -408,7 +410,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
                 // operations are admitted only on routes it names.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
-                cortexkit_role_user_commands::PROVIDES.to_string(),
                 // Core attaches plan facts to a provider's system-text item
                 // only when this manifest list names the token; declaring it
                 // in role.describe alone leaves core sending no facts.
@@ -595,21 +596,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         name: "aft.status".into(),
                         kind: ManagementOperationKind::Query,
                         description: Some("Shows whether AFT is running normally and how far its project indexes are built.".into()),
-                    },
-                    ManagementOperation {
-                        name: "commands.describe".into(),
-                        kind: ManagementOperationKind::Query,
-                        description: None,
-                    },
-                    ManagementOperation {
-                        name: "commands.preview".into(),
-                        kind: ManagementOperationKind::Query,
-                        description: None,
-                    },
-                    ManagementOperation {
-                        name: "commands.run".into(),
-                        kind: ManagementOperationKind::Mutate,
-                        description: None,
                     },
                 ],
                 config_schema: json!({
@@ -909,7 +895,6 @@ mod tests {
                 "permissions/v1".to_string(),
                 "shells/v1".to_string(),
                 "operator-app/v1".to_string(),
-                "user-commands/v1".to_string(),
                 "system-text-facts/v1".to_string(),
                 "notice-record-writer/v1".to_string(),
             ]
@@ -936,7 +921,6 @@ mod tests {
                 "permissions/v1",
                 "shells/v1",
                 "operator-app/v1",
-                "user-commands/v1",
                 "system-text-facts/v1",
                 "notice-record-writer/v1"
             ]))
@@ -949,7 +933,7 @@ mod tests {
         for op in ["shells.watch", "shells.output"] {
             assert!(manifest.is_watch_operation(op), "{op} must be a watch");
         }
-        for op in ["shells.list", "aft.status", "commands.describe"] {
+        for op in ["shells.list", "aft.status"] {
             assert!(!manifest.is_watch_operation(op), "{op} is unary");
         }
         assert_eq!(manifest.operation_delivery.len(), 2);
@@ -1143,9 +1127,6 @@ mod tests {
                 ("shells.watch", &ManagementOperationKind::Query),
                 ("shells.output", &ManagementOperationKind::Query),
                 ("aft.status", &ManagementOperationKind::Query),
-                ("commands.describe", &ManagementOperationKind::Query),
-                ("commands.preview", &ManagementOperationKind::Query),
-                ("commands.run", &ManagementOperationKind::Mutate),
             ]
         );
         for operation in operations {
@@ -1358,7 +1339,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
@@ -1421,9 +1402,6 @@ mod tests {
             json!({"name": "shells.watch", "kind": "query"}),
             json!({"name": "shells.output", "kind": "query"}),
             json!({"name": "aft.status", "kind": "query"}),
-            json!({"name": "commands.describe", "kind": "query"}),
-            json!({"name": "commands.preview", "kind": "query"}),
-            json!({"name": "commands.run", "kind": "mutate"}),
         ]);
         for (name, _, description) in APP_OPERATION_COPY {
             let operation = operations
@@ -1471,8 +1449,7 @@ mod tests {
             ),
             None
         );
-        // The snapshot predates the display name the apps show for the
-        // module; a module that declares none is shown by its id.
+        // The snapshot predates the names apps show for the module.
         assert_eq!(
             top.insert(
                 "display_name".to_owned(),
@@ -1480,6 +1457,7 @@ mod tests {
             ),
             None
         );
+        assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
         // Project the original HELLO snapshot onto the current inventory.
         let tools = expected["provides"][0]["tools"]
             .as_array_mut()
