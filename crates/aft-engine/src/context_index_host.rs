@@ -7,6 +7,31 @@ use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::read_policy::ReadPolicy;
 
 impl IndexHost for AppContext {
+    fn external_grep_member_check<'a>(
+        &'a self,
+        request: &'a str,
+        session: &'a str,
+    ) -> crate::data_layer::host::ExternalMemberCheck<'a> {
+        let policy = self.access_policy(request);
+        Box::new(move |path| {
+            let Ok(policy) = &policy else { return false };
+            let identity = crate::path_identity::normalize_path(path);
+            if self.static_read_decision(request, policy, &identity) == Some(false) {
+                return false;
+            }
+            // A path-only allow cannot tell whether a live link or an
+            // unrestored grant changes the answer.
+            crate::bounded_io::with_private_read_diagnostics(|| {
+                self.validate_index_member(
+                    request,
+                    session,
+                    path,
+                    crate::context::WorkerSearchTool::Grep,
+                )
+                .is_ok()
+            })
+        })
+    }
     fn probe_data_checkout(&self) -> Option<crate::data_layer::surfaces::DataCheckoutProbe> {
         self.probe_data_checkout()
     }

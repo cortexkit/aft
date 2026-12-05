@@ -14,6 +14,7 @@ pub struct ExternalSearch {
     /// disk with the publication, so that search need not again.
     pub(crate) just_bound: std::sync::atomic::AtomicBool,
     watched: bool,
+    query_lock: parking_lot::Mutex<()>,
     dispatch: SearchDispatch,
 }
 
@@ -62,12 +63,59 @@ impl ExternalSearch {
         ctx: &crate::context::AppContext,
         reader: &crate::context::AppContext,
         root: &Path,
-    ) -> Option<(Self, crate::data_layer::checkout::CheckoutView)> {
+    ) -> Option<(
+        std::sync::Arc<Self>,
+        crate::data_layer::checkout::CheckoutView,
+    )> {
         let dispatch = SEARCH.get().copied()?;
         let checkout = reader.project_folder_checkout()?;
         let view = checkout.view()?;
-        let search = Self::query_engine(ctx, root, checkout, dispatch, Some(&reader.config()));
+        let config = reader.config();
+        let search = ctx.cached_external_search(
+            root,
+            true,
+            |search| {
+                let cached = search.engine.config();
+                std::sync::Arc::ptr_eq(&search.checkout, &checkout)
+                    && cached.semantic == config.semantic
+                    && cached.indexes.trigram == config.indexes.trigram
+                    && cached.indexes.semantic == config.indexes.semantic
+            },
+            || {
+                Some(Self::query_engine(
+                    ctx,
+                    root,
+                    checkout.clone(),
+                    dispatch,
+                    Some(&config),
+                ))
+            },
+        )?;
         Some((search, view))
+    }
+
+    /// Compare a published checkout with disk before the caller checks who
+    /// can read its members. Dispatch must not rescan after that check.
+    #[doc(hidden)]
+    pub fn view_for_read_check(&self) -> Option<crate::data_layer::checkout::CheckoutView> {
+        if !self.watched
+            && !self
+                .just_bound
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Err(error) = self.checkout.checkout().rescan() {
+                crate::slog_warn!(
+                    "data layer could not compare {} with its files: {error}",
+                    self.checkout.root().display()
+                );
+            }
+        }
+        self.checkout.view()
+    }
+
+    #[doc(hidden)]
+    pub fn reader_context(&self) -> &crate::context::AppContext {
+        &self.engine
     }
 
     /// Do not return an index answer if the checkout gained a new, unchecked
@@ -147,6 +195,7 @@ impl ExternalSearch {
             engine,
             just_bound: std::sync::atomic::AtomicBool::new(true),
             watched: held_config.is_some(),
+            query_lock: parking_lot::Mutex::new(()),
             dispatch,
         }
     }
@@ -245,18 +294,18 @@ impl ExternalSearch {
         req: &crate::protocol::RawRequest,
         ctx: &crate::context::AppContext,
     ) -> (crate::protocol::Response, usize) {
-        if !self.watched
-            && !self
-                .just_bound
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            if let Err(error) = self.checkout.checkout().rescan() {
-                crate::slog_warn!(
-                    "data layer could not compare {} with its files: {error}",
-                    self.checkout.root().display()
-                );
-            }
-        }
+        self.view_for_read_check();
+        self.search_checked(req, ctx)
+    }
+
+    #[doc(hidden)]
+    pub fn search_checked(
+        &self,
+        req: &crate::protocol::RawRequest,
+        ctx: &crate::context::AppContext,
+    ) -> (crate::protocol::Response, usize) {
+        // A cached engine must not exchange query models with two callers at once.
+        let _query = self.query_lock.lock();
         let caller = ctx.config();
         let config = if self.watched {
             self.engine.config()
@@ -264,6 +313,15 @@ impl ExternalSearch {
             caller.clone()
         };
         let can_borrow = !self.watched || config.semantic == caller.semantic;
+        let cached = self.watched && self.engine.semantic_embedding_model().lock().is_some();
+        if self.watched && (!can_borrow || cached) {
+            if !cached && config.indexes.semantic {
+                *self.engine.semantic_embedding_model().lock() =
+                    crate::semantic_index::EmbeddingModel::from_config_for_query(&config.semantic)
+                        .ok();
+            }
+            return self.dispatch_query(req);
+        }
         let mut lent = can_borrow
             .then(|| ctx.semantic_embedding_model().lock().take())
             .flatten();
@@ -294,7 +352,7 @@ impl ExternalSearch {
             }
         }
         *self.engine.semantic_embedding_model().lock() = lent;
-        let response = (self.dispatch)(req, &self.engine);
+        let response = self.dispatch_query(req);
         let returned = self.engine.semantic_embedding_model().lock().take();
         if can_borrow {
             let mut model = ctx.semantic_embedding_model().lock();
@@ -302,6 +360,14 @@ impl ExternalSearch {
                 *model = returned;
             }
         }
+        response
+    }
+
+    fn dispatch_query(
+        &self,
+        req: &crate::protocol::RawRequest,
+    ) -> (crate::protocol::Response, usize) {
+        let response = (self.dispatch)(req, &self.engine);
         let drift = self
             .checkout
             .view()

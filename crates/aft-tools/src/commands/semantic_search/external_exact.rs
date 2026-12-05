@@ -329,8 +329,17 @@ pub(super) fn sweep(
     index: Option<&SearchIndex>,
     include_tests: bool,
     deadline: Instant,
+    can_read: impl Fn(&Path) -> bool,
 ) -> SweepOutcome {
-    sweep_after_metadata(root, terms, index, include_tests, deadline, |_| {})
+    sweep_after_metadata(
+        root,
+        terms,
+        index,
+        include_tests,
+        deadline,
+        can_read,
+        |_| {},
+    )
 }
 
 fn sweep_after_metadata(
@@ -339,6 +348,7 @@ fn sweep_after_metadata(
     index: Option<&SearchIndex>,
     include_tests: bool,
     deadline: Instant,
+    can_read: impl Fn(&Path) -> bool,
     mut after_metadata: impl FnMut(&Path),
 ) -> SweepOutcome {
     let mut outcome = SweepOutcome {
@@ -404,6 +414,10 @@ fn sweep_after_metadata(
         if outcome.time_limit_reached || crate::executor::current_job_cancelled() {
             outcome.scan_stopped = true;
             break;
+        }
+        if !can_read(path) {
+            outcome.read_failed += 1;
+            continue;
         }
         if let (Some(index), Some(candidates)) = (index, candidates.as_ref()) {
             if let Some(&file_id) = index.path_to_id.get(path) {
@@ -838,8 +852,14 @@ mod tests {
                 .unwrap();
         }
         let _scope = crate::bounded_io::enter_disclosure_if_absent();
-        let outcome =
-            sweep_after_metadata(root.path(), &terms(), None, true, far_deadline(), |path| {
+        let outcome = sweep_after_metadata(
+            root.path(),
+            &terms(),
+            None,
+            true,
+            far_deadline(),
+            |_| true,
+            |path| {
                 if grows_after_stat {
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -848,7 +868,8 @@ mod tests {
                         .set_len(17 << 20)
                         .unwrap();
                 }
-            });
+            },
+        );
         assert_eq!(outcome.files_discovered, 1);
         assert_eq!(outcome.oversized_skipped, 1);
         assert_eq!(outcome.files_read, 0);
@@ -880,7 +901,7 @@ mod tests {
         let bytes = [b"caf\xe9 ".as_slice(), IDENTIFIER.as_bytes()].concat();
         std::fs::write(root.path().join("legacy.rs"), bytes).unwrap();
 
-        let outcome = sweep(root.path(), &terms(), None, true, far_deadline());
+        let outcome = sweep(root.path(), &terms(), None, true, far_deadline(), |_| true);
         assert!(outcome.fully_covered());
         assert_eq!(outcome.files_checked, 2);
         assert_eq!(outcome.files_with_hits(), 2);
@@ -894,12 +915,19 @@ mod tests {
         std::fs::write(&open, IDENTIFIER).unwrap();
         std::fs::write(&removed, IDENTIFIER).unwrap();
 
-        let outcome =
-            sweep_after_metadata(root.path(), &terms(), None, true, far_deadline(), |path| {
+        let outcome = sweep_after_metadata(
+            root.path(),
+            &terms(),
+            None,
+            true,
+            far_deadline(),
+            |_| true,
+            |path| {
                 if path == removed {
                     std::fs::remove_file(path).unwrap();
                 }
-            });
+            },
+        );
         assert_eq!(outcome.files_discovered, 2);
         assert_eq!(outcome.files_checked, 1);
         assert_eq!(outcome.files_read, 1);
@@ -918,7 +946,7 @@ mod tests {
         }
         let run = |limit| {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(limit, || {
-                sweep(root.path(), &terms(), None, true, far_deadline())
+                sweep(root.path(), &terms(), None, true, far_deadline(), |_| true)
             })
         };
         let capped = run(2);
@@ -1059,7 +1087,7 @@ mod tests {
     fn sweep_returns_every_source_use_first_and_no_dump() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let files = hit_files(&outcome, root);
 
         assert_eq!(
@@ -1095,7 +1123,7 @@ mod tests {
             "{\"note\":\"require_credential_stamps\"}\n",
         )
         .unwrap();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let files = hit_files(&outcome, root);
 
         let last = outcome.hits.last().expect("hits");
@@ -1151,7 +1179,7 @@ mod tests {
     fn complete_sweep_says_it_checked_every_file() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let line = outcome.coverage_line(root);
         assert!(
             line.starts_with(&format!(
@@ -1167,7 +1195,7 @@ mod tests {
     fn expired_deadline_reports_unknown_total_and_points_at_grep() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, Instant::now());
+        let outcome = sweep(root, &terms(), None, false, Instant::now(), |_| true);
         assert!(outcome.enumeration_stopped);
         assert!(!outcome.fully_covered());
         let line = outcome.coverage_line(root);
@@ -1213,7 +1241,7 @@ mod tests {
     fn complete_reply_pages_with_an_exact_total() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let first = reply(&outcome, &terms(), root, root, 0, 3);
         assert_eq!(first.results.len(), 3);
         assert!(first.more_available);

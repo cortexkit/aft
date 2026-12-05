@@ -1587,6 +1587,7 @@ struct RootMeta {
     /// cancels a route's own pending bind.
     identity_replay: Option<JobCancellation>,
     project_holds: HashSet<RouteChannel>,
+    project_owner: Option<RouteChannel>,
     project_bind: Option<project_folders::Bind>,
     project_meaning: Option<project_folders::MeaningHold>,
     project_retry_at: Option<Instant>,
@@ -1827,6 +1828,7 @@ impl RootMeta {
             configure_tail_in_flight: false,
             identity_replay: None,
             project_holds: HashSet::new(),
+            project_owner: None,
             project_bind: None,
             project_meaning: None,
             project_retry_at: None,
@@ -2280,18 +2282,8 @@ fn reap_idle_roots_with_presence(
                 .is_some_and(|channels| !channels.is_empty());
         let has_pending_bind = pending_bind_roots.contains(root_id);
 
-        if deletion_confirmed
-            && (meta.goodbye_quiesce_at.is_some() || !meta.project_holds.is_empty())
-            && !root_quiesce::has_live_route_bind(root_id, pending_binds)
-        {
-            meta.project_holds.clear();
-            root_quiesce::quiesce_root(
-                root_id,
-                meta,
-                executor,
-                QuiescedLsp::ReapInBackground,
-                "root_reclaim",
-            );
+        if deletion_confirmed {
+            project_folders::reclaim_deleted_root(root_id, meta, pending_binds, executor);
         }
 
         // A connected route is not activity. Release only resident handles;
@@ -3726,6 +3718,7 @@ async fn teardown_installed_route(
     if let Some(identity) = remove_route_channel(routes, &mut root_channels.channels, channel) {
         project_folders::remove_route_hold(
             channel,
+            &identity.root,
             live_roots,
             root_channels,
             pending_binds,

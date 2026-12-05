@@ -535,40 +535,6 @@ pub(crate) fn search_cancellation_requested() -> bool {
 /// verification (its durable flag that only a full `aft index` run clears)
 /// or files changed since the snapshot the checkout holds; the answer is then
 /// partial.
-fn external_data_layer_search(
-    req: &RawRequest,
-    ctx: &AppContext,
-    root: &Path,
-    external: &crate::commands::data_search::ExternalSearch,
-) -> Response {
-    let (mut response, drift) = external.search(req, ctx);
-    if !response.success {
-        return response;
-    }
-    let mut metadata = if ctx.daemonless_query_mode() {
-        standing_snapshot_metadata(root, Some(&ctx.storage_dir()))
-    } else {
-        ExternalBorrowMetadata::default()
-    };
-    metadata.record_drift(drift, false);
-    let stale = metadata.stale_cli_snapshot();
-    if let Some(body) = response.data.as_object_mut() {
-        body.insert(
-            "external_root".into(),
-            serde_json::json!(root.display().to_string()),
-        );
-        if stale {
-            let warnings = body
-                .entry("warnings")
-                .or_insert_with(|| serde_json::json!([]));
-            if let Some(warnings) = warnings.as_array_mut() {
-                warnings.push(serde_json::json!(STALE_CLI_SNAPSHOT_WARNING));
-            }
-        }
-    }
-    stale_cli_snapshot_partial_response(response, stale)
-}
-
 fn cancelled_search_response(req: &RawRequest) -> Response {
     cancelled_search_response_from_id(&req.id)
 }
@@ -2288,6 +2254,7 @@ fn handle_external_bounded_lexical_fallback(
             None,
             params.include_tests,
             Instant::now() + external_exact::SWEEP_BUDGET,
+            |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
             return cancelled_search_response(req);

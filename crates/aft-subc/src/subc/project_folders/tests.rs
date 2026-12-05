@@ -46,7 +46,10 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
     else {
         panic!("initial enumeration must publish the approved set");
     };
-    assert_eq!(first.roots, HashSet::from([old]));
+    assert_eq!(
+        first.roots.into_keys().collect::<HashSet<_>>(),
+        HashSet::from([old])
+    );
     assert!(matches!(
         refresh(
             "project-one",
@@ -67,7 +70,10 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
     else {
         panic!("generation change must replace the approved set");
     };
-    assert_eq!(next.roots, HashSet::from([added.clone()]));
+    assert_eq!(
+        next.roots.keys().collect::<HashSet<_>>(),
+        HashSet::from([&added])
+    );
     let mut restarted = catalog(&[], &[], 0);
     restarted.incarnation = "restarted".to_owned();
     assert!(matches!(refresh("project-one", Some(next.version.clone()),
@@ -136,10 +142,32 @@ fn approved_records_only_and_no_home_or_volume_root() {
         1,
     );
     assert_eq!(
-        approved_paths(&reply, "project-one", Some(&home), Some(&home)),
+        approved_paths(&reply, "project-one", Some(&home), Some(&home))
+            .into_keys()
+            .collect::<HashSet<_>>(),
         HashSet::from([ProjectRootId::from_path(&approved).unwrap()])
     );
     assert!(approved_paths(&reply, "someone-else", Some(&home), Some(&home)).is_empty());
+}
+
+#[test]
+fn periodic_identity_check_prunes_replaced_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("side");
+    std::fs::create_dir(&path).unwrap();
+    let root = ProjectRootId::from_path(&path).unwrap();
+    let expected = dir_identity(root.as_path()).unwrap();
+    let snapshot = Snapshot {
+        version: Version {
+            incarnation: "fixture".into(),
+            generation: 1,
+        },
+        roots: HashMap::from([(root.clone(), expected)]),
+    };
+    assert!(matches!(snapshot.clone().recheck(), Change::Prune(stale) if stale.is_empty()));
+    std::fs::rename(&path, tmp.path().join("old-side")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(snapshot.recheck(), Change::Prune(stale) if stale == [(root, expected)]));
 }
 
 #[test]
@@ -169,6 +197,8 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     };
     let primary = create("origin");
     let side = create("side");
+    let nested = create("origin/nested");
+    let parent = primary.as_path().parent().unwrap();
     let storage = tmp.path().join("storage");
     let file = side.as_path().join("src/lib.rs");
     let blocked = side.as_path().join("blocked.txt");
@@ -246,8 +276,12 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         None,
         std::future::ready(Ok(resolution(primary.as_path(), 1, "fixture"))),
         std::future::ready(Ok(catalog(
-            &[side.as_path()],
-            &[record(side.as_path(), "approved")],
+            &[side.as_path(), nested.as_path(), parent],
+            &[
+                record(side.as_path(), "approved"),
+                record(nested.as_path(), "approved"),
+                record(parent, "approved"),
+            ],
             1,
         ))),
     )
@@ -265,8 +299,9 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         },
     );
     let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    assert_eq!(holds.len(), 1, "overlapping roots are not held");
     assert_eq!(
-        holds.get(&side),
+        holds.get(&side).map(|hold| &hold.channels),
         Some(&HashSet::from([channel_a, channel_b]))
     );
     projects.reconcile(
@@ -278,6 +313,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         &pending,
     );
     let reader = executor.actor_context(&side).unwrap();
+    assert_eq!(live[&side].project_owner, Some(channel_a));
     let deadline = Instant::now() + Duration::from_secs(30);
     while live[&side].project_bind.is_some() {
         assert!(
@@ -358,7 +394,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         &req(
             "grep",
             json!({
-                "pattern": "held_folder_witness", "path": side.as_path(),
+                "pattern": "held_folder_witness", "path": file.parent(), "include": ["lib.rs"],
             }),
         ),
         &caller,
@@ -511,12 +547,28 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         routes.remove(&channel);
         remove_route_hold(
             channel,
+            &primary,
             &mut live,
             &mut primary_channels,
             &pending,
             &executor,
         );
         assert_eq!(live[&side].unbound_quiesced, is_last);
+        if !is_last {
+            projects.reconcile(
+                runtime(),
+                holds.clone(),
+                &routes,
+                &mut live,
+                &mut primary_channels,
+                &pending,
+            );
+            assert_eq!(live[&side].project_owner, Some(channel_b));
+            assert!(
+                live[&side].project_bind.is_some(),
+                "owner loss must schedule configure"
+            );
+        }
     }
     assert!(!reader.has_meaning_opener());
     assert!(reader.project_folder_agent_ids().is_empty());
@@ -601,6 +653,17 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
     .unwrap();
     let blocked = side.as_path().join("src/blocked.rs");
     std::fs::write(&blocked, "pub fn denied_witness_token() {}\n").unwrap();
+    // Seed a publication explicitly so the read-fence test does not depend on
+    // background indexing finishing under the runner's timing.
+    crate::data_layer::surfaces::index_root(
+        side.as_path(),
+        &storage,
+        crate::data_layer::checkout::Planes {
+            text: true,
+            callgraph: false,
+        },
+    )
+    .unwrap();
     let user_config = tmp.path().join("aft.jsonc");
     std::fs::write(
         &user_config,
@@ -748,6 +811,7 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
     routes.remove(&channel);
     remove_route_hold(
         channel,
+        &primary,
         &mut live,
         &mut primary_channels,
         &pending,
@@ -786,7 +850,11 @@ fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
         .success());
     let blocked = side.join("src/blocked.rs");
     std::fs::write(&blocked, "pub fn denied_witness_token() {}\n").unwrap();
-    std::fs::write(side.join("src/lib.rs"), "pub fn other() {}\n").unwrap();
+    std::fs::write(
+        side.join("src/lib.rs"),
+        "pub fn denied_witness_token() { /* readable */ }\n",
+    )
+    .unwrap();
     let caller = AppContext::from_app(
         crate::test_app(),
         Config {
@@ -823,8 +891,33 @@ fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
         "control: the chat's rules refuse the file"
     );
     assert!(
-        !response.data.to_string().contains("denied_witness_token()"),
+        response.success && !response.data.to_string().contains("blocked.rs"),
         "the plain scan returned a refused file's contents: {response:?}"
+    );
+    assert_eq!(
+        response.data["unindexed_scan"]["not_reread"], 1,
+        "{response:?}"
+    );
+    assert!(
+        response.data.to_string().contains("/* readable */"),
+        "{response:?}"
+    );
+
+    let response = crate::commands::semantic_search::handle_semantic_search(
+        &RawRequest {
+            id: "external-identifier-sweep".into(),
+            command: "semantic_search".into(),
+            session_id: Some("first".into()),
+            lsp_hints: None,
+            params: json!({"query": "denied_witness_token", "path": side}),
+        },
+        &caller,
+    );
+    assert!(
+        response.success
+            && !response.data.to_string().contains("blocked.rs")
+            && response.data.to_string().contains("/* readable */"),
+        "{response:?}"
     );
 }
 

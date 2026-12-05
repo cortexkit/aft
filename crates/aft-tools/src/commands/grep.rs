@@ -1966,6 +1966,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn external_grep_fallback_only_reads_admitted_members() {
+        use std::time::Instant;
+
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path().canonicalize().unwrap();
+        let blocked = root.join("blocked.rs");
+        std::fs::write(root.join("allowed.rs"), "grep_witness_token\n").unwrap();
+        std::fs::write(&blocked, "grep_witness_token\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(project.path().canonicalize().unwrap()),
+            ..Default::default()
+        };
+        config.sandbox.read_deny.push(blocked);
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        let _approval =
+            crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+                once: vec![crate::access_policy::AccessGrant {
+                    path: root.clone(),
+                    kind: crate::access_policy::GrantKind::Subtree,
+                    operation: crate::access_policy::AccessOperation::Read,
+                }],
+                launch: None,
+            }));
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "external-grep-member-check", "command": "grep",
+            "path": root, "pattern": "grep_witness_token",
+        }))
+        .unwrap();
+
+        let measure = std::env::var_os("AFT_MEASURE_EXTERNAL_GREP").is_some();
+        if measure {
+            for index in 0..2048 {
+                std::fs::write(root.join(format!("source-{index}.rs")), "fn filler() {}\n")
+                    .unwrap();
+            }
+            let CompileResult::Ok(pattern) =
+                pattern_compile::compile("grep_witness_token", CompileOpts::default())
+            else {
+                panic!("the witness pattern must compile");
+            };
+            let started = Instant::now();
+            let result = grep_executor::fallback_grep_with_limits(
+                project.path(),
+                &root,
+                &root,
+                &pattern,
+                &Default::default(),
+                100,
+                IndexStatus::Fallback,
+                None,
+                grep_executor::fallback_walk_limit(),
+                grep_executor::FALLBACK_WALK_BUDGET,
+            );
+            eprintln!(
+                "external grep before member check: {:?}, {} files searched",
+                started.elapsed(),
+                result.files_searched
+            );
+        }
+        let started = Instant::now();
+        let response = handle_grep(&req, &ctx);
+        if measure {
+            eprintln!(
+                "external grep with member check: {:?}, {} files searched",
+                started.elapsed(),
+                response.data["files_searched"]
+            );
+        }
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["total_matches"], 1, "{response:?}");
+        assert!(
+            response.data.to_string().contains("allowed.rs"),
+            "{response:?}"
+        );
+        assert!(
+            !response.data.to_string().contains("blocked.rs"),
+            "{response:?}"
+        );
+    }
+
+    #[test]
     fn grep_ignore_disclosure_wording_is_centralized() {
         let mut entries = grep_executor::IgnoredScopeEntries {
             names: vec![".agents/".to_string(), "target/".to_string()],
