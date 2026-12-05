@@ -112,3 +112,22 @@ fn finding(
     )
     .expect("valid built-in finding")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MANIFEST;
+    use cortexkit_doctor::Manifest;
+
+    #[test]
+    fn doctor_manifest_is_canonical() {
+        let canonical = Manifest::decode(MANIFEST.as_bytes())
+            .expect("valid doctor manifest")
+            .to_canonical_bytes()
+            .expect("serializable doctor manifest");
+        assert_eq!(
+            MANIFEST.as_bytes(),
+            canonical.as_slice(),
+            "doctor-manifest.json must use canonical bytes, including its final LF"
+        );
+    }
+}
