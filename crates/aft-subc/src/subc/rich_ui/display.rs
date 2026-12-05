@@ -1523,6 +1523,14 @@ pub(crate) fn handler_ready(
                     if let Some(kind) = capture.page_failure {
                         file_detail(&mut detail)["failureKind"] = json!(kind);
                     }
+                } else if capture.tool == "write" {
+                    if let [file] = capture.files.as_slice() {
+                        if let Some(text) = file.after.as_deref() {
+                            if text.len() <= detail_byte_limit() as usize {
+                                file_detail(&mut detail)["savedText"] = json!(text);
+                            }
+                        }
+                    }
                 }
                 if patch && (partial || !response.success) {
                     attach_patch_failures(&capture, &mut detail, &response.data, misses);

@@ -6,6 +6,17 @@ use occipital_lang::{Profile, TreeNode, TreeValue};
 const FIXTURE: &str = "../aft/tests/fixtures/tool_views/file-page-samples.json";
 
 fn capture(tool: &str, name: &str, input: Value) -> Value {
+    let mut sample = capture_with_setup(tool, name, input, |_, _| {});
+    render_page(&mut sample);
+    sample
+}
+
+fn capture_with_setup(
+    tool: &str,
+    name: &str,
+    input: Value,
+    setup: impl FnOnce(&std::path::Path, &crate::context::AppContext),
+) -> Value {
     let pin = SHIPPED
         .keys()
         .find(|pin| pin.starts_with(&format!("tp1:{tool}:")))
@@ -29,6 +40,7 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
         config.storage_dir = Some(root.join("storage"));
         config.format_on_edit = false;
     });
+    setup(root, &ctx);
     let mut params = match tool {
         "edit" => json!({"file":root.join(input["path"].as_str().unwrap()),"edits":input["edits"]}),
         "write" => {
@@ -81,17 +93,26 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
         sample[field] = publication.body;
     }
     assert!(sample["record"].is_object(), "{name}: {response:?}");
+    sample
+}
+
+fn render_page(sample: &mut Value) {
+    let tool = sample["tool"].as_str().unwrap();
+    let name = sample["name"].as_str().unwrap();
+    let pin = SHIPPED
+        .keys()
+        .find(|pin| pin.starts_with(&format!("tp1:{tool}:")))
+        .unwrap();
     let manifest = view(pin).unwrap();
     let tree = checker::evaluate(
         name,
         &manifest.template["page"],
         &manifest.record_schema,
         &manifest.tool.as_ref().unwrap().input_schema,
-        &sample,
+        sample,
         Profile::ToolPage,
     );
     sample["page"] = json!(tree.blocks.iter().map(component).collect::<Vec<_>>());
-    sample
 }
 
 fn component(node: &TreeNode) -> Value {
@@ -137,6 +158,63 @@ fn patch_failure_sample(name: &str, changes: &str) -> Value {
         name,
         json!({"patchText":format!("*** Begin Patch\n{changes}*** End Patch")}),
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn write_page_shows_the_formatter_output_instead_of_the_requested_text() {
+    use crate::sandbox_spawn::ToolLaunchPolicy;
+    use aft_engine::test_bridge::bash_remote::ToolLaunchPolicyTestExt as _;
+
+    let input = json!({"path":"src/new.ts","content":"const answer=42\n"});
+    let mut sample = ToolLaunchPolicy::with_current(
+        Some(ToolLaunchPolicy::unconfined_for_test().shared()),
+        || {
+            capture_with_setup("write", "write-formatted", input, |root, ctx| {
+                let bin = root.join("node_modules/.bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                crate::executable_cache::write_executable(
+                    &bin.join("prettier"),
+                    b"#!/bin/sh\nprintf 'const answer = 42;\nconst extra = 1;\n' > \"$2\"\n",
+                )
+                .unwrap();
+                ctx.update_config(|config| {
+                    config.format_on_edit = true;
+                    config
+                        .formatter
+                        .insert("typescript".into(), "prettier".into());
+                });
+            })
+        },
+    );
+    render_page(&mut sample);
+    assert_eq!(sample["record"]["addedLines"], 2, "{sample}");
+    assert_eq!(
+        sample["page"][1],
+        json!({"component":"FileContent","props":{
+            "path":"src/new.ts","text":"const answer = 42;\nconst extra = 1;\n"
+        }})
+    );
+}
+
+#[test]
+fn write_page_uses_bounded_input_code_when_saved_text_does_not_fit() {
+    let input = json!({"path":"src/new.txt","content":"\"".repeat(150) + "\n"});
+    let mut sample = capture_with_setup("write", "write-clipped", input, |_, _| {});
+    assert_eq!(sample["detail"]["savedText"], sample["input"]["content"]);
+    let detail = sample["detail"].take();
+    let mut without_preview = detail.as_object().unwrap().clone();
+    without_preview.remove("savedText");
+    let limit = cortexkit_role_tool_display::canonical_body(&without_preview)
+        .unwrap()
+        .len();
+    sample["detail"] = records::cut_detail(detail, limit).unwrap();
+    assert_eq!(sample["detail"], json!(without_preview));
+    render_page(&mut sample);
+    assert_eq!(
+        sample["page"][1],
+        json!({"component":"CodeBlock","props":{"codeString":sample["input"]["content"],"maxLines":40}})
+    );
 }
 
 #[test]
@@ -192,6 +270,38 @@ fn patch_failure_page_notifies_readers_when_a_diagnostic_was_clipped() {
         ),
     );
     assert_eq!(sample["detail"]["patchFailures"][0]["truncated"], true);
+    assert!(sample["page"].as_array().unwrap().iter().any(|node| {
+        node["component"] == "ToolText"
+            && node["props"]["text"] == "Only part of the diff was kept."
+            && node["props"]["tone"] == "warning"
+    }));
+}
+
+#[test]
+fn patch_failure_page_warns_when_the_size_cut_drops_a_failed_file() {
+    let mut sample = capture_with_setup(
+        "patch",
+        "omitted-failed-file",
+        json!({"patchText":format!(
+            "*** Begin Patch\n\
+             *** Update File: src/sample.txt\n@@ absent anchor\n-an old example\n+a new example\n\
+             *** Update File: src/second.txt\n@@\n-{}\n+a new example\n*** End Patch",
+            "x".repeat(2048)
+        )}),
+        |_, _| {},
+    );
+    let detail = sample["detail"].take();
+    assert_eq!(detail["patchFailures"].as_array().unwrap().len(), 2);
+    sample["detail"] = records::cut_detail(detail, 1024).unwrap();
+    assert_eq!(sample["detail"]["truncated"], true);
+    assert_eq!(
+        sample["detail"]["patchFailures"].as_array().unwrap().len(),
+        1
+    );
+    assert!(sample["detail"]["patchFailures"][0]
+        .get("truncated")
+        .is_none());
+    render_page(&mut sample);
     assert!(sample["page"].as_array().unwrap().iter().any(|node| {
         node["component"] == "ToolText"
             && node["props"]["text"] == "Only part of the diff was kept."

@@ -62,6 +62,11 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
     if size(&body) <= limit {
         return Some(body);
     }
+    // A write preview is only accurate if kept whole. Omit it before cutting
+    // any of the existing file details so the page can fall back to input code.
+    if body.as_object_mut()?.remove("savedText").is_some() && size(&body) <= limit {
+        return Some(body);
+    }
     let mut omitted_bytes = body["omittedBytes"].as_u64().unwrap_or(0) as usize;
     let mut omitted_items = body["omittedItems"].as_u64().unwrap_or(0) as usize;
     body["truncated"] = json!(true);

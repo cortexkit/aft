@@ -15,6 +15,8 @@ export const files = view.detail.patchFileCount ?? total
 
 {outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn’t be read." /> : null}
 
+{view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
+
 {Each(view.detail.files ?? [], "file", [
   file.diff == null || file.diff == "" ? (files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null)
   : Contains(file.diff, "\n@@ ") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, "\n@@ "), 1), "hunk",

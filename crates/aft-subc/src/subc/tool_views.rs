@@ -116,6 +116,9 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             history: vec![patch_view.clone()],
         });
     }
+    for entry in shipped.values_mut() {
+        current::append_current_file_page(entry);
+    }
     shipped
 });
 
@@ -458,7 +461,12 @@ mod tests {
         );
         for (pin, entry) in SHIPPED.iter() {
             if entry.tool.name == "patch" {
-                // The new catalog name starts at the current template revision.
+                // The patch alias first shipped with the be97546e catalog, at revision 8.
+                let [catalog, latest] = entry.history.as_slice() else {
+                    panic!("expected revisions 8 and 9 for {pin}");
+                };
+                assert_eq!(catalog.template_revision, 8);
+                assert_eq!(latest.template_revision, 9);
                 continue;
             }
             let view = view(pin).unwrap();
@@ -479,7 +487,9 @@ mod tests {
                     "tail".into(),
                     cortexkit_role_tool_display::FieldKind::TextLines,
                 );
-            } else if matches!(entry.tool.name.as_str(), "edit" | "write" | "apply_patch") {
+            } else if matches!(entry.tool.name.as_str(), "write" | "apply_patch") {
+                assert_eq!(view.template_revision, 9);
+            } else if entry.tool.name == "edit" {
                 assert_eq!(view.template_revision, 8);
             } else if entry.tool.name == "bash" {
                 assert_eq!(view.template_revision, 7);
@@ -492,14 +502,32 @@ mod tests {
                 serde_json::to_value(view.tool.as_ref().unwrap()).unwrap(),
                 json!({"name":entry.tool.name,"input_schema":entry.tool.input_schema,"semantics":entry.tool.semantics})
             );
-            // The revision served on the previous catalog. Moving to the
-            // current catalog changes only the catalog digest, except on the
-            // write and patch pages, which take their current sources too.
-            let published = entry.history.iter().rev().nth(1).expect("prior revision");
-            assert_eq!(published.template_revision + 1, view.template_revision);
-            assert_eq!(published.record_schema, view.record_schema);
+            let mut history = entry.history.as_slice();
+            let revised_page = match entry.tool.name.as_str() {
+                "write" => Some(include_str!("tool_views/write-rev8.page.ui")),
+                "apply_patch" => Some(include_str!("tool_views/patch-rev8.page.ui")),
+                _ => None,
+            };
+            if let Some(old_page) = revised_page {
+                history = &history[..history.len() - 1];
+                let catalog = history.last().unwrap();
+                assert_eq!(catalog.template_revision + 1, view.template_revision);
+                assert_eq!(catalog.record_schema, view.record_schema);
+                assert_eq!(catalog.template["page"]["source"], old_page);
+                let mut expected = catalog.template.clone();
+                assert_ne!(expected["page"]["source"], view.template["page"]["source"]);
+                expected["page"]["source"] = view.template["page"]["source"].clone();
+                assert_eq!(view.template, expected);
+            }
+            // Moving onto the current catalog changed only the digest on
+            // each template, plus the page sources for write and patch.
+            let [.., published, catalog] = history else {
+                panic!("expected a catalog revision for {pin}");
+            };
+            assert_eq!(published.template_revision + 1, catalog.template_revision);
+            assert_eq!(published.record_schema, catalog.record_schema);
             for (slot, profile) in [("row", "tool_row"), ("page", "tool_page")] {
-                let template = &view.template[slot];
+                let template = &catalog.template[slot];
                 let mut prior = published.template[slot].clone();
                 assert_eq!(prior["catalog"]["digest"], current::PREVIOUS_CATALOG_DIGEST);
                 prior["catalog"]["digest"] = json!(current::CATALOG_DIGEST);
@@ -528,7 +556,7 @@ mod tests {
             let page = view.template["page"]["source"].as_str().unwrap();
             assert!(page.contains(match entry.tool.name.as_str() {
                 "edit" => "view.detail.hunks",
-                "write" => "<FileContent path={input.path} text={input.content} />",
+                "write" => "<FileContent path={input.path} text={view.detail.savedText} />",
                 "apply_patch" => "view.detail.files",
                 _ => "view.output ??",
             }));
@@ -564,8 +592,7 @@ mod tests {
                     "bash" => continue, // Covered by the tail-pin compatibility test.
                     name => panic!("missing template digests for {name}"),
                 };
-            let [.., revision4, revision5, revision6, revision7, _] = entry.history.as_slice()
-            else {
+            let [.., revision4, revision5, revision6, revision7, _] = history else {
                 panic!("expected revisions 4 through 8 for {pin}");
             };
             assert_eq!(revision4.template_revision, 4);
