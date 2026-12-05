@@ -82,15 +82,16 @@ require_legacy_ci() {
 
     remaining=$((deadline - SECONDS))
     if (( remaining > 0 )); then
-      # To conserve the shared GitHub API budget, never recheck legacy runs
-      # sooner than five minutes after the last listing.
+      # To conserve the shared GitHub API budget, wait five minutes between
+      # listings; only the last wait before the deadline may be shorter.
       delay=$((remaining < 300 ? remaining : 300))
       echo "merge-pr: waiting ${delay}s for legacy CI on #$PR at $HEAD_SHA" >&2
       sleep "$delay"
-      if (( remaining > 300 && SECONDS < deadline )); then
-        run_admission_gates
-        (( SECONDS < deadline )) && continue
-      fi
+      # List again after every wait, the last one included, so checks that
+      # finish during it still count. The head or its reviews may also have
+      # changed while sleeping, so admission is checked again first.
+      run_admission_gates
+      continue
     fi
     hard_refuse "timed out waiting for legacy CI on PR #$PR at $HEAD_SHA; rerun once checks finish"
   done

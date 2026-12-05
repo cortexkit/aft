@@ -962,6 +962,36 @@ with path.with_suffix('.calls').open('a') as log:
         first, second = [i for i, args in enumerate(calls) if args == listing]
         self.assertTrue(any("reviewThreads(first:100" in arg for args in calls[first:second] for arg in args))
 
+    def test_land_pr_rechecks_workflows_after_a_final_short_wait(self) -> None:
+        # With under five minutes left, the only wait is shorter than the usual
+        # five minutes, and checks that pass during it must still be seen.
+        sleep = Path(self.env["AFT_GH_SHIMS_DIR"]) / "sleep"
+        sleep.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+assert len(sys.argv) == 2 and 0 < int(sys.argv[1]) <= 120, sys.argv
+path = pathlib.Path(os.environ['PR_TEST_STATE'])
+state = json.loads(path.read_text())
+state['legacy_run_pages'] = state.pop('legacy_run_pages_after_wait')
+path.write_text(json.dumps(state))
+with path.with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'args': ['sleep', sys.argv[1]]}) + '\n')
+''')
+        sleep.chmod(0o755)
+        self.write_state(legacy_run_pages=[[self.run_result(101, "Tests", None, "in_progress")]],
+                         legacy_run_pages_after_wait=[[self.run_result(101, "Tests")]])
+
+        result = self.run_script("land-pr.sh", "delivery", "--legacy-merge",
+                                 env={"LAND_PR_TIMEOUT_SECONDS": "120"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        head = self.git("rev-parse", "HEAD")
+        calls = [call["args"] for call in self.calls()]
+        listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
+        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        kept = [args for args in calls if args in (listing, merge) or args[0] == "sleep"]
+        self.assertEqual([args[0] for args in kept], ["api", "sleep", "api", "pr"])
+        self.assertEqual(kept[-1], merge)
+
 
 class DeliveryTests(PRFixture):
     def test_fake_gh_refuses_pr_text_edits_with_manifest_error(self) -> None:
