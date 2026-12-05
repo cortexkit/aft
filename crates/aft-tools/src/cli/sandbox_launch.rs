@@ -21,6 +21,8 @@ use std::process::Command;
 mod bubblewrap;
 #[cfg(target_os = "linux")]
 mod landlock_backend;
+#[cfg(test)]
+mod mxc_policy;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
 
