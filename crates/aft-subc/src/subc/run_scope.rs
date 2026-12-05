@@ -11,7 +11,7 @@ pub struct RunBudget {
 }
 
 impl RunBudget {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn from_record(record: &subc_protocol::scope::ScopeRecord) -> Self {
         Self::from_expires_at_ms(record.expires_at_ms)
     }
@@ -456,9 +456,9 @@ impl RunBudget {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 impl RunScope {
-    #[cfg(all(feature = "test-hooks", unix))]
+    #[cfg(unix)]
     pub fn end_for_test(&self) {
         self.revoke();
     }

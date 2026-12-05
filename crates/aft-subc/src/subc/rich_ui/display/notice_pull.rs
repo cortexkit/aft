@@ -120,7 +120,7 @@ pub async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<
     stored.then_some(id)
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub async fn stage_for_display(
     writer: &Writer,
     record: PullRecord,

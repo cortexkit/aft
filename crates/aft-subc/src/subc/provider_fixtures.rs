@@ -3,8 +3,8 @@
 use super::*;
 
 pub fn test_ctx() -> Arc<AppContext> {
-    Arc::new(crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
+    Arc::new(aft_tools::tools_test_support::test_context(
+        Box::new(aft_engine::parser::TreeSitterProvider::new()),
         crate::config::Config::default(),
     ))
 }

@@ -90,11 +90,9 @@ mod consent;
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;
+mod diagnostics_findings;
 #[cfg(test)]
 mod tool_result_tests;
-#[cfg(test)]
-use deferred_reply::deliver_resolved_subc_response;
-mod diagnostics_findings;
 // The secret vault seam and its consent adapter. They read ragged route
 // fields, so they live under `subc` rather than the public `secret` types.
 mod drain;
@@ -295,10 +293,10 @@ use root_reaping::*;
 use route_bind::*;
 use route_state::*;
 pub(super) use route_trust::trust_for_bind;
+#[cfg(test)]
+pub(super) use route_trust::trust_for_principal;
 pub use route_trust::BindTrust;
 use route_trust::*;
-#[cfg(test)]
-pub(super) use route_trust::{bind_trust_sandbox_trust, trust_for_principal};
 pub use shutdown::exit_elapsed;
 pub use shutdown::exit_log_flush_wait;
 pub use shutdown::exit_tail_remaining;

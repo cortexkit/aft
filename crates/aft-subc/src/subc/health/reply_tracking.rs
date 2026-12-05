@@ -100,7 +100,7 @@ impl DispatchPathMetrics {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn tool_received(&self, frame: &Frame, received_at: Instant) {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         self.tool_received_value(frame, received_at, body.as_ref());

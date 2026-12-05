@@ -209,7 +209,7 @@ fn submit_unbound_teardown_persist(executor: &Executor, root_id: &ProjectRootId)
 
 /// Tests reap with a presence probe taken synchronously, so each call sees
 /// the filesystem as it is when the call is made.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn reap_idle_roots(
     now: Instant,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,

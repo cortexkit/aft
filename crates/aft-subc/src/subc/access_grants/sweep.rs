@@ -63,7 +63,7 @@ where
     tick_unwatched(db, cursor, describe, |_| false).await
 }
 
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 pub async fn tick_covered<F, Fut>(
     db: Db,
     covered: &super::super::scope_watch::Coverage,
@@ -82,7 +82,7 @@ where
 }
 
 /// One page of the saved-grant paging, as its own pass.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub async fn tick_unwatched<F, Fut, C>(
     db: Db,
     cursor: &mut Option<store::ScopeKey>,

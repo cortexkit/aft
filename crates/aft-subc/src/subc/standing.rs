@@ -251,7 +251,7 @@ impl StandingActor {
     }
 
     /// Whether the one-time startup reconciliation has finished.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn startup_reconciled_for_test(&self) -> bool {
         self.startup.is_completed()
     }

@@ -296,6 +296,7 @@ pub struct TestTransportGuard {
 
 #[cfg(any(test, feature = "test-hooks"))]
 impl TestTransportGuard {
+    #[cfg(feature = "test-hooks")]
     pub async fn lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.lock().await,

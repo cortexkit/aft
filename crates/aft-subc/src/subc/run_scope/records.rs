@@ -75,7 +75,7 @@ impl Registry {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn counts(&self) -> (usize, usize) {
         let records = self.0.lock().unwrap();
         (records.live.len(), records.ended.len())

@@ -64,7 +64,7 @@ pub struct Readiness {
 impl Readiness {
     // Only Unix-gated scope-watch and consent tests build a ready connection
     // this way, so a Windows test build would see it as dead code.
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    #[cfg(all(feature = "test-hooks", unix))]
     pub fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
         let generation = service.generation().into();
         Self {

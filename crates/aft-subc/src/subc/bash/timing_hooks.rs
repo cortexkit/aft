@@ -23,19 +23,19 @@ pub struct BashTimingForTest {
     pub inline_settle: BashTestDeadline,
     pub reply: BashTestDeadline,
     pub reply_uses_clock: bool,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub committed: tokio::sync::Notify,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub task_id: std::sync::Mutex<Option<String>>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub admission: (std::sync::Mutex<bool>, std::sync::Condvar),
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub result: (std::sync::Mutex<bool>, std::sync::Condvar),
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub dispatch: Option<DispatchFn>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub checkpoint: tokio::sync::Notify,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub finished: tokio::sync::Notify,
 }
 
@@ -74,19 +74,12 @@ impl BashTimingForTest {
             inline_settle: BashTestDeadline::default(),
             reply: BashTestDeadline::default(),
             reply_uses_clock: false,
-            #[cfg(any(test, feature = "test-hooks"))]
             committed: tokio::sync::Notify::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
             task_id: Default::default(),
-            #[cfg(any(test, feature = "test-hooks"))]
             admission: Default::default(),
-            #[cfg(any(test, feature = "test-hooks"))]
             result: Default::default(),
-            #[cfg(any(test, feature = "test-hooks"))]
             dispatch: None,
-            #[cfg(any(test, feature = "test-hooks"))]
             checkpoint: tokio::sync::Notify::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
             finished: tokio::sync::Notify::new(),
         })
     }

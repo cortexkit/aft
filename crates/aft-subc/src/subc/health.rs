@@ -23,7 +23,7 @@ mod allocator;
 use allocator::CachedAllocatorObservation;
 #[path = "health/contention.rs"]
 pub(super) mod contention;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub use contention::EXECUTOR_SCHEDULER_CONTENTION_DETAIL;
 use contention::{root_health_rollup_state, scheduler_contention_degraded, RootContention};
 #[path = "health/demand.rs"]
@@ -416,18 +416,18 @@ pub struct BgEventRecord {
     suppressed: u64,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static BG_OBSERVABILITY_TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn emit_bg_observability_info(line: String) {
     log::info!("{line}");
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn take_bg_observability_logs_for_test() -> Vec<String> {
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
@@ -980,7 +980,7 @@ impl DispatchPathMetrics {
 
     /// The last sweep's census as the health surface reports it, without the
     /// wall-clock sweep time.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn reap_census_for_test(&self) -> Value {
         let mut census = self.reap.snapshot();
         if let Some(fields) = census.as_object_mut() {
@@ -1002,7 +1002,7 @@ impl DispatchPathMetrics {
             .store(unacked_total, Ordering::Relaxed);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn bg_runtime_for_test(&self) -> (usize, usize, usize) {
         (
             self.bg_subscriptions.load(Ordering::Relaxed),
@@ -1501,17 +1501,17 @@ pub fn warn_slow_running_interactive_jobs_after(executor: &Executor, minimum_age
             job.root_id,
         );
         log::warn!("{line}");
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         INTERACTIVE_OCCUPANCY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static INTERACTIVE_OCCUPANCY_TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn take_interactive_occupancy_logs_for_test() -> Vec<String> {
     INTERACTIVE_OCCUPANCY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
@@ -1749,7 +1749,7 @@ pub fn encoded_health_metrics_len(metrics: &serde_json::Map<String, Value>) -> u
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     pub static HEALTH_SIZE_WORK: std::cell::RefCell<(usize, usize)> = const { std::cell::RefCell::new((0, 0)) };
 }
@@ -2055,7 +2055,7 @@ fn bound_health_text(key: &str, value: &mut Value) {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn budget_health_metrics(metrics: &mut serde_json::Map<String, Value>) {
     budget_health_metrics_with_limits(
         metrics,
@@ -2862,7 +2862,7 @@ pub struct HealthRollupCache {
     /// (generation 0). It only grows, so a reader holding an older census
     /// cannot see it reported fresh after a later recovery.
     stale_through_generation: AtomicU64,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     root_details_assembled: AtomicUsize,
     // Hold this lock only to clone or swap the Arc. Building, reading and
     // dropping its payload outside the lock makes blocking readers cheap.
@@ -2932,7 +2932,7 @@ impl HealthRollupCache {
             step_log_at_ms: AtomicU64::new(u64::MAX),
             published_generation: AtomicU64::new(0),
             stale_through_generation: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             root_details_assembled: AtomicUsize::new(0),
             snapshot: std::sync::RwLock::new(Arc::new(HealthDiagnosticRollup::unavailable())),
             plane_timings: std::sync::Mutex::new(HashMap::new()),
@@ -3017,7 +3017,7 @@ impl HealthRollupCache {
 
     /// Assemble outside the cache lock. Returns whether the refresh published.
     pub fn refresh(&self, executor: &Executor, shared_app: &App) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         self.root_details_assembled.store(0, Ordering::Relaxed);
         let rollup = build_health_diagnostic_rollup(self, executor, shared_app);
         let published = rollup.is_some();
@@ -3065,7 +3065,7 @@ impl HealthRollupCache {
         self.refreshes.fetch_add(1, Ordering::AcqRel);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn root_details_assembled_for_test(&self) -> usize {
         self.root_details_assembled.load(Ordering::Relaxed)
     }
@@ -3169,7 +3169,7 @@ impl HealthRollupCache {
         }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn refresh_count_for_test(&self) -> u64 {
         self.refreshes.load(Ordering::Acquire)
     }
@@ -3184,7 +3184,7 @@ impl HealthRollupCache {
 
     /// Ask the next rollup for a fresh census and return the census served
     /// now, without waiting for one. [`fresh_memory_census`] waits.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn memory_census(&self) -> Value {
         self.request_census();
         let (snapshot, _) = self.snapshot();
@@ -4266,7 +4266,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
             keep
         })
         .map(|candidate| {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             cache.root_details_assembled.fetch_add(1, Ordering::Relaxed);
             let mut snapshot = candidate.health;
             snapshot.callgraph_repair_entries_60s = candidate.repair_entries_60s;

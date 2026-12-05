@@ -8,7 +8,7 @@ fn spellings(tool: &CatalogTool, name: &str) -> bool {
     tool.name == name || crate::tool_gate::canonical_tool_name(&tool.name) == Some(name)
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn hashline_edit_pin() -> String {
     let tool = &RUNNER_HEAD_TOOLS.hashline_edit.catalog;
     cortexkit_role_tool_provider::call::SchemaPin::new(

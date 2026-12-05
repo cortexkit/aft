@@ -25,6 +25,7 @@
 //! does not define, or a keyword a different construct defines is refused,
 //! so one semantic schema has exactly one spelling.
 
+#[cfg(feature = "test-hooks")]
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -34,11 +35,13 @@ use super::jcs_number::canonical_number_text;
 
 /// The deepest nesting design 2.2 allows ("Depth ≤8"). A record that holds a
 /// list of records reaches depth 3.
+#[cfg(feature = "test-hooks")]
 pub(crate) const MAX_DEPTH: usize = 8;
 
 /// The record field flags design 2.2 names. They mark a field inside
 /// `record.fields` and are not constructs of their own, so a schema that
 /// carries one outside `fields` was written for a language this is not.
+#[cfg(feature = "test-hooks")]
 pub(crate) const FIELD_FLAGS: [&str; 2] = ["nullable", "optional"];
 
 /// The constructs design 2.2's schema language has, one per published `type`.
@@ -71,6 +74,7 @@ impl Construct {
     /// construct the schema language has no form for, which is how a union
     /// (`{"type":"integer","fields":{...}}`) enters: it is refused rather
     /// than silently read as an integer.
+    #[cfg(feature = "test-hooks")]
     fn reserved_by_another(self) -> &'static [&'static str] {
         match self {
             Construct::Null | Construct::Boolean => &[
@@ -116,21 +120,27 @@ impl fmt::Display for Construct {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaError {
     /// The schema is not a JSON object.
+    #[cfg(feature = "test-hooks")]
     NotAnObject { path: String },
     /// `type` is missing or is not one of the seven construct names.
+    #[cfg(feature = "test-hooks")]
     UnknownType { path: String, found: String },
     /// The schema uses a keyword defined for a different construct than its
     /// `type`, such as `fields` on an `integer`: a union in disguise.
+    #[cfg(feature = "test-hooks")]
     ForeignKeyword {
         path: String,
         construct: Construct,
         keyword: String,
     },
     /// The schema carries a keyword the language does not define.
+    #[cfg(feature = "test-hooks")]
     UnknownKeyword { path: String, keyword: String },
     /// A schema object lacks `type`.
+    #[cfg(feature = "test-hooks")]
     MissingType { path: String },
     /// A keyword holds a value of the wrong JSON type.
+    #[cfg(feature = "test-hooks")]
     BadKeywordType {
         path: String,
         keyword: String,
@@ -138,16 +148,22 @@ pub enum SchemaError {
     },
     /// A bound is not an integer within ±(2^53-1). Schema bounds travel in the
     /// manifest, so they follow its number rule.
+    #[cfg(feature = "test-hooks")]
     BoundOutOfRange { path: String, keyword: String },
     /// A numeric bound pair is inverted (`min` above `max`).
+    #[cfg(feature = "test-hooks")]
     InvertedBounds { path: String },
     /// `decimal.scale` is outside the 0 to 20 the language allows.
+    #[cfg(feature = "test-hooks")]
     ScaleTooLarge { path: String },
     /// `string.enum` has no members.
+    #[cfg(feature = "test-hooks")]
     EmptyEnum { path: String },
     /// `string.enum` repeats a member.
+    #[cfg(feature = "test-hooks")]
     DuplicateEnumMember { path: String, member: String },
     /// A construct nests deeper than [`MAX_DEPTH`].
+    #[cfg(feature = "test-hooks")]
     TooDeep { path: String },
     /// A value does not fit the schema at `path`.
     ValueMismatch {
@@ -177,14 +193,17 @@ pub enum SchemaError {
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "test-hooks")]
             SchemaError::NotAnObject { path } => {
                 write!(f, "{path}: a schema must be a JSON object")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::UnknownType { path, found } => write!(
                 f,
                 "{path}: `type` {found} is not one of null, boolean, integer, decimal, \
                  string, list or record"
             ),
+            #[cfg(feature = "test-hooks")]
             SchemaError::ForeignKeyword {
                 path,
                 construct,
@@ -194,31 +213,40 @@ impl fmt::Display for SchemaError {
                 "{path}: `{keyword}` is not a keyword of `{construct}`; the construct it \
                  belongs to has no union form here"
             ),
+            #[cfg(feature = "test-hooks")]
             SchemaError::UnknownKeyword { path, keyword } => {
                 write!(f, "{path}: `{keyword}` is not part of the schema language")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::MissingType { path } => {
                 write!(f, "{path}: a schema must declare `type`")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::BadKeywordType {
                 path,
                 keyword,
                 expected,
             } => write!(f, "{path}: `{keyword}` must be {expected}"),
+            #[cfg(feature = "test-hooks")]
             SchemaError::BoundOutOfRange { path, keyword } => write!(
                 f,
                 "{path}: `{keyword}` must be an integer within ±9007199254740991"
             ),
+            #[cfg(feature = "test-hooks")]
             SchemaError::InvertedBounds { path } => {
                 write!(f, "{path}: `min` is above `max`")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::ScaleTooLarge { path } => {
                 write!(f, "{path}: `scale` must be an integer from 0 to 20")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::EmptyEnum { path } => write!(f, "{path}: `enum` must list a value"),
+            #[cfg(feature = "test-hooks")]
             SchemaError::DuplicateEnumMember { path, member } => {
                 write!(f, "{path}: `enum` lists {member:?} twice")
             }
+            #[cfg(feature = "test-hooks")]
             SchemaError::TooDeep { path } => write!(
                 f,
                 "{path}: nests deeper than the language's maximum depth of {MAX_DEPTH}"
@@ -252,11 +280,13 @@ impl std::error::Error for SchemaError {}
 
 /// Check that `schema` is a well-formed design 2.2 schema and return its
 /// construct, which the caller uses to pick the right value check.
+#[cfg(feature = "test-hooks")]
 pub fn check_schema(schema: &Value) -> Result<Construct, SchemaError> {
     let path = String::from("schema");
     check_schema_at(schema, &path, 1)
 }
 
+#[cfg(feature = "test-hooks")]
 fn check_schema_at(schema: &Value, path: &str, depth: usize) -> Result<Construct, SchemaError> {
     if depth > MAX_DEPTH {
         return Err(SchemaError::TooDeep {
@@ -376,6 +406,7 @@ fn check_schema_at(schema: &Value, path: &str, depth: usize) -> Result<Construct
 
 /// A record field is a schema object that may also be marked `nullable` or
 /// `optional`; both are false when absent, and both must be booleans.
+#[cfg(feature = "test-hooks")]
 fn check_field(field: &Value, path: &str, depth: usize) -> Result<Construct, SchemaError> {
     let object = field.as_object().ok_or_else(|| SchemaError::NotAnObject {
         path: path.to_string(),
@@ -403,6 +434,7 @@ fn check_field(field: &Value, path: &str, depth: usize) -> Result<Construct, Sch
 }
 
 /// A string's `enum`: a non-empty array of distinct strings.
+#[cfg(feature = "test-hooks")]
 fn check_enum(object: &serde_json::Map<String, Value>, path: &str) -> Result<(), SchemaError> {
     let Some(members) = object.get("enum") else {
         return Ok(());
@@ -436,6 +468,7 @@ fn check_enum(object: &serde_json::Map<String, Value>, path: &str) -> Result<(),
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 fn check_bound(
     object: &serde_json::Map<String, Value>,
     path: &str,
@@ -466,6 +499,7 @@ fn check_bound(
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 fn check_bound_order(
     object: &serde_json::Map<String, Value>,
     path: &str,

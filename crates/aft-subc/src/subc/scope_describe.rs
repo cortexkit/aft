@@ -116,11 +116,11 @@ pub struct ScopeDescribes {
     goodbye: mpsc::UnboundedSender<ScopeStamp>,
     routed: Arc<StdMutex<RoutedScopes>>,
     pub observed: mpsc::UnboundedSender<ScopeStamp>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub iterations: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub verification_reconciles: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub completed: Arc<StdMutex<CompletedEnds>>,
 }
 
@@ -194,7 +194,7 @@ pub struct TestGrantSweep {
     pub start: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn start(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
@@ -296,19 +296,19 @@ where
     let (ended, receiver) = mpsc::unbounded_channel();
     let routed = Arc::new(StdMutex::new(RoutedScopes::default()));
     let completed = Arc::new(StdMutex::new(CompletedEnds::default()));
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     let iterations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     let verification_reconciles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handle = ScopeDescribes {
         goodbye,
         routed: routed.clone(),
         observed,
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         iterations: iterations.clone(),
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         verification_reconciles: verification_reconciles.clone(),
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         completed: completed.clone(),
     };
     #[cfg(test)]
@@ -386,7 +386,7 @@ where
         let mut schedule = None;
         let mut protected = scope_watch::Coverage::default();
         loop {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             iterations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let changed = notifier.notified();
             tokio::pin!(changed);
@@ -445,7 +445,7 @@ where
                     coverage.send_replace(next.clone());
                     protected = next;
                 }
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(feature = "test-hooks")]
                 verification_reconciles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 verifications.reconcile(&watches.healthy_keys(), held_scopes);
             }

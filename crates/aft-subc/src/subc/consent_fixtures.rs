@@ -1,8 +1,10 @@
 //! Fixtures shared by unit tests and the consent suite.
 
 use aft_engine::path_identity::ProjectRootId;
+#[cfg(feature = "test-hooks")]
 use serde_json::{json, Value};
 
+#[cfg(feature = "test-hooks")]
 pub fn shell_fixture_arguments(name: &str, mut arguments: Value) -> Value {
     if let Some(args) = arguments.as_object_mut().filter(|_| name == "bash") {
         args.entry("description")

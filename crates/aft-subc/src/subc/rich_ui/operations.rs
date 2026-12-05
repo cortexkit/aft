@@ -93,33 +93,42 @@ pub fn fixed_message(code: &str) -> &'static str {
         .map_or(GENERIC_MESSAGE, |(_, message)| *message)
 }
 
+#[cfg(feature = "test-hooks")]
 fn string(max: usize) -> Value {
     json!({"type": "string", "maxBytes": max})
 }
+#[cfg(feature = "test-hooks")]
 fn integer(min: i64, max: i64) -> Value {
     json!({"type": "integer", "min": min, "max": max})
 }
+#[cfg(feature = "test-hooks")]
 fn boolean() -> Value {
     json!({"type": "boolean"})
 }
+#[cfg(feature = "test-hooks")]
 fn optional(mut value: Value) -> Value {
     value["optional"] = json!(true);
     value
 }
+#[cfg(feature = "test-hooks")]
 fn nullable(mut value: Value) -> Value {
     value["nullable"] = json!(true);
     value
 }
+#[cfg(feature = "test-hooks")]
 fn list(items: Value, max: usize) -> Value {
     json!({"type": "list", "items": items, "maxItems": max})
 }
+#[cfg(feature = "test-hooks")]
 fn record(fields: Value) -> Value {
     json!({"type": "record", "fields": fields})
 }
+#[cfg(feature = "test-hooks")]
 fn enumeration(values: &[&str]) -> Value {
     json!({"type": "string", "maxBytes": 64, "enum": values})
 }
 
+#[cfg(feature = "test-hooks")]
 pub fn operations() -> Vec<Value> {
     let text_result = || record(json!({"text": string(1_048_576)}));
     let mut entries = vec![
@@ -239,6 +248,7 @@ pub fn operations() -> Vec<Value> {
     entries
 }
 
+#[cfg(feature = "test-hooks")]
 fn query(id: &str, class: &str, call: bool, args: Value, result: Value) -> Value {
     json!({"id": id, "version": 1, "kind": "query", "class": class,
         "target": {"module": "aft", "tool": id},

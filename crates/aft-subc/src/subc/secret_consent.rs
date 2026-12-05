@@ -734,7 +734,7 @@ fn bound_codemode(
 /// A launch outcome that may end the call with `access_pending`, carrying
 /// the ask it needs answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub struct PendingSecretConsent {
     /// The ask filed under the authorization scope.
     pub request: SecretConsentRequest,
@@ -744,7 +744,7 @@ pub struct PendingSecretConsent {
     pub message: &'static str,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub enum SecretConsentFiling {
     Answered,
     Pending(PendingSecretConsent),
@@ -756,7 +756,7 @@ pub enum SecretConsentFiling {
 /// A filing failure or expired card ends the call with `access_unavailable`;
 /// a pending card holds it with `access_pending`. An answer only tells the
 /// launch to ask the vault again before starting any child, job or proxy.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn file_secret_consent(
     identity: &RouteIdentity,
     scopes: &CallScopes,
@@ -801,35 +801,20 @@ pub fn withdraw_secret_consent(pending: &PendingSecretConsent) {
 }
 
 /// Test-only result of the addressed vault call before sending upstream.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 #[derive(Debug)]
 pub enum LaunchDecision {
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        allow(
-            dead_code,
-            reason = "unit tests check refusal; consent integration tests inspect the allowed payload"
-        )
-    )]
     Proceed(crate::secret::UseAnswer),
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        allow(
-            dead_code,
-            reason = "unit tests check refusal; consent integration tests inspect the pending payload"
-        )
-    )]
     Pending(PendingSecretConsent),
     Refuse(LabelOutcome),
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 use crate::secret::fetch::fetch_consent_refusal;
 
 /// Fetch tools already know the target. Check eligibility before asking once,
 /// then use the existing held-call consent path if approval is required.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn use_label_for_fetch(
     identity: &RouteIdentity,
     vault: &dyn crate::secret::SecretVault,
@@ -1030,7 +1015,7 @@ pub(crate) fn with_secret_bound_identity_for_test<R>(
     run()
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn use_current_secret_label(
     vault: &dyn crate::secret::SecretVault,
     label: &str,

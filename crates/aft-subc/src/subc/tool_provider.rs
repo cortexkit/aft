@@ -5,8 +5,6 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
@@ -262,7 +260,7 @@ pub const METADATA: &[(&str, &str, bool)] = &[
     ("bash_write", "shell.exec/v1", false),
 ];
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn tools(disabled: &[String], powershell_available: bool) -> Vec<CatalogTool> {
     tools_for_session(
         CatalogPreset::Head,
@@ -1681,7 +1679,7 @@ pub(super) fn admit_pinned_mode(
 /// [`admit_for_session`] for a route whose catalog can only have served the
 /// standard `edit`, which takes find-and-replace and symbol arguments rather
 /// than a hashline patch.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn admit(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
     scoped_route: bool,
@@ -2634,7 +2632,7 @@ impl LedgerEdge {
 
     /// A test that holds admission on purpose can't depend on finishing its
     /// checks inside the production wait on a loaded machine.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn new_with_yield_admission_wait(
         yield_admission_wait: Duration,
     ) -> (
@@ -3858,7 +3856,7 @@ impl LedgerEdge {
         }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn unrouted_shells(
         &self,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,

@@ -48,7 +48,7 @@ impl ScopeDescriptions {
     pub(super) fn watch_health(&mut self, health: &scope_watch::Health) {
         self.watch = serde_json::to_value(health).expect("scope watch counters are JSON");
     }
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn scope_watch_health(&self) -> Value {
         self.watch.clone()
     }
@@ -138,7 +138,7 @@ pub struct Snapshot {
     roots: Vec<RootRow>,
     summary: Value,
     roots_omitted: usize,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub routes_examined: usize,
 }
 
@@ -232,7 +232,7 @@ pub fn snapshot(
     let mut idle_roots = 0;
     let mut ended_roots = 0;
     let mut route_count = 0;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     let mut routes_examined = 0;
     let mut scoped = Counts::default();
     let mut unscoped = Counts::default();
@@ -246,7 +246,7 @@ pub fn snapshot(
         channels.sort_unstable_by_key(|route| (route.channel, route.epoch));
         route_count += channels.len();
         for channel in &channels {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             {
                 routes_examined += 1;
             }
@@ -327,7 +327,7 @@ pub fn snapshot(
         }
     }
     Snapshot {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         routes_examined,
         roots_omitted: root_count.saturating_sub(rows.len()),
         roots: rows,

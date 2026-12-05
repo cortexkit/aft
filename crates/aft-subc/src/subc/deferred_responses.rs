@@ -295,7 +295,7 @@ impl PendingSubcResponses {
         resolved
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

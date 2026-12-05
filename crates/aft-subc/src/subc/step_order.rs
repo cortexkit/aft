@@ -883,7 +883,7 @@ impl StepOrder {
         self.finish_custody(root, key, Vec::new());
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn is_waiting(&self, route: RouteChannel, corr: u64) -> bool {
         self.registry
             .lock()
@@ -892,7 +892,7 @@ impl StepOrder {
             .contains_key(&(route, corr))
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub async fn wait_for_waiter(&self, route: RouteChannel, corr: u64) {
         loop {
             let added = self.waiter_added.notified();

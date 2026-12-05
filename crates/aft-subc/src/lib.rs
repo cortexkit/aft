@@ -127,8 +127,6 @@ pub(crate) use aft_engine::gh_shim_speech;
 pub(crate) use aft_engine::gh_shim_worker_broker;
 pub(crate) use aft_engine::git_root_resolution;
 pub(crate) use aft_engine::hashline;
-#[cfg(test)]
-pub(crate) use aft_engine::inspect;
 pub(crate) use aft_engine::io_accounting;
 pub(crate) use aft_engine::large_read;
 pub(crate) use aft_engine::late_result_bus;
@@ -171,8 +169,6 @@ pub(crate) use aft_engine::test_bridge::test_env;
 pub(crate) use aft_engine::test_bridge::test_storage;
 #[cfg(test)]
 pub(crate) use aft_engine::url_fetch;
-#[cfg(test)]
-pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_ledger;
 pub(crate) use aft_tools::{
     commands, data_layer, response_finalize, run_tool_call, subc_format, subc_translate,

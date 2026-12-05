@@ -374,7 +374,7 @@ pub struct Watches {
     retirement_barrier: Option<Shared<BoxFuture<'static, ()>>>,
 }
 impl Watches {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn pause_retirement_for_test(&mut self) -> oneshot::Sender<()> {
         let (resume, queued) = oneshot::channel();
         self.retiring.push(queued);
@@ -622,7 +622,7 @@ impl Watches {
         self.refresh(scopes.len());
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub fn reconcile(
         &mut self,
         scopes: &HashMap<Key, ScopeStamp>,
