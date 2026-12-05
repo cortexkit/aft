@@ -1195,10 +1195,14 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
                 crate::sandbox_spawn::SANDBOX_UNAVAILABLE_EXIT_CODE,
             ))
     {
+        #[cfg(windows)]
+        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
+        #[cfg(not(windows))]
+        let message = "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing";
         return Response::error_with_data(
             request_id,
             "sandbox_unavailable",
-            "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing",
+            message,
             json!({
                 "task_id": snapshot.info.task_id,
                 "exit_code": snapshot.exit_code,

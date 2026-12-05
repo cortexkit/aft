@@ -940,7 +940,6 @@ pub fn sandbox_required(ctx: &dyn SandboxHost) -> bool {
         || (cfg!(unix) && worker_jail_active())
 }
 
-#[cfg(any(not(windows), test))]
 fn worker_jail_refusal(reason: &str) -> SpawnPlan {
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
@@ -1578,7 +1577,7 @@ pub fn unsupported_platform_sandbox_refusal(ctx: &dyn SandboxHost) -> Option<Spa
 
 fn unsupported_profile_sandbox_refusal(mode: SandboxMode) -> Option<SpawnPlan> {
     #[cfg(windows)]
-    return windows_mxc::admit(mode, RequestedSandboxTier::Native)
+    return windows_mxc::admit(mode)
         .err()
         .filter(|plan| plan.refusal_code().is_some());
     #[cfg(not(windows))]
@@ -1640,7 +1639,7 @@ fn resolve_sandbox_spawn_with_mode(
         if task_kind == SandboxTaskKind::BashPty && mode != SandboxMode::Off {
             return SpawnPlan::Refused {
                 code: "sandbox_unavailable",
-                message: windows_mxc::PLACEHOLDER.to_owned(),
+                message: windows_mxc::INTERACTIVE_UNSUPPORTED.to_owned(),
                 mismatch_class: None,
             };
         }
@@ -9384,40 +9383,6 @@ mod policy_tests {
         assert!(refuse_store_overlap(&descendant, &canonical_session, &canonical_io).is_err());
         let allowed = profile(base.path(), io);
         assert!(refuse_store_overlap(&allowed, &canonical_session, &canonical_io).is_ok());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn enabled_host_request_is_refused_on_windows_without_a_grant() {
-        let project = tempfile::tempdir().unwrap();
-        let ctx = context(project.path().to_path_buf());
-        let plan = resolve_sandbox_spawn(
-            &ctx,
-            &AuthenticatedPrincipal::FirstParty,
-            RequestedSandboxTier::Host,
-            SandboxTaskKind::BashForeground,
-            project.path(),
-            None,
-        );
-        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(plan.refusal_message(), Some(windows_mxc::PLACEHOLDER));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn enabled_native_tier_is_refused_on_windows_without_a_launcher() {
-        let project = tempfile::tempdir().unwrap();
-        let ctx = context(project.path().to_path_buf());
-        let plan = resolve_sandbox_spawn(
-            &ctx,
-            &AuthenticatedPrincipal::FirstParty,
-            RequestedSandboxTier::Native,
-            SandboxTaskKind::BashForeground,
-            project.path(),
-            None,
-        );
-        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(plan.refusal_message(), Some(windows_mxc::PLACEHOLDER));
     }
 }
 

@@ -54,8 +54,11 @@ impl SandboxLaunchError {
     }
 
     fn unavailable(message: impl Into<String>) -> Self {
+        let message = message.into();
+        #[cfg(not(windows))]
+        let message = format!("sandbox_unavailable: {message}");
         Self {
-            message: format!("sandbox_unavailable: {}", message.into()),
+            message,
             exit_code: SANDBOX_UNAVAILABLE_EXIT_CODE,
         }
     }

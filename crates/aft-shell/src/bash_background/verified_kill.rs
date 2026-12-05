@@ -242,7 +242,7 @@ pub(super) fn terminate_piped_task(
                 .create_new(true)
                 .open(cancel);
             if requested.is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists) {
-                return Some(crate::sandbox_spawn::windows_mxc::PLACEHOLDER.to_owned());
+                return Some(crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED.to_owned());
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
@@ -254,7 +254,7 @@ pub(super) fn terminate_piped_task(
                     return None;
                 }
                 if std::time::Instant::now() >= deadline {
-                    return Some(crate::sandbox_spawn::windows_mxc::PLACEHOLDER.to_owned());
+                    return Some(crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED.to_owned());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }

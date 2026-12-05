@@ -44,7 +44,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
 }
 
 fn unavailable() -> SandboxLaunchError {
-    SandboxLaunchError::unavailable(windows_mxc::PLACEHOLDER)
+    SandboxLaunchError::unavailable(windows_mxc::START_FAILED)
 }
 
 fn support_status() -> serde_json::Value {
@@ -62,8 +62,10 @@ fn support_status() -> serde_json::Value {
         "supported": support.available(),
         "backend": support.available().then_some("mxc-processcontainer"),
         "reason_code": support.reason(),
-        "reason": support.reason().map(|_| windows_mxc::PLACEHOLDER),
+        "reason": support.message(),
         "defaults": defaults,
+        "network": support.available().then_some(windows_mxc::NETWORK),
+        "writes": support.available().then_some(windows_mxc::WRITES),
         "unenforced": ["private_lan_egress_unavailable", "operator_gh_fence_unenforced"],
     })
 }
@@ -112,6 +114,11 @@ impl Launch {
             && std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some()
         {
             eprintln!("MXC filesystem request: {}", request["filesystem"]);
+        }
+        if code == super::SANDBOX_UNAVAILABLE_EXIT_CODE
+            && std::fs::read(&self.failure).is_ok_and(|bytes| bytes == b"sandbox_unavailable")
+        {
+            eprintln!("{}", windows_mxc::START_FAILED);
         }
         Ok(code)
     }

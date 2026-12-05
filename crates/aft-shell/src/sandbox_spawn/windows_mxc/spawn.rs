@@ -41,7 +41,7 @@ pub(crate) fn spawn(
     )
     .map_err(|error| {
         crate::slog_warn!("could not start Windows sandbox launcher: {error}");
-        PLACEHOLDER.to_owned()
+        START_FAILED.to_owned()
     })
 }
 

@@ -28,6 +28,8 @@ impl Fixture {
         assert!(support.status.success(), "{support:?}");
         let support: Value = serde_json::from_slice(&support.stdout).unwrap();
         assert_eq!(support["backend"], "mxc-processcontainer", "{support}");
+        assert_eq!(support["network"], "On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.");
+        assert_eq!(support["writes"], "On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.");
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let storage = root.path().join("storage");
@@ -311,7 +313,27 @@ fn windows_mxc_refuses_pty_before_running_the_command() {
         .to_string(),
     );
     assert_eq!(result["code"], "sandbox_unavailable", "{result}");
+    assert_eq!(
+        result["message"], "Interactive commands can't run in the Windows sandbox.",
+        "{result}"
+    );
     assert!(!fixture.project.join("pty.txt").exists());
+}
+
+#[test]
+fn windows_mxc_refuses_vault_secrets_before_running_the_command() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let result = run(
+        &mut aft,
+        r#".\guest.exe write vault.txt "{{ck-secret:test}}""#,
+        false,
+    );
+    assert_eq!(result["code"], "secrets_sandbox_required", "{result}");
+    assert_eq!(result["message"], "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.", "{result}");
+    assert!(!fixture.project.join("vault.txt").exists());
 }
 
 #[test]

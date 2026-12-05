@@ -924,7 +924,9 @@ Linux `strict` retains the allowlist and requires Landlock ABI version 3 or newe
 - `/proc` is readable for tooling. With Yama `ptrace_scope=0`, another same-UID process can expose environment or memory; missing/unreadable Yama configuration produces a conservative exposure warning.
 - In Linux strict, Cargo credential files found by the launch-time scan and their resolved symlink targets receive denies. Landlock cannot express credential filename-prefix denies, so future matching filenames are reported as `credential_filename_prefix_future_entries_unenforced_on_landlock` rather than claimed protected by a prefix rule.
 
-Windows has no OS sandbox backend. `credentials` and `standard` run with full user rights and report their unenforced restrictions in captured output, including PTY output; neither is a secret or write boundary. `strict` refuses execution with `sandbox_unavailable`: `sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux`. Untrusted and MCP routes are forced strict and therefore refuse. `off` runs without an OS sandbox; worker commands report the unenforced `gh` fence, while head commands remain quiet.
+On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.
+
+On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.
 
 ### Retired sandbox settings
 
