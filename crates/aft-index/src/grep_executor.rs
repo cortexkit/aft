@@ -1418,7 +1418,9 @@ fn fallback_for_root(
     let check = root
         .external_read_request
         .as_ref()
-        .map(|(request, session)| ctx.external_grep_member_check(request, session));
+        .map(|(request, session)| {
+            ctx.external_grep_member_check(request, session, &root.search_root)
+        });
     fallback_grep_with_limits_counted(
         project_root,
         &root.search_root,
@@ -2693,9 +2695,10 @@ fn for_each_bounded_fallback_walk_file_with_limits<F>(
     budget: Duration,
     on_file: &mut F,
     ignored_target: bool,
+    classify_members: bool,
 ) -> FallbackWalkProgress
 where
-    F: FnMut(&PathBuf),
+    F: FnMut(&PathBuf, bool),
 {
     let started = Instant::now();
     let filter_root = filter_root.to_path_buf();
@@ -2706,7 +2709,10 @@ where
     let (walked, partial) = crate::bounded_io::run_walk(
         search_root,
         Some(Instant::now() + budget),
-        (Vec::<PathBuf>::new(), FallbackWalkProgress::default()),
+        (
+            Vec::<(PathBuf, bool)>::new(),
+            FallbackWalkProgress::default(),
+        ),
         move |search_root, snapshot| {
             let mut files = Vec::new();
             let progress = walk_each_file_unbounded(
@@ -2718,8 +2724,15 @@ where
                 max_files,
                 budget,
                 &mut |path| {
-                    files.push(path.clone());
-                    snapshot.update(|state| state.0.push(path.clone()));
+                    // This walker does not follow linked directories. A
+                    // regular file with one name can be judged by path alone.
+                    let single_name = classify_members
+                        && matches!(
+                            aft_base::file_identity::symlink_metadata_with_link_count(path),
+                            Ok((metadata, 1)) if metadata.is_file()
+                        );
+                    files.push((path.clone(), single_name));
+                    snapshot.update(|state| state.0.push((path.clone(), single_name)));
                     if !entry_delay.is_zero() {
                         std::thread::sleep(entry_delay);
                     }
@@ -2746,8 +2759,8 @@ where
         time_limit: progress.bound == Some(WalkBound::TimeBudget),
         count: 1,
     });
-    for file in files {
-        on_file(&file);
+    for (file, single_name) in files {
+        on_file(&file, single_name);
     }
     progress
 }
@@ -2763,7 +2776,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
     on_file: &mut F,
     ignored_target: bool,
     cancellation: Option<&crate::executor::JobCancellation>,
-    snapshot: &crate::bounded_io::WalkProgress<(Vec<PathBuf>, FallbackWalkProgress)>,
+    snapshot: &crate::bounded_io::WalkProgress<(Vec<(PathBuf, bool)>, FallbackWalkProgress)>,
 ) -> FallbackWalkProgress {
     let started = Instant::now();
     let mut files_seen = 0usize;
@@ -3002,7 +3015,7 @@ fn fallback_grep_with_limits_counted(
     counts: &mut ScopeFileCounts,
     ignored_target: bool,
     order: GrepScanOrder,
-    can_read: Option<&dyn Fn(&Path) -> bool>,
+    can_read: Option<&dyn Fn(&Path, bool) -> bool>,
 ) -> GrepResult {
     #[cfg(any(test, feature = "test-support"))]
     note_fallback_walk_for_test();
@@ -3095,10 +3108,10 @@ fn fallback_grep_with_limits_counted(
         path_exclusion,
         max_files,
         budget,
-        &mut |path: &PathBuf| {
+        &mut |path: &PathBuf, single_name| {
             if stop_scan.load(Ordering::Relaxed)
                 || (can_read.is_some() && Instant::now() >= scan_deadline)
-                || can_read.is_some_and(|check| !check(path))
+                || can_read.is_some_and(|check| !check(path, single_name))
             {
                 return;
             }
@@ -3112,6 +3125,7 @@ fn fallback_grep_with_limits_counted(
             }
         },
         ignored_target,
+        can_read.is_some(),
     );
     flush_batch(&mut batch, &mut matches);
     // A path-ordered scan searches the walked files sorted by path, in

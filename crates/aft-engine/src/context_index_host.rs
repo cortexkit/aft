@@ -11,16 +11,47 @@ impl IndexHost for AppContext {
         &'a self,
         request: &'a str,
         session: &'a str,
+        root: &Path,
     ) -> crate::data_layer::host::ExternalMemberCheck<'a> {
+        use crate::access_policy::{AccessDecision, AccessOperation, AskRoute};
+
         let policy = self.access_policy(request);
-        Box::new(move |path| {
+        let route = crate::access_policy::current_ask_route();
+        let grants = match &route {
+            AskRoute::Plugin { once, .. }
+            | AskRoute::Consent { once, .. }
+            | AskRoute::Elicitation { once } => once.as_slice(),
+            _ => &[],
+        }
+        .to_vec();
+        let legacy_allow = matches!(route, AskRoute::Lowered);
+        let registered: std::collections::HashSet<_> =
+            aft_base::live_db_files::registered_files_under(&crate::path_identity::normalize_path(
+                root,
+            ))
+            .into_iter()
+            .collect();
+        let settled = self
+            .unrestored_launch_grants(request)
+            .is_ok_and(|grants| grants.is_empty());
+        Box::new(move |path, single_name| {
             let Ok(policy) = &policy else { return false };
             let identity = crate::path_identity::normalize_path(path);
-            if self.static_read_decision(request, policy, &identity) == Some(false) {
-                return false;
+            if single_name && settled && !registered.contains(&identity) {
+                match self.path_only_read_decision(request, policy, &identity) {
+                    Some(AccessDecision::Allow) => return true,
+                    Some(AccessDecision::Deny(_)) => return false,
+                    Some(AccessDecision::Ask) => {
+                        return legacy_allow
+                            || grants
+                                .iter()
+                                .any(|grant| grant.covers(AccessOperation::Read, &identity));
+                    }
+                    None => {}
+                }
             }
-            // A path-only allow cannot tell whether a live link or an
-            // unrestored grant changes the answer.
+            // Some rules depend on what the path opens or which session owns
+            // the file rather than on the spelling of its name.
             crate::bounded_io::with_private_read_diagnostics(|| {
                 self.validate_index_member(
                     request,

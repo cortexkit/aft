@@ -568,6 +568,22 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
                 live[&side].project_bind.is_some(),
                 "owner loss must schedule configure"
             );
+            while live[&side].project_bind.is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "replacement owner did not configure"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                projects.reconcile(
+                    runtime(),
+                    holds.clone(),
+                    &routes,
+                    &mut live,
+                    &mut primary_channels,
+                    &pending,
+                );
+            }
+            assert!(live[&side].project_retry_at.is_none());
         }
     }
     assert!(!reader.has_meaning_opener());

@@ -70,7 +70,7 @@ impl AppContext {
             request,
             session,
             path,
-            super::ReadPathPurpose::Search(tool),
+            super::ReadPathPurpose::IndexMember(tool),
             allow_approval,
         )
     }
@@ -446,19 +446,28 @@ impl AppContext {
         policy: &crate::access_policy::AccessPolicy,
         identity: &Path,
     ) -> Option<bool> {
-        use crate::access_policy::AccessDecision;
+        match self.path_only_read_decision(req_id, policy, identity)? {
+            crate::access_policy::AccessDecision::Allow => Some(true),
+            crate::access_policy::AccessDecision::Deny(_) => Some(false),
+            crate::access_policy::AccessDecision::Ask => None,
+        }
+    }
+
+    pub(crate) fn path_only_read_decision(
+        &self,
+        req_id: &str,
+        policy: &crate::access_policy::AccessPolicy,
+        identity: &Path,
+    ) -> Option<crate::access_policy::AccessDecision> {
+        use crate::access_policy::{AccessDecision, AccessDenial};
         if self.output_files.result_path_for_policy(self, identity) {
-            return Some(false);
+            return Some(AccessDecision::Deny(AccessDenial::Floor));
         }
         let in_roots = policy.roots.iter().any(|root| identity.starts_with(root));
         if !in_roots && (self.missing_plugin_route() || super::confinement::for_request(req_id)) {
             return None;
         }
-        match policy.decide_read_by_path(identity)? {
-            AccessDecision::Allow => Some(true),
-            AccessDecision::Deny(_) => Some(false),
-            AccessDecision::Ask => None,
-        }
+        policy.decide_read_by_path(identity)
     }
 }
 
