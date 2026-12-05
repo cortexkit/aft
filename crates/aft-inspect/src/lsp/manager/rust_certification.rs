@@ -10,6 +10,15 @@ use crate::lsp::completed_rust_check::certifier::Notify;
 use crate::lsp::completed_rust_check::SavedCheck;
 
 impl LspManager {
+    #[cfg(test)]
+    pub(crate) fn install_completed_rust_check_for_test(
+        &mut self,
+        key: &ServerKey,
+        check: crate::lsp::completed_rust_check::CompletedRustCheck,
+    ) {
+        self.clients.get_mut(key).unwrap().completed_rust_check = Some(check);
+    }
+
     /// Saved completed checks that still match the Rust inputs as they are
     /// now, for servers whose live check cannot answer. Validating a record
     /// fingerprints the inputs, which can take seconds, so the manager lock

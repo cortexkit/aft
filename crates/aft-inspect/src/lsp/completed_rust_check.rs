@@ -1373,6 +1373,23 @@ pub(crate) struct CompletedRustCheck {
 }
 
 impl CompletedRustCheck {
+    #[cfg(test)]
+    pub(crate) fn restored_fixture(root: &Path, storage: &Path, runtime: Runtime) -> Self {
+        let cache = Self::new(root, root, storage, runtime.clone()).unwrap();
+        let mut record = SavedCheck::fixture(&cache.root);
+        record.fingerprint = cache
+            .runtime
+            .capture(
+                &cache.root,
+                None,
+                Instant::now() + INITIAL_CAPTURE_BUDGET,
+                None,
+            )
+            .expect("capture fixture Rust inputs");
+        write_record(&cache.path, &record).expect("persist fixture Rust check");
+        Self::new(root, root, storage, runtime).unwrap()
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn set_certify_hook_for_test(&mut self, hook: test_hook::CertifyHook) {
         self.certify_hook = Some(Arc::new(hook));

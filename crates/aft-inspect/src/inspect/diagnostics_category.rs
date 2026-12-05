@@ -2288,6 +2288,89 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn scoped_inspect_keeps_restored_compiler_evidence_while_rust_is_indexing() {
+        use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
+        use crate::lsp::manager::{start_servers_for_file_unlocked, LspManager};
+        use std::time::Duration;
+
+        let (_temp, mut snapshot, file, [rust, _]) = saved_rust_fixture();
+        snapshot.config = Arc::new(Config::default());
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        let binary = crate::fake_lsp_test_helper::fake_server_binary();
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(ServerKind::Rust, binary.clone());
+            lsp.set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "disabled");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        }
+        start_servers_for_file_unlocked(|| ctx.lsp(), &file, &snapshot.config);
+        assert!(ctx.lsp().server_is_warming(&rust));
+
+        let (entered, probes) = crossbeam_channel::unbounded();
+        let (release, proceed) = crossbeam_channel::unbounded();
+        let check = CompletedRustCheck::restored_fixture(
+            &rust.root,
+            storage.path(),
+            Runtime {
+                binary,
+                args: Vec::new(),
+                env: Default::default(),
+                options: None,
+                launch_env: None,
+                validation_gate: Some((entered, proceed)),
+            },
+        );
+        ctx.lsp()
+            .install_completed_rust_check_for_test(&rust, check);
+
+        // Let both initial validations finish: the one that skips waiting for
+        // Rust to settle, and the one that skips opening covered files. Hold
+        // any later probe until inspect returns so it misses its deadline.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let saved = LspManager::saved_rust_checks_unlocked(
+            &crate::inspect::diagnostics_host::DiagnosticsHost::lsp_manager(&ctx),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert!(saved[&rust].covers(&file));
+        let super::JobOutcome::Fresh { payload } = super::run_diagnostics_category(
+            &ctx,
+            &snapshot,
+            &JobScope::for_project(&rust.root),
+            true,
+            None,
+            false,
+            &[],
+            &[],
+            std::slice::from_ref(&rust),
+            &[],
+            Some(Instant::now() + Duration::from_secs(10)),
+            Vec::new(),
+        ) else {
+            panic!("scoped diagnostics must return a payload")
+        };
+        drop(release);
+        assert_eq!(
+            payload["coverage"]["files"],
+            1,
+            "{} validation probes; {payload:#}",
+            probes.try_iter().count()
+        );
+        assert!(
+            payload["by_producer"]["rust"]["errors"].is_null(),
+            "{payload:#}"
+        );
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        assert!(
+            payload["notes"]
+                .to_string()
+                .contains("last completed check"),
+            "{payload:#}"
+        );
+    }
+
+    #[test]
     fn ready_rust_analyzer_still_answers_native_pull_when_saved_compiler_check_covers_file() {
         let (_temp, snapshot, file, [rust, _]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
