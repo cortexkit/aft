@@ -229,7 +229,10 @@ pub(super) fn snapshot(
         .collect();
     for (root, meta) in live_roots {
         if !meta.project_holds.is_empty() {
-            by_root.entry(root).or_default().extend(&meta.project_holds);
+            by_root
+                .entry(root)
+                .or_default()
+                .extend(meta.project_holds.keys());
         }
     }
     let mut bound: Vec<_> = by_root.into_iter().collect();

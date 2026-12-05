@@ -1586,7 +1586,7 @@ struct RootMeta {
     /// in flight, and quiescing the root cancels it, as route teardown
     /// cancels a route's own pending bind.
     identity_replay: Option<JobCancellation>,
-    project_holds: HashSet<RouteChannel>,
+    project_holds: HashMap<RouteChannel, ProjectRootId>,
     project_owner: Option<RouteChannel>,
     project_bind: Option<project_folders::Bind>,
     project_meaning: Option<project_folders::MeaningHold>,
@@ -1827,7 +1827,7 @@ impl RootMeta {
             ttl_retention_logged: None,
             configure_tail_in_flight: false,
             identity_replay: None,
-            project_holds: HashSet::new(),
+            project_holds: HashMap::new(),
             project_owner: None,
             project_bind: None,
             project_meaning: None,
@@ -3718,7 +3718,6 @@ async fn teardown_installed_route(
     if let Some(identity) = remove_route_channel(routes, &mut root_channels.channels, channel) {
         project_folders::remove_route_hold(
             channel,
-            &identity.root,
             live_roots,
             root_channels,
             pending_binds,
@@ -6218,7 +6217,7 @@ async fn run_module_loop_with_task_scopes(
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
-                let mut holds = project_folders.observe(&routes, connection_file_path);
+                let mut holds = project_folders.observe(&routes, &live_roots, connection_file_path);
                 let reap = reap_idle_roots_with_presence(
                     now,
                     &mut live_roots,

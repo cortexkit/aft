@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::data_layer::surfaces;
@@ -104,7 +105,7 @@ impl AppContext {
             .filter(|(root, _)| {
                 path.starts_with(root) && !root.starts_with(&key.0) && !key.0.starts_with(root)
             })
-            .max_by_key(|(root, _)| root.components().count())
+            .min_by_key(|(root, _)| root.components().count())
             .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
             .filter(|(_, reader)| reader.holds_project_folder_index())
     }
@@ -146,32 +147,52 @@ impl AppContext {
 
 const EXTERNAL_CHECKOUT_CAP: usize = 8;
 
+#[derive(Default)]
+pub(super) struct ExternalSearchCache {
+    pub(super) checkouts: Mutex<ExternalCheckouts>,
+    generation: AtomicU64,
+}
+
 /// Recently used published and held external checkouts, least recent first.
 /// The cached handles also go away when the owning context releases idle artifacts.
 #[derive(Default)]
-pub(super) struct ExternalCheckouts(VecDeque<ExternalEntry>);
+pub(super) struct ExternalCheckouts {
+    entries: VecDeque<ExternalEntry>,
+    generation: u64,
+}
 
 type ExternalEntry = (PathBuf, bool, Arc<ExternalSearch>);
 
 impl ExternalCheckouts {
+    fn advance(&mut self, generation: u64) -> VecDeque<ExternalEntry> {
+        if self.generation == generation {
+            return VecDeque::new();
+        }
+        self.generation = generation;
+        std::mem::take(&mut self.entries)
+    }
+
     fn touch(&mut self, root: &Path, held: bool) -> Option<Arc<ExternalSearch>> {
         let index = self
-            .0
+            .entries
             .iter()
             .position(|(key, watched, _)| key == root && *watched == held)?;
-        let entry = self.0.remove(index).expect("located external checkout");
+        let entry = self
+            .entries
+            .remove(index)
+            .expect("located external checkout");
         let search = Arc::clone(&entry.2);
-        self.0.push_back(entry);
+        self.entries.push_back(entry);
         Some(search)
     }
 
     fn insert(&mut self, entry: ExternalEntry) -> Option<ExternalEntry> {
-        let evicted = if self.0.len() == EXTERNAL_CHECKOUT_CAP {
-            self.0.pop_front()
+        let evicted = if self.entries.len() == EXTERNAL_CHECKOUT_CAP {
+            self.entries.pop_front()
         } else {
             None
         };
-        self.0.push_back(entry);
+        self.entries.push_back(entry);
         evicted
     }
 }
@@ -192,29 +213,50 @@ impl AppContext {
         &self,
         root: &Path,
         held: bool,
-        matches: impl FnOnce(&ExternalSearch) -> bool,
+        matches: impl Fn(&ExternalSearch) -> bool,
         bind: impl FnOnce() -> Option<ExternalSearch>,
     ) -> Option<Arc<ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.touch(root, held) {
-            if matches(&search) {
-                return Some(search);
-            }
-            external.0.pop_back();
-        }
-        let search = Arc::new(bind()?);
-        let evicted = external.insert((root.to_path_buf(), held, Arc::clone(&search)));
+        let mut external = self.data_external.checkouts.lock();
+        let generation = self.data_external.generation.load(Ordering::Acquire);
+        let obsolete = external.advance(generation);
+        let cached = external.touch(root, held);
+        let stale = if cached.as_ref().is_some_and(|search| !matches(search)) {
+            external.entries.pop_back()
+        } else {
+            None
+        };
         drop(external);
-        drop(evicted);
-        Some(search)
+        drop(obsolete);
+        if stale.is_none() && cached.is_some() {
+            return cached;
+        }
+        drop((stale, cached));
+
+        let search = Arc::new(bind()?);
+        let mut external = self.data_external.checkouts.lock();
+        let current = self.data_external.generation.load(Ordering::Acquire);
+        let obsolete = external.advance(current);
+        let mut winner = None;
+        let mut evicted = None;
+        if current == generation {
+            if let Some(cached) = external.touch(root, held) {
+                winner = Some(cached);
+            } else {
+                evicted = external.insert((root.to_path_buf(), held, Arc::clone(&search)));
+            }
+        }
+        drop(external);
+        drop((obsolete, evicted));
+        // A raced bind may have used a different checkout or configuration.
+        Some(winner.filter(|cached| matches(cached)).unwrap_or(search))
     }
 
     #[doc(hidden)]
-    pub fn evict_external_search(&self, root: &Path) {
+    pub fn mark_external_searches_for_eviction(&self) {
+        // Hold release runs on the frame loop; let a query drop obsolete checkouts.
         self.data_external
-            .lock()
-            .0
-            .retain(|(key, _, _)| key != root);
+            .generation
+            .fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn with_external_checkout_memory(
@@ -222,7 +264,7 @@ impl AppContext {
         data_layer: Option<MemoryEstimate>,
         reuse_dirty: bool,
     ) -> Option<MemoryEstimate> {
-        let Some(cache) = self.data_external.try_lock() else {
+        let Some(cache) = self.data_external.checkouts.try_lock() else {
             let mut estimate = data_layer
                 .unwrap_or_else(MemoryEstimate::busy)
                 .gap("external_checkout_cache_busy");
@@ -231,11 +273,11 @@ impl AppContext {
             }
             return Some(estimate);
         };
-        if cache.0.is_empty() {
+        if cache.entries.is_empty() {
             return data_layer;
         }
         let handles: Vec<_> = cache
-            .0
+            .entries
             .iter()
             .map(|(root, _, search)| (root.as_os_str().len(), Arc::clone(search)))
             .collect();

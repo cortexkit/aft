@@ -27,6 +27,7 @@ impl Version {
 struct Snapshot {
     version: Version,
     roots: HashMap<ProjectRootId, DirIdentity>,
+    missing_file_ids: HashSet<PathBuf>,
 }
 
 enum Change {
@@ -47,8 +48,9 @@ fn approved_paths(
     project_id: &str,
     home: Option<&Path>,
     account_home: Option<&Path>,
-) -> HashMap<ProjectRootId, DirIdentity> {
-    reply
+) -> (HashMap<ProjectRootId, DirIdentity>, HashSet<PathBuf>) {
+    let mut missing_file_ids = HashSet::new();
+    let roots = reply
         .projects
         .iter()
         .filter(|project| project.project_id == project_id)
@@ -59,6 +61,10 @@ fn approved_paths(
         })
         .filter_map(|record| {
             let path = Path::new(&record.root);
+            let Some(file_id) = record.file_id.as_deref() else {
+                missing_file_ids.insert(crate::path_identity::normalize_path(path));
+                return None;
+            };
             let root = ProjectRootId::from_path(path).ok()?;
             let canonical = root.as_path();
             // The approved record names a canonical directory, not a symlink
@@ -76,16 +82,11 @@ fn approved_paths(
                 return None;
             }
             let identity @ (volume, index) = dir_identity(canonical)?;
-            record
-                .file_id
-                .as_deref()
-                .is_none_or(|approved| {
-                    let platform = if cfg!(windows) { "windows" } else { "unix" };
-                    approved == format!("{platform}:{volume}:{index}")
-                })
-                .then_some((root, identity))
+            let platform = if cfg!(windows) { "windows" } else { "unix" };
+            (file_id == format!("{platform}:{volume}:{index}")).then_some((root, identity))
         })
-        .collect()
+        .collect();
+    (roots, missing_file_ids)
 }
 
 impl Snapshot {
@@ -102,7 +103,7 @@ impl Snapshot {
 
 async fn refresh(
     project: &str,
-    cached: Option<Version>,
+    cached: Option<&Snapshot>,
     resolve: impl Future<Output = Result<ResolveReply, String>>,
     enumerate: impl Future<Output = Result<EnumerateReply, String>>,
 ) -> Change {
@@ -113,10 +114,9 @@ async fn refresh(
         generation: reply.generation,
         incarnation: reply.incarnation,
     };
-    if cached
-        .as_ref()
-        .is_some_and(|version| version.covers(&observed))
-    {
+    if cached.is_some_and(|snapshot| {
+        snapshot.missing_file_ids.is_empty() && snapshot.version.covers(&observed)
+    }) {
         return Change::Unchanged;
     }
     let Ok(reply) = enumerate.await else {
@@ -130,7 +130,7 @@ async fn refresh(
         return Change::Replace(None);
     }
     let project = project.to_owned();
-    let roots = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let home = aft_base::environment::non_empty_os_var("HOME")
             .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
             .and_then(|path| ProjectRootId::from_path(Path::new(&path)).ok());
@@ -143,7 +143,25 @@ async fn refresh(
         )
     })
     .await;
-    Change::Replace(roots.ok().map(|roots| Snapshot { version, roots }))
+    Change::Replace(result.ok().map(|(mut roots, mut missing_file_ids)| {
+        for root in roots.keys() {
+            missing_file_ids.remove(root.as_path());
+        }
+        if let Some(previous) = cached {
+            // A failed registry stat is not a revocation. Keep the last
+            // verified identity for existing holders until enumeration can retry.
+            roots.extend(previous.roots.iter().filter_map(|(root, identity)| {
+                missing_file_ids
+                    .contains(root.as_path())
+                    .then(|| (root.clone(), *identity))
+            }));
+        }
+        Snapshot {
+            version,
+            roots,
+            missing_file_ids,
+        }
+    }))
 }
 
 #[derive(Default)]
@@ -229,15 +247,14 @@ impl Drop for MeaningHold {
 
 pub(super) fn remove_route_hold(
     channel: RouteChannel,
-    origin: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     root_channels: &mut RootChannels,
     pending: &HashMap<RouteChannel, PendingBind>,
     executor: &Arc<Executor>,
 ) {
     for (root, meta) in live_roots {
-        if meta.project_holds.remove(&channel) {
-            evict_origin_search(executor, origin, root);
+        if let Some(origin) = meta.project_holds.remove(&channel) {
+            evict_origin_search(executor, &origin);
             if meta.project_holds.is_empty() {
                 release(root, meta, root_channels, pending, executor);
             } else if meta.project_owner == Some(channel) {
@@ -247,9 +264,9 @@ pub(super) fn remove_route_hold(
     }
 }
 
-fn evict_origin_search(executor: &Executor, origin: &ProjectRootId, root: &ProjectRootId) {
+fn evict_origin_search(executor: &Executor, origin: &ProjectRootId) {
     if let Some(ctx) = executor.actor_context(origin) {
-        ctx.evict_external_search(root.as_path());
+        ctx.mark_external_searches_for_eviction();
     }
 }
 
@@ -270,6 +287,9 @@ pub(super) fn reclaim_deleted_root(
     if (meta.goodbye_quiesce_at.is_some() || !meta.project_holds.is_empty())
         && !root_quiesce::has_live_route_bind(root, pending)
     {
+        for origin in meta.project_holds.values() {
+            evict_origin_search(executor, origin);
+        }
         meta.project_holds.clear();
         meta.project_owner = None;
         meta.project_retry_at = None;
@@ -332,14 +352,18 @@ impl Projects {
             hold.channels.retain(|channel| routes.contains_key(channel));
             !hold.channels.is_empty()
         });
+        let owner_of = |hold: &Hold| {
+            hold.channels
+                .iter()
+                .copied()
+                .min_by_key(|channel| (&routes[channel].session, channel.channel, channel.epoch))
+        };
         let executor = runtime.executor;
         for (root, meta) in live_roots.iter_mut() {
-            let next = holds.get(root).map(|hold| &hold.channels);
-            for channel in &meta.project_holds {
-                if next.is_none_or(|channels| !channels.contains(channel)) {
-                    if let Some(route) = routes.get(channel) {
-                        evict_origin_search(executor, &route.root, root);
-                    }
+            let next = holds.get(root);
+            for (channel, origin) in &meta.project_holds {
+                if next.is_none_or(|hold| !hold.channels.contains(channel)) {
+                    evict_origin_search(executor, origin);
                 }
             }
             if !meta.project_holds.is_empty() && next.is_none() {
@@ -347,7 +371,7 @@ impl Projects {
                 release(root, meta, root_channels, pending, executor);
             } else if meta
                 .project_owner
-                .is_some_and(|owner| next.is_none_or(|channels| !channels.contains(&owner)))
+                .is_some_and(|owner| next.and_then(owner_of) != Some(owner))
             {
                 replace_owner(root, meta, executor);
             }
@@ -414,15 +438,14 @@ impl Projects {
             if meta.consecutive_missing_sweeps >= 2 {
                 continue;
             }
-            let owner = *meta.project_owner.get_or_insert_with(|| {
-                *hold
-                    .channels
-                    .iter()
-                    .min_by_key(|route| (route.channel, route.epoch))
-                    .expect("retained hold has a route")
-            });
+            let owner = owner_of(&hold).expect("retained hold has a route");
+            meta.project_owner = Some(owner);
             let owner = &routes[&owner];
-            meta.project_holds = hold.channels;
+            meta.project_holds = hold
+                .channels
+                .into_iter()
+                .map(|channel| (channel, routes[&channel].root.clone()))
+                .collect();
             if !executor.actor_registered(&root) {
                 register_actor_for_bind(
                     runtime.app,
@@ -457,7 +480,7 @@ impl Projects {
             if !meta.unbound_quiesced
                 && (meta.project_retry_at.is_none() || root_channels.contains_key(&root))
             {
-                for channel in &meta.project_holds {
+                for channel in meta.project_holds.keys() {
                     if let Some(route) = routes.get(channel) {
                         readers.record(
                             route.root.as_path(),
@@ -541,6 +564,7 @@ impl Projects {
     pub(super) fn observe(
         &mut self,
         routes: &HashMap<RouteChannel, RouteIdentity>,
+        live_roots: &HashMap<ProjectRootId, RootMeta>,
         connection: &Path,
     ) -> Holds {
         let mut current = HashMap::<&str, Vec<_>>::new();
@@ -608,8 +632,7 @@ impl Projects {
                         .await
                         .map_err(|error| error.to_string())?
                     };
-                    let version = snapshot.as_ref().map(|snapshot| snapshot.version.clone());
-                    let mut change = refresh(&id, version, resolve, enumerate).await;
+                    let mut change = refresh(&id, snapshot.as_ref(), resolve, enumerate).await;
                     if let (Change::Unchanged, Some(snapshot)) = (&change, snapshot) {
                         if let Ok(checked) =
                             tokio::task::spawn_blocking(move || snapshot.recheck()).await
@@ -621,18 +644,35 @@ impl Projects {
                 });
             }
             if let Some(snapshot) = &project.snapshot {
-                for (root, expected) in &snapshot.roots {
-                    for (channel, identity) in &routes {
-                        if !root.as_path().starts_with(identity.root.as_path())
-                            && !identity.root.as_path().starts_with(root.as_path())
+                let mut approved: Vec<_> = snapshot.roots.iter().collect();
+                approved.sort_unstable_by_key(|(root, _)| root.as_path().components().count());
+                for (channel, identity) in &routes {
+                    let mut held = HashSet::new();
+                    for &(root, expected) in &approved {
+                        if snapshot.missing_file_ids.contains(root.as_path())
+                            && !live_roots
+                                .get(root)
+                                .is_some_and(|meta| meta.project_holds.contains_key(channel))
                         {
-                            let hold = holds.entry(root.clone()).or_insert_with(|| Hold {
-                                identity: *expected,
-                                channels: HashSet::new(),
-                            });
-                            if hold.identity == *expected {
-                                hold.channels.insert(*channel);
-                            }
+                            continue;
+                        }
+                        if root.as_path().starts_with(identity.root.as_path())
+                            || identity.root.as_path().starts_with(root.as_path())
+                            || root
+                                .as_path()
+                                .ancestors()
+                                .skip(1)
+                                .any(|path| held.contains(path))
+                        {
+                            continue;
+                        }
+                        let hold = holds.entry(root.clone()).or_insert_with(|| Hold {
+                            identity: *expected,
+                            channels: HashSet::new(),
+                        });
+                        if hold.identity == *expected {
+                            hold.channels.insert(*channel);
+                            held.insert(root.as_path());
                         }
                     }
                 }
