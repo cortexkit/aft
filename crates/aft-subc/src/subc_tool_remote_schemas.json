@@ -22,6 +22,10 @@
           "description": "Human-readable description shown in UI (5-10 words)",
           "type": "string"
         },
+        "escape_sandbox": {
+          "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+          "type": "string"
+        },
         "wait": {
           "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
           "type": "boolean"
@@ -114,6 +118,10 @@
         },
         "description": {
           "description": "Human-readable description shown in UI (5-10 words)",
+          "type": "string"
+        },
+        "escape_sandbox": {
+          "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
           "type": "string"
         },
         "wait": {
