@@ -31,9 +31,11 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 #[cfg(feature = "test-support")]
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
+mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
 mod watcher_slice;
+use status_bar_todos::StatusBarTodos;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
 pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
@@ -436,15 +438,6 @@ impl StatusBarCountValues {
             todos,
         })
     }
-}
-
-/// Last-known TODO count, refreshed off the hot path. `errors` and `warnings`
-/// are intentionally NOT cached here — they're read live per attach. `None`
-/// means no scan has produced a count yet, so we never fabricate a `0`.
-#[derive(Debug, Clone, Default)]
-struct StatusBarTodos {
-    todos: Option<usize>,
-    generation: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3655,23 +3648,6 @@ impl AppContext {
         self.tsconfig_membership.lock().generation()
     }
 
-    /// Refresh the cached TODO count for the status bar. `None` preserves the
-    /// last-known value (the category wasn't recomputed or has no real
-    /// aggregate yet) so we never overwrite a real count with a fabricated `0`.
-    pub fn update_status_bar_todos(&self, todos: Option<usize>) {
-        let Some(todos) = todos else {
-            return;
-        };
-        let mut cached = self
-            .status_bar_todos
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cached.todos != Some(todos) {
-            cached.todos = Some(todos);
-            cached.generation = cached.generation.wrapping_add(1);
-        }
-    }
-
     /// Borrow the cached project gitignore matcher. Returns `None` when no
     /// project_root is configured or when the project has no gitignore files.
     pub fn gitignore(&self) -> Option<Arc<ignore::gitignore::Gitignore>> {
@@ -6192,8 +6168,10 @@ impl AppContext {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let generation = todos.generation.wrapping_add(1);
+            let observation = todos.observation.wrapping_add(1);
             *todos = StatusBarTodos {
                 generation,
+                observation,
                 ..StatusBarTodos::default()
             };
             self.status_bar_last_emitted.clear();
