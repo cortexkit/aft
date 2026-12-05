@@ -309,6 +309,16 @@ pub(super) fn configure_for_bind(
     )
 }
 
+/// Start independent work only after the bind reply is out. Configure follow-up
+/// work is admitted a few roots at a time, so waiting for it can delay these
+/// services for minutes after a restart.
+pub(super) fn start_post_ack_configure_services(executor: &Executor, root_id: &ProjectRootId) {
+    if let Some(ctx) = executor.actor_context(root_id) {
+        crate::config_live::start_post_ack_config_watches(&ctx);
+        crate::database_open::dispatch(&ctx);
+    }
+}
+
 pub(super) fn remove_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,

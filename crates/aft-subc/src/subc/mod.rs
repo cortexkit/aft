@@ -4356,7 +4356,9 @@ async fn connect_and_authenticate_once(
     Ok(stream)
 }
 
-use installed_routes::{process_route_bind_completion, RouteBindCompletion};
+use installed_routes::{
+    process_route_bind_completion, start_post_ack_configure_services, RouteBindCompletion,
+};
 
 #[allow(clippy::too_many_arguments)]
 async fn drain_pending_route_bind_completions(
@@ -6888,16 +6890,6 @@ mod route_bind_error_code_tests {
         );
     }
 }
-/// Open the root's database on the dedicated database-open thread now that the
-/// bind reply is out, instead of waiting for the root's configure tail. Tails
-/// are admitted a few at a time across all roots, so after a restart a root's
-/// tail can start minutes after its bind.
-fn start_post_ack_database_open(executor: &Executor, root_id: &ProjectRootId) {
-    if let Some(ctx) = executor.actor_context(root_id) {
-        crate::database_open::dispatch(&ctx);
-    }
-}
-
 fn queue_post_bind_configure_and_completion_maintenance(
     root_id: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
@@ -7139,8 +7131,9 @@ async fn handle_route_bind_completion(
         meta.diagnostics_on_edit = completion.diagnostics_on_edit;
         meta.maintenance_poisoned = false;
     }
+    debug_assert!(ack_written);
+    start_post_ack_configure_services(executor, &completion.bind_root_id);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
-        debug_assert!(ack_written);
         if ctx.watcher_gap_pending() {
             crate::commands::configure::restore_subc_watcher(ctx.clone());
         }
@@ -7149,8 +7142,6 @@ async fn handle_route_bind_completion(
         }
     }
 
-    debug_assert!(ack_written);
-    start_post_ack_database_open(executor, &completion.bind_root_id);
     if let Some(identity) = routes.get(&route_id) {
         persistence::register_bound_scope(executor, route_id, identity);
     }
@@ -20547,7 +20538,7 @@ mod tests {
                 // mark the root bound and dispatch its database open.
                 acked_at[index] = Some(Instant::now());
                 root.ctx.mark_subc_bound();
-                start_post_ack_database_open(&executor, &root.root);
+                start_post_ack_configure_services(&executor, &root.root);
                 // Queue the root's configure tail; the executor admits only
                 // a few maintenance jobs, and admitted tails hold at process_flags.
                 tails.push(executor.submit_maintenance_async(
@@ -20883,7 +20874,7 @@ mod tests {
         // assertions. Run before child cleanup on unwind.
         let _diagnostics = RebindWaitDiagnostics(&executor, &fixture);
         fixture.ctx.mark_subc_bound();
-        start_post_ack_database_open(&executor, &fixture.root);
+        start_post_ack_configure_services(&executor, &fixture.root);
         assert!(
             wait_for_database_ready(&fixture.ctx, Duration::from_secs(5)).is_some(),
             "first bind's database opened without the configure tail"

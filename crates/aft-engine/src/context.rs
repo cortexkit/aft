@@ -7821,20 +7821,6 @@ impl AppContext {
         self.app.watcher_count()
     }
 
-    pub fn watcher_runtime_active(&self) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        // A finished thread is a dead runtime even while its handle is still
-        // installed (the backend can fail while drains are suppressed for an
-        // unbound root, leaving the queued error undrained). Treating it as
-        // active would block watcher restoration on rebind.
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live && self.watcher_rx.lock().is_some()
-    }
-
     /// Return whether artifact eviction would discard work that still needs a
     /// live handle. Callers use this as the single safety gate before clearing
     /// resident stores and inspect caches.

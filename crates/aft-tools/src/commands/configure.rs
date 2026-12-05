@@ -604,6 +604,7 @@ where
     let app = ctx.app();
     let db = app.db();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
+    let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
         .with_config_reload_signal(ctx.config_live().signal());
     let shared_gitignore = ctx.shared_gitignore();
@@ -632,6 +633,13 @@ where
                                     .map(|_| ())
                                     .map_err(|error| format!("watcher init failed: {error}")),
                             );
+                        }
+                        if result.is_ok() {
+                            // The backend cannot report edits made before its
+                            // shared config directory watch attached.
+                            if let Some(check) = check_config_on_attach {
+                                check();
+                            }
                         }
                         result
                     };
