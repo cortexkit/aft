@@ -79,6 +79,30 @@ fn publish(family: &Family, bytes: &[u8], state: &[u8]) -> Generation {
 }
 
 #[test]
+fn a_copied_segment_can_serve_after_its_source_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"copy me", b"state");
+    let mut session = family.try_write().unwrap().unwrap();
+    let original = session.base().segments()[0].id;
+    let source = dir.path().join("kept.seg");
+    std::fs::copy(family.layout.segment(original), &source).unwrap();
+    let copy = session.copy_segment(&source).unwrap();
+    assert_ne!(original, copy);
+    session
+        .publish(&Publication {
+            add_segments: vec![copy],
+            remove_segments: vec![original],
+            ..Publication::default()
+        })
+        .unwrap();
+    std::fs::remove_file(source).unwrap();
+    session.reclaim().unwrap();
+    assert!(!family.layout.segment(original).exists());
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"copy me");
+}
+
+#[test]
 fn disk_usage_counts_published_segments_at_their_actual_file_lengths() {
     fn physical_bytes(dir: &Path) -> u64 {
         std::fs::read_dir(dir)
@@ -148,6 +172,15 @@ fn disk_usage_counts_published_segments_at_their_actual_file_lengths() {
         "must not create a lease"
     );
     assert!(measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).is_none());
+    let kept = dir.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+    let empty = measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).unwrap();
+    let kept_graph = kept.join("graph.seg");
+    std::fs::write(&kept_graph, b"earlier graph bytes").unwrap();
+    let with_kept =
+        measure_disk_usage(dir.path(), family.id(), Some(empty), 256, deadline).unwrap();
+    assert_eq!(with_kept.bytes, expected + 19);
+    std::fs::remove_file(kept_graph).unwrap();
     publish(&family, b"another published segment", b"a state");
     let next = measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).unwrap();
     assert_eq!(next.stop, None);

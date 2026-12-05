@@ -172,3 +172,59 @@ fn kept_graph_disk_cleanup_keeps_a_locked_copy_and_respects_reader_leases() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn kept_graph_is_evicted_by_disk_full_before_a_pause_is_reported() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let dir = fixture.kept_dir(&checkout);
+    let fail = crate::disk_full::fail_write_for_test(checkout.family.dir(), "publish");
+    fixture.a();
+    checkout.rescan().unwrap();
+    assert!(matches!(
+        checkout.refresh_callgraph(),
+        Err(DataError::DiskFull)
+    ));
+    assert!(checkout.disk_paused(WriteClass::Large));
+    assert!(!dir.exists());
+    drop(fail);
+}
+
+#[test]
+fn kept_graph_does_not_replace_a_closer_served_generation() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let kept = fixture.kept_dir(&checkout);
+    let before = fs::read(kept.join(MANIFEST)).unwrap();
+    write(
+        fixture.root.path(),
+        "b.ts",
+        "import {beta} from './api'; beta(); beta();\n",
+    );
+    checkout.rescan().unwrap();
+    let result = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(result.changed_paths, 1);
+    assert!(!result.cold_build);
+    assert!(checkout.publish_changes().unwrap().is_some());
+    assert_eq!(fs::read(kept.join(MANIFEST)).unwrap(), before);
+}
+
+#[test]
+fn kept_graph_cannot_bypass_incremental_admission() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    fixture.a();
+    for ordinal in 0..1025 {
+        write(
+            fixture.root.path(),
+            &format!("extra-{ordinal}.txt"),
+            "an unrelated file\n",
+        );
+    }
+    checkout.rescan().unwrap();
+    let result = checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(result.cold_build);
+    assert_eq!(checkout.refresh_counts().precheck_fallbacks, 1);
+    let previous = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
+    assert!(previous.get(b"b.ts").is_some());
+}
