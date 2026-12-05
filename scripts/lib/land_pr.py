@@ -127,6 +127,12 @@ def verify_governed_gh() -> None:
         raise ValueError("governed gh shim reports ambient credentials for PR speech")
 
 
+def verify_coauthor() -> None:
+    coauthor = os.environ.get("AFT_GIT_CO_AUTHOR", "")
+    if coauthor != AGENT_ATTRIBUTION_POLICY["coauthor"]:
+        raise ValueError("AFT_GIT_CO_AUTHOR must name the alfonso-aft co-author identity for PR speech")
+
+
 def api(path: str) -> dict:
     return json.loads(gh("api", path))
 
@@ -370,11 +376,7 @@ def submit(args: argparse.Namespace) -> str:
     check_commits(base, head, branch)
     # In the governed gh shim's status, R3 means governance succeeded with no agent GitHub credentials detected.
     verify_governed_gh()
-    # AFT's agent shell environment carries the co-author identity it reads
-    # from the session's agent record; the gh shim no longer reports it.
-    coauthor = os.environ.get("AFT_GIT_CO_AUTHOR", "")
-    if coauthor != AGENT_ATTRIBUTION_POLICY["coauthor"]:
-        raise ValueError("AFT_GIT_CO_AUTHOR must name the alfonso-aft co-author identity for PR speech")
+    verify_coauthor()
     state.update(repo=repo, branch=branch, head=head)
     save(path, state)
     if existing_head is not None and existing_head != head:
@@ -418,9 +420,11 @@ def submit(args: argparse.Namespace) -> str:
         state.update(admitted_at=datetime.now(timezone.utc).isoformat(), groups=[], seen_queued=False, removed=False)
         save(path, state)
         command = [str(ROOT / "scripts/merge-pr.sh"), str(state["pr"]), "--expected-head", head]
+        env = os.environ.copy()
         if args.legacy_merge:
             command.append("--legacy-merge")
-        subprocess.run(command, stdout=sys.stderr, check=True)
+            env["AFT_LAND_PR_LEGACY_CI_TIMEOUT_SECONDS"] = str(max(0, int(deadline - time.monotonic())))
+        subprocess.run(command, env=env, stdout=sys.stderr, check=True)
     elif "admitted_at" not in state:
         admitted_at = admission_timestamp(current)
         if admitted_at:

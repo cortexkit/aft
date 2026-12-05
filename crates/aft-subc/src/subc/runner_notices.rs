@@ -32,11 +32,6 @@ const RUNNER_CARRIERS: &[&str] = &["reserved:thalamus-harness", "reserved:broca"
 // rather than the next. Two seconds caps how long a slow runner delays a tool call.
 const CODE_SEARCH_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn known_runner(module_id: &str) -> bool {
-    RUNNER_CARRIERS
-        .iter()
-        .any(|principal| principal.strip_prefix("reserved:") == Some(module_id))
-}
 static CONNECTION: OnceLock<std::sync::RwLock<PathBuf>> = OnceLock::new();
 // These weak references are registered only for live runner routes. Closing a
 // route removes its reference; disconnected sessions are not harness evidence.

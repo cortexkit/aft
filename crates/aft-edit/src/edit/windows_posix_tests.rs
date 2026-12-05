@@ -2,6 +2,8 @@ use super::super::atomic_write_source;
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::ERROR_DELETE_PENDING;
 
 fn with_fault<T>(fault: Fault, f: impl FnOnce() -> T) -> T {
     struct Reset(Fault);
@@ -603,8 +605,8 @@ fn windows_posix_concurrent_reader_never_loses_destination() {
     assert_eq!(missing, 0, "destination disappeared during {reads} reads");
 }
 
-// Without POSIX rename, the policy is still whole-file replacement: a reader
-// may briefly miss the name, but must never see partial or torn contents.
+// Without POSIX rename, the name may briefly be unavailable, but every
+// successful read must still see the complete old or new contents.
 #[test]
 fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
     for code in [
@@ -613,6 +615,32 @@ fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
         ERROR_INVALID_FUNCTION,
     ] {
         concurrent_reader_observes_whole_files(Fault::Rename(code), Method::MoveFile);
+    }
+}
+
+fn open_concurrent_reader(path: &Path, method: Method) -> io::Result<File> {
+    if method != Method::MoveFile {
+        return File::open(path);
+    }
+
+    // Legacy Windows replacement does not promise that a racing open succeeds.
+    // An open during delete-pending can report access denied even with delete
+    // sharing. Retry only opens, and fail if the refusal persists.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let result = File::open(path);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING)
+                )
+            })
+        {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(1).min(remaining));
     }
 }
 
@@ -641,15 +669,14 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
             let mut reads = 0;
             ready.wait();
             while !stop.load(Ordering::Acquire) {
-                let result =
-                    File::open(&path)
-                        .map_err(|error| ("open", error))
-                        .and_then(|mut file| {
-                            let mut content = Vec::with_capacity(old.len());
-                            file.read_to_end(&mut content)
-                                .map_err(|error| ("read", error))?;
-                            Ok(content)
-                        });
+                let result = open_concurrent_reader(&path, method)
+                    .map_err(|error| ("open", error))
+                    .and_then(|mut file| {
+                        let mut content = Vec::with_capacity(old.len());
+                        file.read_to_end(&mut content)
+                            .map_err(|error| ("read", error))?;
+                        Ok(content)
+                    });
                 match result {
                     Ok(content) => assert!(
                         content == old || content == new,
