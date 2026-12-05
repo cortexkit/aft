@@ -271,15 +271,24 @@ impl Checkout {
     }
 }
 
-/// A stored record key is determined by the content and the current keyed
-/// language. The saved graph must have been produced by the current
-/// extractor and grammar versions before we compare these inputs.
+/// A graph record key is determined by the content and the language assigned
+/// to the path. A path with no language has no such record: an unread file, for
+/// example, may have a stat-derived key that changes when Git recreates it.
+/// Text and path membership still come from the live checkout in the commit.
 fn differing<'a>(
     before: &'a CheckoutState,
     after: &'a CheckoutState,
 ) -> impl Iterator<Item = &'a [u8]> {
-    let mut before = before.paths().iter().peekable();
-    let mut after = after.paths().iter().peekable();
+    let mut before = before
+        .paths()
+        .iter()
+        .filter(|record| !record.language.is_empty())
+        .peekable();
+    let mut after = after
+        .paths()
+        .iter()
+        .filter(|record| !record.language.is_empty())
+        .peekable();
     std::iter::from_fn(move || loop {
         match (before.peek(), after.peek()) {
             (Some(a), Some(b)) if a.path == b.path => {

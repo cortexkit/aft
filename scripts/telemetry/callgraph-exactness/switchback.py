@@ -71,7 +71,7 @@ def run_case(args, name, source, a_ref, b_ref):
     exact = {"cold_build": False, "changed_paths": 0, "resolved": 0, "sites_resolved": 0}
     try:
         switch(root, folder, a)
-        runs.append(probe(args, candidate, "cold", root, store, a_cold, args.threads))
+        runs.append(probe(args, candidate, "step-cold", root, store, folder / "prime-a", args.threads))
         switch(root, folder, b)
         runs.append(probe(args, candidate, "step-cold", root, store, folder / "b-cold", args.threads))
         kept = list((store / "kept").glob("*/graph.seg"))
@@ -81,6 +81,9 @@ def run_case(args, name, source, a_ref, b_ref):
         result["kept_manifest_bytes"] = (kept[0].parent / "manifest").stat().st_size
 
         runs.append(refreshed(args, candidate, root, folder, "back", store, a, exact))
+        # Use the same physical checkout visit on both sides. Unread text
+        # members can carry inode-based keys rather than content hashes.
+        runs.append(probe(args, candidate, "cold", root, folder / "a-reference-store", a_cold, args.threads))
         back = folder / "back-snapshot"
         runs.append(probe(args, candidate, "snapshot", root, store, back, args.threads, a_cold))
         compare(a_cold, back)

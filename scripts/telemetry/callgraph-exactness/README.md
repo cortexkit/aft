@@ -143,7 +143,9 @@ return to A, the reverse role swap back to B, and a return to A advanced by
 three commits to a witness file. Exact returns must resolve zero files; the
 near return must refresh from the kept state without a cold build. It compares
 the folded and decoded results with cold builds using the same comparator as
-`run.py`. Pass `--baseline PROBE --timing-case NAME` to time the same A → B → A
+`run.py`. Each cold reference is built from the same visit to the working tree
+as the restored graph, so stat-only text keys refer to the same files.
+Pass `--baseline PROBE --timing-case NAME` to time the same A → B → A
 sequence without retention in the same job. Both binaries must support the
 test-only `step-cold` and `step-refresh` modes; when building a pre-retention
 baseline, copy `crates/aft-index/src/data_layer/checkout/exactness.rs` into
