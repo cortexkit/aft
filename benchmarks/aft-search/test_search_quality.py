@@ -963,6 +963,7 @@ class EngineUnwiredGateTests(unittest.TestCase):
 
     def test_split_preserves_ranking_fence_at_each_moved_owner(self) -> None:
         source = "crates/aft/src/"
+        base = "crates/aft-base/src/"
         engine = "crates/aft-engine/src/"
         index = "crates/aft-index/src/"
         tools = "crates/aft-tools/src/"
@@ -973,8 +974,10 @@ class EngineUnwiredGateTests(unittest.TestCase):
             (semantic + "mod.rs", engine_state + "mod.rs"),
             (semantic + "exact_lane.rs", engine + "search_index/exact_lane.rs"),
             (semantic + "plan_table.rs", engine + "search_b2/plan_table.rs"),
-            (source + "query_shape.rs", "crates/aft-base/src/query_shape.rs"),
-            (source + "semantic_index.rs", "crates/aft-base/src/ort_pin.rs"),
+            (source + "query_shape.rs", index + "query_shape.rs"),
+            (base + "query_shape.rs", index + "query_shape.rs"),
+            (source + "semantic_index.rs", index + "ort_pin.rs"),
+            (base + "ort_pin.rs", index + "ort_pin.rs"),
             (source + "parser.rs", "crates/aft-parse/src/parser.rs"),
             (source + "parser.rs", "crates/aft-parse/src/parser/file_language.rs"),
             (source + "parser.rs", "crates/aft-base/src/lang_id.rs"),

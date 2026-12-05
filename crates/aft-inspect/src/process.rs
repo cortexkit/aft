@@ -1,4 +1,4 @@
-pub use crate::process_identity::ProcessIdentity;
+pub use aft_base::process_identity::ProcessIdentity;
 /// Shared process-termination helpers for both foreground bash and background
 /// bash tasks. Extracted to avoid duplication between `commands/bash.rs` and
 /// `bash_background/registry.rs`.
@@ -25,7 +25,7 @@ pub const LIVE_DESCENDANT_NAME_CAP: usize = 64;
 /// Appended to a member's shown command when it had arguments AFT left out.
 pub const OMITTED_ARGUMENTS_MARKER: &str = "…";
 
-pub use crate::protocol::{LiveDescendant, LiveDescendantsUnavailable};
+pub use aft_base::protocol::{LiveDescendant, LiveDescendantsUnavailable};
 
 /// One check of a task's process group.
 #[derive(Debug, Clone)]
@@ -353,7 +353,7 @@ fn safe_name(name: &str) -> String {
         cut.push('…');
         cut
     };
-    crate::log_redact::aft_redactor(&name).into_owned()
+    aft_base::log_redact::aft_redactor(&name).into_owned()
 }
 
 /// The command shown for a group member: its executable name, plus
@@ -572,7 +572,8 @@ pub fn is_running_in_group(identity: &ProcessIdentity, pgid: i32) -> bool {
     let matches = if identity.native_birth.is_some() {
         ProcessIdentity::of(identity.pid).is_some_and(|current| identity.same_process(&current))
     } else {
-        crate::process_identity::process_start_time_ms(identity.pid) == Some(identity.started_at_ms)
+        aft_base::process_identity::process_start_time_ms(identity.pid)
+            == Some(identity.started_at_ms)
     };
     matches && process_group_of(identity.pid) == Some(pgid)
 }
@@ -852,9 +853,9 @@ fn macos_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
 }
 
 #[cfg(target_os = "macos")]
-use crate::fs_lock::macos_kinfo;
+use aft_base::fs_lock::macos_kinfo;
 #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-use crate::fs_lock::{MacosKinfo, P_WEXIT, SZOMB};
+use aft_base::fs_lock::{MacosKinfo, P_WEXIT, SZOMB};
 
 #[cfg(target_os = "macos")]
 fn macos_argv(pid: u32) -> Option<Vec<String>> {
@@ -1158,8 +1159,8 @@ pub fn terminate_pid(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub use crate::process_identity::is_process_alive;
-use crate::process_identity::{probe_process, ProcessLiveness};
+pub use aft_base::process_identity::is_process_alive;
+use aft_base::process_identity::{probe_process, ProcessLiveness};
 
 #[cfg(test)]
 mod tests {
@@ -1360,7 +1361,7 @@ pub fn recorded_process_liveness(pid: u32, task_started_at_ms: u64) -> ProcessLi
 
 fn recorded_process_probe(pid: u32, task_started_at_ms: u64) -> (ProcessLiveness, bool) {
     recorded_process_probe_with(probe_process(pid), task_started_at_ms, || {
-        crate::process_identity::process_start_time_ms(pid)
+        aft_base::process_identity::process_start_time_ms(pid)
     })
 }
 
@@ -1432,7 +1433,7 @@ mod macos_zombie_tests {
         let info = macos_kinfo(child.id()).expect("a zombie is still readable");
         assert_eq!(info.state, SZOMB, "the killed child must read as a zombie");
         assert!(info.has_exited(), "a zombie has exited");
-        assert_eq!(info.exit_state(), crate::fs_lock::MacosExitState::Zombie);
+        assert_eq!(info.exit_state(), aft_base::fs_lock::MacosExitState::Zombie);
         assert!(
             info.started_at_us.is_some(),
             "the zombie retains its birth time"
@@ -1476,11 +1477,11 @@ fn an_exiting_process_counts_as_exited_before_it_is_a_zombie() {
     };
     assert_eq!(
         exiting.exit_state(),
-        crate::fs_lock::MacosExitState::Exiting
+        aft_base::fs_lock::MacosExitState::Exiting
     );
     assert_eq!(
         running.exit_state(),
-        crate::fs_lock::MacosExitState::NotExiting
+        aft_base::fs_lock::MacosExitState::NotExiting
     );
     assert!(
         exiting.has_exited(),

@@ -8,7 +8,7 @@
 //!   - `walk` (Bounding): the walk was otherwise truncated or skipped a mount
 //!   - `cap` (Selecting): `DEFAULT_MAX_RESULTS` or the rendered list-body byte budget
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 pub const GLOB_LIST_ID: &str = "payload.files";
 pub const GLOB_UNIT: Unit = Unit::Files;

@@ -114,7 +114,6 @@ pub(crate) use aft_base::error;
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
 pub(crate) use aft_base::file_identity;
-pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::gh_shim_paths;
 pub(crate) use aft_base::git_head;
 pub(crate) use aft_base::git_probe;
@@ -129,7 +128,6 @@ pub(crate) use aft_base::large_read_counts;
 #[cfg(unix)]
 pub(crate) use aft_base::launch_fds;
 pub(crate) use aft_base::list_envelope;
-pub(crate) use aft_base::list_surfaces;
 pub(crate) use aft_base::log_ctx;
 pub(crate) use aft_base::ndjson_text;
 pub(crate) use aft_engine::database_open;
@@ -165,6 +163,7 @@ pub(crate) use aft_engine::memory;
 #[cfg(test)]
 pub(crate) use aft_engine::memory_census;
 pub(crate) use aft_engine::native_route;
+pub(crate) use aft_index::list_surfaces;
 pub(crate) use aft_parse::fuzzy_match;
 #[cfg(test)]
 mod nested_worktree_tests;
@@ -181,7 +180,6 @@ pub(crate) use aft_base::process_io;
 pub(crate) use aft_base::project_walk;
 pub(crate) use aft_base::protocol;
 pub(crate) use aft_base::pty_render;
-pub(crate) use aft_base::query_shape;
 #[cfg(test)]
 pub(crate) use aft_base::walk_profile;
 pub(crate) use aft_engine::os_metadata;
@@ -197,6 +195,7 @@ pub(crate) use aft_engine::project_content;
 pub(crate) use aft_engine::provisional_identity_retry;
 pub(crate) use aft_engine::reader_floor;
 pub(crate) use aft_engine::repeat_state;
+pub(crate) use aft_index::query_shape;
 pub mod response_finalize;
 pub(crate) use aft_engine::revision_read;
 pub(crate) use aft_engine::root_cache;
@@ -251,8 +250,6 @@ pub(crate) use aft_net::url_fetch;
 pub(crate) use aft_base::windows_command;
 #[cfg(any(test, windows))]
 pub(crate) use aft_base::windows_path;
-#[cfg(any(test, unix))]
-pub(crate) use aft_base::worker_jail_canary;
 
 #[cfg(all(test, target_os = "linux"))]
 mod daemon_heap_probe;

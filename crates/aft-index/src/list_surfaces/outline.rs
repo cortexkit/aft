@@ -1,16 +1,16 @@
 //! Outline list surface adapter.
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
-/// Measure trailer byte length for outline envelopes by wrapping `crate::list_envelope::measure_trailer_len`.
+/// Measure trailer byte length for outline envelopes by wrapping `aft_base::list_envelope::measure_trailer_len`.
 #[inline]
-pub fn outline_trailer_byte_len(envelope: &crate::list_envelope::ListEnvelope) -> usize {
-    crate::list_envelope::measure_trailer_len(envelope)
+pub fn outline_trailer_byte_len(envelope: &aft_base::list_envelope::ListEnvelope) -> usize {
+    aft_base::list_envelope::measure_trailer_len(envelope)
 }
 
 /// Authorized call-site for `measure_trailer_len` (R13).
 #[inline]
-pub fn outline_measure_trailer_len(envelope: &crate::list_envelope::ListEnvelope) -> usize {
+pub fn outline_measure_trailer_len(envelope: &aft_base::list_envelope::ListEnvelope) -> usize {
     outline_trailer_byte_len(envelope)
 }
 

@@ -5,13 +5,13 @@ use aft::commands::glob::handle_glob;
 use aft::config::Config;
 use aft::context::AppContext;
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::glob::{
-    build_glob_envelope, build_glob_envelope_with_time_limit, DEFAULT_MAX_RESULTS, GLOB_LIST_ID,
-    GLOB_NARROW, GLOB_UNIT,
-};
 use aft::parser::TreeSitterProvider;
 use aft::protocol::{RawRequest, Response};
 use aft::subc_format::{format_response_with_context, report_rendered_row_count, FormatContext};
+use aft_index::list_surfaces::glob::{
+    build_glob_envelope, build_glob_envelope_with_time_limit, DEFAULT_MAX_RESULTS, GLOB_LIST_ID,
+    GLOB_NARROW, GLOB_UNIT,
+};
 use serde_json::{json, Value};
 
 fn glob_request(params: Value) -> RawRequest {

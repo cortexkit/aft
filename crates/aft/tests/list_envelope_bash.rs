@@ -11,11 +11,6 @@ use std::time::{Duration, Instant};
 pub(crate) mod test_helpers;
 
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::bash::{
-    append_envelope_trailer, build_bash_output_envelope, build_envelope_from_output,
-    count_output_lines, wire_key, LIST_ID, NARROW, REASON, REASON_KIND, UNIT, WIRE_KEY,
-};
-use aft::list_surfaces::{ReasonKind, EXCLUSIONS, LIST_SURFACES};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
@@ -23,6 +18,11 @@ use aft_compress::compress::builtin_filters;
 use aft_compress::compress::caps::DropClass;
 use aft_compress::compress::compress_with_registry_exit_code;
 use aft_compress::compress::toml_filter::build_registry;
+use aft_index::list_surfaces::bash::{
+    append_envelope_trailer, build_bash_output_envelope, build_envelope_from_output,
+    count_output_lines, wire_key, LIST_ID, NARROW, REASON, REASON_KIND, UNIT, WIRE_KEY,
+};
+use aft_index::list_surfaces::{ReasonKind, EXCLUSIONS, LIST_SURFACES};
 use serde_json::Value;
 #[cfg(unix)]
 use test_helpers::{user_config, AftProcess};

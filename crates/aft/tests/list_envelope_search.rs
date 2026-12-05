@@ -1,11 +1,11 @@
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::search::{
-    attach_projected_search_envelope, SEARCH_COMMAND, SEARCH_LIST_ID, SEARCH_WIRE_KEY,
-};
-use aft::list_surfaces::{find_surface, ReasonKind};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_index::list_surfaces::search::{
+    attach_projected_search_envelope, SEARCH_COMMAND, SEARCH_LIST_ID, SEARCH_WIRE_KEY,
+};
+use aft_index::list_surfaces::{find_surface, ReasonKind};
 use serde_json::{json, Value};
 
 fn fixture_search_envelope(

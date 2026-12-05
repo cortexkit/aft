@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
+use aft_index::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
 
 #[path = "list_envelope/test_source_exclusions.rs"]
 mod test_source_exclusions;

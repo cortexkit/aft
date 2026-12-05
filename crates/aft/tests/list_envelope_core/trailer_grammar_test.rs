@@ -1,5 +1,5 @@
 use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::{find_surface, LIST_SURFACES};
+use aft_index::list_surfaces::{find_surface, LIST_SURFACES};
 
 #[test]
 fn trailer_grammar_exact_with_narrow() {

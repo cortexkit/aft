@@ -411,7 +411,7 @@ fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
 fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
     if let Some(aft::sandbox_profile::WorkerGhFence::Canary { paths }) = &profile.worker_gh_fence {
         for path in paths {
-            aft::worker_jail_canary::verify_denied_after_apply(path)
+            aft_github::worker_jail_canary::verify_denied_after_apply(path)
                 .map_err(SandboxLaunchError::unavailable)?;
         }
     }

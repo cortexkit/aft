@@ -177,7 +177,7 @@ pub fn extract_content_tokens(text: &str) -> Vec<String> {
 /// and exits as soon as every requested token has been observed.
 pub fn contains_all_content_tokens(text: &str, tokens: &[String]) -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    crate::search_hot_path_measurements::record(|counts| counts.token_scans += 1);
+    aft_base::search_hot_path_measurements::record(|counts| counts.token_scans += 1);
     if tokens.is_empty() {
         return false;
     }
@@ -206,7 +206,7 @@ pub fn minimum_content_token_window(text: &str, tokens: &[String]) -> Option<usi
     let mut best = None;
     for (line_index, line) in text.lines().enumerate() {
         #[cfg(any(test, feature = "test-support"))]
-        crate::search_hot_path_measurements::record(|counts| counts.token_lines_scanned += 1);
+        aft_base::search_hot_path_measurements::record(|counts| counts.token_lines_scanned += 1);
         for found in IDENTIFIER_TOKEN_RE.find_iter(line) {
             let word = found.as_str();
             let lower = if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -293,7 +293,7 @@ pub fn pre_tier_exempt(query: &str) -> Option<&'static str> {
 }
 
 pub fn looks_like_regex(query: &str) -> bool {
-    crate::pattern_compile::detect_unsupported_features(query).is_some()
+    aft_base::pattern_compile::detect_unsupported_features(query).is_some()
         || tier_a_regex_signal(query)
         || tier_b_character_class(query)
         || tier_c_adjacent_meta(query)
@@ -1274,7 +1274,7 @@ mod hot_path_tests {
         let text = format!("alpha\n{}beta\n", "unrelated\n".repeat(1000));
         minimum_content_token_window("warmup", &tokens);
         let (actual, allocations) =
-            crate::test_allocations::count(|| minimum_content_token_window(&text, &tokens));
+            aft_base::test_allocations::count(|| minimum_content_token_window(&text, &tokens));
         assert_eq!(actual, None);
         assert!(
             allocations < 64,

@@ -1,4 +1,4 @@
-use aft::query_shape::{classify, extract_tokens, QueryKind};
+use aft_index::query_shape::{classify, extract_tokens, QueryKind};
 
 fn tokens(query: &str) -> Vec<String> {
     let shape = classify(query);

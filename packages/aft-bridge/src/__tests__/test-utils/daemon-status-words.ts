@@ -19,7 +19,7 @@ const DAEMON_SEMANTIC_INDEX_SOURCE = join(
 );
 const ONNX_RUNTIME_PIN_SOURCE = join(
   import.meta.dir,
-  "../../../../../crates/aft-base/src/ort_pin.rs",
+  "../../../../../crates/aft-index/src/ort_pin.rs",
 );
 
 function readDaemonSource(): string {

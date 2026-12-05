@@ -794,8 +794,8 @@ mod tests {
     fn worker_profiles_preserve_keychain_canary_and_gh_config_denies_together() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let canary_dir = home.join(aft::worker_jail_canary::CANARY_DIR_FROM_HOME);
-        let canary = canary_dir.join(aft::worker_jail_canary::CANARY_FILE);
+        let canary_dir = home.join(aft_github::worker_jail_canary::CANARY_DIR_FROM_HOME);
+        let canary = canary_dir.join(aft_github::worker_jail_canary::CANARY_FILE);
         let gh_config = home.join(".config/gh");
         let mut profile = SandboxProfile::build(
             vec![home.to_path_buf()],
@@ -947,7 +947,7 @@ mod tests {
         let paths = ["/Users/account", "/Users/daemon"].map(|home| {
             std::path::PathBuf::from(format!(
                 "{home}/{}/canary",
-                aft::worker_jail_canary::CANARY_DIR_FROM_HOME
+                aft_github::worker_jail_canary::CANARY_DIR_FROM_HOME
             ))
         });
         let dirs = paths

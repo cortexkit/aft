@@ -1,5 +1,5 @@
-use aft_base::fleet_status::tests::RejectingConsumer;
-use aft_base::fleet_status::*;
+use aft_github::fleet_status::tests::RejectingConsumer;
+use aft_github::fleet_status::*;
 use std::{path::Path, sync::Arc};
 
 #[tokio::test(start_paused = true)]

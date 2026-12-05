@@ -4,6 +4,10 @@
 |---|---|---|
 | Output compression, filter registry and built-in TOML filters | `aft-compress::compress` | `AppContext` owns the shared filter registry for the project. `aft_engine::compress` remains a compatibility re-export. |
 | URL fetching, secret consent and the local secret proxy | `aft_net::{url_fetch, secret, secret_proxy}` | `aft_engine` and `aft` still expose all three modules; the daemon consent adapter stays in `aft-subc`. |
+| List surfaces, search query shapes and ONNX Runtime pinning | `aft_index::{list_surfaces, query_shape, ort_pin}` | The engine re-exports these modules. The shared envelope type stays in `aft_base::list_envelope`. |
+| Fleet status and the worker jail canary | `aft_github::{fleet_status, worker_jail_canary}` | The engine re-exports both modules. |
+| Shared process lifecycle | `aft_inspect::process` | The shell also uses it for background processes; the shared process identity type stays in `aft_base::process_identity`. |
+| ENGRAM storage catalog | `aft_engine::engram_catalog` | The engine writes the catalog at storage lifecycle boundaries; `aft` re-exports it. |
 
 The engine owns the late-result bus and its notice-view readiness gate. It
 tracks durable acknowledgments for the `nv1:` entries in the existing view

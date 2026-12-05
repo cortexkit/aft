@@ -1,7 +1,7 @@
 //! Callgraph list surface registrations and envelope helpers.
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use crate::list_surfaces::{ReasonEntry, ReasonKind, SurfaceEntry};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 pub const HUB_SUMMARY_THRESHOLD: usize = 20;
 pub const HUB_SUMMARY_LIMIT: usize = 15;

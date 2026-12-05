@@ -252,7 +252,7 @@ mod status_emitter_tests {
             vec![],
         );
         ctx.lsp().certify_diagnostic_content_for_test(&file);
-        let (client, mut fleet_rx) = crate::fleet_status::FleetStatusClient::dial_channel(2);
+        let (client, mut fleet_rx) = aft_github::fleet_status::FleetStatusClient::dial_channel(2);
         ctx.install_fleet_status_client(Some(client));
         let mut first = String::from("first");
         let mut response = crate::protocol::Response::success("status", serde_json::json!({}));

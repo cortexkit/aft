@@ -30,7 +30,7 @@
 //! - Narrow: `&["topK", "scope", "sections"]`.
 //! - Unit: `Unit::Items`.
 
-use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use serde_json::{Map, Value};
 
 /// Command name associated with inspect in the surface registry.
@@ -117,7 +117,7 @@ pub fn attach_inspect_page_envelope(
 pub fn render_inspect_envelope_trailer(envelope: &ListEnvelope, list_key: &str) -> Option<String> {
     let wire_key = derive_inspect_wire_key(list_key);
     let data = serde_json::json!({ wire_key: envelope });
-    let text = crate::ndjson_text::build_ndjson_text(
+    let text = aft_base::ndjson_text::build_ndjson_text(
         "",
         &data,
         Some(&format!("payload.details.{list_key}")),

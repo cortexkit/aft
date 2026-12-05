@@ -25,11 +25,13 @@ pub mod grammar;
 pub mod grep_executor;
 #[doc(hidden)]
 pub mod large_read;
+pub mod list_surfaces;
 pub mod local_embed;
 #[doc(hidden)]
 pub mod luau;
 pub mod memory_census;
 pub mod ort_pin;
+pub mod query_shape;
 pub mod search_b2;
 pub mod search_index;
 pub mod search_state;

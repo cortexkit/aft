@@ -2730,7 +2730,7 @@ fn native_available() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let home = aft::worker_jail_canary::account_home()
+        let home = aft_github::worker_jail_canary::account_home()
             .expect("resolve account home for worker canary probe");
         if let Err(error) = account_home_canary_writable(&home) {
             let reason = format!(
@@ -2754,7 +2754,7 @@ fn account_home_canary_writable(home: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    let canary = aft::worker_jail_canary::dir_for_home(home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(home);
     // Canary preparation creates missing parents; probe the nearest existing
     // directory without creating anything in the account's real home.
     for ancestor in canary.ancestors() {
@@ -2796,7 +2796,7 @@ fn worker_canary_preflight_accepts_missing_and_existing_directories_without_writ
     account_home_canary_writable(&home).unwrap();
     assert!(!home.exists());
 
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     account_home_canary_writable(&home).unwrap();
     assert!(std::fs::read_dir(&canary).unwrap().next().is_none());
@@ -2809,7 +2809,7 @@ fn worker_canary_preflight_accepts_owned_readonly_canary_without_chmod() {
 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     // SAFETY: geteuid takes no arguments and has no preconditions.
     assert_eq!(std::fs::metadata(&canary).unwrap().uid(), unsafe {
@@ -2836,7 +2836,7 @@ fn worker_canary_preflight_does_not_repair_readonly_ancestor() {
     }
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     let parent = canary.parent().unwrap();
     std::fs::create_dir_all(parent).unwrap();
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();

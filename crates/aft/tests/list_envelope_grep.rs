@@ -4,13 +4,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::grep::{
-    build_grep_envelope, build_grep_envelope_from_parts, COMMAND, LIST_ID, NARROW, UNIT,
-};
-use aft::list_surfaces::{find_surface, ReasonKind};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, rendered_grep_match_count, FormatContext};
+use aft_index::list_surfaces::grep::{
+    build_grep_envelope, build_grep_envelope_from_parts, COMMAND, LIST_ID, NARROW, UNIT,
+};
+use aft_index::list_surfaces::{find_surface, ReasonKind};
 use serde_json::Value;
 
 fn fixtures_dir() -> PathBuf {
@@ -107,7 +107,7 @@ fn wire_key_is_matches_list_envelope() {
 
 #[test]
 fn grep_ignore_disclosure_has_an_independent_bounded_path_list() {
-    use aft::list_surfaces::grep::{
+    use aft_index::list_surfaces::grep::{
         build_ignored_entries_envelope, IGNORED_LIST_ID, IGNORED_NARROW, IGNORED_UNIT,
     };
     let surface = find_surface("grep", "", IGNORED_LIST_ID).unwrap();

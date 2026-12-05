@@ -350,7 +350,7 @@ fn main() {
     // Record ORT_DYLIB_PATH as the spawner passed it, before anything in this
     // process can export its own value: only a spawn-time value is an operator
     // override of the ONNX Runtime library pin.
-    aft::ort_pin::capture_spawn_ort_dylib_path();
+    aft_index::ort_pin::capture_spawn_ort_dylib_path();
 
     // `gh` is a compatibility entry point for the upstream GitHub CLI. Handle
     // it before scanning AFT's global arguments; otherwise `gh --version` would
@@ -600,7 +600,7 @@ fn main() {
         // daemon with, so it loads only an ONNX Runtime it could hash first
         // (see ort_pin), never one found by bare name on the loader search path.
         startup_phase("ort_pin_start");
-        aft::ort_pin::require_pinned_onnx_runtime();
+        aft_index::ort_pin::require_pinned_onnx_runtime();
         startup_phase("ort_pin_done");
         // A single AppContext serves the attached routes (N=1); subc tool calls
         // are routed through the per-actor executor once the first route binds.
@@ -731,7 +731,7 @@ fn main() {
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
     // Same catalog as in subc mode, written before the first request.
-    aft::engram_catalog::refresh_catalog(&ctx.storage_dir());
+    aft_engine::engram_catalog::refresh_catalog(&ctx.storage_dir());
     ctx.set_daemonless_query_mode(true);
     let registry = RuntimeRegistry::standalone(app, ctx);
     // P3-02 slice 2: signal handling aggregates all per-actor

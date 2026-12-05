@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn late_result_bus_first_open_refreshes_engram_catalog_once() {
-        let (_fixture, storage) = aft_base::engram_catalog::tests::storage_root();
+        let (_fixture, storage) = crate::engram_catalog::tests::storage_root();
         let database = SharedDatabase {
             app: App::default_shared(),
             path: storage.join("aft.db"),
