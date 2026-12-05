@@ -66,6 +66,7 @@ pub(super) fn observe(f: &Fixture) -> Result<i32> {
             (Deny, BASE),
             (Allow, PRIVATE),
             (Allow, HOST),
+            (Deny, HOST),
             (Allow, BOTH),
         ] {
             for mode in ["loopback-self", "loopback-split"] {
