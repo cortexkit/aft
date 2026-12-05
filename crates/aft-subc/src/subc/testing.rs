@@ -222,7 +222,7 @@ pub mod provider {
         pub use super::super::super::remote_policy::{
             confined, lookup, policy_unavailable, source,
         };
-        pub use super::super::remote_policy::key;
+        pub use super::super::remote_policy::{catalog, key};
     }
 
     pub mod tool_provider {
