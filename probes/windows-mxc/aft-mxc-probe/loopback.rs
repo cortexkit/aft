@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 use std::{fs, thread};
 
-use anyhow::{ensure, Context};
+use anyhow::ensure;
 use mxc_sdk::v1::{
     ContainerRequest, Containment, NetworkAction, NetworkIngressPolicy, NetworkRuntimeConfig,
 };
