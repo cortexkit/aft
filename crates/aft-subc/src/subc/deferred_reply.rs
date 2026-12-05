@@ -245,7 +245,7 @@ fn prepare(
     }))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub async fn deliver_resolved_subc_response(
     tx: &WriterSender,
     resolved: ResolvedSubcResponse,

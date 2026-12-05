@@ -1690,7 +1690,7 @@ pub(super) fn admit_pinned_mode(
 /// standard `edit`, which takes find-and-replace and symbol arguments rather
 /// than a hashline patch.
 #[cfg(test)]
-pub fn admit(
+pub(super) fn admit(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
     scoped_route: bool,
     disabled: &[String],
@@ -1968,54 +1968,54 @@ pub struct LedgerEdge {
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
     attachers: attach::Attachers,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     handoff_gate: Option<std::sync::Arc<AdmissionHandoffGate>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
 pub struct AdmissionHandoffGate {
-    pub(super) entered: tokio::sync::Notify,
-    pub(super) release: tokio::sync::Notify,
-    pub(super) recorded_result: bool,
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub recorded_result: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 tokio::task_local! {
-    pub(super) static TEST_ADMISSION_HANDOFF: std::sync::Arc<AdmissionHandoffGate>;
+    pub static TEST_ADMISSION_HANDOFF: std::sync::Arc<AdmissionHandoffGate>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     // For cloned request JSON and permission arguments, count encoded bytes,
     // not estimated heap allocations. Response-body copies count vector lengths.
     // Include the request clone used to construct the owned ToolCallRequest.
-    static KEYED_COPY_BYTES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    pub static KEYED_COPY_BYTES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 fn copy_call_json(value: &Value, kind: usize) -> Value {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     KEYED_COPY_BYTES.with(|work| {
         let mut bytes = work.get();
         bytes[kind] += serde_json::to_vec(value).unwrap().len();
         work.set(bytes);
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = kind;
     value.clone()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     // Counts the ledger proxy's JSON parses of outgoing frame bodies.
-    static PROXY_BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static PROXY_BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An outgoing body as the ledger proxy reads it, parsed on first use and at
 /// most once per frame (`Null` when it is not JSON).
 fn proxy_body<'a>(parsed: &'a mut Option<Value>, body: &[u8]) -> &'a Value {
     parsed.get_or_insert_with(|| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         PROXY_BODY_PARSES.with(|parses| parses.set(parses.get() + 1));
         serde_json::from_slice(body).unwrap_or(Value::Null)
     })
@@ -2059,7 +2059,7 @@ fn held_mark(
 }
 
 fn copy_terminal_body(body: &[u8]) -> Vec<u8> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     KEYED_COPY_BYTES.with(|work| {
         let mut bytes = work.get();
         bytes[2] += body.len();
@@ -2631,7 +2631,7 @@ impl LedgerEdge {
                 ready,
                 yield_admission_wait,
                 attachers: Default::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 handoff_gate: TEST_ADMISSION_HANDOFF.try_with(Clone::clone).ok(),
             }),
             receiver,
@@ -3092,7 +3092,7 @@ impl LedgerEdge {
                     // admission check above and the send stay one step on the
                     // frame loop's single-threaded runtime.
                     admission_gate().await;
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if let Some(gate) = edge
                         .handoff_gate
                         .as_ref()
@@ -3272,7 +3272,7 @@ impl LedgerEdge {
                     }
                 }
                 Ok((Admission::Repeat(row), _)) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if let Some(gate) = edge
                         .handoff_gate
                         .as_ref()

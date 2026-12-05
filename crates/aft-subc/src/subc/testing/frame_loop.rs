@@ -104,9 +104,9 @@ pub mod scope_describe {
     pub use super::super::super::scope_describe::{
         describe_answer_ends_scope, describe_timeout, finish_confirmed_end,
         finish_confirmed_end_with, finish_fenced_notice, poll_interval, revoke,
-        start_with_scope_source, start_with_scope_source_and_notifier, timing, work_scopes,
-        CompletedEnds, EndedScope, ScopeDescribes, ScopeRevokeResult, TestGrantSweep,
-        COMPLETED_END_CAP, COMPLETED_END_TTL,
+        start_with_scope_source, start_with_scope_source_and_notifier,
+        start_with_scope_source_impl, timing, work_scopes, CompletedEnds, EndedScope,
+        ScopeDescribes, ScopeRevokeResult, TestGrantSweep, COMPLETED_END_CAP, COMPLETED_END_TTL,
     };
     pub mod remote {
         pub use super::super::super::super::scope_describe::remote::{
@@ -124,6 +124,10 @@ pub mod scope_watch {
     pub use super::super::super::scope_watch::{
         Inventory, Verifications, Watches, BACKSTOP, DEBOUNCE, VERIFY_INTERVAL,
     };
+    pub use super::super::scope_watch::{Coverage, Key, Source};
+}
+pub mod speech_startup {
+    pub use super::super::super::speech_startup::{readiness, Readiness};
 }
 pub use super::super::shutdown::{
     close_daemon_connection, module_loop_exit_result, note_fatal_panic_response, DAEMON_CLOSE_WAIT,
@@ -140,8 +144,9 @@ pub use super::super::task_scope_runtime::{
 };
 pub mod tool_provider {
     pub use super::super::super::tool_provider::{
-        admit, kill_withdrawn_call, ledger_refusal_result, prepare_admission, AdmissionHandoffGate,
-        LedgerCall, LedgerWait, WithdrawKill,
+        kill_withdrawn_call, ledger_refusal_result, prepare_admission, AdmissionHandoffGate,
+        LedgerCall, LedgerWait, WithdrawKill, KEYED_COPY_BYTES, PROXY_BODY_PARSES,
+        TEST_ADMISSION_HANDOFF,
     };
 }
 pub mod wire {

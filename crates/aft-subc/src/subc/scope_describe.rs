@@ -116,11 +116,11 @@ pub struct ScopeDescribes {
     goodbye: mpsc::UnboundedSender<ScopeStamp>,
     routed: Arc<StdMutex<RoutedScopes>>,
     observed: mpsc::UnboundedSender<ScopeStamp>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     iterations: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     verification_reconciles: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     completed: Arc<StdMutex<CompletedEnds>>,
 }
 
@@ -142,9 +142,9 @@ pub fn start_for_speech(
         move || work_scopes(executor.clone(), watched_runs.clone()),
         Some(speech),
         Some(run_scopes),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         None,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         None,
     )
 }
@@ -190,8 +190,8 @@ type ProbeGroup = Vec<(scope_watch::Key, ScopeStamp, bool)>;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub struct TestGrantSweep {
-    control: Arc<readiness::DaemonControl>,
-    start: tokio::sync::oneshot::Receiver<()>,
+    pub control: Arc<readiness::DaemonControl>,
+    pub start: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -212,9 +212,9 @@ pub fn start(
         move || work_scopes(executor.clone(), watched_runs.clone()),
         None,
         Some(run_scopes),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         None,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         None,
     )
 }
@@ -273,15 +273,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_with_scope_source_impl<F, Fut>(
+pub fn start_with_scope_source_impl<F, Fut>(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     interval: Duration,
     scope_source: F,
     speech: Option<super::speech_startup::Readiness>,
     run_scopes: Option<Arc<super::run_scope::RunScopes>>,
-    #[cfg(test)] test_grant_sweep: Option<TestGrantSweep>,
-    #[cfg(test)] unnotified_source: Option<Notify>,
+    #[cfg(any(test, feature = "test-hooks"))] test_grant_sweep: Option<TestGrantSweep>,
+    #[cfg(any(test, feature = "test-hooks"))] unnotified_source: Option<Notify>,
 ) -> (
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
@@ -296,19 +296,19 @@ where
     let (ended, receiver) = mpsc::unbounded_channel();
     let routed = Arc::new(StdMutex::new(RoutedScopes::default()));
     let completed = Arc::new(StdMutex::new(CompletedEnds::default()));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let iterations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let verification_reconciles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handle = ScopeDescribes {
         goodbye,
         routed: routed.clone(),
         observed,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         iterations: iterations.clone(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         verification_reconciles: verification_reconciles.clone(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         completed: completed.clone(),
     };
     #[cfg(test)]
@@ -331,7 +331,7 @@ where
         let sweep_control = control.clone();
         let sweep_executor = executor.clone();
         let mut grant_sweep = Box::pin(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let sweep_control = if let Some(sweep) = test_grant_sweep {
                 sweep.start.await.expect("start saved-grant sweep");
                 sweep.control
@@ -368,12 +368,12 @@ where
         let mut inventory = scope_watch::Inventory::default();
         let mut indexed = IndexedScopes::default();
         let notifier = scope_watch::notifier();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let notifier = unnotified_source.as_ref().unwrap_or(notifier);
         let revisions = || {
             // An isolated fake inventory never publishes a revision. Other
             // tests' process-wide changes must not hide its missing hint.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if unnotified_source.is_some() {
                 return [0; 4];
             }
@@ -386,7 +386,7 @@ where
         let mut schedule = None;
         let mut protected = scope_watch::Coverage::default();
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             iterations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let changed = notifier.notified();
             tokio::pin!(changed);
@@ -445,7 +445,7 @@ where
                     coverage.send_replace(next.clone());
                     protected = next;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 verification_reconciles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 verifications.reconcile(&watches.healthy_keys(), held_scopes);
             }

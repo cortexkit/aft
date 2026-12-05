@@ -160,7 +160,7 @@ impl Drop for Startup {
     }
 }
 
-pub(super) fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness) {
+pub fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness) {
     let shared = Arc::new(Shared::new(State::Starting));
     let ready = Readiness {
         shared: shared.clone(),

@@ -52,7 +52,7 @@ impl ConfigureTailLimits {
         admissions_per_tick: CONFIGURE_TAIL_ADMISSIONS_PER_TICK,
     };
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len();
 
 #[derive(Debug)]

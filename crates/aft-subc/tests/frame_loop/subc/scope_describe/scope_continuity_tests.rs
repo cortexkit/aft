@@ -78,11 +78,16 @@ impl Fixture {
             executor,
             Duration::from_millis(80),
             move || work_scopes(source_executor.clone(), watched_runs.clone()),
-            Some(crate::subc::speech_startup::Readiness::from_started_service_for_test(speech)),
+            Some(
+                crate::subc::speech_startup::Readiness::from_started_service_for_test(
+                    speech.clone(),
+                ),
+            ),
             Some(runs),
             grant_sweep,
             None,
         );
+        speech.set_end_notice(handle.speech_end_notice());
         let task = spawn_scoped(&ctx, &root, scope, "sleep 30");
         Self {
             _dir: dir,
