@@ -18,11 +18,11 @@ pub struct Event {
 }
 
 pub struct State {
-    epoch: String,
+    pub epoch: String,
     pub sequence: u64,
     pub rows: BTreeMap<String, Row>,
     pub status: Status,
-    events: VecDeque<Event>,
+    pub events: VecDeque<Event>,
 }
 
 impl State {

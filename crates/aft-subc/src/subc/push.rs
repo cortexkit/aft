@@ -78,7 +78,7 @@ impl ReliableIngress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ReplayKey {
+pub struct ReplayKey {
     pub(super) root: ProjectRootId,
     pub(super) principal: Option<String>,
     pub(super) harness: String,
@@ -620,7 +620,7 @@ pub(super) fn recover_registry_completions(
 }
 
 #[derive(Debug, Default)]
-pub(super) struct CompletedTaskIds {
+pub struct CompletedTaskIds {
     order: VecDeque<String>,
     set: HashSet<String>,
 }

@@ -20,16 +20,16 @@ use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub struct Subscription {
-    cancel: CancellationToken,
-    done: watch::Receiver<bool>,
+    pub cancel: CancellationToken,
+    pub done: watch::Receiver<bool>,
 }
 
 #[derive(Clone, Copy)]
 pub struct OperationLog {
-    op: &'static str,
-    caller: &'static str,
-    channel: u16,
-    started: Instant,
+    pub op: &'static str,
+    pub caller: &'static str,
+    pub channel: u16,
+    pub started: Instant,
 }
 
 impl OperationLog {
@@ -86,20 +86,20 @@ impl EndReason {
 }
 
 pub struct Service {
-    app: Arc<App>,
-    executor: Arc<Executor>,
-    state: RwLock<state::State>,
-    sources: RwLock<HashMap<String, ShellReader>>,
-    db_facts: RwLock<DbFacts>,
+    pub app: Arc<App>,
+    pub executor: Arc<Executor>,
+    pub state: RwLock<state::State>,
+    pub sources: RwLock<HashMap<String, ShellReader>>,
+    pub db_facts: RwLock<DbFacts>,
     changed: watch::Sender<u64>,
-    refresh_gate: Mutex<()>,
-    subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
-    draining: AtomicBool,
-    stop: CancellationToken,
+    pub refresh_gate: Mutex<()>,
+    pub subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
+    pub draining: AtomicBool,
+    pub stop: CancellationToken,
     #[cfg(any(test, feature = "test-hooks"))]
-    collect_calls: std::sync::atomic::AtomicU64,
+    pub collect_calls: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
-    driver_done: CancellationToken,
+    pub driver_done: CancellationToken,
 }
 
 pub fn now() -> u64 {
@@ -845,20 +845,20 @@ pub fn readiness(value: &Value) -> Readiness {
 
 #[derive(Clone, Default)]
 pub struct DbFacts {
-    key: Option<FactsKey>,
-    root_agents: BTreeMap<String, Vec<String>>,
-    truncated_roots: std::collections::BTreeSet<String>,
-    holders: HashMap<ScopeKey, GrantHolder>,
-    saved: Vec<crate::db::bash_tasks::BashTaskRow>,
-    saved_key: Option<(usize, u64, i64)>,
-    samples: ShellSnapshotCache,
+    pub key: Option<FactsKey>,
+    pub root_agents: BTreeMap<String, Vec<String>>,
+    pub truncated_roots: std::collections::BTreeSet<String>,
+    pub holders: HashMap<ScopeKey, GrantHolder>,
+    pub saved: Vec<crate::db::bash_tasks::BashTaskRow>,
+    pub saved_key: Option<(usize, u64, i64)>,
+    pub samples: ShellSnapshotCache,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct FactsKey {
-    revision: u64,
-    roots: std::collections::BTreeSet<String>,
-    db_identity: Option<usize>,
+    pub revision: u64,
+    pub roots: std::collections::BTreeSet<String>,
+    pub db_identity: Option<usize>,
 }
 
 // Root-agent associations are sidebar hints, not an exhaustive agent inventory.
@@ -866,12 +866,12 @@ pub struct FactsKey {
 pub const ROOT_ASSOCIATION_LIMIT: usize = 256;
 
 pub struct Collected {
-    rows: Vec<Row>,
-    status: Status,
-    sources: HashMap<String, ShellReader>,
-    db: DbFacts,
-    db_available: bool,
-    rows_refreshed: bool,
+    pub rows: Vec<Row>,
+    pub status: Status,
+    pub sources: HashMap<String, ShellReader>,
+    pub db: DbFacts,
+    pub db_available: bool,
+    pub rows_refreshed: bool,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

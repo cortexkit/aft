@@ -35,6 +35,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use subc_protocol::session::{ModuleControlCommand, ModuleControlRequest};
 use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };

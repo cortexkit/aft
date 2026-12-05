@@ -190,10 +190,15 @@ pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 pub mod shells_bash {
     use super::super as implementation;
 
+    impl implementation::health::DispatchPathMetrics {
+        pub fn snapshot_without_pending_binds_for_test(&self) -> serde_json::Value {
+            self.snapshot(&std::collections::HashMap::new())
+        }
+    }
+
     pub use implementation::active_calls::RouteDetachPolicy;
     pub use implementation::bash_route_fixture::call_v1_bash;
     pub use implementation::detached_replay::{PushBuffer, SessionIdentities};
-    pub use implementation::installed_routes::remove_route_channel;
     pub use implementation::management::ManagementIdentity;
     pub use implementation::management_dispatch::send_provider_error;
     pub use implementation::shell_route_fixtures::{
@@ -227,14 +232,20 @@ pub mod shells_bash {
 
     pub mod drain {
         pub use super::super::drain::*;
-        pub use super::implementation::drain::{BashDetachTarget, HeldBashCalls};
+        pub use super::implementation::drain::{
+            BashDetachTarget, BashHoldPhase, BashLoopAnswer, HeldBashCalls, ProgressLifetimeGuard,
+        };
     }
 
     pub mod push {
         #[cfg(unix)]
         pub use super::implementation::push::{
-            fan_out_reliable_push_frame, process_reliable_push_frame,
+            fan_out_reliable_push_frame, process_reliable_push_frame, CompletedTaskIds,
         };
+        #[cfg(unix)]
+        pub use super::implementation::push_subscriptions::RetryBuffer;
+        #[cfg(unix)]
+        pub use super::implementation::runner_notices::test_endpoint::capture;
     }
 
     pub mod stop_session {

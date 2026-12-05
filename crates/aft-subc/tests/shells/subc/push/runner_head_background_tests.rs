@@ -305,7 +305,7 @@ async fn assert_runner_head_background_hands_back(principal: &str, harness: &str
     let owner = route_key(1, 1);
     let routes = HashMap::from([(owner, route.clone())]);
     assert!(delivered_channels(&fixture.root, &routes, &completion).is_empty());
-    let capture = super::super::runner_notices::test_endpoint::capture(&task_id, true);
+    let capture = capture(&task_id, true);
     let metrics = DispatchPathMetrics::new();
     metrics
         .completion_delivery

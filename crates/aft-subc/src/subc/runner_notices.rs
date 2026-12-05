@@ -848,13 +848,13 @@ async fn runner_incarnation(
 
 enum CapabilityConsumer {
     Runner(SubcConsumer),
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     Endpoint(test_endpoint::Probe),
 }
 
 impl CapabilityConsumer {
     async fn connect(path: &Path, _address: &Address) -> Result<Self, ProbeFailure> {
-        #[cfg(test)]
+        #[cfg(any(test, all(unix, feature = "test-hooks")))]
         if let Some(probe) = test_endpoint::probe(_address) {
             return Ok(Self::Endpoint(probe));
         }
@@ -871,7 +871,7 @@ impl CapabilityConsumer {
     async fn incarnation(&self, module: &str) -> Result<RunnerIncarnation, ProbeFailure> {
         match self {
             Self::Runner(consumer) => runner_incarnation(consumer, module).await,
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             Self::Endpoint(probe) => Ok(probe.incarnation()),
         }
     }
@@ -884,7 +884,7 @@ impl CapabilityConsumer {
         let body = br#"{"method":"role.describe","params":{}}"#.to_vec();
         let consumer = match self {
             Self::Runner(consumer) => consumer,
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             Self::Endpoint(probe) => return probe.describe(address, &body),
         };
         let route = open_notice_route(consumer, address)
@@ -926,7 +926,7 @@ impl CapabilityConsumer {
             Self::Runner(consumer) => {
                 let _ = consumer.close().await;
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             Self::Endpoint(_) => {}
         }
     }
@@ -969,7 +969,7 @@ fn capability_address(address: &Address) -> Address {
 }
 
 async fn runner_capability(path: &Path, address: &Address, capability: &str) -> Option<bool> {
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     if let Some(supported) = test_endpoint::capability(address, capability) {
         return supported;
     }
@@ -1042,7 +1042,7 @@ fn role_versions() -> std::collections::BTreeMap<String, String> {
     )])
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub(super) mod test_endpoint {
     use super::*;
     struct Endpoint {
@@ -1073,14 +1073,14 @@ pub(super) mod test_endpoint {
     pub(super) fn contains(id: &str) -> bool {
         endpoints().lock().unwrap().contains_key(id)
     }
-    pub(in crate::subc) struct Received {
+    pub struct Received {
         pub harness: String,
         pub session: String,
         pub scope: Option<ScopeSelector>,
         pub request: Value,
         pub bytes: Vec<u8>,
     }
-    pub(in crate::subc) struct Capture {
+    pub struct Capture {
         key: String,
         pub receiver: std::sync::mpsc::Receiver<Received>,
         pub effects: Arc<AtomicU64>,
@@ -1156,7 +1156,7 @@ pub(super) mod test_endpoint {
             endpoints().lock().unwrap().remove(&self.key);
         }
     }
-    pub(in crate::subc) fn capture(task: &str, lose_response: bool) -> Capture {
+    pub fn capture(task: &str, lose_response: bool) -> Capture {
         let key = format!("aft:bash:{task}");
         let (sender, receiver) = std::sync::mpsc::channel();
         let effects = Arc::new(AtomicU64::new(0));
@@ -1817,7 +1817,7 @@ fn log_route_refusal(address: &Address, failure: &Failure) {
 }
 
 async fn call(path: &Path, address: &Address, body: Vec<u8>) -> Result<Vec<u8>, Outcome> {
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     if let Some(result) = test_endpoint::call(address, &body).await {
         return result;
     }
@@ -1963,7 +1963,7 @@ fn enqueue_inner(
         return false;
     }
     let path = CONNECTION.get().map(|path| path.read().unwrap().clone());
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let path = path
         .or_else(|| test_endpoint::contains(&format!("aft:bash:{_task_id}")).then(PathBuf::new));
     let Some(path) = path else {

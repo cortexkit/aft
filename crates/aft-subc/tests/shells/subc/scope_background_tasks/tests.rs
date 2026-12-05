@@ -70,11 +70,11 @@ async fn scope_background_tasks_spawn_records_answers_and_refusals() {
     .await
     .unwrap();
     assert_eq!(
-        metrics.snapshot(&HashMap::new())["scope_background_tasks"]["answered"],
+        metrics.snapshot_without_pending_binds_for_test()["scope_background_tasks"]["answered"],
         1
     );
     assert_eq!(
-        metrics.snapshot(&HashMap::new())["scope_background_tasks"]["refused"]
+        metrics.snapshot_without_pending_binds_for_test()["scope_background_tasks"]["refused"]
             ["scope_owner_mismatch"],
         1
     );

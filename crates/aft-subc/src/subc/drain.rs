@@ -112,7 +112,7 @@ impl ModuleDrainWindow {
 /// Where a foreground bash call currently is between its request and its
 /// terminal response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BashHoldPhase {
+pub enum BashHoldPhase {
     /// The spawn job has not reported back yet.
     Spawning,
     /// Plain foreground call inside its wait window; promoted at the deadline.
@@ -267,30 +267,30 @@ impl BashCallClaim {
 /// poll through the root's executor actor, and a busy or wedged actor would
 /// otherwise keep the call open for as long as it stays busy.
 #[derive(Clone)]
-pub(super) struct BashDetachTarget {
-    pub(super) run_scoped: bool,
-    pub(super) task_id: String,
-    pub(super) session_id: String,
+pub struct BashDetachTarget {
+    pub run_scoped: bool,
+    pub task_id: String,
+    pub session_id: String,
     /// `wait: true`: the session's wait-mode registration is ended rather than
     /// only the foreground-task registration.
-    pub(super) wait_mode: bool,
+    pub wait_mode: bool,
     /// The caller is a delegated worker; picks the wording of the detach text.
-    pub(super) worker_session: bool,
+    pub worker_session: bool,
     /// v1 without late_results cannot leave a shell action running after its reply.
     /// Drain and cancellation therefore kill the task instead of promoting it.
-    pub(super) server_completion: bool,
-    pub(super) late_results: bool,
-    pub(super) registry: crate::bash_background::BgTaskRegistry,
-    pub(super) reply_cache: crate::bash_background::registry::BashDrainReplyCache,
-    pub(super) request_id: String,
-    pub(super) ver: u8,
-    pub(super) flags: Flags,
-    pub(super) format_context: crate::subc_format::FormatContext,
+    pub server_completion: bool,
+    pub late_results: bool,
+    pub registry: crate::bash_background::BgTaskRegistry,
+    pub reply_cache: crate::bash_background::registry::BashDrainReplyCache,
+    pub request_id: String,
+    pub ver: u8,
+    pub flags: Flags,
+    pub format_context: crate::subc_format::FormatContext,
 }
 
 /// Why the module loop answered a held bash call itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BashLoopAnswer {
+pub enum BashLoopAnswer {
     /// The drain deadline is near and the call had not detached on its own.
     Drain,
     /// The client cancelled the call.
@@ -330,10 +330,10 @@ impl Drop for RequestProgress {
     }
 }
 
-pub(super) struct ProgressLifetimeGuard(Arc<DispatchPathMetrics>);
+pub struct ProgressLifetimeGuard(Arc<DispatchPathMetrics>);
 
 impl ProgressLifetimeGuard {
-    pub(super) fn new(metrics: Arc<DispatchPathMetrics>) -> Self {
+    pub fn new(metrics: Arc<DispatchPathMetrics>) -> Self {
         Self(metrics)
     }
 }
@@ -453,7 +453,7 @@ impl HeldBashCalls {
     }
 
     /// Starts tracking a call and returns the claim its wait task must honour.
-    pub(super) fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
+    pub fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
         let claim = Arc::new(BashCallClaim::default());
         self.insert_claim(route, corr, claim.clone());
         claim
@@ -605,7 +605,7 @@ impl HeldBashCalls {
     }
 
     /// The held call retains the opt-in to receive progress updates until answered or abandoned.
-    pub(super) fn record_progress(
+    pub fn record_progress(
         &self,
         route: RouteChannel,
         corr: u64,
@@ -621,18 +621,13 @@ impl HeldBashCalls {
         }
     }
 
-    pub(super) fn set_phase(&self, route: RouteChannel, corr: u64, phase: BashHoldPhase) {
+    pub fn set_phase(&self, route: RouteChannel, corr: u64, phase: BashHoldPhase) {
         if let Some(call) = self.lock().get_mut(&(route, corr)) {
             call.phase = phase;
         }
     }
 
-    pub(super) fn set_detach_target(
-        &self,
-        route: RouteChannel,
-        corr: u64,
-        target: BashDetachTarget,
-    ) {
+    pub fn set_detach_target(&self, route: RouteChannel, corr: u64, target: BashDetachTarget) {
         if let Some(call) = self.lock().get_mut(&(route, corr)) {
             call.detach = Some(target);
         }
@@ -641,17 +636,17 @@ impl HeldBashCalls {
     /// The phase a held call was last set to, if it is still tracked. The
     /// foreground-wait event reports this same phase so a test waiting on the
     /// event sees exactly what a drain census taken next would report.
-    pub(super) fn phase(&self, route: RouteChannel, corr: u64) -> Option<BashHoldPhase> {
+    pub fn phase(&self, route: RouteChannel, corr: u64) -> Option<BashHoldPhase> {
         self.lock().get(&(route, corr)).map(|call| call.phase)
     }
 
-    pub(super) fn remove(&self, route: RouteChannel, corr: u64) {
+    pub fn remove(&self, route: RouteChannel, corr: u64) {
         self.lock().remove(&(route, corr));
     }
 
     /// Records a client Cancel for a held call. Returns false when no bash
     /// call is held under that id.
-    pub(super) fn request_cancel(&self, route: RouteChannel, corr: u64) -> bool {
+    pub fn request_cancel(&self, route: RouteChannel, corr: u64) -> bool {
         match self.lock().get_mut(&(route, corr)) {
             Some(call) => {
                 call._progress.take();
@@ -663,7 +658,7 @@ impl HeldBashCalls {
         }
     }
 
-    pub(super) fn clear_progress_for_route(&self, route: RouteChannel) {
+    pub fn clear_progress_for_route(&self, route: RouteChannel) {
         for (&(held_route, _), call) in self.lock().iter_mut() {
             if held_route == route {
                 call._progress.take();
@@ -684,7 +679,7 @@ impl HeldBashCalls {
     /// phase that detaches on drain. Only calls that already reached their
     /// foreground wait qualify. Claimed calls stop being tracked here; the
     /// caller owes each one its terminal frame.
-    pub(super) fn claim_for_module_loop(
+    pub fn claim_for_module_loop(
         &self,
         drain_due: bool,
     ) -> Vec<(RouteChannel, u64, BashDetachTarget, BashLoopAnswer)> {
@@ -717,7 +712,7 @@ impl HeldBashCalls {
     /// the call is not sitting in its foreground wait (still starting its
     /// command, or its own wait task already answering), or when it belongs
     /// to a delegated worker or a codemode run for a person-message handoff.
-    pub(super) fn claim_for_yield(
+    pub fn claim_for_yield(
         &self,
         route: RouteChannel,
         corr: u64,
@@ -792,7 +787,7 @@ impl HeldRequestCensus {
     }
 
     /// Number of route-held requests (excludes the module's own control requests).
-    pub(super) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.kinds.values().map(|kind| kind.count).sum()
     }
 

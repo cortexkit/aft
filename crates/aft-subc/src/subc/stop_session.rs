@@ -254,7 +254,7 @@ pub(super) struct StopBatch {
 
 #[derive(Default)]
 pub struct StopWitnesses {
-    pub watches: Vec<call_yield::WatchStop>,
+    watches: Vec<call_yield::WatchStop>,
     ledger: Vec<tool_provider::LedgerStop>,
     registered_watches: HashSet<crate::db::call_ledger::Key>,
     owns_watch_fence: bool,
@@ -363,7 +363,7 @@ pub(super) fn spawn(
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
 pub async fn stop_shells(
     executor: Arc<Executor>,
     storage_dir: PathBuf,

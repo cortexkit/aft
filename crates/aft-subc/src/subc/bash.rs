@@ -57,8 +57,8 @@ impl BashWaitCancel {
 }
 
 pub struct RouteBashCancel {
-    pub(super) token: PersistentCancelSignal,
-    pub(super) active_waits: usize,
+    pub token: PersistentCancelSignal,
+    pub active_waits: usize,
 }
 
 pub(super) struct BashElicitationPlan {
@@ -74,13 +74,13 @@ pub struct BashDeferredCompletion {
     ver: u8,
     root: ProjectRootId,
     request_id: String,
-    result: Option<ToolCallResult>,
-    held_frame: Option<WriterFrame>,
-    fatal: bool,
+    pub result: Option<ToolCallResult>,
+    pub held_frame: Option<WriterFrame>,
+    pub fatal: bool,
     /// True for the completion that removes the held request and decrements its
     /// root and route wait counts. A panic observed after a deadline reply sets
     /// this false because that reply already settled those counts.
-    settles_hold: bool,
+    pub settles_hold: bool,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -118,11 +118,11 @@ impl BashDeferredCompletion {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BashTranslatedSettings {
-    background: bool,
-    pty: bool,
-    wait: bool,
-    block_to_completion: bool,
-    timeout: Option<u64>,
+    pub background: bool,
+    pub pty: bool,
+    pub wait: bool,
+    pub block_to_completion: bool,
+    pub timeout: Option<u64>,
 }
 
 pub enum BashSpawnControl {
@@ -191,10 +191,10 @@ fn release_wait_registration(
 /// What one wake of a deferred bash wait learned about its task.
 pub struct DeferredWaitObservation {
     /// The task reached a terminal state, or is no longer in the registry.
-    target_finished: bool,
+    pub target_finished: bool,
     /// A `wait: true` call's session asked to detach the wait.
-    detach_pending: bool,
-    remote_handback_due: bool,
+    pub detach_pending: bool,
+    pub remote_handback_due: bool,
 }
 
 /// Reads a deferred bash wait's task state on the blocking pool.

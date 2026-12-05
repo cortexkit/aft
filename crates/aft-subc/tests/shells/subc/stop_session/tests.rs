@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use cortexkit_role_tool_provider::stop_session::SessionKey;
 
 #[cfg(unix)]
 #[tokio::test]

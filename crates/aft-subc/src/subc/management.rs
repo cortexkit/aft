@@ -9,13 +9,13 @@ const OPERATOR_CARRIER_MESSAGE: &str =
 
 #[derive(Default)]
 pub struct ManagementIdentity {
-    pub(super) principal: Option<Principal>,
-    pub(super) harness: Option<String>,
-    pub(super) operator_app: Option<OperatorApp>,
-    pub(super) stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
-    pub(super) scope: Option<ScopeStamp>,
-    pub(super) admission: ManagementAdmission,
-    pub(super) shells_cancel: ShellsRouteLifetime,
+    pub principal: Option<Principal>,
+    pub harness: Option<String>,
+    pub operator_app: Option<OperatorApp>,
+    pub stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub scope: Option<ScopeStamp>,
+    pub admission: ManagementAdmission,
+    pub shells_cancel: ShellsRouteLifetime,
 }
 
 impl ManagementIdentity {
