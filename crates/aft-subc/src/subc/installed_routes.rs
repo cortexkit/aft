@@ -243,7 +243,7 @@ pub(super) fn configure_for_bind(
     )
 }
 
-pub(super) fn remove_route_channel(
+pub fn remove_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,
     channel: RouteChannel,

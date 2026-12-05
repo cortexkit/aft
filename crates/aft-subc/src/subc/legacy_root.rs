@@ -6,8 +6,6 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock};
 use serde_json::{json, Value};
 use subc_protocol::{ErrorBody, Frame};
 
-#[cfg(test)]
-use super::scope_workdir_tests;
 use super::RouteChannel;
 use crate::path_identity::ProjectRootId;
 

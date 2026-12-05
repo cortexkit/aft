@@ -49,8 +49,6 @@ pub(crate) use aft_base::clock;
 pub(crate) use aft_base::cold_build_limiter;
 pub(crate) use aft_base::compress;
 pub(crate) use aft_base::config;
-#[cfg(test)]
-pub(crate) use aft_base::config_fix;
 pub(crate) use aft_base::config_resolve;
 #[cfg(test)]
 pub(crate) use aft_base::developer_tools;
@@ -59,8 +57,6 @@ pub(crate) use aft_base::dir_identity;
 pub(crate) use aft_base::effective_path;
 #[cfg(all(test, unix))]
 pub(crate) use aft_base::executable_cache;
-#[cfg(test)]
-pub(crate) use aft_base::feature_config;
 pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::harness;
 pub(crate) use aft_base::host_tool_names;
@@ -75,8 +71,6 @@ pub(crate) use aft_base::log_ctx;
 pub(crate) use aft_base::log_redact;
 pub(crate) use aft_base::ort_lifecycle;
 pub(crate) use aft_base::pending_response;
-#[cfg(test)]
-pub(crate) use aft_base::persistence_gate;
 pub(crate) use aft_base::policy_path;
 #[cfg(unix)]
 pub(crate) use aft_base::posix_spawn;

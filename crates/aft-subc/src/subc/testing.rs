@@ -213,6 +213,18 @@ pub mod provider {
         pub use super::super::super::manifest::provider_test::*;
     }
 
+    pub mod installed_routes {
+        pub use super::super::super::installed_routes::remove_route_channel;
+        pub use super::super::installed_routes::insert_route_channel;
+    }
+
+    pub mod remote_policy {
+        pub use super::super::super::remote_policy::{
+            confined, lookup, policy_unavailable, source,
+        };
+        pub use super::super::remote_policy::key;
+    }
+
     pub mod tool_provider {
         pub use super::super::super::tool_provider::{
             admit, admit_as, admit_on_route_at, build_tools, catalog, catalog_content_digest,

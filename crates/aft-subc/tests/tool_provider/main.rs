@@ -27,9 +27,8 @@ mod subc {
     };
     use aft_subc::testing::provider::*;
     use aft_subc::testing::{
-        access_grants, control_flags, drain, handle_tool_call, installed_routes, persistence,
-        principal_id, readiness, remote_policy, route_key, run_module_loop, run_scope,
-        stop_session,
+        access_grants, control_flags, drain, handle_tool_call, persistence, principal_id,
+        readiness, route_key, run_module_loop, run_scope, stop_session,
         wire::{self, WriterFrame},
         ActiveToolCalls, AuthenticatedPrincipal, BindTrust, DecodedFrame, DeferredResponseSender,
         DispatchPathMetrics, PendingDeferredSetups, PersistentCancelSignal, QuiescedLsp,

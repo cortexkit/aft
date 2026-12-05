@@ -1,7 +1,5 @@
 use super::*;
 
-pub(super) use super::consent_fixtures::shell_fixture_arguments;
-
 #[tokio::test]
 async fn exec_remote_v1_bash_runs_through_real_route_without_invalid_selector() {
     let (dir, root) = test_support::test_root("v1-bash-selector");
