@@ -179,6 +179,14 @@ pub struct CacheLease {
     root_identity: Identity,
 }
 
+impl Drop for CacheLease {
+    fn drop(&mut self) {
+        // A forked child can retain this open file description until exec,
+        // even with close-on-exec set. It is not a cache owner.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Ownership of durable storage retained before cache openers run. Keeping the
 /// root open prevents its identity from being recycled for an unrelated directory.
 #[derive(Debug)]
@@ -186,6 +194,14 @@ pub struct ProcessStorageLease {
     _file: File,
     _root: PinnedDir,
     identity: Identity,
+}
+
+impl Drop for ProcessStorageLease {
+    fn drop(&mut self) {
+        // Release ownership on the last Arc drop, not on the last kernel
+        // descriptor close: an unrelated fork can still hold a descriptor.
+        let _ = self._file.unlock();
+    }
 }
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
