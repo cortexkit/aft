@@ -63,7 +63,7 @@ pub fn exit_log_flush_wait() -> Duration {
 /// Maps how the module loop ended onto the process outcome the supervisor
 /// reads. Only a daemon-requested stop may exit 0: the supervisor never
 /// respawns a clean exit, so every other ending must surface as an error.
-pub(super) fn module_loop_exit_result(exit: ModuleLoopExit) -> Result<(), SubcError> {
+pub fn module_loop_exit_result(exit: ModuleLoopExit) -> Result<(), SubcError> {
     match exit {
         ModuleLoopExit::Graceful => Ok(()),
         ModuleLoopExit::ConnectionLost => Err(SubcError::ConnectionLost),
@@ -74,7 +74,7 @@ pub(super) fn module_loop_exit_result(exit: ModuleLoopExit) -> Result<(), SubcEr
 /// Records a fatal panic response in the module log before the teardown it
 /// triggers. The panic text otherwise lives only in the error frame sent to
 /// the caller, which leaves the crash undiagnosable from the host afterwards.
-pub(super) fn note_fatal_panic_response(response: &Response) -> bool {
+pub fn note_fatal_panic_response(response: &Response) -> bool {
     let fatal = response_is_fatal_panic(response);
     if fatal {
         log::error!(
@@ -114,7 +114,7 @@ pub(super) fn record_exit_phase_event(_phase: &str, _boundary: &str) {}
 
 /// Longest teardown waits, after the module's last frame and half-close, for
 /// the daemon to close its side of the connection.
-pub(super) const DAEMON_CLOSE_WAIT: Duration = Duration::from_millis(250);
+pub const DAEMON_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
 /// How the daemon connection ended at teardown.
 pub(super) struct ConnectionClose {
@@ -136,7 +136,7 @@ pub(super) struct ConnectionClose {
 /// the daemon sees EOF, then keep consuming input until the daemon closes its
 /// side, bounded by [`DAEMON_CLOSE_WAIT`]. Every writer sender must already be
 /// dropped so the writer task can finish.
-pub(super) async fn close_daemon_connection(
+pub async fn close_daemon_connection(
     reader_rx: mpsc::Receiver<Result<DecodedFrame, SubcError>>,
     mut reader_task: JoinHandle<()>,
     writer_task: JoinHandle<Result<(), subc_transport::FrameIoError>>,

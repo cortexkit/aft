@@ -84,7 +84,7 @@ pub(super) fn remove_installed_route(
     }
 }
 
-pub(super) fn ingress_route_should_be_processed(
+pub fn ingress_route_should_be_processed(
     installed_epochs: &HashMap<u16, u32>,
     reclaimed_routes: &ReclaimedRoutes,
     frame: &Frame,
@@ -103,7 +103,7 @@ pub(super) fn ingress_route_should_be_processed(
         && reclaimed_routes.contains(route_key(frame.header.channel, frame.header.epoch))
 }
 
-pub(super) fn route_removal_will_quiesce_root(
+pub fn route_removal_will_quiesce_root(
     root: &ProjectRootId,
     route: RouteChannel,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
@@ -116,7 +116,7 @@ pub(super) fn route_removal_will_quiesce_root(
     removes_last_route && !has_pending_bind && replacement_root != Some(root)
 }
 
-pub(super) fn should_quiesce_removed_root(
+pub fn should_quiesce_removed_root(
     root: &ProjectRootId,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
     has_pending_bind: bool,
@@ -126,7 +126,7 @@ pub(super) fn should_quiesce_removed_root(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn teardown_installed_route(
+pub async fn teardown_installed_route(
     tx: &WriterSender,
     ledger: Option<&tool_provider::LedgerEdge>,
     run_scopes: Option<&run_scope::RunScopes>,

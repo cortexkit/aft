@@ -184,7 +184,7 @@ impl Startup {
         relay: &Arc<GhRelay>,
         control: &Arc<readiness::DaemonControl>,
         end_notice: service::EndNotice,
-        #[cfg(test)] before_open: Option<Box<dyn FnOnce() + Send>>,
+        #[cfg(any(test, feature = "test-hooks"))] before_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let shared = self.shared.clone();
         let storage_dir = storage_dir.to_path_buf();
@@ -200,7 +200,7 @@ impl Startup {
                 let _entered = runtime.enter();
                 let mut opened =
                     service::OpenedStartup::open(&storage_dir, shared.owner.clone(), move || {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         if let Some(before_open) = before_open {
                             before_open();
                         }

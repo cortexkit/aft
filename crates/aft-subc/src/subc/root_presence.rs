@@ -1,7 +1,7 @@
 use super::{Arc, AtomicBool, HashMap, Ordering, Path, ProjectRootId, RootMeta};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Observation {
+pub enum Observation {
     Present,
     Absent,
     Unknown,

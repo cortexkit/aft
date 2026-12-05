@@ -65,10 +65,6 @@ use tokio::task::JoinHandle;
 
 mod a0_egress;
 mod access_grants;
-#[cfg(test)]
-mod bind_ack_fixup_tests;
-#[cfg(test)]
-mod bind_capacity_tests;
 use a0_egress::{A0Egress, ControlCompletion};
 pub(crate) mod awaited_work;
 mod bash;
@@ -103,14 +99,10 @@ mod consent_fixtures;
 mod deferred_reply;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
-#[cfg(all(test, unix))]
-mod deleted_root_reclaim_tests;
 mod diagnostics_findings;
 // The secret vault seam and its consent adapter. They read ragged route
 // fields, so they live under `subc` rather than the public `secret` types.
 mod drain;
-#[cfg(test)]
-mod edge_lifecycle_tests;
 mod flow_read;
 mod fork_call;
 mod gh_shim_session;
@@ -128,12 +120,6 @@ mod remote_calls;
 use legacy_root::*;
 use metadata_route::{handle_metadata_route_request, log_management_refusal};
 pub(crate) mod held_task_recovery;
-#[cfg(test)]
-mod idle_reap_frame_loop_tests;
-#[cfg(test)]
-mod idle_root_retention_tests;
-#[cfg(test)]
-mod ledger_lane_tests;
 mod perf_sweep;
 mod root_quiesce;
 mod route_census;
@@ -163,8 +149,6 @@ pub mod manifest;
 mod page_collect;
 mod permissions;
 mod persistence;
-#[cfg(test)]
-mod prepared_bind_tests;
 mod push;
 mod queued_call;
 use queued_call::AdmissionWait;
@@ -271,59 +255,31 @@ mod fake_lsp;
 
 mod active_calls;
 #[cfg(test)]
-mod active_calls_tests;
-#[cfg(test)]
 mod admission_mechanism_tests;
-#[cfg(test)]
-mod attach_tests;
 mod bash_elicitation;
 #[cfg(test)]
 mod compile_fence_tests;
-#[cfg(test)]
-mod connection_close_tests;
 mod daemon_attach;
 mod deferred_responses;
-#[cfg(test)]
-mod deferred_responses_tests;
 mod frame_loop;
 mod management_dispatch;
 #[cfg(test)]
 mod management_dispatch_tests;
-#[cfg(test)]
-mod pong_priority_tests;
 mod push_subscriptions;
 mod request_decode;
 mod result_recovery;
 mod root_maintenance;
-#[cfg(test)]
-mod root_maintenance_tests;
 mod root_reaping;
-#[cfg(test)]
-mod root_reaping_tests;
 mod route_bind;
-#[cfg(test)]
-mod route_bind_error_code_tests;
-#[cfg(test)]
-mod route_bind_tests;
 mod route_state;
-#[cfg(test)]
-mod route_state_tests;
 mod route_trust;
-#[cfg(test)]
-mod route_trust_tests;
 mod shutdown;
-#[cfg(test)]
-mod standing_loop_tests;
-#[cfg(test)]
-mod terminal_lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod testing;
 mod tool_dispatch;
 mod writer;
-#[cfg(test)]
-mod writer_setup_tests;
 
 use active_calls::*;
 use bash_elicitation::*;

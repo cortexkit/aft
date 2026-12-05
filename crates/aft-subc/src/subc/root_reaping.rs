@@ -3,7 +3,7 @@
 use super::*;
 
 /// Fallback unbound-root artifact TTL when a root has no actor config yet.
-pub(super) const IDLE_ROOT_TTL: Duration = Duration::from_secs(30 * 60);
+pub const IDLE_ROOT_TTL: Duration = Duration::from_secs(30 * 60);
 
 fn eviction_estimate_label(estimate: &crate::memory::MemoryEstimate) -> String {
     match estimate.estimated_bytes {
@@ -20,7 +20,7 @@ fn optional_memory_label(bytes: Option<u64>) -> String {
     )
 }
 
-pub(super) fn pressure_relief_label(relief: &crate::memory::AllocatorPressureRelief) -> String {
+pub fn pressure_relief_label(relief: &crate::memory::AllocatorPressureRelief) -> String {
     format!(
         "; allocator pressure relief: RSS {} -> {} (dropped {}), phys footprint dropped {}, in-use {} -> {}, allocated {} -> {}, address-space slack {} -> {}, allocator accounting {:.1} MB ({})",
         optional_memory_label(relief.rss_before_bytes),
@@ -85,7 +85,7 @@ pub(super) fn root_idle_ttl(executor: &Executor, root_id: &ProjectRootId) -> Opt
     )
 }
 
-pub(super) fn process_has_been_idle(
+pub fn process_has_been_idle(
     now: Instant,
     live_roots: &HashMap<ProjectRootId, RootMeta>,
     executor: &Executor,
@@ -155,7 +155,7 @@ impl ReclaimedRoutes {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct IdleReapOutcome {
+pub struct IdleReapOutcome {
     pub(super) evicted: usize,
     pub(super) forgotten_deleted_roots: Vec<ProjectRootId>,
 }
@@ -163,7 +163,7 @@ pub(super) struct IdleReapOutcome {
 /// Minimum gap between unbound-teardown persist attempts for one root.
 pub(super) const UNBOUND_TEARDOWN_PERSIST_RETRY: Duration = Duration::from_secs(60);
 
-pub(super) const RECLAIM_KILL_RETRY: Duration = Duration::from_secs(30);
+pub const RECLAIM_KILL_RETRY: Duration = Duration::from_secs(30);
 
 /// Count an unbound root retained past its idle TTL and log the reason once
 /// per distinct blocker.
@@ -210,7 +210,7 @@ fn submit_unbound_teardown_persist(executor: &Executor, root_id: &ProjectRootId)
 /// Tests reap with a presence probe taken synchronously, so each call sees
 /// the filesystem as it is when the call is made.
 #[cfg(test)]
-pub(super) fn reap_idle_roots(
+pub fn reap_idle_roots(
     now: Instant,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
@@ -239,7 +239,7 @@ pub(super) fn reap_idle_roots(
 /// (probed off the loop), every lock it reads is try-locked with contention
 /// treated as "busy, retry next sweep", and killing a deleted root's bash
 /// tasks runs on a background thread.
-pub(super) fn reap_idle_roots_with_presence(
+pub fn reap_idle_roots_with_presence(
     now: Instant,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
@@ -638,7 +638,7 @@ fn note_reap_lock_contended(
 /// `meta.last_touched` moves on every inbound tool call for a bound root
 /// (`reactivate_bound` in the route-request handler) and on response delivery,
 /// so whole-root idle shutdown does not mistake an active harness for idle.
-pub(super) fn reap_idle_lsp_servers(
+pub fn reap_idle_lsp_servers(
     now: Instant,
     live_roots: &HashMap<ProjectRootId, RootMeta>,
     executor: &Executor,
@@ -663,7 +663,7 @@ pub(super) fn reap_idle_lsp_servers(
 /// daemon's drain, and dropping Goodbyes leaves carriers holding dead routes.
 #[allow(clippy::too_many_arguments)]
 #[must_use = "queue the returned terminals and route Goodbyes in order to settle and close the routes"]
-pub(super) fn purge_deleted_root_residents(
+pub fn purge_deleted_root_residents(
     root_id: &ProjectRootId,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut RootChannels,

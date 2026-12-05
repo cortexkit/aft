@@ -7,9 +7,9 @@ use super::*;
 /// route loop indefinitely.
 pub(super) const CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(super) const WRITER_QUEUE_CAPACITY: usize = 256;
+pub const WRITER_QUEUE_CAPACITY: usize = 256;
 
-pub(super) fn spawn_writer_task<W>(
+pub fn spawn_writer_task<W>(
     mut write: W,
     mut rx: mpsc::Receiver<WriterFrame>,
     mut pong_rx: mpsc::Receiver<WriterFrame>,
@@ -131,7 +131,7 @@ pub(super) struct FrameWriteTiming {
 /// Encode one complete frame into the existing reusable buffer and write it
 /// without interleaving bytes from another channel. Timing is collected only
 /// for tool responses, so Push and control frames add no clock reads.
-pub(super) async fn write_frame_contiguous<W>(
+pub async fn write_frame_contiguous<W>(
     writer: &mut W,
     frame: &Frame,
     body: &[u8],
@@ -173,7 +173,7 @@ where
     }))
 }
 
-pub(super) async fn finish_writer_task(
+pub async fn finish_writer_task(
     mut writer_task: JoinHandle<Result<(), subc_transport::FrameIoError>>,
 ) -> Result<(), SubcError> {
     match tokio::time::timeout(exit_tail_remaining(), &mut writer_task).await {

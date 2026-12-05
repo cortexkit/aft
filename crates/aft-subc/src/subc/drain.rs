@@ -56,7 +56,7 @@ pub(super) const MODULE_DRAINING_WINDOW_CAP: Duration = Duration::from_secs(120)
 /// Error code for requests answered early because the module is draining. The
 /// daemon uses the same code for route opens refused while a module reloads,
 /// and subc clients already treat it as retryable.
-pub(super) const MODULE_DRAINING_ERROR_CODE: &str = "module_reloading";
+pub const MODULE_DRAINING_ERROR_CODE: &str = "module_reloading";
 
 pub(super) fn decode_notice(body: &[u8]) -> Option<(subc_protocol::RouteCloseReason, u64)> {
     match serde_json::from_slice::<ModuleControlCommand>(body) {
@@ -112,7 +112,7 @@ impl ModuleDrainWindow {
 /// Where a foreground bash call currently is between its request and its
 /// terminal response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BashHoldPhase {
+pub enum BashHoldPhase {
     /// The spawn job has not reported back yet.
     Spawning,
     /// Plain foreground call inside its wait window; promoted at the deadline.
@@ -771,7 +771,7 @@ struct HeldKind {
 /// Count of held requests by kind, with the oldest age per kind where the
 /// module records when the request started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct HeldRequestCensus {
+pub struct HeldRequestCensus {
     kinds: BTreeMap<String, HeldKind>,
     control_requests: usize,
 }
@@ -870,7 +870,7 @@ fn format_age(age: Duration) -> String {
 /// A deferred `inspect` or navigation call sits in both `active_tool_calls` and
 /// `pending_responses` until it answers; it is counted once, as `deferred:*`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn held_request_census(
+pub fn held_request_census(
     active_tool_calls: &ActiveToolCalls,
     pending_responses: &PendingSubcResponses,
     metrics: &DispatchPathMetrics,
@@ -948,7 +948,7 @@ pub(super) fn report_connection_end_census(
     emit_drain_census(DRAIN_PHASE_CONNECTION_END, census, line, lifecycle_probe);
 }
 
-fn connection_end_line(census: &HeldRequestCensus, quiesced_before_close: bool) -> String {
+pub fn connection_end_line(census: &HeldRequestCensus, quiesced_before_close: bool) -> String {
     format!(
         "{} quiesced_before_close={quiesced_before_close}",
         census.line(DRAIN_PHASE_CONNECTION_END)
@@ -973,15 +973,15 @@ fn emit_drain_census(
 
 /// Census phases, in the order they can appear for one drain.
 /// `start`: on the `module.draining` notice, before anything is released.
-pub(super) const DRAIN_PHASE_START: &str = "start";
+pub const DRAIN_PHASE_START: &str = "start";
 /// `released`: right after the notice's release actions ran. Bash waits are
 /// still held at that instant but detach on their own next poll; the line
 /// reports them as `detaching` rather than `held`.
-pub(super) const DRAIN_PHASE_RELEASED: &str = "released";
+pub const DRAIN_PHASE_RELEASED: &str = "released";
 /// `quiesced`: the first drain tick that finds nothing held.
 pub(super) const DRAIN_PHASE_QUIESCED: &str = "quiesced";
 /// `deadline`: the drain deadline passed with the connection still up.
-pub(super) const DRAIN_PHASE_DEADLINE: &str = "deadline";
+pub const DRAIN_PHASE_DEADLINE: &str = "deadline";
 /// `connection-end`: the daemon connection ended during or after a drain. The
 /// line says whether `quiesced` was observed before the close.
 pub(super) const DRAIN_PHASE_CONNECTION_END: &str = "connection-end";
@@ -1019,164 +1019,4 @@ pub(super) fn module_draining_response(request_id: &str, what: &str) -> Response
         format!("{what} was not completed because AFT is restarting; retry the call"),
         json!({ "retryable": true }),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn call_keepalive_bash_stops_at_cancel_reply_claim_and_id_reuse() {
-        use crate::tool_progress::Progress;
-        let calls = super::HeldBashCalls::default();
-        let route = super::RouteChannel {
-            channel: 7,
-            epoch: 3,
-        };
-        let old = Progress::new(|_| true);
-        let claim = calls.insert(route, 1);
-        calls.record_keepalive(route, 1, &old);
-        assert!(calls.try_keepalive(route, 1, old.key(), || true));
-        assert!(claim.try_claim_for_wait_task());
-        assert!(!calls.try_keepalive(route, 1, old.key(), || panic!("push after reply claim")));
-        let new = Progress::new(|_| true);
-        calls.insert(route, 1);
-        calls.record_keepalive(route, 1, &new);
-        assert!(!calls.try_keepalive(route, 1, old.key(), || panic!("stale channel")));
-        assert!(calls.try_keepalive(route, 1, new.key(), || true));
-        assert!(calls.request_cancel(route, 1));
-        assert!(!calls.try_keepalive(route, 1, new.key(), || panic!("push after cancel")));
-    }
-
-    use super::*;
-
-    #[test]
-    fn deadline_handoff_cannot_be_reclaimed_by_poll_or_promotion() {
-        let claim = BashCallClaim::default();
-        assert!(claim.claim_for_deadline_handoff());
-        assert!(
-            !claim.claim_for_wait_task(),
-            "a late poll must not finalize again"
-        );
-        assert!(
-            !claim.try_claim_for_wait_task(),
-            "a completed promotion must not answer again"
-        );
-        assert!(
-            !claim.claim_for_module_loop(),
-            "drain must not answer again"
-        );
-        assert!(
-            !claim.claim_for_deadline_handoff(),
-            "handoff must answer once"
-        );
-
-        let claimed_promotion = BashCallClaim::default();
-        assert!(claimed_promotion.try_claim_for_wait_task());
-        assert!(!claimed_promotion.claim_for_deadline_handoff());
-        assert!(claimed_promotion.claim_for_wait_task());
-    }
-
-    #[test]
-    fn census_line_lists_counts_and_oldest_age_per_kind() {
-        let mut census = HeldRequestCensus {
-            control_requests: 1,
-            ..HeldRequestCensus::default()
-        };
-        census.add("bash:wait", Some(Duration::from_millis(12_300)));
-        census.add("bash:wait", Some(Duration::from_millis(400)));
-        census.add("bg_events", None);
-        census.add("tool:grep", Some(Duration::from_millis(100)));
-
-        assert_eq!(census.total(), 4);
-        assert_eq!(
-            census.counts(),
-            vec![
-                ("bash:wait".to_string(), 2),
-                ("bg_events".to_string(), 1),
-                ("tool:grep".to_string(), 1),
-            ]
-        );
-        assert_eq!(census.oldest(), Some(Duration::from_millis(12_300)));
-        assert_eq!(
-            census.line("start"),
-            "subc attach: drain census phase=start held=4 oldest=12.3s kinds=[bash:wait=2 (12.3s), bg_events=1, tool:grep=1 (0.1s)] control_requests=1"
-        );
-    }
-
-    #[test]
-    fn released_line_reports_self_detaching_bash_waits_apart_from_held() {
-        let mut census = HeldRequestCensus::default();
-        census.add_kind(
-            BashHoldPhase::Foreground.label(),
-            Some(Duration::from_millis(1_500)),
-            BashHoldPhase::Foreground.detaches_on_drain(),
-        );
-        census.add_kind(
-            BashHoldPhase::Wait.label(),
-            Some(Duration::from_millis(45_200)),
-            BashHoldPhase::Wait.detaches_on_drain(),
-        );
-        census.add_kind(
-            BashHoldPhase::Spawning.label(),
-            Some(Duration::from_millis(200)),
-            BashHoldPhase::Spawning.detaches_on_drain(),
-        );
-        census.add("tool:grep", Some(Duration::from_millis(100)));
-
-        assert_eq!(census.total(), 4);
-        assert_eq!(census.detaching(), 2);
-        assert_eq!(census.held(DRAIN_PHASE_RELEASED), 2);
-        assert_eq!(
-            census.line(DRAIN_PHASE_RELEASED),
-            "subc attach: drain census phase=released held=2 detaching=2 oldest=45.2s kinds=[bash:foreground=1 (1.5s), bash:spawning=1 (0.2s), bash:wait=1 (45.2s), tool:grep=1 (0.1s)] control_requests=0"
-        );
-        // Before the release step and at the deadline every held request counts.
-        assert_eq!(census.held(DRAIN_PHASE_START), 4);
-        assert!(!census.line(DRAIN_PHASE_DEADLINE).contains("detaching="));
-    }
-
-    #[test]
-    fn connection_end_line_states_whether_quiescence_was_seen() {
-        let census = HeldRequestCensus::default();
-        assert_eq!(
-            connection_end_line(&census, true),
-            "subc attach: drain census phase=connection-end held=0 oldest=- kinds=[] control_requests=0 quiesced_before_close=true"
-        );
-        assert!(connection_end_line(&census, false).ends_with(" quiesced_before_close=false"));
-    }
-
-    #[test]
-    fn empty_census_reads_as_quiesced() {
-        let census = HeldRequestCensus::default();
-        assert_eq!(census.total(), 0);
-        assert_eq!(
-            census.line("quiesced"),
-            "subc attach: drain census phase=quiesced held=0 oldest=- kinds=[] control_requests=0"
-        );
-    }
-
-    #[test]
-    fn drain_window_is_active_only_until_its_end() {
-        let window = ModuleDrainWindow::default();
-        assert!(!window.is_active());
-        window.begin(Instant::now() + Duration::from_secs(5));
-        assert!(window.is_active());
-        window.begin(Instant::now());
-        assert!(!window.is_active());
-    }
-
-    #[test]
-    fn held_bash_calls_track_phase_until_removed() {
-        let calls = HeldBashCalls::default();
-        let route = RouteChannel {
-            channel: 3,
-            epoch: 1,
-        };
-        calls.insert(route, 7);
-        calls.set_phase(route, 7, BashHoldPhase::Wait);
-        let snapshot = calls.snapshot();
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].1, BashHoldPhase::Wait);
-        calls.remove(route, 7);
-        assert!(calls.snapshot().is_empty());
-    }
 }

@@ -181,7 +181,7 @@ fn linux_thread_states() -> io::Result<String> {
     Ok(out)
 }
 
-pub(super) struct StallWatchdogConfig {
+pub struct StallWatchdogConfig {
     pub(super) tick: Duration,
     pub(super) threshold: Duration,
     pub(super) capture_cooldown: Duration,
@@ -278,14 +278,14 @@ fn write_stderr_line(line: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct FrameLoopTestHooks {
-    pub(super) metrics: Arc<DispatchPathMetrics>,
-    pub(super) config: Option<StallWatchdogConfig>,
-    pub(super) before_speech_open: Option<Box<dyn FnOnce() + Send>>,
-    pub(super) before_frame: Arc<dyn Fn() + Send + Sync>,
-    pub(super) before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub(super) writer_setup: Option<Arc<dyn Fn(super::WriterSender) + Send + Sync>>,
+    pub metrics: Arc<DispatchPathMetrics>,
+    pub config: Option<StallWatchdogConfig>,
+    pub before_speech_open: Option<Box<dyn FnOnce() + Send>>,
+    pub before_frame: Arc<dyn Fn() + Send + Sync>,
+    pub before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub writer_setup: Option<Arc<dyn Fn(super::WriterSender) + Send + Sync>>,
 }
 
 /// Handle to the watchdog thread. Dropping it stops the thread without

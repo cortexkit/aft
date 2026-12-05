@@ -64,7 +64,7 @@ impl PersistentCancelSignal {
 }
 
 #[derive(Clone)]
-pub(super) struct AdmissionWait {
+pub struct AdmissionWait {
     route: RouteChannel,
     corr: u64,
     pub(super) meta: RequestFrameMeta,
@@ -134,7 +134,7 @@ impl AdmissionWait {
     }
 }
 
-pub(super) fn cancelled_frame(
+pub fn cancelled_frame(
     route: RouteChannel,
     corr: u64,
     request: RequestFrameMeta,

@@ -7,9 +7,9 @@ use subc_protocol::scope::ScopeStamp;
 pub type Key = (String, String, u64);
 const SELECTORS_PER_WATCH: usize = 256;
 const WATCHES_PER_CONNECTION: usize = 16;
-pub(super) const BACKSTOP: Duration = Duration::from_secs(5 * 60);
-pub(super) const VERIFY_INTERVAL: Duration = Duration::from_secs(15 * 60);
-pub(super) const DEBOUNCE: Duration = Duration::from_millis(50);
+pub const BACKSTOP: Duration = Duration::from_secs(5 * 60);
+pub const VERIFY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub const DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// A fixed window coalesces mutation hints without postponing reads forever
 /// when calls keep arriving. Explicit end cleanup can request an immediate read.
@@ -37,7 +37,7 @@ impl Refresh {
 /// Spread verification across a quarter-hour instead of probing all healthy
 /// selectors on one timer tick. A delayed worker never catches up in a burst.
 #[derive(Default)]
-pub(super) struct Verifications {
+pub struct Verifications {
     due: std::collections::BTreeMap<Key, tokio::time::Instant>,
     active: HashSet<Key>,
     slot: Option<tokio::time::Instant>,
@@ -109,7 +109,7 @@ pub(crate) use aft_base::scope_watch_events::{changed, Source};
 pub(super) use aft_base::scope_watch_events::{notifier, revisions};
 
 #[derive(Default)]
-pub(super) struct Inventory {
+pub struct Inventory {
     pub(super) sources: [HashMap<Key, ScopeStamp>; 4],
     pub(super) failed: HashSet<usize>,
     pub(super) skipped: [u64; 2],
@@ -360,7 +360,7 @@ impl Coverage {
     }
 }
 
-pub(super) struct Watches {
+pub struct Watches {
     shards: Vec<Shard>,
     next_generation: u64,
     sender: mpsc::UnboundedSender<Event>,

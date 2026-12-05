@@ -19,7 +19,7 @@ pub(super) const CLIENT_REPLY_BODY_LIMIT: usize = MAX_DELIVERED_FRAME_LEN as usi
 
 pub type WriterSender = mpsc::Sender<WriterFrame>;
 
-pub(super) struct ToolResponseWriteTrace {
+pub struct ToolResponseWriteTrace {
     phase_trace: PhaseTrace,
     name: String,
     caller: ToolCallCaller,
@@ -714,7 +714,7 @@ pub(super) fn decrement_counted_channel(counter: &AtomicUsize) {
     debug_assert!(previous > 0, "counted channel depth underflow");
 }
 
-pub(super) async fn send_counted_channel<T>(
+pub async fn send_counted_channel<T>(
     tx: &mpsc::Sender<T>,
     counter: &AtomicUsize,
     item: T,
@@ -824,7 +824,7 @@ pub(super) async fn send_reliable_writer_item(
     }
 }
 
-pub(super) async fn send_reliable_writer_frame(
+pub async fn send_reliable_writer_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: impl Into<WriterFrame>,
@@ -846,7 +846,7 @@ pub(super) fn spawn_reliable_writer_frame(
     });
 }
 
-pub(super) async fn send_traced_tool_response_frame(
+pub async fn send_traced_tool_response_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: impl Into<WriterFrame>,
@@ -861,7 +861,7 @@ pub(super) async fn send_traced_tool_response_frame(
     .await
 }
 
-pub(super) async fn send_frame(
+pub async fn send_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: Frame,
@@ -1941,7 +1941,7 @@ fn build_result_body_frame(
     .map_err(SubcError::FrameBuild)
 }
 
-pub(super) fn build_error_frame(
+pub fn build_error_frame(
     ver: u8,
     channel: u16,
     epoch: u32,
@@ -2010,7 +2010,7 @@ pub(super) fn build_error_frame_with_detail(
         .map_err(SubcError::FrameBuild)
 }
 
-pub(super) fn build_goodbye_frame(
+pub fn build_goodbye_frame(
     ver: u8,
     channel: u16,
     epoch: u32,

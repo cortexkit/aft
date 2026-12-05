@@ -15,10 +15,10 @@ pub(super) const COMPLETED_TASK_SUPPRESSION_MAX: usize = 4096;
 
 pub(super) type PushEnvelope = (ProjectRootId, PushFrame);
 pub(super) type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
-pub(super) type RetryBuffer = HashMap<RouteChannel, VecDeque<(push::ReplayKey, PushFrame)>>;
+pub type RetryBuffer = HashMap<RouteChannel, VecDeque<(push::ReplayKey, PushFrame)>>;
 
 #[derive(Clone)]
-pub(super) struct PushSenders {
+pub struct PushSenders {
     pub(super) lossy_tx: mpsc::Sender<LossyPushEnvelope>,
     pub(super) reliable_tx: push::ReliableIngress,
     pub(super) lossy_overflow: Arc<push::LossyOverflow>,

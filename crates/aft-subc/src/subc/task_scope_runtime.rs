@@ -108,9 +108,9 @@ pub(super) fn start_publication_services(
 // A current-thread runtime polls its root future on the thread calling
 // block_on. Windows gives the process main thread only a 1 MiB stack; the
 // module loop and its callees need headroom even with their futures boxed.
-pub(super) const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
+pub const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
+pub fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("aft-subc-runtime".to_string())
@@ -125,7 +125,7 @@ pub(super) fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send)
     })
 }
 
-pub(super) fn run_subc_mode_inner(
+pub fn run_subc_mode_inner(
     connection_file_path: &Path,
     ctx: Arc<AppContext>,
     executor: Arc<Executor>,
@@ -156,7 +156,7 @@ pub(super) fn run_subc_mode_inner(
 // state on the heap while polling. Native Windows main threads have a smaller
 // default stack than Rust worker threads, and must still handle ordinary calls.
 #[inline(never)]
-pub(super) fn heap_module_future<F: std::future::Future>(
+pub fn heap_module_future<F: std::future::Future>(
     build: impl FnOnce() -> F,
 ) -> std::pin::Pin<Box<F>> {
     Box::pin(build())
@@ -185,6 +185,55 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    run_module_loop_with_frame_hooks(
+        read,
+        write,
+        connection_file_path,
+        shared_app,
+        executor,
+        dispatch,
+        user_config_path,
+        allow_native_passthrough,
+        tool_response_body_limit,
+        lifecycle_probe,
+        storage_dir,
+        connection_end_lsp,
+        runtime_metrics,
+        #[cfg(test)]
+        standing_actor_override,
+        #[cfg(not(test))]
+        None,
+        #[cfg(test)]
+        watchdog_test,
+        #[cfg(not(test))]
+        None,
+    )
+    .await
+}
+
+/// Run the test frame loop with observers or a standing-actor fixture.
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn run_module_loop_with_frame_hooks<R, W>(
+    read: R,
+    write: W,
+    connection_file_path: &Path,
+    shared_app: Arc<App>,
+    executor: Arc<Executor>,
+    dispatch: DispatchFn,
+    user_config_path: Option<PathBuf>,
+    allow_native_passthrough: bool,
+    tool_response_body_limit: usize,
+    lifecycle_probe: Option<SubcTestLifecycleProbe>,
+    storage_dir: &Path,
+    connection_end_lsp: QuiescedLsp,
+    runtime_metrics: Option<Arc<DispatchPathMetrics>>,
+    standing_actor_override: Option<Arc<standing::StandingActor>>,
+    watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
+) -> Result<ModuleLoopExit, SubcError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     // Like the native entry point, keep the frame loop on the heap. Wire tests
     // hold it alongside the daemon-side future on the test thread's stack.
     heap_module_future(|| {
@@ -204,9 +253,7 @@ where
             connection_end_lsp,
             runtime_metrics,
             false,
-            #[cfg(test)]
             standing_actor_override,
-            #[cfg(test)]
             watchdog_test,
         )
     })

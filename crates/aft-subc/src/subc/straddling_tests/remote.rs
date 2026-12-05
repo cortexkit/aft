@@ -43,7 +43,7 @@ async fn every_local_spawn_entrypoint_executes_command_once() {
             crate::test_gate::gate(&format!("'{}'", release.display()), "/bin/sleep 0.01")
         );
         if entry == "deferred-wait" {
-            crate::subc::test_support::assert_deferred_wait_entrypoint(&command, &release).await;
+            crate::subc::bash::assert_deferred_wait_entrypoint_for_test(&command, &release).await;
             assert_eq!(
                 fs::read(&counter).unwrap(),
                 b"x",

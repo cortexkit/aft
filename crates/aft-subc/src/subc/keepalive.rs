@@ -2,7 +2,7 @@
 use super::*;
 use crate::tool_progress::Progress;
 
-pub(super) fn channel(
+pub fn channel(
     tx: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
     active: &ActiveToolCalls,
@@ -66,14 +66,11 @@ pub(super) fn channel(
     Some(Progress::new(send))
 }
 
-#[cfg(test)]
-#[path = "keepalive_tests.rs"]
-mod tests;
-
 #[cfg(any(test, feature = "test-hooks"))]
-static CLOCKS: LazyLock<StdMutex<HashMap<u64, Arc<AtomicU64>>>> = LazyLock::new(Default::default);
-#[cfg(any(test, all(feature = "test-hooks", unix)))]
-static NEXT: AtomicU64 = AtomicU64::new(800_000);
+pub static CLOCKS: LazyLock<StdMutex<HashMap<u64, Arc<AtomicU64>>>> =
+    LazyLock::new(Default::default);
+#[cfg(any(test, feature = "test-hooks"))]
+pub static NEXT: AtomicU64 = AtomicU64::new(800_000);
 
 #[cfg(all(any(test, feature = "test-hooks"), unix))]
 pub struct TestClock {
@@ -98,7 +95,7 @@ impl Drop for TestClock {
     }
 }
 
-pub(super) fn job(
+pub fn job(
     progress: Option<Progress>,
     job: crate::context::ExecutorJob,
 ) -> crate::context::ExecutorJob {

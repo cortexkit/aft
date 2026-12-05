@@ -12,7 +12,7 @@ pub struct PendingDeferredSetups {
     pub(super) changed: Notify,
 }
 
-pub(super) struct PendingDeferredSetupGuard(Arc<PendingDeferredSetups>);
+pub struct PendingDeferredSetupGuard(Arc<PendingDeferredSetups>);
 
 impl PendingDeferredSetupGuard {
     pub(super) fn new(count: Arc<PendingDeferredSetups>) -> Self {
@@ -66,7 +66,7 @@ pub(super) struct ResolvedSubcResponse {
 }
 
 #[cfg_attr(test, derive(Default))]
-pub(super) struct PendingSubcResponses {
+pub struct PendingSubcResponses {
     pub(super) entries: Vec<PendingSubcResponse>,
     pub(super) dirty: bool,
     wake_generation: u64,

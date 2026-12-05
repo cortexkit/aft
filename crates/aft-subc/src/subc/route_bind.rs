@@ -2,10 +2,10 @@
 
 use super::*;
 
-pub(super) const DISPATCH_PATH_BIND_WARN_AFTER: Duration = Duration::from_secs(6);
+pub const DISPATCH_PATH_BIND_WARN_AFTER: Duration = Duration::from_secs(6);
 /// How long the subc daemon's bind relay waits for this module's RouteBind
 /// answer before it fails the route.open itself with its own timeout.
-pub(super) const DAEMON_BIND_RELAY_TIMEOUT: Duration = Duration::from_secs(12);
+pub const DAEMON_BIND_RELAY_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long AFT lets a RouteBind's configure run before refusing the bind
 /// with its own named error. It must expire early enough that the refusal
 /// reaches the daemon before the daemon's relay gives up, or the caller sees
@@ -15,7 +15,7 @@ pub(super) const DAEMON_BIND_RELAY_TIMEOUT: Duration = Duration::from_secs(12);
 /// queue behind frames already queued, crosses the socket, and the daemon's
 /// relay clock started when it forwarded the bind, slightly before AFT
 /// received it.
-pub(super) const ROUTE_BIND_DEADLINE: Duration = Duration::from_millis(10_500);
+pub const ROUTE_BIND_DEADLINE: Duration = Duration::from_millis(10_500);
 const _: () = assert!(
     ROUTE_BIND_DEADLINE.as_millis() + DRAIN_TICK_PERIOD.as_millis() + 1_000
         <= DAEMON_BIND_RELAY_TIMEOUT.as_millis(),
@@ -190,7 +190,7 @@ fn rollback_pending_bind_actor(
     executor.remove_actor(root_id);
 }
 
-pub(super) fn route_bind_error_code_for_configure_response(response: &Response) -> &'static str {
+pub fn route_bind_error_code_for_configure_response(response: &Response) -> &'static str {
     match response.data.get("code").and_then(|code| code.as_str()) {
         // Preserve typed configure rejections across the bind boundary: a
         // malformed fed fingerprint means a federation-module bug or
@@ -225,7 +225,7 @@ pub(super) fn start_post_ack_database_open(executor: &Executor, root_id: &Projec
     }
 }
 
-pub(super) fn queue_post_bind_configure_and_completion_maintenance(
+pub fn queue_post_bind_configure_and_completion_maintenance(
     root_id: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
 ) {
@@ -244,7 +244,7 @@ pub(super) fn queue_post_bind_configure_and_completion_maintenance(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_route_bind_completion(
+pub async fn handle_route_bind_completion(
     tx: &WriterSender,
     mut completion: RouteBindCompletion,
     ack_written: bool,
@@ -524,7 +524,7 @@ pub(super) async fn handle_route_bind_completion(
     Ok(())
 }
 
-pub(super) async fn expire_overdue_route_binds(
+pub async fn expire_overdue_route_binds(
     tx: &WriterSender,
     a0: &A0Egress,
     executor: &Arc<Executor>,
@@ -613,7 +613,7 @@ pub(super) async fn expire_overdue_route_binds(
 /// Tool-provider binds reconcile RootConfig through the executor's Mutating lane;
 /// management binds install immediately without creating project state.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_control_request(
+pub async fn handle_control_request(
     tx: &WriterSender,
     legacy_tx: &WriterSender,
     a0: &A0Egress,
@@ -1467,7 +1467,7 @@ pub(super) async fn handle_control_request(
     }
 }
 
-pub(super) fn install_bash_compressor(ctx: &AppContext) {
+pub fn install_bash_compressor(ctx: &AppContext) {
     // Mirrors main.rs per-actor compressor installation for subc-created actors.
     let filter_registry_handle = ctx.shared_filter_registry();
     let compress_flag = ctx.bash_compress_flag();

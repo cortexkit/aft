@@ -36,7 +36,7 @@ pub(super) struct ReliableIngressState {
 }
 
 #[derive(Clone)]
-pub(super) struct ReliableIngress {
+pub struct ReliableIngress {
     tx: mpsc::Sender<PushEnvelope>,
     state: Arc<ReliableIngressState>,
 }
@@ -78,7 +78,7 @@ impl ReliableIngress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ReplayKey {
+pub struct ReplayKey {
     pub(super) root: ProjectRootId,
     pub(super) principal: Option<String>,
     pub(super) harness: String,
@@ -1170,7 +1170,7 @@ fn emit_bg_event_wakes_at(
 /// even if the channel was already present in the pending set. This ensures
 /// that later maintenance logic holding an older epoch value cannot suppress a
 /// wake that was armed after the maintenance snapshot was taken.
-pub(super) fn arm_bg_wake(
+pub fn arm_bg_wake(
     root: ProjectRootId,
     session: crate::bash_background::TaskIdentity,
     channel: RouteChannel,

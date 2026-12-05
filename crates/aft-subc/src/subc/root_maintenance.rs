@@ -9,7 +9,7 @@ use super::*;
 /// root. Size the default burst for one maintenance pass over eight live roots,
 /// while follow-up batches still re-enter the capped queue instead of bypassing
 /// the budget.
-pub(super) const MAINTENANCE_SUBMIT_BUDGET: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len() * 8;
+pub const MAINTENANCE_SUBMIT_BUDGET: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len() * 8;
 const INITIAL_MAINTENANCE_DRAIN_KINDS: [MaintenanceDrainKind; 5] = [
     MaintenanceDrainKind::Watcher,
     MaintenanceDrainKind::Lsp,
@@ -25,7 +25,7 @@ const INITIAL_MAINTENANCE_DRAIN_KINDS: [MaintenanceDrainKind; 5] = [
 /// `maintenance_cap` maintenance jobs (6 on the default 8-worker pool); 4 keeps
 /// two of those slots for other roots' watcher, LSP and completion drains
 /// while a burst of tails drains.
-pub(super) const CONFIGURE_TAIL_CONCURRENCY: usize = 4;
+pub const CONFIGURE_TAIL_CONCURRENCY: usize = 4;
 /// Most configure tails a single maintenance tick (every 250 ms) may start, so
 /// a burst of binds is admitted a few roots at a time even while tails finish
 /// quickly.
@@ -36,12 +36,12 @@ pub(super) const CONFIGURE_TAIL_CONCURRENCY: usize = 4;
 /// (4 concurrent, 4 per tick), 6.4 s at (6, 6) and 6.5 s at (4, 2). With small
 /// tails the per-tick limit sets a floor of `roots / per_tick` ticks, so 4 per
 /// tick halves the floor of 2 per tick at the same concurrency.
-pub(super) const CONFIGURE_TAIL_ADMISSIONS_PER_TICK: usize = 4;
+pub const CONFIGURE_TAIL_ADMISSIONS_PER_TICK: usize = 4;
 
 /// Admission limits for configure tails; production always uses
 /// [`ConfigureTailLimits::PRODUCTION`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ConfigureTailLimits {
+pub struct ConfigureTailLimits {
     pub(super) concurrency: usize,
     pub(super) admissions_per_tick: usize,
 }
@@ -53,7 +53,7 @@ impl ConfigureTailLimits {
     };
 }
 #[cfg(test)]
-pub(super) const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len();
+pub const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len();
 
 #[derive(Debug)]
 /// Per-root route metadata owned by the subc loop. The `active_bash_waits` field
@@ -124,7 +124,7 @@ pub(super) struct MaintenanceCompletion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MaintenanceDrainKind {
+pub enum MaintenanceDrainKind {
     Watcher,
     Lsp,
     ConfigureTail,
@@ -202,7 +202,7 @@ impl RootMeta {
     }
 }
 
-pub(super) fn due_maintenance_jobs(
+pub fn due_maintenance_jobs(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: Option<&Executor>,
     bg_sub_by_session: &BgSubsBySession,
@@ -221,7 +221,7 @@ pub(super) fn due_maintenance_jobs(
     )
 }
 
-pub(super) fn due_maintenance_jobs_with_tail_limits(
+pub fn due_maintenance_jobs_with_tail_limits(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: Option<&Executor>,
     bg_sub_by_session: &BgSubsBySession,
@@ -433,7 +433,7 @@ pub(super) fn submit_due_maintenance_jobs(
     }
 }
 
-pub(super) fn should_requiesce_after_maintenance(
+pub fn should_requiesce_after_maintenance(
     meta: &RootMeta,
     completed_kind: MaintenanceDrainKind,
     bind_pending: bool,
@@ -441,7 +441,7 @@ pub(super) fn should_requiesce_after_maintenance(
     meta.unbound_quiesced && completed_kind != MaintenanceDrainKind::Lsp && !bind_pending
 }
 
-pub(super) fn note_maintenance_completion(
+pub fn note_maintenance_completion(
     meta: &mut RootMeta,
     requeue_kind: Option<MaintenanceDrainKind>,
     fatal: bool,
@@ -460,7 +460,7 @@ pub(super) fn note_maintenance_completion(
         meta.maintenance_jobs_in_flight > 0 || !meta.maintenance_queued_kinds.is_empty();
 }
 
-pub(super) fn record_bg_runtime_from_snapshots(
+pub fn record_bg_runtime_from_snapshots(
     metrics: &DispatchPathMetrics,
     subscriptions: usize,
     wake_pending: usize,
@@ -480,7 +480,7 @@ pub(super) fn record_bg_runtime_from_snapshots(
 /// is never replayed inside this job: the job holds only the actor's read
 /// gate, while a configure that changes the root must run as its exclusive
 /// writer (see `crate::provisional_identity_retry`).
-pub(super) fn run_configure_tail_maintenance(ctx: &AppContext) -> MaintenanceJobOutcome {
+pub fn run_configure_tail_maintenance(ctx: &AppContext) -> MaintenanceJobOutcome {
     // Stepping aside leaves the rest parked on the context; the requeue (or
     // the next tick's tail probe) resumes it once the waiting writer has run.
     let stepped_aside = runtime_drain::drain_deferred_configure_maintenance_yielding(ctx);
@@ -512,7 +512,7 @@ pub(super) fn run_configure_tail_maintenance(ctx: &AppContext) -> MaintenanceJob
 /// for its own folder; once the identity settles, that step pauses every
 /// standing entry sharing the settled key, such as a sibling checkout of the
 /// same repository, so the two never publish into one index family.
-pub(super) fn submit_identity_replay_bind(
+pub fn submit_identity_replay_bind(
     executor: &Executor,
     meta: &mut RootMeta,
     root_id: ProjectRootId,
@@ -592,7 +592,7 @@ pub(super) fn roots_with_bind_in_flight(
         .collect()
 }
 
-pub(super) fn submit_maintenance_job(
+pub fn submit_maintenance_job(
     executor: &Arc<Executor>,
     root_id: ProjectRootId,
     kind: MaintenanceDrainKind,

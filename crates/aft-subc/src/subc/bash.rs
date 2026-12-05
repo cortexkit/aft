@@ -2,9 +2,6 @@
 
 use crate::bash_background::TaskIdentityAuth;
 
-#[cfg(all(test, unix))]
-#[path = "bash_keepalive_tests.rs"]
-mod keepalive_wait_tests;
 pub(super) mod program_approval;
 
 #[path = "bash_handoff.rs"]

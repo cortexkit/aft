@@ -10,8 +10,7 @@ const WRITING: u8 = 1;
 const WRITTEN: u8 = 2;
 const CANCELLED: u8 = 3;
 const RESERVED: u8 = 4;
-pub(super) const BIND_BUSY_MESSAGE: &str =
-    "too many requests are waiting for a route bind; retry shortly";
+pub const BIND_BUSY_MESSAGE: &str = "too many requests are waiting for a route bind; retry shortly";
 
 #[derive(Clone, Copy, Debug)]
 struct BindMeta {
@@ -1207,7 +1206,7 @@ mod ordering_tests {
         let (entered, entering) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let writer = spawn_writer_task(
-            crate::subc::bind_ack_fixup_tests::GateWrite {
+            crate::subc::test_support::GateWrite {
                 inner: socket,
                 armed: Arc::new(AtomicBool::new(true)),
                 entered: Some(entered),
