@@ -1,6 +1,6 @@
 {
   "crates/aft-shell/src/bash_background/registry.rs": {
-    "lines": 16685,
+    "lines": 16629,
     "reason": "Split registry lifecycle and persistence by area pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
@@ -12,7 +12,7 @@
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/mod.rs": {
-    "lines": 11943,
+    "lines": 11939,
     "reason": "Split daemon orchestration by area pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {

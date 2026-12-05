@@ -22,7 +22,8 @@
 //! names) are dropped from what it materializes and reported, matching what
 //! the resolver would ignore anyway.
 
-use std::fs::{self, Permissions, TryLockError};
+use std::ffi::OsStr;
+use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use serde_json::{Map, Value};
 use crate::feature_config::{self, INDEX_INPUTS, RETIRED_PATHS};
 use crate::fs_lock::AdvisoryLockGuard;
 use crate::jsonc_edit;
+use crate::pinned_dir::PinnedDir;
 
 /// Which trust tier a config file belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -669,24 +671,40 @@ enum LockAttempt {
     Failed(std::io::Error),
 }
 
+fn migration_lock_name(name: &OsStr) -> String {
+    format!(".{}.migrate.lock", name.to_string_lossy())
+}
+
 fn acquire_migration_lock(target: &Path) -> LockAttempt {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "aft.jsonc".to_string());
-    let path = target.with_file_name(format!(".{name}.migrate.lock"));
-    let deadline = Instant::now() + MIGRATION_LOCK_WAIT;
-    // Never unlink the lock file: waiters may already have it open, and a new
-    // file at the same path would let two holders lock different files. The
-    // OS releases the lock on exit; the file's age and contents don't matter.
-    let file = loop {
-        match fs::OpenOptions::new()
+    let name = target.file_name().unwrap_or(OsStr::new("aft.jsonc"));
+    let path = target.with_file_name(migration_lock_name(name));
+    lock_migration_file(|| {
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
-        {
+    })
+}
+
+/// Share the startup migration lock without following links out of the pinned directory.
+pub fn acquire_pinned_user_config_migration_lock(dir: &PinnedDir) -> io::Result<AdvisoryLockGuard> {
+    let name = migration_lock_name(OsStr::new("aft.jsonc"));
+    match lock_migration_file(|| dir.repair_coordination_file(OsStr::new(&name))) {
+        LockAttempt::Acquired(lock) => Ok(lock),
+        LockAttempt::Busy => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        LockAttempt::Failed(error) => Err(error),
+    }
+}
+
+fn lock_migration_file(mut open: impl FnMut() -> io::Result<File>) -> LockAttempt {
+    let deadline = Instant::now() + MIGRATION_LOCK_WAIT;
+    // Never unlink the lock file: waiters may already have it open, and a new
+    // file at the same path would let two holders lock different files. The
+    // OS releases the lock on exit; the file's age and contents don't matter.
+    let file = loop {
+        match open() {
             Ok(file) => break file,
             // Windows can deny access while a lock file's deletion is pending.
             // Retry within the deadline; a persistent denial still fails.
