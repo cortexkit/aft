@@ -9078,6 +9078,14 @@ mod tests {
     #[test]
     fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
         let cache = HealthRollupCache::new();
+        cache.clock_ms.store(0, Ordering::Relaxed);
+        let scan = |elapsed, budget| {
+            super::super::diagnostics_findings::with_root_scan_clock_for_test(
+                elapsed,
+                budget,
+                || json!(cache.findings(1_000_000)),
+            )
+        };
         let executor = Executor::new();
         let app = crate::test_app();
         let context = test_ctx();
@@ -9129,7 +9137,26 @@ mod tests {
         assert!(metrics["cache_unavailable_omitted"].as_u64().unwrap() > 0);
         health_section_sizes("200-root diagnostic report", metrics.as_object().unwrap());
         assert!(metrics["metrics_bytes"].as_u64().unwrap() <= HEALTH_METRICS_BUDGET_BYTES as u64);
-        let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+
+        // A zero budget reproduces the timeout. The default budget must also
+        // expire at 20 ms, even though report trimming does not need a real clock.
+        for (elapsed, budget) in [
+            (Duration::ZERO, Some(Duration::ZERO)),
+            (Duration::from_millis(20), None),
+        ] {
+            let findings = scan(elapsed, budget);
+            let rows = findings.as_array().unwrap();
+            assert_eq!(rows.len(), 200, "{findings}");
+            for row in rows {
+                assert_eq!(row["check"], "root_health");
+                assert_eq!(row["severity"], "error");
+                assert!(row["key"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/root_scan_deadline"));
+            }
+        }
+        let findings = scan(Duration::from_millis(19), None);
         assert!(findings.as_array().unwrap().is_empty(), "{findings}");
 
         // A failure beyond the rendered roots must not disappear with their detail.
@@ -9149,7 +9176,7 @@ mod tests {
         rollup.findings_metrics["roots"][hidden]["diagnostics_evidence"]["database_open_failed"] =
             json!(true);
         cache.publish(Some(rollup));
-        let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+        let findings = scan(Duration::from_millis(19), None);
         assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
         assert_eq!(findings[0]["check"], "database_open");
     }

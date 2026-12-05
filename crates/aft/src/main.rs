@@ -11,12 +11,6 @@ mod backup_bookkeeping_dispatch_tests;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: aft::alloc_trace::TracingAllocator = aft::alloc_trace::TracingAllocator;
 
-// jemalloc reads this before main; MALLOC_CONF can still override the default.
-// Do not set decay options: the measured Linux configuration uses their defaults.
-#[cfg(target_os = "linux")]
-#[no_mangle]
-pub static mut malloc_conf: *const std::ffi::c_char = b"background_thread:true\0".as_ptr().cast();
-
 #[cfg(all(test, target_os = "linux"))]
 #[path = "alloc_trace/linux_allocator_tests.rs"]
 mod linux_allocator_tests;
@@ -85,6 +79,24 @@ const PARSE_ERROR_LOG_BYTES: usize = 200;
 
 fn uses_subc_stderr(first_arg: Option<&str>, has_connection_file: bool) -> bool {
     has_connection_file && !matches!(first_arg, Some("profile" | "warmup"))
+}
+
+#[cfg(target_os = "linux")]
+fn enable_server_allocator_background_threads() {
+    // jemalloc already applies MALLOC_CONF at startup. Its read-only option
+    // cannot distinguish an explicit false from the default, so check for the
+    // override before changing the live setting. Leave the measured decay
+    // defaults alone.
+    if std::env::var_os("MALLOC_CONF").is_some_and(|conf| {
+        conf.as_encoded_bytes()
+            .split(|&byte| byte == b',')
+            .any(|option| option == b"background_thread:false")
+    }) {
+        return;
+    }
+    if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
+        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -577,6 +589,13 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // not an outer daemon's. The gh-shim entry point above runs first and
     // keeps its legitimate read of these markers.
     aft::agent_child_env::scrub_inherited_process_markers();
+
+    // Enable background purging at runtime rather than as an allocator build
+    // default: short-lived helpers do not need to start a purge thread.
+    #[cfg(target_os = "linux")]
+    if invocation.path().is_empty() || subc_connection_file.is_some() {
+        enable_server_allocator_background_threads();
+    }
 
     // Environment capture and scrubbing must precede worker creation, while
     // the named global pool must precede context construction and index work.
