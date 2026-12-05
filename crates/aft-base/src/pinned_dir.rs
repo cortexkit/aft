@@ -2327,6 +2327,7 @@ pub mod work_counts {
     pub fn record_open() {
         record(|counts| counts.opens += 1);
     }
+    #[cfg(unix)]
     pub(crate) fn record_private_directory_open() {
         record(|counts| counts.private_directory_opens += 1);
     }

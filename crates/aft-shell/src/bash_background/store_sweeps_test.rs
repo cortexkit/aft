@@ -1,4 +1,6 @@
 use super::*;
+use crate::bash_background::gc_memo;
+use crate::bash_background::persistence::{session_tasks_dir, TaskLayout};
 
 const SESSIONS: usize = 1_400;
 const DIRECTORY_TASKS: usize = 390;
@@ -17,7 +19,7 @@ fn saved_history(storage: &Path) -> Vec<(PersistedTask, TaskPaths)> {
         };
         let session = format!("history-{session}");
         let id = format!("bash-{index:016x}");
-        let dir = super::super::super::persistence::session_tasks_dir(storage, &session);
+        let dir = session_tasks_dir(storage, &session);
         let mut metadata = PersistedTask::starting(
             id.clone(),
             session,
@@ -86,7 +88,7 @@ fn sweep_lap(registry: &BgTaskRegistry, storage: &Path, lap: u64) {
         opens.push(open_attempts(counts));
         session_locks += counts.session_lock_opens;
         metadata_reads += counts.metadata_reads;
-        let health = super::super::super::gc_memo::persisted_gc_health_for(&root).unwrap();
+        let health = gc_memo::persisted_gc_health_for(&root).unwrap();
         assert_eq!(health.last_error, None);
         if health.laps_completed == lap {
             assert_eq!(health.remembered_tasks, DIRECTORY_TASKS + FLAT_TASKS);
@@ -101,6 +103,15 @@ fn sweep_lap(registry: &BgTaskRegistry, storage: &Path, lap: u64) {
         opens.iter().min().unwrap(),
         opens.iter().max().unwrap(),
     );
+    // At most the session resumed at a slice boundary can have no entry to
+    // check (if the preceding slice consumed its last entry but not its EOF).
+    assert!(session_locks <= opens.len(), "fenced nonempty sessions");
+    if lap == 2 {
+        assert_eq!(metadata_reads, 0, "reopened retained metadata");
+        // One discovery open per session plus the root, and up to four fence
+        // opens and one quarantine-root open per slice on Linux.
+        assert!(opens.iter().sum::<usize>() <= SESSIONS + 1 + 5 * opens.len());
+    }
 }
 
 #[test]
@@ -129,7 +140,9 @@ fn bash_task_store_sweeps_count_opens_at_fleet_shape() {
             open_attempts(counts),
             counts.metadata_reads
         );
-        let directory = paths.layout == super::super::super::persistence::TaskLayout::Directory;
+        let directory = paths.layout == TaskLayout::Directory;
+        assert_eq!(counts.metadata_reads, 1, "resolved the artifact twice");
+        assert_eq!(open_attempts(counts), if directory { 8 } else { 5 });
         assert_eq!(page.removed_prefix, if directory { 8 } else { 0 });
         assert_eq!(page.bytes, b"retained\n");
         assert_eq!(page.next_offset, 9);

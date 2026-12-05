@@ -1010,6 +1010,7 @@ mod terminal_watch_ack;
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
 #[path = "replay_liveness.rs"]
 mod replay_liveness;
+mod session_cleanup;
 #[path = "task_image_cleanup.rs"]
 mod task_image_cleanup;
 
@@ -9723,9 +9724,7 @@ impl BgTaskRegistry {
                 if discovery {
                     memo.session_read(&session_dir);
                 }
-                let related_task_sessions = [session_dir.clone()];
-                if let Err(error) = self
-                    .remove_empty_session_directory_if_unused(&session_dir, &related_task_sessions)
+                if let Err(error) = self.prune_gc_session_if_empty(&session_dir, batch.names.last())
                 {
                     crate::slog_warn!(
                         "failed to remove empty persisted-task session directory {}: {error}",
@@ -10234,61 +10233,6 @@ impl BgTaskRegistry {
     /// remove a task from memory only after its disk deletion succeeds.
     pub fn cleanup_finished(&self, older_than: Duration) {
         self.cleanup_finished_at(older_than, Instant::now());
-    }
-
-    fn with_session_directory_use_fence<T>(
-        &self,
-        session_dir: &Path,
-        related_task_sessions: &[PathBuf],
-        operation: impl FnOnce() -> std::io::Result<T>,
-    ) -> std::io::Result<Option<T>> {
-        let storage_locks = super::persistence::lock_session_directories(&[session_dir])?;
-        let recovery_key = session_dir.file_name().and_then(|name| name.to_str());
-        let recoveries = self
-            .inner
-            .session_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if recovery_key
-            .and_then(|key| recoveries.get(key))
-            .is_some_and(|state| state.in_flight > 0)
-        {
-            return Ok(None);
-        }
-        let tasks = self
-            .inner
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tasks.values().any(|task| {
-            !task.is_terminal() && related_task_sessions.contains(&task.paths.session_dir)
-        }) {
-            return Ok(None);
-        }
-        drop(tasks);
-        let result = operation()?;
-        drop(recoveries);
-        drop(storage_locks);
-        Ok(Some(result))
-    }
-
-    fn remove_empty_session_directory_if_unused(
-        &self,
-        session_dir: &Path,
-        related_task_sessions: &[PathBuf],
-    ) -> std::io::Result<()> {
-        if self
-            .with_session_directory_use_fence(session_dir, related_task_sessions, || {
-                super::persistence::remove_empty_session_directory_locked(session_dir)
-            })?
-            .is_none()
-        {
-            log::debug!(
-                "kept empty background task session directory {} while a replay or live task owns it",
-                session_dir.display()
-            );
-        }
-        Ok(())
     }
 
     fn cleanup_finished_at(&self, older_than: Duration, now: Instant) {

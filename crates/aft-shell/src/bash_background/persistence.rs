@@ -2931,7 +2931,7 @@ pub(super) fn open_task_artifact_once(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<ValidatedArtifact> {
-    open_task_artifact_with_access(paths, artifact, false)
+    open_task_artifact_with_access(paths, artifact, false).map(|(file, _)| file)
 }
 
 /// Open and sample the same artifact handle, reopening if either validation
@@ -2941,10 +2941,17 @@ pub fn sample_task_artifact(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<(ValidatedArtifact, u64)> {
+    sample_task_artifact_with_layout(paths, artifact).map(|(file, len, _)| (file, len))
+}
+
+pub(super) fn sample_task_artifact_with_layout(
+    paths: &TaskPaths,
+    artifact: TaskArtifact,
+) -> io::Result<(ValidatedArtifact, u64, ResolvedTask)> {
     retry_artifact_read(|| {
-        let file = open_task_artifact_once(paths, artifact)?;
+        let (file, resolved) = open_task_artifact_with_access(paths, artifact, false)?;
         let len = file.len()?;
-        Ok((file, len))
+        Ok((file, len, resolved))
     })
 }
 
@@ -2953,14 +2960,14 @@ fn open_task_artifact_for_write(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<ValidatedArtifact> {
-    open_task_artifact_with_access(paths, artifact, true)
+    open_task_artifact_with_access(paths, artifact, true).map(|(file, _)| file)
 }
 
 fn open_task_artifact_with_access(
     paths: &TaskPaths,
     artifact: TaskArtifact,
     write: bool,
-) -> io::Result<ValidatedArtifact> {
+) -> io::Result<(ValidatedArtifact, ResolvedTask)> {
     validate_task_id(&paths.task_id)?;
     let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
     if resolved.paths.layout != paths.layout {
@@ -2976,7 +2983,7 @@ fn open_task_artifact_with_access(
         .dirs
         .io
         .open_file(&resolved.paths.artifact_name(artifact), write)?;
-    ValidatedArtifact::new(file)
+    Ok((ValidatedArtifact::new(file)?, resolved))
 }
 
 pub fn replace_artifact_with_tail(
