@@ -35,6 +35,19 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "a.ts: published fragment-key"):
                 RUN.compare(a, b)
 
+    def test_graph_only_omits_queries_but_still_compares_resolution_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            self.fixture(a)
+            self.fixture(b)
+            for root in (a, b):
+                for name in ("queries.jsonl", "dead-code.json", "dead-code-findings.json"):
+                    (root / name).unlink()
+            RUN.compare(a, b, graph_only=True)
+            (b / "resolutions.bin").write_bytes(b"different bytes")
+            with self.assertRaisesRegex(ValueError, "resolutions.bin: bytes differ"):
+                RUN.compare(a, b, graph_only=True)
+
     def test_every_posting_kind_is_compared(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b = Path(directory) / "a", Path(directory) / "b"
