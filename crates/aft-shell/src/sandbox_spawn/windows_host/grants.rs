@@ -92,7 +92,7 @@ pub(in crate::sandbox_spawn) fn resolve(
     task_kind: SandboxTaskKind,
     attempt: Option<&HostEscalationAttempt>,
 ) -> SpawnPlan {
-    if !principal_is_first_party(principal) {
+    if principal_requires_strict(principal) {
         return SpawnPlan::Refused {
             code: "sandbox_escalation_denied",
             message: "sandbox host escalation is unavailable to untrusted principals".to_owned(),

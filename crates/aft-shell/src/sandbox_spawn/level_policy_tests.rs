@@ -61,7 +61,7 @@ fn mxc_worker_route_uses_the_worker_level_when_supported() {
 
 #[cfg(windows)]
 #[test]
-fn mxc_missing_launcher_only_allows_an_off_profile_or_an_implicit_default() {
+fn mxc_missing_launcher_refuses_active_native_profiles() {
     windows_mxc::with_test_support(windows_mxc::Support::LauncherMissing, || {
         assert_mxc_missing_launcher_policy();
     });
@@ -104,7 +104,20 @@ fn assert_mxc_missing_launcher_policy() {
                                 dir.path(),
                                 None,
                             );
-                            assert_eq!(bypass.refusal_code(), Some("sandbox_unavailable"));
+                            if tier == RequestedSandboxTier::Host && !worker {
+                                // Host launch does not need the native launcher,
+                                // but still needs a grant for this invocation.
+                                assert_eq!(
+                                    bypass.refusal_code(),
+                                    Some("sandbox_escalation_denied")
+                                );
+                                assert_eq!(
+                                    bypass.refusal_message(),
+                                    Some("sandbox host escalation grant refused: digest_mismatch")
+                                );
+                            } else {
+                                assert_eq!(bypass.refusal_code(), Some("sandbox_unavailable"));
+                            }
                         }
                     }
                 }
@@ -119,10 +132,10 @@ fn assert_mxc_missing_launcher_policy() {
                 session_id: "forced-strict".into(),
                 principal_id: Some("unverified".into()),
             };
-            for (tier, message) in [
-                (RequestedSandboxTier::Native, MISSING),
-                (RequestedSandboxTier::Disabled, "worker shells must run in the native sandbox, which cannot be enforced here: the command asked to leave the sandbox"),
-                (RequestedSandboxTier::Host, "sandbox host escalation is unavailable to untrusted principals"),
+            for (tier, code, message) in [
+                (RequestedSandboxTier::Native, "sandbox_unavailable", MISSING),
+                (RequestedSandboxTier::Disabled, "sandbox_unavailable", "worker shells must run in the native sandbox, which cannot be enforced here: the command asked to leave the sandbox"),
+                (RequestedSandboxTier::Host, "sandbox_escalation_denied", "sandbox host escalation is unavailable to untrusted principals"),
             ] {
                 let plan = resolve_sandbox_spawn(
                     &ctx,
@@ -132,7 +145,7 @@ fn assert_mxc_missing_launcher_policy() {
                     dir.path(),
                     None,
                 );
-                assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
+                assert_eq!(plan.refusal_code(), Some(code));
                 assert_eq!(plan.refusal_message(), Some(message));
             }
         });
@@ -158,6 +171,31 @@ fn mxc_host_request_without_an_approved_grant_is_refused() {
         plan.refusal_message(),
         Some("sandbox host escalation grant refused: digest_mismatch")
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn mxc_host_request_cannot_relax_a_strict_required_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let plan = resolve_sandbox_spawn(
+        &ctx,
+        &AuthenticatedPrincipal::RouteBind {
+            trust: PrincipalTrust::FirstParty,
+            harness: "mcp:test".into(),
+            route_channel: 7,
+            route_epoch: 1,
+            project_root: dir.path().to_path_buf(),
+            session_id: "mcp-escape".into(),
+            principal_id: Some("direct".into()),
+        },
+        RequestedSandboxTier::Host,
+        SandboxTaskKind::BashForeground,
+        dir.path(),
+        None,
+    );
+    assert_eq!(plan.refusal_code(), Some("sandbox_escalation_denied"));
+    assert_eq!(plan.refusal_mismatch_class(), Some("wrong_principal"));
 }
 
 #[cfg(unix)]
