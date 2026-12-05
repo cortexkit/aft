@@ -27,9 +27,9 @@
 use super::{carrier_read_only, flow_read, tool_provider, RouteIdentity};
 use crate::secret::consent::{CancellationReason, CardKey};
 use crate::secret::eligibility::{alfonso_of_kind, COMMAND_SCOPE_KINDS};
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 use crate::secret::file_consent;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 use crate::secret::LabelOutcome;
 use crate::secret::{
     CallScopes, ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,

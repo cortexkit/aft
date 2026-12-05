@@ -56,7 +56,6 @@ mod subc {
     use crate::protocol::{RawRequest, Response};
     use crate::run_tool_call::{prepare_tool_call, PhaseTrace, ToolCallContext, ToolCallResult};
     use crate::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};
-    use active_calls::*;
     use aft_base::subc_fake;
 
     pub(crate) use aft_subc::subc::*;
@@ -91,8 +90,7 @@ mod subc {
     use std::time::{Duration, Instant};
 
     use subc_protocol::{
-        ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority,
-        PROTOCOL_VERSION,
+        ErrorBody, Frame, FrameType, ModuleHelloAckBody, Principal, PROTOCOL_VERSION,
     };
     #[cfg(unix)]
     use tokio::sync::oneshot;
@@ -102,10 +100,6 @@ mod subc {
 
     pub(crate) mod access_grants {
         pub(crate) use aft_subc::testing::views::subc::access_grants::*;
-    }
-
-    pub(crate) mod active_calls {
-        pub(crate) use aft_subc::testing::views::subc::active_calls::*;
     }
 
     pub(crate) mod call_policy {

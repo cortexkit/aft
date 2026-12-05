@@ -8,7 +8,7 @@ use aft_base::{
 use aft_engine::test_bridge::test_env;
 use aft_engine::{
     access_policy, backup, bash_background, db, exec_remote, executor, gh_shim_relay, hashline,
-    late_result_bus, logging, output_store, page_collect, parser, sandbox_spawn,
+    logging, output_store, page_collect, parser, sandbox_spawn,
 };
 use aft_tools::tools_test_support::{self, test_app, test_context};
 use aft_tools::{commands, response_finalize, subc_format, subc_translate};
@@ -57,10 +57,6 @@ mod subc {
     mod result_body {
         pub use aft_base::protocol::RESULT_FORMAT;
     }
-    mod bash_selector_tests {
-        pub use aft_subc::testing::shell_fixture_arguments;
-    }
-
     mod test_support {
         pub use aft_subc::testing::provider::fixtures::*;
     }

@@ -22,10 +22,6 @@ pub mod subc {
         };
     }
 
-    pub mod active_calls {
-        pub use crate::subc::active_calls::RequestFrameMeta;
-    }
-
     pub mod call_policy {
         pub use crate::subc::call_policy::with_tool_call_policy;
     }

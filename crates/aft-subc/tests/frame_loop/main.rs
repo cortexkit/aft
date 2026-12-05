@@ -1,7 +1,7 @@
 use aft_base::test_support as test_helpers;
 use aft_base::{
-    bounded_io, config, fleet_status, harness, private_storage, process_identity, protocol,
-    slog_info, subc_config, task_watches, test_support, tool_progress,
+    bounded_io, config, harness, private_storage, process_identity, protocol, slog_info,
+    subc_config, task_watches, tool_progress,
 };
 #[cfg(unix)]
 use aft_base::{policy_path, test_gate};

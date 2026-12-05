@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::context::{App, AppContext, Executor};
 use crate::executor::{JobCancellation, Lane};
-use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};
+use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 use crate::run_tool_call::{PhaseTrace, ToolCallResult};
 use crate::sandbox_spawn::AuthenticatedPrincipal;
@@ -50,9 +50,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use aft_subc::testing::{self as consent_fixtures, persistence, readiness};
 #[cfg(unix)]
 use aft_subc::testing::{access_grants, remote_policy};
+use aft_subc::testing::{persistence, readiness};
 
 use crate::fake_lsp_test_helper as fake_lsp;
 mod test_support;

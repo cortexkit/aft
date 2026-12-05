@@ -416,18 +416,18 @@ pub struct BgEventRecord {
     suppressed: u64,
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static BG_OBSERVABILITY_TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn emit_bg_observability_info(line: String) {
     log::info!("{line}");
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn take_bg_observability_logs_for_test() -> Vec<String> {
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
