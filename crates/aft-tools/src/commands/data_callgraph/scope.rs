@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use aft_engine::data_layer::runtime::SideCopyFamily;
 
@@ -14,7 +14,24 @@ static GIT_PROBES: LazyLock<IsolatedPool> = LazyLock::new(IsolatedPool::without_
 
 pub(in crate::commands) struct Target {
     pub path: PathBuf,
-    pub side: Option<SideCopyFamily>,
+    pub side: Option<External>,
+}
+
+pub(in crate::commands) enum External {
+    Held {
+        root: PathBuf,
+        reader: Arc<AppContext>,
+    },
+    SideCopy(SideCopyFamily),
+}
+
+impl External {
+    pub(in crate::commands) fn root(&self) -> &Path {
+        match self {
+            Self::Held { root, .. } => root,
+            Self::SideCopy(side) => side.root(),
+        }
+    }
 }
 
 pub(in crate::commands) fn resolve(
@@ -34,6 +51,20 @@ pub(in crate::commands) fn resolve(
     let refuse = || outside(&req.id, &path, project_root);
     if ctx.request_outside_roots(&req.id) == OutsideRoots::Deny {
         return Err(refuse());
+    }
+    if let Some((root, reader)) = ctx.held_project_folder(req.session(), &path) {
+        let canonical = crate::bounded_io::canonicalize(&path)
+            .map(|path| normalize_path(&path))
+            .map_err(|error| probe_error(&req.id, error))?;
+        if !canonical.starts_with(&root) {
+            return Err(refuse());
+        }
+        read_for_search(req, ctx, &root)?;
+        read_for_search(req, ctx, &canonical)?;
+        return Ok(Target {
+            path: canonical,
+            side: Some(External::Held { root, reader }),
+        });
     }
     let (canonical, root) = git_location(&path)
         .map_err(|error| probe_error(&req.id, error))?
@@ -61,7 +92,7 @@ pub(in crate::commands) fn resolve(
     }
     Ok(Target {
         path: canonical,
-        side: Some(side),
+        side: Some(External::SideCopy(side)),
     })
 }
 
@@ -84,17 +115,24 @@ pub(in crate::commands) fn validate_side_destination(
     req: &RawRequest,
     ctx: &AppContext,
     path: &Path,
-    source: &SideCopyFamily,
+    source: &External,
     missing: impl FnOnce() -> Response,
 ) -> Result<PathBuf, Response> {
     let path = read_for_search(req, ctx, path)?;
     if !path.exists() {
         return Err(missing());
     }
-    let Some((canonical, _)) = git_location(&path)
-        .map_err(|error| probe_error(&req.id, error))?
-        .filter(|(file, root)| root == source.root() && file.starts_with(root))
-    else {
+    let canonical = match source {
+        External::Held { root, .. } => crate::bounded_io::canonicalize(&path)
+            .map(|path| normalize_path(&path))
+            .map_err(|error| probe_error(&req.id, error))
+            .map(|file| file.starts_with(root).then_some(file))?,
+        External::SideCopy(side) => git_location(&path)
+            .map_err(|error| probe_error(&req.id, error))?
+            .filter(|(file, root)| root == side.root() && file.starts_with(root))
+            .map(|(file, _)| file),
+    };
+    let Some(canonical) = canonical else {
         let config = ctx.config();
         return Err(outside(
             &req.id,
