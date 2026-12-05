@@ -92,6 +92,9 @@ impl AppContext {
         }
         let path =
             crate::path_identity::normalize_path(&crate::bounded_io::canonicalize(path).ok()?);
+        if path.starts_with(&key.0) {
+            return None;
+        }
         self.app
             .project_folder_readers
             .read()
@@ -99,7 +102,7 @@ impl AppContext {
             .get(&key)?
             .iter()
             .filter(|(root, _)| {
-                path.starts_with(root) && (!path.starts_with(&key.0) || root.starts_with(&key.0))
+                path.starts_with(root) && !root.starts_with(&key.0) && !key.0.starts_with(root)
             })
             .max_by_key(|(root, _)| root.components().count())
             .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
@@ -143,31 +146,32 @@ impl AppContext {
 
 const EXTERNAL_CHECKOUT_CAP: usize = 8;
 
-/// Recently used published external checkouts, from least to most recent.
+/// Recently used published and held external checkouts, least recent first.
 /// The cached handles also go away when the owning context releases idle artifacts.
 #[derive(Default)]
-pub(super) struct ExternalCheckouts(VecDeque<(PathBuf, Arc<ExternalSearch>)>);
+pub(super) struct ExternalCheckouts(VecDeque<ExternalEntry>);
+
+type ExternalEntry = (PathBuf, bool, Arc<ExternalSearch>);
 
 impl ExternalCheckouts {
-    fn touch(&mut self, root: &Path) -> Option<Arc<ExternalSearch>> {
-        let index = self.0.iter().position(|(key, _)| key == root)?;
+    fn touch(&mut self, root: &Path, held: bool) -> Option<Arc<ExternalSearch>> {
+        let index = self
+            .0
+            .iter()
+            .position(|(key, watched, _)| key == root && *watched == held)?;
         let entry = self.0.remove(index).expect("located external checkout");
-        let search = Arc::clone(&entry.1);
+        let search = Arc::clone(&entry.2);
         self.0.push_back(entry);
         Some(search)
     }
 
-    fn insert(
-        &mut self,
-        root: PathBuf,
-        search: Arc<ExternalSearch>,
-    ) -> Option<(PathBuf, Arc<ExternalSearch>)> {
+    fn insert(&mut self, entry: ExternalEntry) -> Option<ExternalEntry> {
         let evicted = if self.0.len() == EXTERNAL_CHECKOUT_CAP {
             self.0.pop_front()
         } else {
             None
         };
-        self.0.push_back((root, search));
+        self.0.push_back(entry);
         evicted
     }
 }
@@ -181,15 +185,36 @@ impl AppContext {
         root: &Path,
         bind: impl FnOnce() -> Option<ExternalSearch>,
     ) -> Option<Arc<ExternalSearch>> {
+        self.cached_external_search(root, false, |_| true, bind)
+    }
+
+    pub(crate) fn cached_external_search(
+        &self,
+        root: &Path,
+        held: bool,
+        matches: impl FnOnce(&ExternalSearch) -> bool,
+        bind: impl FnOnce() -> Option<ExternalSearch>,
+    ) -> Option<Arc<ExternalSearch>> {
         let mut external = self.data_external.lock();
-        if let Some(search) = external.touch(root) {
-            return Some(search);
+        if let Some(search) = external.touch(root, held) {
+            if matches(&search) {
+                return Some(search);
+            }
+            external.0.pop_back();
         }
         let search = Arc::new(bind()?);
-        let evicted = external.insert(root.to_path_buf(), Arc::clone(&search));
+        let evicted = external.insert((root.to_path_buf(), held, Arc::clone(&search)));
         drop(external);
         drop(evicted);
         Some(search)
+    }
+
+    #[doc(hidden)]
+    pub fn evict_external_search(&self, root: &Path) {
+        self.data_external
+            .lock()
+            .0
+            .retain(|(key, _, _)| key != root);
     }
 
     pub(super) fn with_external_checkout_memory(
@@ -212,7 +237,7 @@ impl AppContext {
         let handles: Vec<_> = cache
             .0
             .iter()
-            .map(|(root, search)| (root.as_os_str().len(), Arc::clone(search)))
+            .map(|(root, _, search)| (root.as_os_str().len(), Arc::clone(search)))
             .collect();
         drop(cache);
 
@@ -311,23 +336,20 @@ pub type MemberIdentities = HashMap<Vec<u8>, (u64, bool)>;
 /// Static members' verdicts by path, valid for one read policy.
 pub type StaticDecisions = HashMap<Vec<u8>, bool>;
 
-/// One checkout's admission state, kept across requests: member identities
-/// (independent of policy), static verdicts for the last policy, and the
-/// last view's summary. A new view re-examines only the members whose record
-/// changed, and a member's static verdict is reused while its path and the
-/// policy are the same. The session's own checkout keeps one in the context;
-/// each side copy keeps its own.
+/// One checkout's admission state, kept across requests. Each recent policy
+/// retains the member identities behind its static verdicts, so changes seen
+/// under one policy do not accidentally validate another policy's verdicts.
+/// The session checkout, each held checkout and each side copy have their own.
 #[derive(Default)]
 pub struct ReadCountCache {
-    identities: Mutex<MemberIdentities>,
-    decisions: Mutex<Option<(PolicyKey, Arc<StaticDecisions>)>>,
-    views: Mutex<Option<(ReadCountKey, Arc<ViewAdmission>)>>,
+    slots: Mutex<VecDeque<PolicySlot>>,
 }
 
-#[derive(PartialEq, Eq)]
-struct ReadCountKey {
-    view: String,
+struct PolicySlot {
     policy: PolicyKey,
+    identities: MemberIdentities,
+    statics: Arc<StaticDecisions>,
+    view: Option<(String, Arc<ViewAdmission>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -378,29 +400,32 @@ impl ReadCountCache {
             missing_plugin_route: ctx.missing_plugin_route(),
             results: crate::bash_background::task_storage_dir(ctx),
         };
-        let key = ReadCountKey { view, policy };
-        let mut views = self.views.lock();
-        if let Some((cached, admission)) = &*views {
-            if *cached == key {
-                return Arc::clone(admission);
+        const POLICY_SLOTS: usize = 4;
+        let mut slots = self.slots.lock();
+        let mut slot = if let Some(index) = slots.iter().position(|slot| slot.policy == policy) {
+            slots.remove(index).expect("located policy slot")
+        } else {
+            if slots.len() == POLICY_SLOTS {
+                slots.pop_front();
             }
-        }
-        // Release the previous summary's hold on the verdicts, so they are
-        // updated in place rather than copied.
-        views.take();
-        let mut identities = self.identities.lock();
-        let mut decisions = self.decisions.lock();
-        if decisions
-            .as_ref()
-            .is_none_or(|(policy, _)| *policy != key.policy)
-        {
-            *decisions = Some((key.policy.clone(), Arc::default()));
-        }
-        let (_, statics) = decisions.as_mut().expect("set above");
-        let mut admission = compute(&mut identities, Arc::make_mut(statics));
-        admission.statics = Arc::clone(statics);
-        let admission = Arc::new(admission);
-        *views = Some((key, Arc::clone(&admission)));
+            PolicySlot {
+                policy,
+                identities: MemberIdentities::new(),
+                statics: Arc::default(),
+                view: None,
+            }
+        };
+        let admission = match slot.view.take() {
+            Some((cached, admission)) if cached == view => admission,
+            _ => {
+                // Drop the previous summary before updating its verdicts.
+                let mut admission = compute(&mut slot.identities, Arc::make_mut(&mut slot.statics));
+                admission.statics = Arc::clone(&slot.statics);
+                Arc::new(admission)
+            }
+        };
+        slot.view = Some((view, Arc::clone(&admission)));
+        slots.push_back(slot);
         admission
     }
 }

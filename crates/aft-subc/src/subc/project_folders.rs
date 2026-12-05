@@ -2,7 +2,8 @@
 //! answers, and it joins them to routes that are still installed at that time.
 use super::*;
 use crate::agent_data::transport::{EntorhinalRegistry, ModuleTransport};
-use cortexkit_project_identity::{EnumerateReply, ResolveReply};
+use aft_base::dir_identity::{dir_identity, DirIdentity};
+use cortexkit_project_identity::{EnumerateReply, ResolveReply, RootIdentity};
 use std::future::Future;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use tokio::task::JoinSet;
@@ -22,14 +23,16 @@ impl Version {
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     version: Version,
-    roots: HashSet<ProjectRootId>,
+    roots: HashMap<ProjectRootId, DirIdentity>,
 }
 
 enum Change {
     Unchanged,
     Replace(Option<Snapshot>),
+    Prune(Vec<(ProjectRootId, DirIdentity)>),
 }
 
 fn project_id(stamp: &ScopeStamp) -> Option<&str> {
@@ -44,7 +47,7 @@ fn approved_paths(
     project_id: &str,
     home: Option<&Path>,
     account_home: Option<&Path>,
-) -> HashSet<ProjectRootId> {
+) -> HashMap<ProjectRootId, DirIdentity> {
     reply
         .projects
         .iter()
@@ -52,6 +55,7 @@ fn approved_paths(
         .flat_map(|project| project.root_records.iter().flatten())
         .filter(|record| {
             record.approval.state == cortexkit_project_identity::ApprovalState::Approved
+                && record.identity == RootIdentity::Bound
         })
         .filter_map(|record| {
             let path = Path::new(&record.root);
@@ -59,26 +63,41 @@ fn approved_paths(
             let canonical = root.as_path();
             // The approved record names a canonical directory, not a symlink
             // that can be redirected to an unapproved checkout.
-            (path.is_absolute()
-                && crate::path_identity::normalize_path(path) == canonical
-                && canonical.is_dir()
-                && record.file_id.as_deref().is_none_or(|approved| {
-                    aft_base::dir_identity::dir_identity(canonical).is_some_and(
-                        |(volume, index)| {
-                            let platform = if cfg!(windows) { "windows" } else { "unix" };
-                            approved == format!("{platform}:{volume}:{index}")
-                        },
-                    )
-                })
-                && home != Some(canonical)
-                && !aft_base::git_root_resolution::project_root_is_too_broad(
+            if !path.is_absolute()
+                || crate::path_identity::normalize_path(path) != canonical
+                || !canonical.is_dir()
+                || home == Some(canonical)
+                || aft_base::git_root_resolution::project_root_is_too_broad(
                     canonical,
                     false,
                     account_home,
-                ))
-            .then_some(root)
+                )
+            {
+                return None;
+            }
+            let identity @ (volume, index) = dir_identity(canonical)?;
+            record
+                .file_id
+                .as_deref()
+                .is_none_or(|approved| {
+                    let platform = if cfg!(windows) { "windows" } else { "unix" };
+                    approved == format!("{platform}:{volume}:{index}")
+                })
+                .then_some((root, identity))
         })
         .collect()
+}
+
+impl Snapshot {
+    fn recheck(self) -> Change {
+        // A checkout can be replaced without a write to the registry.
+        Change::Prune(
+            self.roots
+                .into_iter()
+                .filter(|(root, expected)| dir_identity(root.as_path()) != Some(*expected))
+                .collect(),
+        )
+    }
 }
 
 async fn refresh(
@@ -143,7 +162,13 @@ pub(super) struct Projects {
     next_bind: u64,
 }
 
-pub(super) type Holds = HashMap<ProjectRootId, HashSet<RouteChannel>>;
+pub(super) type Holds = HashMap<ProjectRootId, Hold>;
+
+#[derive(Clone)]
+pub(super) struct Hold {
+    identity: DirIdentity,
+    channels: HashSet<RouteChannel>,
+}
 
 #[derive(Debug)]
 pub(super) struct Bind {
@@ -204,15 +229,57 @@ impl Drop for MeaningHold {
 
 pub(super) fn remove_route_hold(
     channel: RouteChannel,
+    origin: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     root_channels: &mut RootChannels,
     pending: &HashMap<RouteChannel, PendingBind>,
     executor: &Arc<Executor>,
 ) {
     for (root, meta) in live_roots {
-        if meta.project_holds.remove(&channel) && meta.project_holds.is_empty() {
-            release(root, meta, root_channels, pending, executor);
+        if meta.project_holds.remove(&channel) {
+            evict_origin_search(executor, origin, root);
+            if meta.project_holds.is_empty() {
+                release(root, meta, root_channels, pending, executor);
+            } else if meta.project_owner == Some(channel) {
+                replace_owner(root, meta, executor);
+            }
         }
+    }
+}
+
+fn evict_origin_search(executor: &Executor, origin: &ProjectRootId, root: &ProjectRootId) {
+    if let Some(ctx) = executor.actor_context(origin) {
+        ctx.evict_external_search(root.as_path());
+    }
+}
+
+fn replace_owner(root: &ProjectRootId, meta: &mut RootMeta, executor: &Executor) {
+    meta.project_owner = None;
+    meta.project_retry_at = Some(Instant::now());
+    if let Some(bind) = &mut meta.project_bind {
+        bind.revoke(root, executor);
+    }
+}
+
+pub(super) fn reclaim_deleted_root(
+    root: &ProjectRootId,
+    meta: &mut RootMeta,
+    pending: &HashMap<RouteChannel, PendingBind>,
+    executor: &Arc<Executor>,
+) {
+    if (meta.goodbye_quiesce_at.is_some() || !meta.project_holds.is_empty())
+        && !root_quiesce::has_live_route_bind(root, pending)
+    {
+        meta.project_holds.clear();
+        meta.project_owner = None;
+        meta.project_retry_at = None;
+        root_quiesce::quiesce_root(
+            root,
+            meta,
+            executor,
+            QuiescedLsp::ReapInBackground,
+            "root_reclaim",
+        );
     }
 }
 
@@ -223,6 +290,8 @@ fn release(
     pending: &HashMap<RouteChannel, PendingBind>,
     executor: &Arc<Executor>,
 ) {
+    meta.project_owner = None;
+    meta.project_retry_at = None;
     if !root_channels.contains_key(root) && !root_quiesce::has_live_route_bind(root, pending) {
         root_channels.remove(root);
         meta.note_activity();
@@ -259,15 +328,28 @@ impl Projects {
         root_channels: &mut RootChannels,
         pending: &HashMap<RouteChannel, PendingBind>,
     ) {
-        holds.retain(|_, channels| {
-            channels.retain(|channel| routes.contains_key(channel));
-            !channels.is_empty()
+        holds.retain(|_, hold| {
+            hold.channels.retain(|channel| routes.contains_key(channel));
+            !hold.channels.is_empty()
         });
         let executor = runtime.executor;
         for (root, meta) in live_roots.iter_mut() {
-            if !meta.project_holds.is_empty() && !holds.contains_key(root) {
+            let next = holds.get(root).map(|hold| &hold.channels);
+            for channel in &meta.project_holds {
+                if next.is_none_or(|channels| !channels.contains(channel)) {
+                    if let Some(route) = routes.get(channel) {
+                        evict_origin_search(executor, &route.root, root);
+                    }
+                }
+            }
+            if !meta.project_holds.is_empty() && next.is_none() {
                 meta.project_holds.clear();
                 release(root, meta, root_channels, pending, executor);
+            } else if meta
+                .project_owner
+                .is_some_and(|owner| next.is_none_or(|channels| !channels.contains(&owner)))
+            {
+                replace_owner(root, meta, executor);
             }
         }
 
@@ -302,6 +384,7 @@ impl Projects {
                 );
                 continue;
             }
+            meta.project_retry_at = None;
             if let Some(ctx) = executor.actor_context(&root) {
                 let restore = ctx.subc_unbound_quiesced() || meta.idle_artifacts_evicted;
                 ctx.mark_subc_bound();
@@ -321,10 +404,7 @@ impl Projects {
         }
 
         let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
-        for (root, channels) in holds.drain() {
-            let Some(owner) = channels.iter().find_map(|channel| routes.get(channel)) else {
-                continue;
-            };
+        for (root, hold) in holds.drain() {
             let meta = live_roots.entry(root.clone()).or_insert_with(|| {
                 let mut meta = RootMeta::new(Instant::now());
                 // Configure must finish before the root can drain maintenance.
@@ -334,7 +414,15 @@ impl Projects {
             if meta.consecutive_missing_sweeps >= 2 {
                 continue;
             }
-            meta.project_holds = channels;
+            let owner = *meta.project_owner.get_or_insert_with(|| {
+                *hold
+                    .channels
+                    .iter()
+                    .min_by_key(|route| (route.channel, route.epoch))
+                    .expect("retained hold has a route")
+            });
+            let owner = &routes[&owner];
+            meta.project_holds = hold.channels;
             if !executor.actor_registered(&root) {
                 register_actor_for_bind(
                     runtime.app,
@@ -354,7 +442,8 @@ impl Projects {
             }
             meta.goodbye_quiesce_at = None;
 
-            if meta.unbound_quiesced
+            if (meta.unbound_quiesced || meta.project_retry_at.is_some())
+                && !root_channels.contains_key(&root)
                 && meta.project_bind.is_none()
                 && !root_quiesce::has_live_route_bind(&root, pending)
                 && meta.project_retry_at.is_none_or(|at| Instant::now() >= at)
@@ -363,9 +452,11 @@ impl Projects {
                     .approved_project_settings(&owner.root)
                     .or_else(|| runtime.settings.map(settings::Session::user))
                     .cloned();
-                self.configure(&runtime, &root, owner, meta, approved);
+                self.configure(&runtime, &root, hold.identity, owner, meta, approved);
             }
-            if !meta.unbound_quiesced {
+            if !meta.unbound_quiesced
+                && (meta.project_retry_at.is_none() || root_channels.contains_key(&root))
+            {
                 for channel in &meta.project_holds {
                     if let Some(route) = routes.get(channel) {
                         readers.record(
@@ -389,6 +480,7 @@ impl Projects {
         &mut self,
         runtime: &Runtime<'_>,
         root: &ProjectRootId,
+        identity: DirIdentity,
         owner: &RouteIdentity,
         meta: &mut RootMeta,
         approved: Option<crate::subc_config::ApprovedUser>,
@@ -405,7 +497,9 @@ impl Projects {
         let (rx, cancel) = runtime.executor.submit_bind_cancellable_async(
             root.clone(), request_id.clone(), Arc::new(move |ctx| {
                 let error = |message: String| Response::error(&response_id, "config_divergence", message);
-                if ProjectRootId::from_path(target.as_path()).as_ref().ok() != Some(&target) {
+                if ProjectRootId::from_path(target.as_path()).as_ref().ok() != Some(&target)
+                    || dir_identity(target.as_path()) != Some(identity)
+                {
                     return error("project folder no longer names the approved directory".into());
                 }
                 let Ok(parsed) = harness.parse::<crate::harness::Harness>() else {
@@ -461,8 +555,18 @@ impl Projects {
             if let Ok((id, change)) = join {
                 if let Some(project) = self.projects.get_mut(&id) {
                     project.checking = false;
-                    if let Change::Replace(snapshot) = change {
-                        project.snapshot = snapshot;
+                    match change {
+                        Change::Replace(snapshot) => project.snapshot = snapshot,
+                        Change::Prune(stale) => {
+                            if let Some(snapshot) = &mut project.snapshot {
+                                for (root, expected) in stale {
+                                    if snapshot.roots.get(&root) == Some(&expected) {
+                                        snapshot.roots.remove(&root);
+                                    }
+                                }
+                            }
+                        }
+                        Change::Unchanged => {}
                     }
                 }
             }
@@ -482,7 +586,7 @@ impl Projects {
                 project.checking = true;
                 let id = id.to_owned();
                 let root = routes[0].1.root.as_path().to_path_buf();
-                let version = project.snapshot.as_ref().map(|s| s.version.clone());
+                let snapshot = project.snapshot.clone();
                 let transport = ModuleTransport::entorhinal(
                     connection.to_path_buf(),
                     subc_protocol::BindIdentity::new("aft", "aft-project-folder-lookup"),
@@ -504,15 +608,31 @@ impl Projects {
                         .await
                         .map_err(|error| error.to_string())?
                     };
-                    let change = refresh(&id, version, resolve, enumerate).await;
+                    let version = snapshot.as_ref().map(|snapshot| snapshot.version.clone());
+                    let mut change = refresh(&id, version, resolve, enumerate).await;
+                    if let (Change::Unchanged, Some(snapshot)) = (&change, snapshot) {
+                        if let Ok(checked) =
+                            tokio::task::spawn_blocking(move || snapshot.recheck()).await
+                        {
+                            change = checked;
+                        }
+                    }
                     (id, change)
                 });
             }
             if let Some(snapshot) = &project.snapshot {
-                for root in &snapshot.roots {
+                for (root, expected) in &snapshot.roots {
                     for (channel, identity) in &routes {
-                        if identity.root != *root {
-                            holds.entry(root.clone()).or_default().insert(*channel);
+                        if !root.as_path().starts_with(identity.root.as_path())
+                            && !identity.root.as_path().starts_with(root.as_path())
+                        {
+                            let hold = holds.entry(root.clone()).or_insert_with(|| Hold {
+                                identity: *expected,
+                                channels: HashSet::new(),
+                            });
+                            if hold.identity == *expected {
+                                hold.channels.insert(*channel);
+                            }
                         }
                     }
                 }

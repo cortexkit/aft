@@ -115,7 +115,10 @@ struct WalkedFile {
 /// Build the unpublished external pattern corpus with bounded, source-first reads.
 /// Published repositories are served by `ExternalSearch` instead; this corpus
 /// starts empty on every request and is never saved to the target repository.
-pub(super) fn collect_bounded_corpus(root: &Path) -> CheckedIndex {
+pub(super) fn collect_bounded_corpus(
+    root: &Path,
+    can_read: impl Fn(&Path) -> bool,
+) -> CheckedIndex {
     let budgets = budgets();
     let walk_deadline = Instant::now() + budgets.walk;
     let file_limit = crate::grep_executor::fallback_walk_limit();
@@ -171,6 +174,11 @@ pub(super) fn collect_bounded_corpus(root: &Path) -> CheckedIndex {
             break;
         }
         remaining -= 1;
+        // A refused file stays unresolved and is counted in the existing
+        // coverage report, without reading its contents into the corpus.
+        if !can_read(&walked[i].path) {
+            continue;
+        }
         index.update_file(&walked[i].path);
         walked[i].resolved = index.path_to_id.contains_key(&walked[i].path);
     }
@@ -240,7 +248,7 @@ mod tests {
         std::fs::set_permissions(&file, deny()).unwrap();
         std::fs::set_permissions(&closed, deny()).unwrap();
         let denied = std::fs::File::open(&file).is_err() && std::fs::read_dir(&closed).is_err();
-        let checked = denied.then(|| collect_bounded_corpus(&root));
+        let checked = denied.then(|| collect_bounded_corpus(&root, |_| true));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
         let Some(checked) = checked else {
@@ -259,7 +267,7 @@ mod tests {
         let (_dir, root) = project(&[("a.rs", "needle"), ("b.rs", "needle"), ("c.rs", "needle")]);
         let run = |limit| {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(limit, || {
-                collect_bounded_corpus(&root)
+                collect_bounded_corpus(&root, |_| true)
             })
         };
         let capped = run(2);
@@ -278,7 +286,7 @@ mod tests {
             ("src/z.rs", "pub fn needle() {}\n"),
         ]);
         WORK_LIMIT_FOR_TEST.with(|limit| limit.set(Some(1)));
-        let checked = collect_bounded_corpus(&root);
+        let checked = collect_bounded_corpus(&root, |_| true);
         WORK_LIMIT_FOR_TEST.with(|limit| limit.set(None));
 
         assert!(!checked.check.verified(), "{:?}", checked.check);
@@ -296,7 +304,7 @@ mod tests {
     #[test]
     fn unpublished_pattern_corpus_reports_complete_coverage() {
         let (_dir, root) = project(&[("src/lib.rs", "pub fn kept_needle() {}\n")]);
-        let checked = collect_bounded_corpus(&root);
+        let checked = collect_bounded_corpus(&root, |_| true);
         assert!(checked.check.verified(), "{:?}", checked.check);
         assert_eq!(checked.check.files_examined, 1);
         assert_eq!(checked.check.added, 1);

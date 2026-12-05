@@ -25,6 +25,8 @@ pub struct TextSource {
     pub checkout: Arc<DataCheckout>,
 }
 
+pub type ExternalMemberCheck<'a> = Box<dyn Fn(&Path) -> bool + 'a>;
+
 /// Runtime-owned state, exposed without giving the index an application context.
 pub trait IndexHost: Send + Sync {
     fn probe_data_checkout(&self) -> Option<DataCheckoutProbe>;
@@ -42,6 +44,11 @@ pub trait IndexHost: Send + Sync {
     fn data_children(&self) -> &ChildCheckouts;
     fn config(&self) -> Arc<Config>;
     fn explicit_task_artifacts(&self, session: &str, root: &Path) -> Option<Vec<PathBuf>>;
+    fn external_grep_member_check<'a>(
+        &'a self,
+        request: &'a str,
+        session: &'a str,
+    ) -> ExternalMemberCheck<'a>;
     fn note_view_load_failure(&self, plane: &'static str, error: &str);
     fn cache_unavailable_reason(&self) -> Option<String>;
     fn artifact_identity_provisional_reason(&self) -> Option<String>;
@@ -102,6 +109,13 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn explicit_task_artifacts(&self, session: &str, root: &Path) -> Option<Vec<PathBuf>> {
         (**self).explicit_task_artifacts(session, root)
+    }
+    fn external_grep_member_check<'a>(
+        &'a self,
+        request: &'a str,
+        session: &'a str,
+    ) -> ExternalMemberCheck<'a> {
+        (**self).external_grep_member_check(request, session)
     }
     fn note_view_load_failure(&self, plane: &'static str, error: &str) {
         (**self).note_view_load_failure(plane, error)
