@@ -7,7 +7,9 @@ use crate::bash_background::TaskIdentityAuth;
 mod keepalive_wait_tests;
 mod program_approval;
 #[cfg(all(test, unix))]
-pub(super) use program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
+pub(super) use program_approval::{
+    DenialHandoffGate, ProgramReplyWindowForTest, TEST_DENIAL_HANDOFF,
+};
 
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
@@ -11303,7 +11305,7 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        fn new(commit_time: Instant) -> Arc<Self> {
+        pub(super) fn new(commit_time: Instant) -> Arc<Self> {
             Arc::new(Self {
                 commit_time,
                 capture_wait: None,
