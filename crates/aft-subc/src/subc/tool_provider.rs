@@ -54,9 +54,7 @@ pub enum RouteRole {
 
 /// Only an explicit bind declaration selects v1; a call's pins and harness do not.
 /// The daemon forwards the consumer's route-open `role_versions` unchanged.
-pub(super) fn route_role(
-    versions: Option<&BTreeMap<String, String>>,
-) -> Result<RouteRole, ErrorBody> {
+pub fn route_role(versions: Option<&BTreeMap<String, String>>) -> Result<RouteRole, ErrorBody> {
     match versions.and_then(|versions| versions.get("tool-provider")) {
         None => Ok(RouteRole::Legacy),
         Some(version) if version == "v1" => Ok(RouteRole::ToolProviderV1),
@@ -68,7 +66,7 @@ pub(super) fn route_role(
     }
 }
 
-pub(super) fn recognized_operation(op: &str) -> bool {
+pub fn recognized_operation(op: &str) -> bool {
     matches!(
         op,
         "role.describe"
@@ -347,13 +345,13 @@ pub const READER_TOOLS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadSettings {
     /// `bash.background`: the plugin registers `bash_watch` only while it is on.
-    pub(crate) background_bash: bool,
+    pub background_bash: bool,
     /// `edit_mode: "hashline"`: `edit` takes a hashline patch and `read` mints
     /// the tags it addresses.
-    pub(crate) hashline: bool,
+    pub hashline: bool,
     /// `bash.rewrite`: rewritten `cat`/`head`/`tail` commands mint hashline
     /// tags too, so the hashline wording names them only while it is on.
-    pub(crate) bash_rewrite: bool,
+    pub bash_rewrite: bool,
 }
 
 impl HeadSettings {
@@ -892,9 +890,9 @@ pub fn catalog_for_confined_request(
 }
 
 pub struct RenderedCatalog {
-    pub(super) answer: Value,
-    pub(super) registration: Option<RegistrationRequest>,
-    pub(super) bash_in_catalog: bool,
+    pub answer: Value,
+    pub registration: Option<RegistrationRequest>,
+    pub bash_in_catalog: bool,
 }
 
 /// Render a project route's catalog under that project's `head` settings,
@@ -962,7 +960,7 @@ const TOOL_REFERENCE_PREFIX: &str = "aft_";
 /// "use `read` for that". A bare name anywhere else is not a tool reference:
 /// `callgraph` is also one of zoom's arguments, and "read" and "edit" are
 /// ordinary words.
-const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
+pub const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
     ("the `", "` tool"),
     ("the ", " tool"),
     ("use `", "`"),
@@ -990,9 +988,9 @@ fn render_tool_references(tools: &mut [CatalogTool]) {
 }
 
 /// One reference to an AFT tool: the byte range of its name in the text.
-struct ToolReference {
-    start: usize,
-    end: usize,
+pub struct ToolReference {
+    pub start: usize,
+    pub end: usize,
     /// The name the tool is served under, or `None` when this catalog does
     /// not serve it.
     served: Option<String>,
@@ -1011,7 +1009,7 @@ fn starts_word(text: &str, at: usize) -> bool {
 /// `aft_<name>` spelling, or a bare name in one of
 /// [`BARE_TOOL_REFERENCE_FORMS`]. `aft_` followed by any other name is
 /// ordinary text and is left alone.
-fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
+pub fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
     let mut found = Vec::new();
     for (name, _, _) in METADATA.iter().chain(PRESET_ONLY_METADATA) {
         for (before, after) in BARE_TOOL_REFERENCE_FORMS {
@@ -1073,7 +1071,7 @@ pub fn same_tool(served: &str, bare: &str) -> bool {
     runner_tool_name(bare) == served
 }
 
-fn runner_tool_name(name: &str) -> &str {
+pub fn runner_tool_name(name: &str) -> &str {
     // The configuration key still names OpenCode 1's slot.
     if name == "patch" {
         return name;
@@ -1314,7 +1312,7 @@ fn model_keeps(name: &str, uses_patch: bool) -> bool {
 /// `packages/opencode-plugin/src/hashline-tag-sources.ts`): the bash rewrite
 /// path only while bash rewrites `cat`/`head`/`tail`, and each navigation tool
 /// that looks like a tag source only when `serves` names it as served.
-fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bool) -> String {
+pub fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bool) -> String {
     let rewrites = if bash_rewrites {
         " (and accepted AFT `cat`/`head`/`tail` rewrites)"
     } else {
@@ -1339,7 +1337,7 @@ fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bo
 
 /// The hashline `edit` description with `sentence` as its last rule: the patch
 /// grammar of AFT's hashline integration, then which calls mint tags.
-fn hashline_edit_description(sentence: &str) -> String {
+pub fn hashline_edit_description(sentence: &str) -> String {
     let (grammar, _) = crate::hashline::integration::HASHLINE_EDIT_DESCRIPTION
         .rsplit_once("\n- ")
         .expect("the hashline description ends with its tag-source rule");
@@ -4545,7 +4543,7 @@ fn native_completion_ack(name: &str) -> bool {
     name == "bash_ack_completions" && super::is_subc_native_plumbing_tool(name)
 }
 
-fn unserved_argument(
+pub fn unserved_argument(
     tool: &str,
     key: &str,
     properties: &serde_json::Map<String, Value>,
@@ -4789,7 +4787,7 @@ pub enum CallerRole {
 }
 
 impl CallerRole {
-    pub(crate) fn from_preset(preset: CatalogPreset) -> Self {
+    pub fn from_preset(preset: CatalogPreset) -> Self {
         match preset {
             CatalogPreset::Head => Self::Head,
             CatalogPreset::Worker => Self::Worker,
@@ -4798,14 +4796,14 @@ impl CallerRole {
     }
 
     /// Whether the core treats the caller as a delegated worker.
-    pub(crate) fn is_worker(self) -> bool {
+    pub fn is_worker(self) -> bool {
         self == Self::Worker
     }
 
     /// Whether the tools this caller has include `bash_watch`. A worker
     /// preset includes it; a presetless legacy plugin worker has its own watch
     /// tool, while a presetless v1 call is resolved as `Head`.
-    pub(crate) fn has_bash_watch(self) -> bool {
+    pub fn has_bash_watch(self) -> bool {
         self == Self::Worker
     }
 }

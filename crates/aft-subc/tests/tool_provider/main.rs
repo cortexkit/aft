@@ -1,14 +1,17 @@
+#[cfg(target_os = "linux")]
+use aft_base::executable_cache;
 use aft_base::protocol;
-use aft_base::{config, harness, pending_response, test_support, tool_gate};
+use aft_base::{
+    config, config_fix, config_resolve, feature_config, harness, pending_response,
+    persistence_gate, test_support, tool_gate,
+};
 use aft_engine::test_bridge::test_env;
 use aft_engine::{
-    access_policy, bash_background, db, exec_remote, executor, gh_shim_relay, late_result_bus,
-    logging, output_store, parser, sandbox_spawn,
+    access_policy, backup, bash_background, db, exec_remote, executor, gh_shim_relay, hashline,
+    late_result_bus, logging, output_store, page_collect, parser, sandbox_spawn,
 };
-use aft_tools::tools_test_support::{test_app, test_context};
-use aft_tools::{commands, subc_translate};
-use cortexkit_occipital_lang as occipital_lang;
-use cortexkit_occipital_registry as occipital_registry;
+use aft_tools::tools_test_support::{self, test_app, test_context};
+use aft_tools::{commands, response_finalize, subc_format, subc_translate};
 
 #[global_allocator]
 static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
@@ -24,24 +27,30 @@ mod subc {
     };
     use aft_subc::testing::provider::*;
     use aft_subc::testing::{
-        control_flags, principal_id, readiness, route_key, run_module_loop, run_scope,
-        stop_session, wire, BindTrust, DispatchPathMetrics, RouteChannel, RouteIdentity,
-        RouteIdentityData,
+        access_grants, control_flags, drain, handle_tool_call, installed_routes, persistence,
+        principal_id, readiness, remote_policy, route_key, run_module_loop, run_scope,
+        stop_session,
+        wire::{self, WriterFrame},
+        ActiveToolCalls, AuthenticatedPrincipal, BindTrust, DecodedFrame, DeferredResponseSender,
+        DispatchPathMetrics, PendingDeferredSetups, PersistentCancelSignal, QuiescedLsp,
+        ReclaimedRoutes, RouteChannel, RouteIdentity, RouteIdentityData, HELLO_CORR,
     };
     use aft_tools::run_tool_call::{PhaseTrace, ToolCallResult};
     use serde_json::{json, Value};
     use std::{
         collections::{HashMap, HashSet},
-        path::{Path, PathBuf},
+        path::Path,
         sync::{
             atomic::{AtomicU64, Ordering},
             Arc, LazyLock, Mutex as StdMutex,
         },
         time::{Duration, Instant},
     };
-    use subc_protocol::{ErrorBody, Frame, FrameType, ModuleHelloAckBody, PROTOCOL_VERSION};
+    use subc_protocol::{
+        ErrorBody, Frame, FrameType, ModuleHelloAckBody, Principal, PROTOCOL_VERSION,
+    };
     use subc_transport::{read_frame, write_frame};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{mpsc, oneshot, Notify};
 
     mod call_yield {
         pub use cortexkit_role_tool_provider::CALL_YIELD_V1 as CALL_YIELD;
@@ -68,7 +77,7 @@ mod subc {
         use super::*;
         use aft_subc::subc::manifest::*;
         use aft_subc::testing::provider::manifest::*;
-        use subc_protocol::manifest::{ExecutionMode, ManagementOperationKind, Tool};
+        use subc_protocol::manifest::{ExecutionMode, ManagementOperationKind, ProviderRole, Tool};
         mod tests;
     }
 
@@ -76,29 +85,34 @@ mod subc {
         pub(super) use aft_subc::testing::provider::tool_provider::*;
         use cortexkit_role_tool_provider::{
             call::SchemaPin,
-            catalog::{composition_digest, schema_digest, CatalogTool},
-            errors, SystemTextFacts,
+            catalog::{schema_digest, system_text_digest, CatalogAnswer},
+            errors,
         };
         use serde_json::{json, Value};
         use std::{
-            collections::{BTreeMap, HashMap},
+            collections::BTreeMap,
             path::Path,
             time::{Duration, Instant},
         };
+        use subc_protocol::ErrorBody;
 
         mod guidance {
-            use super::{json, CatalogPreset, SystemTextFacts};
+            use super::{json, CatalogPreset};
             pub(super) use aft_subc::testing::provider::tool_provider::guidance::*;
+            use cortexkit_persona::RenderLimits;
             mod tests;
         }
         mod guidance_text_tests;
         mod metadata_lane_tests;
         mod tests;
-        mod versions {
+        pub(super) mod versions {
+            use super::{
+                served_tools, BTreeMap, CallerRole, CatalogPreset, ErrorBody, SchemaPin, ServedTool,
+            };
             pub(in crate::subc) use aft_subc::testing::provider::tool_provider::versions::*;
             use cortexkit_role_tool_provider::{
-                call::{ToolCallRequest, ToolMajorPin, VersionedSchemaPin},
-                catalog::ToolVersion,
+                call::{ToolCallRequest, ToolMajorPin},
+                catalog::{CatalogTool, ToolVersion},
             };
             use serde_json::{json, Value};
             mod tests;
@@ -114,7 +128,7 @@ mod subc {
             views::ViewManifest,
         };
         use serde_json::Value;
-        use std::{borrow::Cow, collections::BTreeMap};
+        use std::collections::{BTreeMap, BTreeSet};
         #[path = "tool_views_bus_tests.rs"]
         mod bus_tests;
         mod checker;
@@ -125,10 +139,8 @@ mod subc {
     mod remote_calls {
         use super::*;
         use aft_subc::testing::provider::remote_calls::*;
-        use cortexkit_project_identity::EnumerateReply;
-        use subc_protocol::scope::{
-            FederatedPeerClass, FederatedProject, RemoteClaim, RootKeyKind, ScopeKind, ScopeStamp,
-        };
+        use cortexkit_project_identity::{EnumerateReply, RootKeyKind as RegistryKeyKind};
+        use subc_protocol::scope::ScopeStamp;
         #[path = "remote_calls_tests.rs"]
         mod tests;
         #[path = "remote_wire_tests.rs"]

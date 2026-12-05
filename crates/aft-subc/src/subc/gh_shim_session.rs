@@ -16,7 +16,7 @@ pub(super) fn route_scopes(
 
 /// The relay's own management route is unscoped. Only the tool route stamped
 /// for the session that launched a command can supply that command's scope.
-pub(super) fn route_scopes_with_speech(
+pub fn route_scopes_with_speech(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     speech: Option<Arc<crate::gh_shim_speech::service::Service>>,
     starting: bool,

@@ -485,7 +485,7 @@ impl PendingControlReplies {
     }
 
     /// Number of requests still waiting for the daemon's reply.
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.lock().len()
             + self
                 .streams

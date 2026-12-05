@@ -53,7 +53,7 @@ impl RouteIdentity {
         self.0.task_identity()
     }
 
-    pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
+    pub fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }
 

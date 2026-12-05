@@ -194,6 +194,12 @@ pub mod provider {
     };
     pub use super::super::deferred_responses::PendingSubcResponses;
     pub use super::super::management_dispatch::submit_provider_read;
+    #[cfg(target_os = "linux")]
+    pub use super::super::task_scope_runtime::with_module_runtime_stack;
+
+    pub fn sandbox_trust(trust: super::BindTrust) -> aft_engine::sandbox_spawn::PrincipalTrust {
+        trust.sandbox_trust()
+    }
 
     pub mod fixtures {
         pub use super::super::super::consent_fixtures::test_root;
@@ -211,15 +217,18 @@ pub mod provider {
         pub use super::super::super::tool_provider::{
             admit, admit_as, admit_on_route_at, build_tools, catalog, catalog_content_digest,
             catalog_for_confined_request, catalog_for_request, catalog_for_route,
-            catalog_for_session, catalog_for_session_with, describe, legacy_file_path_digests,
-            log_scoped_preset_refusal_at, model_uses_patch, prepare_admission, resolve_caller_role,
-            resolve_tool_references, route_head_call_name, same_tool, served_tools, tools,
-            tools_for_session, validate_catalog_request, validate_catalog_request_with_default,
-            CallerRole, CatalogPreset, HeadSettings, RouteRole, ADMISSION_WORK, METADATA,
-            READER_TOOLS, RUNNER_HEAD_TOOLS, SCOPED_PRESET_REFUSALS,
-            SCOPED_PRESET_REFUSAL_STATE_LIMIT, SCOPED_PRESET_REFUSAL_TEST_LOCK,
-            SCOPED_PRESET_REFUSAL_WINDOW, UNSCOPED_DEFAULT_PRESET, VALIDATORS_COMPILED,
-            VALIDATOR_BUILD_GATE,
+            catalog_for_session, catalog_for_session_with, describe, hashline_edit_description,
+            hashline_tag_source_sentence, ledger_scope, legacy_file_path_digests,
+            log_scoped_preset_refusal_at, model_uses_patch, prepare_admission,
+            recognized_operation, resolve_caller_role, resolve_tool_references,
+            route_head_call_name, route_role, runner_tool_name, same_tool, served_tools,
+            tool_references, tools, tools_for_session, unserved_argument, validate_catalog_request,
+            validate_catalog_request_with_default, CallerRole, CatalogPreset, HeadSettings,
+            LedgerEdge, RenderedCatalog, RouteRole, ServedTool, ADMISSION_WORK,
+            BARE_TOOL_REFERENCE_FORMS, METADATA, READER_TOOLS, RUNNER_HEAD_TOOLS,
+            SCOPED_PRESET_REFUSALS, SCOPED_PRESET_REFUSAL_STATE_LIMIT,
+            SCOPED_PRESET_REFUSAL_TEST_LOCK, SCOPED_PRESET_REFUSAL_WINDOW, UNSCOPED_DEFAULT_PRESET,
+            VALIDATORS_COMPILED, VALIDATOR_BUILD_GATE,
         };
         pub use aft_engine::blocking_wait::WORKER_REPLY_MARGIN_MS;
 
@@ -230,10 +239,14 @@ pub mod provider {
         }
 
         pub mod versions {
+            pub use super::super::super::super::tool_provider::versions::routed::record_pin;
             pub use super::super::super::super::tool_provider::versions::{
                 current_pin_tools, digest, legacy_admission_major, legacy_catalog, shipped_major,
                 version, PUBLISH_TOOL_VERSIONS, SHIPPED, VERSIONS,
             };
+            pub mod routed {
+                pub use super::super::super::super::super::tool_provider::versions::routed::wire_refusal;
+            }
         }
 
         pub mod remote_pins {
@@ -261,6 +274,15 @@ pub mod provider {
             admission_refusal, admit_scope, caller, classify_tool_bind, locally_bound_root,
             registered_root, TEST_REGISTRY,
         };
+        pub mod authorization {
+            pub use super::super::super::super::remote_calls::authorization::denied;
+        }
+        pub mod dispatch {
+            pub use super::super::super::super::remote_calls::dispatch::operation;
+        }
+        pub mod record {
+            pub use super::super::super::super::remote_calls::record::Db;
+        }
         pub mod fixtures {
             pub use super::super::super::super::remote_calls::fixtures::{registry, stamp};
         }
@@ -273,9 +295,17 @@ pub mod provider {
 
     pub mod codemode {
         pub use super::super::super::codemode::{
-            head_access_differences, is_scope_owner_route, overlay, worker_authority_route,
-            SavedPolicies, RUN_OWNER_NOT_BOUND,
+            head_access_differences, is_scope_owner_route, overlay, principal_access_class,
+            worker_authority_route, SavedPolicies, RUN_OWNER_NOT_BOUND,
         };
+    }
+
+    pub mod flow_read {
+        pub use super::super::super::flow_read::principal_is_flow_read_carrier;
+    }
+
+    pub mod gh_shim_session {
+        pub use super::super::super::gh_shim_session::route_scopes_with_speech;
     }
 
     pub mod codemode_owners {

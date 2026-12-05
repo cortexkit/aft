@@ -741,7 +741,7 @@ fn codemode_head_skips_prefrontal_opencode2_route_at_another_root() {
     let data = Arc::get_mut(&mut head_route.0).unwrap();
     data.harness = opencode2.wire_label();
     data.spawn_principal = AuthenticatedPrincipal::RouteBind {
-        trust: BindTrust::FirstParty.sandbox_trust(),
+        trust: sandbox_trust(BindTrust::FirstParty),
         route_channel: 76,
         route_epoch: 1,
         project_root: entorhinal.as_path().to_path_buf(),

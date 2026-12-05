@@ -20,7 +20,7 @@ pub(in crate::subc) enum Authorization {
 
 pub(in crate::subc) type Decision = Result<(Preflight, Authorization), ErrorBody>;
 
-pub(super) fn denied() -> ErrorBody {
+pub fn denied() -> ErrorBody {
     ErrorBody::new(
         "remote_access_denied",
         "Denied by the person on this computer.",

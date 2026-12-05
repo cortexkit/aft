@@ -15,7 +15,7 @@ fn bind_principal_id(principal: &AuthenticatedPrincipal) -> Option<&str> {
     }
 }
 
-pub(super) fn principal_is_flow_read_carrier(principal: &AuthenticatedPrincipal) -> bool {
+pub fn principal_is_flow_read_carrier(principal: &AuthenticatedPrincipal) -> bool {
     bind_principal_id(principal) == Some(BASAL_PRINCIPAL)
 }
 

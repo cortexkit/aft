@@ -12,9 +12,9 @@ use tool_provider::{remote_pins, CatalogPreset};
 #[path = "remote_consent.rs"]
 pub(super) mod authorization;
 #[path = "remote_dispatch.rs"]
-mod dispatch;
+pub(super) mod dispatch;
 #[path = "remote_call_record.rs"]
-mod record;
+pub(super) mod record;
 #[path = "remote_bash.rs"]
 pub(super) mod remote_bash;
 #[path = "remote_call_service.rs"]

@@ -676,12 +676,12 @@ pub fn head_access_differences(head: &RouteIdentity, other: &RouteIdentity) -> V
 }
 
 #[derive(PartialEq, Eq)]
-struct PrincipalAccessClass {
-    strict_sandbox: bool,
+pub struct PrincipalAccessClass {
+    pub strict_sandbox: bool,
     flow_read_carrier: bool,
 }
 
-fn principal_access_class(principal: &AuthenticatedPrincipal) -> PrincipalAccessClass {
+pub fn principal_access_class(principal: &AuthenticatedPrincipal) -> PrincipalAccessClass {
     PrincipalAccessClass {
         strict_sandbox: crate::sandbox_spawn::principal_requires_strict(principal),
         flow_read_carrier: super::flow_read::principal_is_flow_read_carrier(principal),

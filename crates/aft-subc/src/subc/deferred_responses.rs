@@ -65,7 +65,7 @@ pub(super) struct ResolvedSubcResponse {
     pub(super) response: Response,
 }
 
-#[cfg_attr(test, derive(Default))]
+#[cfg_attr(any(test, feature = "test-hooks"), derive(Default))]
 pub struct PendingSubcResponses {
     pub(super) entries: Vec<PendingSubcResponse>,
     pub(super) dirty: bool,

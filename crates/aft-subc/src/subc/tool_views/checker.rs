@@ -1,9 +1,8 @@
-use cortexkit_occipital_lang::{
-    self as occipital_lang, CatalogVersion, CheckContext, HostProjection, HostValues, Profile,
-    ToolInputs, Tree,
-};
-use cortexkit_occipital_registry::{view as registry, Template};
 use cortexkit_role_tool_display::RecordSchema;
+use occipital_lang::{
+    CatalogVersion, CheckContext, HostProjection, HostValues, Profile, ToolInputs, Tree,
+};
+use occipital_registry::{view as registry, Template};
 use serde_json::{json, Value};
 
 pub(in crate::subc) fn evaluate(

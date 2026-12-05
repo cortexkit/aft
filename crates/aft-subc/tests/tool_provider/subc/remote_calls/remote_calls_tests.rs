@@ -1,6 +1,6 @@
-pub(super) use super::fixtures::{registry, stamp};
 use super::*;
 use crate::subc::test_support::{bind_config_without_indexes, route_identity, test_root};
+pub(super) use aft_subc::testing::provider::remote_calls::fixtures::{registry, stamp};
 use cortexkit_project_identity::RootIdentity;
 use std::sync::atomic::AtomicUsize;
 
@@ -110,8 +110,6 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             None,
             storage.path(),
             QuiescedLsp::ReapInBackground,
-            None,
-            None,
             None,
         ),
     );

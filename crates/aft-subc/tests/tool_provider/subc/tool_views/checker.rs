@@ -1,11 +1,10 @@
 use super::*;
 use cortexkit_role_tool_display::RecordSchema;
 use occipital_lang::{
-    CatalogVersion, CheckContext, Decimal, HostProjection, HostValues, LayoutContext,
-    MeasureRevision, Metrics, Network, Placement, Profile, TextStyle, ToolInputs, Tree, TreeNode,
-    TreeValue,
+    Decimal, LayoutContext, MeasureRevision, Metrics, Network, Placement, Profile, TextStyle, Tree,
+    TreeNode, TreeValue,
 };
-use occipital_registry::{view as registry, Template};
+use occipital_registry::view as registry;
 use serde_json::json;
 
 mod outcomes;

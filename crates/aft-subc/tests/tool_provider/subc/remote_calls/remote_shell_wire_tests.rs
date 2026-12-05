@@ -200,8 +200,6 @@ async fn exercise_shell_lifetime() {
                     storage.path(),
                     QuiescedLsp::ReapInBackground,
                     None,
-                    None,
-                    None,
                 ),
             ),
         ),

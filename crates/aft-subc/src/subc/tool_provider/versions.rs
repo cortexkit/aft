@@ -339,5 +339,5 @@ pub(super) fn rename_pin(encoded: &str, from: &str, to: &str) -> Option<String> 
     }
 }
 
-mod routed;
+pub(in crate::subc) mod routed;
 pub(in crate::subc) use routed::{admit_routed_call, record_pin, route_call};
