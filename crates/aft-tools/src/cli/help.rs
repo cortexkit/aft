@@ -214,11 +214,11 @@ pub const COMMANDS: &[Command] = &[
         "Check AFT for problems or apply a fix.",
         details: DOCTOR_DETAILS,
     ),
-    command!("doctor check", "[--full] --json", "Check the module for findings.", options: &[
-        OptionSpec::flag(&["--json"], "Write findings as JSON."),
+    command!("doctor check", "[--full] --json", "Check AFT for problems.", options: &[
+        OptionSpec::flag(&["--json"], "Print the problems found as JSON."),
         OptionSpec::flag(&["--full"], "Run a full check instead of the default quick check."),
     ], details: DOCTOR_DETAILS),
-    command!("doctor fix", "<id> --digest <sha256:…> [--full]", "Apply a fix for a finding.", options: &[
+    command!("doctor fix", "<id> --digest <sha256:…> [--full]", "Apply a fix that check offered.", options: &[
         value!("--digest", "sha256:…", "Use the digest of the selected fix plan."),
         OptionSpec::flag(&["--full"], "Recheck in full mode before fixing."),
     ], details: DOCTOR_DETAILS),
