@@ -15,9 +15,9 @@ use subc_protocol::ErrorBody;
 use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, ServedTool};
 
 // Runners must read versioned schema pins (tp2) before AFT advertises tool versions.
-const PUBLISH_TOOL_VERSIONS: bool = true;
+pub const PUBLISH_TOOL_VERSIONS: bool = true;
 const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
-const VERSIONS: &[(&str, ToolVersion)] = &[
+pub const VERSIONS: &[(&str, ToolVersion)] = &[
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
     ("bash", ToolVersion::new(1, 5, 0)),
@@ -46,11 +46,11 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
 
 // This history is frozen independently of today's schemas and version table.
 // A version bump must not silently remap a legacy caller to the new major.
-static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
+pub static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("shipped_pins.json")).expect("shipped tool pin history")
 });
 
-pub(in crate::subc) fn shipped_major(pin: &str) -> Option<u64> {
+pub fn shipped_major(pin: &str) -> Option<u64> {
     SHIPPED.get(pin).copied()
 }
 
@@ -75,7 +75,7 @@ pub(super) fn accepts_retired_status_pin(call: &ToolCallRequest) -> bool {
     }
 }
 
-fn legacy_admission_major(pin: &str) -> Option<u64> {
+pub fn legacy_admission_major(pin: &str) -> Option<u64> {
     shipped_major(pin).or_else(|| {
         let old_patch = rename_pin(pin, "patch", "apply_patch")?;
         shipped_major(&old_patch)
@@ -95,7 +95,7 @@ pub(in crate::subc) fn was_bash_1_1_legacy_pin(pin: &SchemaPin) -> bool {
 }
 
 /// Current schemas across presets, including schemas offered only on some routes.
-pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static CatalogTool> {
+pub fn current_pin_tools() -> impl Iterator<Item = &'static CatalogTool> {
     let head = [
         &super::RUNNER_HEAD_TOOLS.hashline_edit,
         &super::RUNNER_HEAD_TOOLS.bash_watch,
@@ -125,7 +125,7 @@ static VERSION_PROBE: LazyLock<Option<bool>> =
         },
     );
 
-pub(super) fn version(name: &str) -> ToolVersion {
+pub fn version(name: &str) -> ToolVersion {
     let version = VERSIONS
         .iter()
         .find(|(tool, _)| *tool == name)
@@ -157,7 +157,7 @@ pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
     let publish = VERSION_PROBE.unwrap_or(PUBLISH_TOOL_VERSIONS);
     #[cfg(not(feature = "test-hooks"))]
     let publish = PUBLISH_TOOL_VERSIONS;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let publish = CATALOG_PUBLICATION
         .with(|value| value.get())
         .unwrap_or(publish);
@@ -168,15 +168,15 @@ pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static CATALOG_PUBLICATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Render archived catalog fixtures in their original wire format even after
 /// production catalogs start advertising versions.
-#[cfg(test)]
-pub(super) fn legacy_catalog() -> impl Drop {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn legacy_catalog() -> impl Drop {
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -300,7 +300,7 @@ fn legacy_refusal(
     )
 }
 
-fn digest(pin: &VersionedSchemaPin) -> &str {
+pub fn digest(pin: &VersionedSchemaPin) -> &str {
     match pin {
         VersionedSchemaPin::Tp1(pin) => &pin.schema_digest,
         VersionedSchemaPin::Tp2(pin) => &pin.schema_digest,
@@ -341,6 +341,3 @@ pub(super) fn rename_pin(encoded: &str, from: &str, to: &str) -> Option<String> 
 
 mod routed;
 pub(in crate::subc) use routed::{admit_routed_call, record_pin, route_call};
-
-#[cfg(test)]
-mod tests;

@@ -255,7 +255,7 @@ pub(super) fn code_search_notice(
 
 /// Builds a nudge's ordered send. Callers send it only to a runner that
 /// confirmed `delivery_order`; a plain send would start a turn of its own.
-pub(super) fn nudge_request(
+pub fn nudge_request(
     call_key: &str,
     notice: &crate::subc::runner_notices::notice_templates::Notice,
     preset: &str,

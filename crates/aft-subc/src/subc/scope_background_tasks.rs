@@ -8,7 +8,7 @@ use aft_engine::test_bridge::bash_remote::{remote_running, running, COMMAND_BYTE
 use serde::{Deserialize, Serialize};
 
 pub(super) const CAPABILITY: &str = "scope-background-tasks/v1";
-pub(super) const OPERATION: &str = "scope.background_tasks";
+pub const OPERATION: &str = "scope.background_tasks";
 const WALK_LIMIT: usize = 4096;
 const INCOMPLETE_REASONS: [&str; 7] = [
     "registry_busy",

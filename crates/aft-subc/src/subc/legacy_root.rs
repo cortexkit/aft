@@ -229,8 +229,8 @@ pub(super) fn schedule_scope_workdir_comparison(
     let Some(workdir) = stamp.workdir.as_deref() else {
         return;
     };
-    #[cfg(test)]
-    let observed = scope_workdir_tests::take_comparison_observer();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let observed = super::workdir_test_observer::take_comparison_observer();
     let permit = match SCOPE_WORKDIR_DIAGNOSTICS.try_admit(workdir) {
         Ok(permit) => permit,
         Err(reason) => {
@@ -240,7 +240,7 @@ pub(super) fn schedule_scope_workdir_comparison(
                 stamp,
                 Err(io::Error::other(reason)),
             );
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some(observed) = observed {
                 let _ = observed.send(());
             }
@@ -273,7 +273,7 @@ pub(super) fn schedule_scope_workdir_comparison(
             )),
         };
         log_scope_workdir_comparison(&identity, &legacy_root, &stamp, result);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(observed) = observed {
             let _ = observed.send(());
         }

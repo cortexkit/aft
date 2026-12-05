@@ -8,8 +8,8 @@ fn spellings(tool: &CatalogTool, name: &str) -> bool {
     tool.name == name || crate::tool_gate::canonical_tool_name(&tool.name) == Some(name)
 }
 
-#[cfg(test)]
-pub(in crate::subc) fn hashline_edit_pin() -> String {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn hashline_edit_pin() -> String {
     let tool = &RUNNER_HEAD_TOOLS.hashline_edit.catalog;
     SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
         .encode()
@@ -56,7 +56,7 @@ pub(in crate::subc) fn transport(preset: CatalogPreset) -> (bool, Option<bool>) 
     })
 }
 
-pub(in crate::subc) fn parse(call: &ToolCallRequest) -> Result<VersionedSchemaPin, ErrorBody> {
+pub fn parse(call: &ToolCallRequest) -> Result<VersionedSchemaPin, ErrorBody> {
     let encoded = call.schema_pin.as_ref().ok_or_else(|| {
         errors::invalid_request("schema_pin", "remote tool calls require a schema pin")
     })?;
@@ -64,10 +64,7 @@ pub(in crate::subc) fn parse(call: &ToolCallRequest) -> Result<VersionedSchemaPi
         .map_err(|error| errors::invalid_request("schema_pin", error.to_string()))
 }
 
-pub(in crate::subc) fn validate(
-    call: &ToolCallRequest,
-    pin: &VersionedSchemaPin,
-) -> Result<(), ErrorBody> {
+pub fn validate(call: &ToolCallRequest, pin: &VersionedSchemaPin) -> Result<(), ErrorBody> {
     let matched = versions::current_pin_tools()
         .filter(|tool| spellings(tool, &call.name))
         .find(|tool| match pin {

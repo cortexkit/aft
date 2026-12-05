@@ -12,7 +12,7 @@ use scope_routes::RoutedScopes;
 #[path = "scope_describe_remote.rs"]
 pub(super) mod remote;
 
-pub(super) fn describe_timeout() -> Duration {
+pub fn describe_timeout() -> Duration {
     timing(
         "AFT_TEST_SCOPE_DESCRIBE_TIMEOUT_MS",
         Duration::from_secs(10),
@@ -1038,7 +1038,7 @@ pub fn accept_confirmed_end(
     fence_confirmed_end(executor, stamp);
 }
 
-pub(super) async fn finish_confirmed_end(
+pub async fn finish_confirmed_end(
     executor: Arc<Executor>,
     stamp: ScopeStamp,
     metrics: Arc<DispatchPathMetrics>,

@@ -77,8 +77,11 @@ fn catalog_majors_do_not_exceed_the_shipped_majors() {
     // the old pin until its next run, so a raise needs a planned release
     // window agreed with the maintainers and runners that re-pin sessions.
     // Active runs keep their tool pins until the next run.
-    let shipped: BTreeMap<String, u64> =
-        serde_json::from_str(include_str!("../shipped_majors.json")).unwrap();
+    let shipped: BTreeMap<String, u64> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/subc/tool_provider/shipped_majors.json"
+    )))
+    .unwrap();
     for tool in current_pin_tools() {
         let previous = shipped
             .get(&tool.name)

@@ -200,6 +200,8 @@ mod stack_budget_tests;
 pub(crate) mod watch_delivery;
 #[cfg(all(test, unix))]
 pub(crate) use scope_describe::confirm_secret_rebind_for_test;
+#[cfg(any(test, feature = "test-hooks"))]
+mod provider_fixtures;
 mod reader;
 #[cfg(test)]
 mod scope_workdir_tests;
@@ -209,6 +211,8 @@ mod step_order;
 mod tool_provider;
 mod wire;
 mod work_step;
+#[cfg(any(test, feature = "test-hooks"))]
+mod workdir_test_observer;
 use self::reader::spawn_reader_task;
 
 use self::health::{

@@ -362,6 +362,29 @@ def require_consent_suite(entries: list[NextestEntry]) -> None:
     print(f"aft-subc consent integration inventory lists {len(names)} tests.")
 
 
+def require_tool_provider_suite(entries: list[NextestEntry]) -> None:
+    families = (
+        "subc::codemode::tests::",
+        "subc::manifest::tests::",
+        "subc::remote_calls::tests::",
+        "subc::remote_calls::wire_tests::",
+        "subc::tool_provider::guidance::tests::",
+        "subc::tool_provider::guidance_text_tests::",
+        "subc::tool_provider::metadata_lane_tests::",
+        "subc::tool_provider::tests::",
+        "subc::tool_provider::versions::tests::",
+        "subc::tool_views::bus_tests::",
+        "subc::tool_views::checker::",
+        "subc::tool_views::revision_tests::",
+        "subc::tool_views::tests::",
+    )
+    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "tool_provider"}
+    missing = [family for family in families if not any(name.startswith(family) for name in names)]
+    if missing:
+        raise ValueError(f"aft-subc tool_provider integration inventory is missing families: {', '.join(missing)}")
+    print(f"aft-subc tool_provider integration inventory lists {len(names)} tests.")
+
+
 def verify_split_archives(
     lib_archive_path: str,
     bin_archive_path: str,
@@ -394,6 +417,7 @@ def verify_split_archives(
     integration_source_output = Path(integration_source_inventory_path).read_text()
     integration_entries = parse_nextest_list(integration_source_output, {"test"})
     require_consent_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
+    require_tool_provider_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
 
     lib_archive_all = parse_nextest_list(
         run_command(archive_command(lib_archive_path)),
@@ -786,6 +810,7 @@ nextest_output = run_command(nextest_command)
 nextest_entries = parse_nextest_list(nextest_output)
 nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_only=True)
 require_consent_suite(nextest_shardable_entries)
+require_tool_provider_suite(nextest_shardable_entries)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None

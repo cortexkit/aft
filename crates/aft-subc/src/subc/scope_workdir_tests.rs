@@ -1,19 +1,7 @@
 use super::*;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
-thread_local! {
-    static COMPARISON_OBSERVER: std::cell::RefCell<Option<oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn take_comparison_observer() -> Option<oneshot::Sender<()>> {
-    COMPARISON_OBSERVER.with(|observer| observer.borrow_mut().take())
-}
-
-pub(super) fn observe_next_comparison() -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
-    COMPARISON_OBSERVER.with(|observer| assert!(observer.borrow_mut().replace(tx).is_none()));
-    rx
-}
+use super::workdir_test_observer::observe_next_comparison;
 
 static TEST_SERIAL: StdMutex<()> = StdMutex::new(());
 

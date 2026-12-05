@@ -33,9 +33,9 @@ fn check_remote_arguments(args: &Value) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
 tokio::task_local! {
-    pub(super) static TEST_LAUNCHER: PathBuf;
+    pub static TEST_LAUNCHER: PathBuf;
 }
 
 pub(super) struct Shell {
@@ -113,7 +113,7 @@ impl Shell {
     }
 }
 
-pub(super) fn unavailable() -> ErrorBody {
+pub fn unavailable() -> ErrorBody {
     if PLATFORM_SUPPORTED {
         ErrorBody::new("sandbox_unavailable", tool_unavailable().message)
     } else {

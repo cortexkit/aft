@@ -8,7 +8,7 @@ use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Map, Value};
 
 #[cfg(test)]
-pub(crate) fn bash_schema() -> RecordSchema {
+pub fn bash_schema() -> RecordSchema {
     RecordSchema::new(
         "aft/bash/1",
         1,
@@ -26,7 +26,7 @@ pub(crate) fn bash_schema() -> RecordSchema {
 }
 
 #[cfg(test)]
-pub(crate) fn files_schema() -> RecordSchema {
+pub fn files_schema() -> RecordSchema {
     let mut fields = BTreeMap::new();
     for name in [
         "fileCount",

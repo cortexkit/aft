@@ -79,13 +79,13 @@ impl Edge {
         let record = call.record.clone();
         let begin_key = key.clone();
         let ctx = self.executor.actor_context(&root);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
         let test_launcher = self.test_launcher.clone();
         let prepared = blocking(move || {
             let ctx = ctx.ok_or_else(not_working)?;
             let workdir = shell.check(&ctx)?;
             use crate::sandbox_spawn::remote::prepare;
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
             let prepare = |ctx: &AppContext, folder: &Path, workdir, command| {
                 if let Some(launcher) = test_launcher {
                     aft_engine::test_bridge::bash_remote::sandbox_spawn::remote::prepare_with_launcher(

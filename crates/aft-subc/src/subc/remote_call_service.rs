@@ -71,7 +71,7 @@ struct Edge {
     executor: Arc<Executor>,
     dispatch: DispatchFn,
     max_body: usize,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
     test_launcher: Option<PathBuf>,
 }
 
@@ -165,7 +165,7 @@ impl Service {
                 executor,
                 dispatch,
                 max_body,
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
                 test_launcher: remote_bash::TEST_LAUNCHER.try_with(Clone::clone).ok(),
             }),
             connection_file: connection_file.to_path_buf(),
@@ -351,7 +351,7 @@ impl Service {
             return;
         };
         let lookup = enumerate(
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             TEST_REGISTRY.try_with(Arc::clone).ok(),
             self.connection_file.clone(),
         );

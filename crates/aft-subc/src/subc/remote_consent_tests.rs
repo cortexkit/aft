@@ -84,9 +84,9 @@ impl Fixture {
             cards: send,
             answers: Default::default(),
         }));
-        let registry = Arc::new(StdMutex::new(crate::subc::remote_calls::tests::registry(
-            root.as_path(),
-        )));
+        let registry = Arc::new(StdMutex::new(
+            crate::subc::remote_calls::fixtures::registry(root.as_path()),
+        ));
         let mut f = Self {
             _dir: dir,
             root: root.clone(),
@@ -129,7 +129,7 @@ impl Fixture {
         scope_ref: &str,
         claim: Value,
     ) -> Preflight {
-        let mut stamp = crate::subc::remote_calls::tests::stamp(claim);
+        let mut stamp = crate::subc::remote_calls::fixtures::stamp(claim);
         stamp["ref"] = json!(scope_ref);
         stamp["attributes"]["federated"]["pairing_id"] = json!(pairing);
         Preflight {
@@ -389,7 +389,7 @@ async fn approval_rechecks_mapping_and_local_binds_before_saving() {
     let (old, answer) = f.card().await;
     let (_other_dir, other) = test_root("remote-mapped-folder");
     f.local(3, &other);
-    *f.registry.lock().unwrap() = crate::subc::remote_calls::tests::registry(other.as_path());
+    *f.registry.lock().unwrap() = crate::subc::remote_calls::fixtures::registry(other.as_path());
     allow(answer, true);
     f.finish().await;
     assert_eq!(refusal(pending).await.code, "remote_folder_not_registered");
@@ -414,7 +414,7 @@ async fn remapped_write_grant_covers_nothing_until_replaced_by_a_new_read_answer
     let old_grant = authority(write).await;
     let (_other_dir, other) = test_root("remote-remapped-folder");
     f.local(2, &other);
-    *f.registry.lock().unwrap() = crate::subc::remote_calls::tests::registry(other.as_path());
+    *f.registry.lock().unwrap() = crate::subc::remote_calls::fixtures::registry(other.as_path());
     f.root = other;
     let mut read = f.request(f.call("read", Mode::Read)).await;
     let (card, answer) = f.card().await;
@@ -531,7 +531,8 @@ async fn pairings_with_equal_scope_tuples_get_separate_cards_and_bounded_reasons
     let mut f = Fixture::new();
     let (_dir, long_root) = test_root(&"x".repeat(180));
     f.local(7, &long_root);
-    *f.registry.lock().unwrap() = crate::subc::remote_calls::tests::registry(long_root.as_path());
+    *f.registry.lock().unwrap() =
+        crate::subc::remote_calls::fixtures::registry(long_root.as_path());
     f.root = long_root;
     let a = f.call("read", Mode::Read);
     let mut b = f.call_for(

@@ -93,8 +93,8 @@ pub(super) fn spawn_request(
 }
 
 pub(super) const CAPABILITY: &str = "permissions/v1";
-pub(super) const LIST_OPERATION: &str = "permissions.list";
-pub(super) const REVOKE_OPERATION: &str = "permissions.revoke";
+pub const LIST_OPERATION: &str = "permissions.list";
+pub const REVOKE_OPERATION: &str = "permissions.revoke";
 pub(super) const OPERATIONS: [&str; 2] = [LIST_OPERATION, REVOKE_OPERATION];
 
 /// The id rows carry in `module`, so the page can address a revoke.

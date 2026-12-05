@@ -91,7 +91,7 @@ impl PersistentCancelSignal {
     }
 }
 
-pub(super) fn submit_active_tool_call(
+pub fn submit_active_tool_call(
     executor: &Executor,
     active: &ActiveToolCalls,
     route: RouteChannel,

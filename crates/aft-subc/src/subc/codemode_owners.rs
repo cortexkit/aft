@@ -194,7 +194,7 @@ impl Snapshot {
     }
 }
 
-pub(super) fn save(ctx: &AppContext, identity: &RouteIdentity) {
+pub fn save(ctx: &AppContext, identity: &RouteIdentity) {
     let Some(stamp) = identity.scope.as_ref().filter(|stamp| {
         stamp.owner_authorized && matches!(stamp.kind, ScopeKind::Head | ScopeKind::Worker)
     }) else {
@@ -249,13 +249,13 @@ pub struct CallRead {
     pub(super) policies: Option<Result<codemode::SavedPolicies, ErrorBody>>,
 }
 
-pub(super) enum FrameAdmission {
+pub enum FrameAdmission {
     Ready(DecodedFrame, Option<RouteIdentity>),
     Deferred,
     Refused(DecodedFrame, ErrorBody),
 }
 
-pub(super) fn admit_frame(
+pub fn admit_frame(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     route: RouteChannel,
     decoded: DecodedFrame,
@@ -359,9 +359,7 @@ fn load(ctx: &AppContext, key: &ScopeKey) -> Result<Candidates, Box<dyn std::err
 /// connection or an owner that hasn't synced yet may change, so the next call
 /// asks again; callers that arrive while one lookup is running still share it.
 #[derive(Debug, Default)]
-pub(super) struct Proofs(
-    Arc<StdMutex<HashMap<ScopeKey, tokio::sync::watch::Receiver<Option<Proof>>>>>,
-);
+pub struct Proofs(Arc<StdMutex<HashMap<ScopeKey, tokio::sync::watch::Receiver<Option<Proof>>>>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {

@@ -16,7 +16,7 @@ mod dispatch;
 #[path = "remote_call_record.rs"]
 mod record;
 #[path = "remote_bash.rs"]
-mod remote_bash;
+pub(super) mod remote_bash;
 #[path = "remote_call_service.rs"]
 mod service;
 pub(super) use remote_bash::Running as RunningBash;
@@ -37,15 +37,15 @@ pub(super) struct Preflight {
 const MAX_PENDING_LOOKUPS: usize = 8;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 tokio::task_local! {
-    static TEST_REGISTRY: Arc<dyn Fn() -> EnumerateReply + Send + Sync>;
+    pub static TEST_REGISTRY: Arc<dyn Fn() -> EnumerateReply + Send + Sync>;
 }
 
 const REMOTE_CALL_NOT_ADMITTED_MESSAGE: &str =
     "This computer's AFT can't take calls from other computers.";
 
-fn admission_refusal() -> ErrorBody {
+pub fn admission_refusal() -> ErrorBody {
     ErrorBody::new("remote_call_not_admitted", REMOTE_CALL_NOT_ADMITTED_MESSAGE)
 }
 
@@ -92,7 +92,7 @@ fn is_callosum(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
 }
 
-pub(super) fn classify_tool_bind(
+pub fn classify_tool_bind(
     harness: &str,
     principal: Option<&Principal>,
     scope: Option<&ScopeStamp>,
@@ -166,7 +166,7 @@ fn without_undecodable_remote_scope(body: &[u8]) -> Option<ModuleControlRequest>
     }
 }
 
-fn caller(facts: &subc_protocol::scope::FederatedAttributes) -> Option<&str> {
+pub fn caller(facts: &subc_protocol::scope::FederatedAttributes) -> Option<&str> {
     match facts.remote_claim.as_ref()? {
         RemoteClaim::Agent { agent_id, .. } | RemoteClaim::Run { agent_id, .. } => Some(agent_id),
         RemoteClaim::Worker { on_behalf_of, .. } => on_behalf_of.as_deref(),
@@ -184,7 +184,7 @@ fn admitted_scope(identity: &ManagementIdentity) -> Option<&ScopeStamp> {
         .filter(|stamp| admit_scope(Some(stamp)).is_ok())
 }
 
-fn admit_scope(scope: Option<&ScopeStamp>) -> Result<(&FederatedProject, &str), ErrorBody> {
+pub fn admit_scope(scope: Option<&ScopeStamp>) -> Result<(&FederatedProject, &str), ErrorBody> {
     let facts = scope
         .filter(|stamp| stamp.kind == ScopeKind::Federated)
         .and_then(|stamp| stamp.attributes.federated.as_ref())
@@ -202,7 +202,7 @@ fn admit_scope(scope: Option<&ScopeStamp>) -> Result<(&FederatedProject, &str), 
     ))
 }
 
-fn registered_root(
+pub fn registered_root(
     project: &FederatedProject,
     registry: &EnumerateReply,
 ) -> Result<PathBuf, ErrorBody> {
@@ -229,7 +229,7 @@ fn registered_root(
     Ok(PathBuf::from(&record.root))
 }
 
-fn locally_bound_root<'a>(
+pub fn locally_bound_root<'a>(
     registered: &Path,
     root_channels: &'a HashMap<ProjectRootId, HashSet<RouteChannel>>,
     routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -251,10 +251,12 @@ fn locally_bound_root<'a>(
 }
 
 async fn enumerate(
-    #[cfg(test)] fixture: Option<Arc<dyn Fn() -> EnumerateReply + Send + Sync>>,
+    #[cfg(any(test, feature = "test-hooks"))] fixture: Option<
+        Arc<dyn Fn() -> EnumerateReply + Send + Sync>,
+    >,
     connection_file: PathBuf,
 ) -> Result<EnumerateReply, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(fixture) = fixture {
         return Ok(fixture());
     }
@@ -266,9 +268,6 @@ async fn enumerate(
     .await
 }
 
-#[cfg(test)]
-#[path = "remote_calls_tests.rs"]
-mod tests;
-#[cfg(test)]
-#[path = "remote_wire_tests.rs"]
-mod wire_tests;
+#[cfg(any(test, feature = "test-hooks"))]
+#[path = "remote_call_fixtures.rs"]
+pub(super) mod fixtures;

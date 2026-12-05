@@ -1,15 +1,15 @@
 //! Fixtures shared by daemon-edge unit tests.
 
-/// Write user configuration with indexes and views disabled for transport tests.
-/// Default configure can start index builds that these tests do not exercise.
-pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::PathBuf {
-    let path = root.join("protocol-user-config.json");
-    std::fs::write(
-        &path,
-        r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false}}"#,
-    )
-    .unwrap();
-    path
+pub(super) use super::provider_fixtures::{
+    bind_config_without_indexes, route_identity, route_identity_with_harness,
+    route_identity_with_trust, test_request_meta,
+};
+
+pub(super) fn test_ctx() -> Arc<AppContext> {
+    Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config::default(),
+    ))
 }
 use super::*;
 use crate::protocol::BgTaskStatus;
@@ -22,15 +22,6 @@ use serde_json::json;
 #[cfg(unix)]
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
     super::bash::assert_deferred_wait_entrypoint_for_test(command, release).await;
-}
-
-/// Frame metadata for a tracked request in tests that never write its frame.
-pub(super) fn test_request_meta() -> RequestFrameMeta {
-    RequestFrameMeta {
-        ver: PROTOCOL_VERSION,
-        flags: Flags::new(false, Priority::Interactive, false),
-        deadline: None,
-    }
 }
 
 pub(super) use super::consent_fixtures::test_root;
@@ -79,13 +70,6 @@ pub(super) fn test_git_family(
         "HEAD",
     ]);
     (main_dir, main, linked_dir, linked)
-}
-
-pub(super) fn test_ctx() -> Arc<AppContext> {
-    Arc::new(crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        crate::config::Config::default(),
-    ))
 }
 
 pub(super) fn inspect_context(root: &Path) -> Arc<AppContext> {
@@ -302,60 +286,6 @@ pub(super) fn configure_warnings_frame(session_id: Option<&str>) -> PushFrame {
         project_root: "/tmp/subc-test".to_string(),
         warnings: Vec::new(),
     })
-}
-
-pub(super) fn route_identity(root: &ProjectRootId, session_id: &str) -> RouteIdentity {
-    route_identity_with_trust(root, session_id, BindTrust::FirstParty)
-}
-
-pub(super) fn route_identity_with_trust(
-    root: &ProjectRootId,
-    session_id: &str,
-    trust: BindTrust,
-) -> RouteIdentity {
-    route_identity_with_harness(root, session_id, trust, "opencode")
-}
-
-pub(super) fn route_identity_with_harness(
-    root: &ProjectRootId,
-    session_id: &str,
-    trust: BindTrust,
-    harness: &str,
-) -> RouteIdentity {
-    RouteIdentity::new(Arc::new(RouteIdentityData {
-        output_scope: Default::default(),
-        root: root.clone(),
-        project_root: root.as_path().to_path_buf(),
-        harness: harness.to_string(),
-        session: session_id.to_string(),
-        role: tool_provider::RouteRole::Legacy,
-        trust,
-        spawn_principal: AuthenticatedPrincipal::RouteBind {
-            trust: trust.sandbox_trust(),
-            route_channel: 0,
-            route_epoch: 0,
-            project_root: root.as_path().to_path_buf(),
-            harness: "opencode".to_string(),
-            session_id: session_id.to_string(),
-            principal_id: Some(match trust {
-                BindTrust::FirstParty => "direct".to_string(),
-                BindTrust::Untrusted => "unverified".to_string(),
-            }),
-        },
-        consumer_elicitation_capable: false,
-        held_reply: false,
-        held_update: false,
-        call_keepalive: false,
-        call_yield: false,
-        held_release: false,
-        tool_result_body: false,
-        disabled_tools: Arc::default(),
-        run_scope: OnceLock::new(),
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        scope: None,
-        made_tool_call: AtomicBool::new(false),
-        run_owner: None,
-    }))
 }
 
 pub(super) fn progress_frame(request_id: &str, kind: ProgressKind, chunk: &str) -> PushFrame {
