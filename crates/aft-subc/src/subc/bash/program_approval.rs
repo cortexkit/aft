@@ -15,6 +15,33 @@ tokio::task_local! {
     pub(in crate::subc) static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
 }
 
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    static TEST_BASH_TIMING: Arc<BashTimingForTest>;
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::subc) struct ProgramReplyWindowForTest(Arc<BashTimingForTest>);
+
+#[cfg(all(test, unix))]
+impl ProgramReplyWindowForTest {
+    pub(in crate::subc) fn new() -> Self {
+        Self(BashTimingForTest::new(Instant::now()))
+    }
+
+    pub(in crate::subc) async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
+        TEST_BASH_TIMING.scope(self.0.clone(), call).await
+    }
+
+    pub(in crate::subc) async fn armed(&self) {
+        self.0.reply.armed.notified().await;
+    }
+
+    pub(in crate::subc) fn expire(&self) {
+        self.0.reply.fire.notify_one();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     identity: RouteIdentity,
@@ -50,6 +77,8 @@ pub(super) fn submit(
 ) {
     #[cfg(test)]
     let handoff = TEST_DENIAL_HANDOFF.try_with(Clone::clone).ok();
+    #[cfg(all(test, unix))]
+    let timing = TEST_BASH_TIMING.try_with(Clone::clone).ok();
     let executor = executor.clone();
     let completion_tx = completion_tx.clone();
     let poll_touch_tx = poll_touch_tx.clone();
@@ -104,38 +133,44 @@ pub(super) fn submit(
                 let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
                 // The program's permission wait has its own budget. Startup
                 // and command execution get their ordinary fresh reply window.
-                submit_deferred_bash(
-                    handles_progress,
-                    &executor,
-                    &tx,
-                    &poll_touch_tx,
-                    &metrics,
-                    dispatch,
-                    root.clone(),
-                    project_root.clone(),
-                    session_id.clone(),
-                    request_id.clone(),
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    arguments.clone(),
-                    format_context.clone(),
-                    cancel.clone(),
-                    bind_trust.clone(),
-                    spawn_principal.clone(),
-                    edit_slot_survives,
-                    call_key.clone(),
-                    schema_pin.clone(),
-                    Some(permissions),
-                    repeat.clone(),
-                    worker_session,
-                    worker_preset,
-                    worker_jail,
-                    server_completion,
-                    remote_source.clone(),
-                    approved_budget,
-                );
+                let submit = || {
+                    submit_deferred_bash(
+                        handles_progress,
+                        &executor,
+                        &tx,
+                        &poll_touch_tx,
+                        &metrics,
+                        dispatch,
+                        root.clone(),
+                        project_root.clone(),
+                        session_id.clone(),
+                        request_id.clone(),
+                        route,
+                        corr,
+                        flags,
+                        ver,
+                        arguments.clone(),
+                        format_context.clone(),
+                        cancel.clone(),
+                        bind_trust.clone(),
+                        spawn_principal.clone(),
+                        edit_slot_survives,
+                        call_key.clone(),
+                        schema_pin.clone(),
+                        Some(permissions),
+                        repeat.clone(),
+                        worker_session,
+                        worker_preset,
+                        worker_jail,
+                        server_completion,
+                        remote_source.clone(),
+                        approved_budget,
+                    )
+                };
+                #[cfg(all(test, unix))]
+                with_bash_timing_for_test(timing.clone(), submit);
+                #[cfg(not(all(test, unix)))]
+                submit();
                 rx
             });
             let metrics = metrics.clone();
