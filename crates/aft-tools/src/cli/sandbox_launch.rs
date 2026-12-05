@@ -191,103 +191,127 @@ struct LaunchArgs {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum LaunchOption {
+    #[cfg(target_os = "linux")]
+    BwrapInner,
+    #[cfg(feature = "test-timing-hooks")]
+    StartGate,
+    Help,
+    Support,
+    RemoteStrict,
+    ProfileFd,
+    ProfileFile,
+    ProfileJson,
+    FailureFd,
+    FailureMarker,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum ValueSyntax {
+    Flag,
+    Separate(&'static str),
+    SeparateOrInline(&'static str),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
+    use LaunchOption::*;
+    use ValueSyntax::*;
+
+    &[
+        #[cfg(target_os = "linux")]
+        (BwrapInner, "--bwrap-inner", Flag),
+        #[cfg(feature = "test-timing-hooks")]
+        (StartGate, "--test-start-gate", Separate("a path")),
+        (Help, "--help", Flag),
+        (Help, "-h", Flag),
+        (Support, "--support", Flag),
+        (RemoteStrict, "--remote-strict", Flag),
+        (
+            ProfileFd,
+            "--profile-fd",
+            SeparateOrInline("an integer value"),
+        ),
+        (
+            ProfileFile,
+            "--profile-file",
+            SeparateOrInline("a path value"),
+        ),
+        (ProfileJson, "--profile-json", Separate("a JSON value")),
+        (FailureFd, "--failure-fd", Separate("an integer value")),
+        (
+            FailureMarker,
+            "--failure-marker",
+            SeparateOrInline("a path value"),
+        ),
+    ]
+};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl LaunchArgs {
     fn parse(args: Vec<OsString>) -> Result<Self, SandboxLaunchError> {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
-            #[cfg(target_os = "linux")]
-            if arg == "--bwrap-inner" {
-                parsed.bwrap_inner = true;
-                continue;
-            }
-            #[cfg(feature = "test-timing-hooks")]
-            if arg == "--test-start-gate" {
-                parsed.start_gate = Some(PathBuf::from(args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--test-start-gate requires a path")
-                })?));
-                continue;
-            }
             if arg == "--" {
                 parsed.command.extend(args);
                 break;
             }
-            if arg == "--help" || arg == "-h" {
-                parsed.help = true;
-                continue;
+            let inline = arg.to_str().and_then(|arg| arg.split_once('='));
+            let matched = LAUNCH_OPTIONS.iter().find_map(|&(option, name, syntax)| {
+                if arg == name {
+                    return Some((option, name, syntax, None));
+                }
+                let (key, value) = inline?;
+                (key == name && matches!(syntax, ValueSyntax::SeparateOrInline(_))).then_some((
+                    option,
+                    name,
+                    syntax,
+                    Some(value),
+                ))
+            });
+            let Some((option, name, syntax, inline_value)) = matched else {
+                return Err(SandboxLaunchError::usage(format!(
+                    "unknown sandbox-launch argument: {}",
+                    arg.to_string_lossy()
+                )));
+            };
+            let mut value = || {
+                let expected = match syntax {
+                    ValueSyntax::Separate(expected) | ValueSyntax::SeparateOrInline(expected) => {
+                        expected
+                    }
+                    ValueSyntax::Flag => unreachable!("flag {name} has no value"),
+                };
+                inline_value
+                    .map(OsString::from)
+                    .or_else(|| args.next())
+                    .ok_or_else(|| SandboxLaunchError::usage(format!("{name} requires {expected}")))
+            };
+
+            match option {
+                #[cfg(target_os = "linux")]
+                LaunchOption::BwrapInner => parsed.bwrap_inner = true,
+                #[cfg(feature = "test-timing-hooks")]
+                LaunchOption::StartGate => parsed.start_gate = Some(PathBuf::from(value()?)),
+                LaunchOption::Help => parsed.help = true,
+                LaunchOption::Support => parsed.support = true,
+                LaunchOption::RemoteStrict => parsed.remote_strict = true,
+                LaunchOption::ProfileFd => parsed.profile_fd = Some(parse_fd(name, &value()?)?),
+                LaunchOption::ProfileFile => parsed.profile_file = Some(PathBuf::from(value()?)),
+                LaunchOption::ProfileJson => {
+                    parsed.profile_json =
+                        Some(value()?.into_string().map_err(|_| {
+                            SandboxLaunchError::usage("--profile-json must be UTF-8")
+                        })?);
+                }
+                LaunchOption::FailureFd => parsed.failure_fd = Some(parse_fd(name, &value()?)?),
+                LaunchOption::FailureMarker => {
+                    parsed.failure_marker = Some(PathBuf::from(value()?))
+                }
             }
-            if arg == "--support" {
-                parsed.support = true;
-                continue;
-            }
-            if arg == "--remote-strict" {
-                parsed.remote_strict = true;
-                continue;
-            }
-            if arg == "--profile-fd" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-fd requires an integer value")
-                })?;
-                parsed.profile_fd = Some(parse_fd("--profile-fd", &value)?);
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--profile-fd="))
-            {
-                parsed.profile_fd = Some(parse_fd("--profile-fd", &OsString::from(value))?);
-                continue;
-            }
-            if arg == "--profile-file" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-file requires a path value")
-                })?;
-                parsed.profile_file = Some(PathBuf::from(value));
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--profile-file="))
-            {
-                parsed.profile_file = Some(PathBuf::from(value));
-                continue;
-            }
-            if arg == "--profile-json" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--profile-json requires a JSON value")
-                })?;
-                parsed.profile_json = Some(
-                    value
-                        .into_string()
-                        .map_err(|_| SandboxLaunchError::usage("--profile-json must be UTF-8"))?,
-                );
-                continue;
-            }
-            if arg == "--failure-fd" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--failure-fd requires an integer value")
-                })?;
-                parsed.failure_fd = Some(parse_fd("--failure-fd", &value)?);
-                continue;
-            }
-            if arg == "--failure-marker" {
-                let value = args.next().ok_or_else(|| {
-                    SandboxLaunchError::usage("--failure-marker requires a path value")
-                })?;
-                parsed.failure_marker = Some(PathBuf::from(value));
-                continue;
-            }
-            if let Some(value) = arg
-                .to_str()
-                .and_then(|value| value.strip_prefix("--failure-marker="))
-            {
-                parsed.failure_marker = Some(PathBuf::from(value));
-                continue;
-            }
-            return Err(SandboxLaunchError::usage(format!(
-                "unknown sandbox-launch argument: {}",
-                arg.to_string_lossy()
-            )));
         }
         Ok(parsed)
     }
@@ -755,6 +779,34 @@ mod tests {
 
     fn os_args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn launcher_options_pass_cli_preflight() {
+        use super::super::help::Invocation;
+
+        for &(option, name, syntax) in LAUNCH_OPTIONS {
+            // --support is registered as a command selector, not a launch option.
+            if matches!(option, LaunchOption::Support) {
+                continue;
+            }
+            let check = |args: &[&str]| {
+                LaunchArgs::parse(os_args(args)).expect("the launcher must accept the sample");
+                let mut argv = os_args(&["sandbox-launch"]);
+                argv.extend(os_args(args));
+                let expected = matches!(option, LaunchOption::Help).then_some(0);
+                assert_eq!(Invocation::parse(&argv).early_exit(), expected, "{argv:?}");
+            };
+
+            match syntax {
+                ValueSyntax::Flag => check(&[name]),
+                ValueSyntax::Separate(_) => check(&[name, "9"]),
+                ValueSyntax::SeparateOrInline(_) => {
+                    check(&[name, "9"]);
+                    check(&[&format!("{name}=9")]);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
