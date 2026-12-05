@@ -574,7 +574,7 @@ run_admission_gates() {
 
   # --- 7. A merge should not also decide to close an issue -------------------
   if [[ "$REFUSE_CLOSING_KEYWORDS" == true ]]; then
-    merge_gate closing-keywords "$OWNER_REPO" "$PR" "$HEAD_SHA"
+    merge_gate closing-keywords "$OWNER_REPO" "$PR" "$HEAD_SHA" "$CI_GATE" "$MERGE_METHOD"
   fi
 
   # --- 8. Queue admission (upstream gh enforces required checks) -------------
