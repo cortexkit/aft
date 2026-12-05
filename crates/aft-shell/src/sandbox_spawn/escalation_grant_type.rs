@@ -10,18 +10,18 @@ impl EscalationGrantState {
         self.0.lock()
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(unix, feature = "test-support"))]
     #[doc(hidden)]
     pub fn lock(&self) -> EscalationGrantInspection<'_> {
         EscalationGrantInspection(self.inner_lock())
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(unix, feature = "test-support"))]
 #[doc(hidden)]
 pub struct EscalationGrantInspection<'a>(parking_lot::MutexGuard<'a, EscalationGrantStore>);
 
-#[cfg(feature = "test-support")]
+#[cfg(all(unix, feature = "test-support"))]
 impl EscalationGrantInspection<'_> {
     pub(crate) fn count(&self) -> usize {
         self.0.len_for_test()
@@ -36,7 +36,7 @@ pub struct EscalationGrantStore {
 }
 
 impl EscalationGrantStore {
-    #[cfg(any(all(test, unix), feature = "test-support"))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     pub(crate) fn len_for_test(&self) -> usize {
         self.grants.len()
     }
