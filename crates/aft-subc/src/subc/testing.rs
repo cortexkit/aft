@@ -211,12 +211,41 @@ pub mod health_status {
         MEMORY_CENSUS_REPLY_MARGIN,
     };
     pub use super::super::health::{
-        contention::SNAPSHOT_CONTENTION_DEGRADED_AFTER, demand::BACKGROUND_INTERVAL,
+        contention::{root_health_rollup_state, SNAPSHOT_CONTENTION_DEGRADED_AFTER},
+        demand::{advance_memory_ages, next_background_delay, BACKGROUND_INTERVAL},
+        dependencies::{Condition, Dependencies},
+        index_planes::{
+            data_store_failure_reason, IndexPlaneCounts, IndexPlaneOutageTracker, StatusCounts,
+            INDEX_PLANE_OUTAGE_MS,
+        },
+        indexing_progress::indexing_detail,
+        root_evidence::health_failure_evidence,
+        storage_disk::{locate, State, Tracker},
+        FINDINGS_SNAPSHOT_MAX_AGE_MS, HEALTH_ROLLUP_TTL,
     };
     pub use super::super::installed_routes::{clear_installed_routes, remove_route_channel};
+    pub use super::super::readiness::AGENT_COMMANDS_OP;
+    pub use super::super::request_decode::{decode_legacy_route_request, RouteRequest};
     pub use super::super::rich_ui::display::health as display_health;
     pub use super::super::route_bind::PendingBind;
     pub use super::super::route_delivery::install_route;
+    pub use super::super::settings::PROJECT_SETTINGS_CAPABILITY;
+    pub use super::super::watch_delivery::health_from_census;
+
+    pub mod push {
+        pub use super::super::super::detached_replay::{PushBuffer, SessionIdentities};
+        pub use super::super::super::push::{
+            drain_lossy_push_batch, drain_lossy_push_batch_with_hook, enqueue_lossy_push_frame,
+            enqueue_lossy_push_frame_with_hook, fan_out_lossy_push_frame,
+            fan_out_reliable_push_frame, process_lossy_push_envelope_batch,
+            process_reliable_push_frame, CompletedTaskIds, LossyOverflow, StatusPushes,
+        };
+        pub use super::super::super::route_test_fixtures::{
+            completion_frame_with_session, progress_routes, status_frame,
+        };
+        #[cfg(unix)]
+        pub use super::super::super::wire::try_enqueue_writer_frame;
+    }
     pub use super::super::route_test_fixtures::{route_identity, route_identity_with_harness};
 
     pub mod perf_sweep {

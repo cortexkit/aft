@@ -59,7 +59,7 @@ const SWAP_CANDIDATE_ROLE: &str = "swap_candidate";
 
 /// The daemon op name for the live-root query, as advertised in HelloAck.
 pub(super) const LIVE_ROOTS_OP: &str = "supervisor.live_roots";
-pub(super) const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
+pub const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
 
 /// One live-root query may not take longer than this even when the budget is
 /// larger, so a daemon that never answers flips a swap candidate quickly too.

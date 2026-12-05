@@ -96,7 +96,7 @@ impl RootContention {
 
 /// The detail names every currently contended root, but only roots whose misses
 /// have lasted through the grace period contribute to the fleet verdict.
-pub(super) fn root_health_rollup_state(
+pub fn root_health_rollup_state(
     busy_roots: usize,
     degraded_busy_roots: usize,
     standing_refusals: usize,

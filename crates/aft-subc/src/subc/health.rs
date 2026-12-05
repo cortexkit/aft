@@ -31,7 +31,7 @@ pub(super) mod demand;
 pub(super) mod dependencies;
 pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
-mod indexing_progress;
+pub(super) mod indexing_progress;
 use indexing_progress::indexing_detail;
 #[path = "health/legacy_root.rs"]
 mod legacy_root;
@@ -39,8 +39,8 @@ mod legacy_root;
 mod reply_tracking;
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
-mod root_evidence;
-mod storage_disk;
+pub(super) mod root_evidence;
+pub(super) mod storage_disk;
 pub use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
 use rollup_timing::RollupStepTimer;
@@ -1702,10 +1702,10 @@ pub const HEALTH_PROJECT_FIELDS: [&str; 7] = [
 // Bound the whole compact reply, not just metrics, to leave headroom even if
 // the daemon applies its 16 KiB cache ceiling to a larger envelope.
 pub const HEALTH_REPLY_HARD_LIMIT_BYTES: usize = 16 * 1024;
-pub(super) const HEALTH_ROLLUP_TTL: Duration = Duration::from_secs(3);
+pub const HEALTH_ROLLUP_TTL: Duration = Duration::from_secs(3);
 // Idle refreshes start one interval after the last publication. Allow another
 // five seconds for assembly and short scheduler-contention retries.
-pub(super) const FINDINGS_SNAPSHOT_MAX_AGE_MS: u64 =
+pub const FINDINGS_SNAPSHOT_MAX_AGE_MS: u64 =
     demand::BACKGROUND_INTERVAL.as_millis() as u64 + 5_000;
 const HEALTH_RETENTION_COUNT_MAX_AGE_MS: u64 = 30_000;
 /// How long the health rollup carries the full memory census forward while
@@ -2742,7 +2742,7 @@ pub struct HealthDiagnosticRollup {
     /// root-count and byte budgets. Freshness metadata travels with the evidence.
     pub findings_metrics: Value,
     index_plane_outages: Vec<index_planes::IndexPlaneOutage>,
-    storage_disk: Arc<[storage_disk::Observation]>,
+    pub storage_disk: Arc<[storage_disk::Observation]>,
     /// The full memory census `memory.census` serves. It is measured at its
     /// own cadence (see [`HEALTH_MEMORY_CENSUS_INTERVAL_MS`]), so a rollup may
     /// carry forward the census an earlier rollup measured; sharing it by
@@ -2866,13 +2866,13 @@ pub struct HealthRollupCache {
     root_details_assembled: AtomicUsize,
     // Hold this lock only to clone or swap the Arc. Building, reading and
     // dropping its payload outside the lock makes blocking readers cheap.
-    snapshot: std::sync::RwLock<Arc<HealthDiagnosticRollup>>,
+    pub snapshot: std::sync::RwLock<Arc<HealthDiagnosticRollup>>,
     plane_timings: std::sync::Mutex<HashMap<(String, &'static str), PlaneTiming>>,
     root_contention: std::sync::Mutex<RootContention>,
     index_plane_outages: index_planes::IndexPlaneOutageTracker,
     storage_disk: storage_disk::StorageDisk,
-    allocator: std::sync::Mutex<Option<CachedAllocatorObservation>>,
-    allocator_requested: AtomicBool,
+    pub allocator: std::sync::Mutex<Option<CachedAllocatorObservation>>,
+    pub allocator_requested: AtomicBool,
     pub health_requested: AtomicBool,
     /// Replaces the measured duration of the rollup's allocator walk when not
     /// `u64::MAX`, so tests can model an expensive walk.
@@ -4919,7 +4919,8 @@ pub fn assemble_health_report(
     report
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::super::test_support::{test_ctx, test_root};
     use super::*;
@@ -5161,77 +5162,5 @@ fn unhosted_standing_health_snapshot(entry: &StandingHealthEntry) -> RootHealthS
         bash: None,
         suspended_domains: Vec::new(),
         data_store: None,
-    }
-}
-
-#[cfg(test)]
-mod watch_gap_tests {
-
-    #[test]
-    fn retry_overflow_health_keeps_evictions_separate_and_clears_after_ack() {
-        use crate::db::bash_watches::*;
-        use crate::task_watch_lines::{LineBatch, RetryGap};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("aft.db");
-        let conn = crate::db::open(&path).unwrap();
-        let batch = LineBatch {
-            retry_gap: Some(RetryGap {
-                reason: "retry_overflow".into(),
-                dropped_notifications: 3,
-                known_missing_occurrences: 1,
-                ..Default::default()
-            }),
-            version: Some(5),
-            ..Default::default()
-        };
-        let row = BashPatternWatchRow {
-            harness: "opencode".into(),
-            session_id: "session".into(),
-            task_id: "task".into(),
-            watch_id: "watch".into(),
-            pattern_kind: "substring".into(),
-            pattern: "READY".into(),
-            once: false,
-            each_line: false,
-            match_batch: Some(serde_json::to_string(&batch).unwrap()),
-            created_at: 0,
-            stdout_offset: 0,
-            stderr_offset: 0,
-            pty_offset: 0,
-            scanning: true,
-            pending_match: true,
-            match_text: Some("watch delivery gap".into()),
-            match_offset: Some(5),
-            match_context: None,
-        };
-        upsert_delivery_gap(&conn, &row).unwrap();
-        let (gaps, missing, uncertain) = watch_gap_health_for(&conn);
-        assert_eq!((gaps, missing, uncertain), (1, 1, false));
-        let health = super::super::watch_delivery::health_from_census(gaps, missing, uncertain, 0);
-        assert_eq!(health["status"], "degraded");
-        assert_eq!(health["reason"], "retry_overflow");
-        assert_eq!(health["outstanding_watch_gaps"], 1);
-        assert_eq!(health["known_missing_occurrences"], 1);
-        assert!(health["evicted_transport_copies_total"].is_u64());
-        acknowledge_delivery(
-            &conn,
-            "opencode",
-            "session",
-            "task",
-            "watch",
-            5,
-            batch.retry_gap.as_ref(),
-        )
-        .unwrap();
-        delete_delivery_gap(&conn, "opencode", "session", "task", "watch").unwrap();
-        let (gaps, missing, uncertain) = watch_gap_health_for(&conn);
-        let cleared = super::super::watch_delivery::health_from_census(gaps, missing, uncertain, 0);
-        assert_eq!(cleared["status"], "ok");
-        assert!(cleared["reason"].is_null());
-        assert_eq!(cleared["outstanding_watch_gaps"], 0);
-        assert_eq!(cleared["known_missing_occurrences"], 0);
-        let unconfirmed = super::super::watch_delivery::health_from_census(0, 0, true, 1);
-        assert_eq!(unconfirmed["status"], "degraded");
-        assert_eq!(unconfirmed["reason"], "watch_gap_persistence_unconfirmed");
     }
 }

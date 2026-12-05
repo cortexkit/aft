@@ -216,48 +216,13 @@ pub(super) fn wait_for_actor_root_count(app: &App, expected: usize) {
     }
 }
 
-pub(super) fn status_frame(seq: u64) -> PushFrame {
-    status_frame_with_session(seq, None)
-}
-
-pub(super) fn status_frame_with_session(seq: u64, session_id: Option<&str>) -> PushFrame {
-    PushFrame::StatusChanged(StatusChangedFrame {
-        frame_type: "status_changed",
-        session_id: session_id.map(str::to_string),
-        snapshot: json!({ "seq": seq }),
-    })
-}
+pub(super) use super::route_test_fixtures::{status_frame, status_frame_with_session};
 
 pub(super) fn completion_frame(task_id: &str) -> PushFrame {
     completion_frame_with_session(task_id, "session-1")
 }
 
-pub(super) fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFrame {
-    PushFrame::BashCompleted(BashCompletedFrame {
-        ingress_missed: None,
-        launching_identity: None,
-        changed_files: None,
-        frame_type: "bash_completed",
-        task_id: task_id.to_string(),
-        session_id: session_id.to_string(),
-        status: BgTaskStatus::Completed,
-        exit_code: Some(0),
-        command: format!("echo {task_id}"),
-        output_preview: String::new(),
-        bash_output_list_envelope: None,
-        output_truncated: false,
-        original_tokens: None,
-        compressed_tokens: None,
-        tokens_skipped: false,
-        status_reason: None,
-        remote_oom_kill: None,
-        output_incomplete: false,
-        live_descendants: Some(Vec::new()),
-        live_descendants_omitted: 0,
-        live_descendants_unavailable: None,
-        live_descendants_summary: None,
-    })
-}
+pub(super) use super::route_test_fixtures::completion_frame_with_session;
 
 pub(super) fn long_running_frame(task_id: &str, elapsed_ms: u64) -> PushFrame {
     long_running_frame_with_session(task_id, "session-1", elapsed_ms)

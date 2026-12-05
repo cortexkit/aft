@@ -696,7 +696,7 @@ impl WriterFrame {
     }
 }
 
-pub(super) enum WriterEnqueueOutcome {
+pub enum WriterEnqueueOutcome {
     Enqueued,
     Full(WriterFrame),
     Closed,
@@ -704,7 +704,7 @@ pub(super) enum WriterEnqueueOutcome {
 
 impl WriterEnqueueOutcome {
     #[cfg(test)]
-    pub(super) fn is_enqueued(&self) -> bool {
+    pub fn is_enqueued(&self) -> bool {
         matches!(self, Self::Enqueued)
     }
 }
@@ -764,7 +764,7 @@ pub(super) fn try_enqueue_writer_item(
     }
 }
 
-pub(super) fn try_enqueue_writer_frame(
+pub fn try_enqueue_writer_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: Frame,

@@ -36,23 +36,20 @@ mod subc {
 
     mod health {
         use aft_engine::{
-            context::{App, AppContext, Executor, RootHealthSnapshot},
+            context::{App, AppContext, Executor},
             executor::BindBlockerSnapshot,
             path_identity::ProjectRootId,
         };
         use aft_subc::testing::{health_status::*, RouteChannel};
         use serde_json::{json, Value};
         use std::{
-            collections::{BTreeMap, HashMap},
+            collections::HashMap,
             path::Path,
-            sync::{
-                atomic::{AtomicU64, Ordering},
-                Arc, Mutex as StdMutex,
-            },
+            sync::{atomic::Ordering, Arc},
             time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
         use subc_protocol::{
-            health::{HealthReport, HealthStatus},
+            session::{HealthReport, HealthStatus},
             Frame,
         };
 
@@ -61,9 +58,44 @@ mod subc {
         mod observability_retention_tests;
         mod plane_timing_tests;
         mod tests;
+        mod watch_gap_tests;
+
+        mod allocator {
+            mod tests;
+        }
+        mod demand {
+            mod tests;
+        }
+        mod dependencies {
+            mod tests;
+        }
+        mod index_planes {
+            mod tests;
+        }
+        mod reply_tracking {
+            mod tests;
+        }
+        mod root_evidence {
+            mod tests;
+        }
+        mod storage_disk {
+            mod tests;
+        }
     }
 
     mod perf_sweep {
         mod tests;
+    }
+
+    mod push {
+        mod tests;
+    }
+
+    mod installed_routes {
+        mod tests;
+    }
+
+    mod tool_provider {
+        mod route_tests;
     }
 }

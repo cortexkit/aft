@@ -72,7 +72,7 @@
     "reason": "Split inspect command assembly by area pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/health.rs": {
-    "lines": 5114,
+    "lines": 5105,
     "reason": "Split daemon health monitoring responsibilities pending; AFT crate split lane."
   }
 }
