@@ -23,6 +23,21 @@ runs:
         components: rustfmt, clippy, rust-analyzer
     - uses: ./.github/actions/windows-unit-rust
       if: inputs.platform == 'windows'
+    - name: Install and verify rust-src before Windows integration tests
+      # Self-hosted runners must already have rust-src in their managed toolchain.
+      if: inputs.platform == 'windows' && runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        # Concurrent rust-analyzer processes share this sysroot. Preinstalling
+        # rust-src prevents locked Cargo metadata from seeing a partial install.
+        rustup component add rust-src
+        sysroot=$(rustc --print sysroot)
+        lockfile="$(cygpath -u "$sysroot")/lib/rustlib/src/rust/library/Cargo.lock"
+        if [[ ! -f "$lockfile" ]]; then
+          echo "::error::rust-src lockfile missing: $lockfile"
+          exit 1
+        fi
+        echo "Verified rust-src lockfile: $lockfile"
 
     - uses: ./.github/actions/setup-nextest
 

@@ -119,6 +119,8 @@ mod issue_827_828_repro_test;
 #[cfg(target_os = "linux")]
 mod landlock_storage_test;
 mod lexical_score_test;
+#[cfg(target_os = "linux")]
+mod linux_allocator_mode_test;
 mod locks_test;
 mod log_ctx_test;
 mod lsp_commands_test;
