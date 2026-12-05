@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep at most two current main caches per Linux Rust build lane."""
+"""Keep current main caches for dependency and workspace build lanes."""
 
 from __future__ import annotations
 
@@ -14,8 +14,14 @@ from urllib.request import Request, urlopen
 
 MAIN = "refs/heads/main"
 CACHE_FAMILY = "aft-rust-v"
+WORKSPACE_FAMILY = "aft-workspace-v"
+WORKSPACE_LANES = ("linux-archive", "macos-libtest", "windows-x64-archive", "windows-arm64-archive")
+NATIVE_LEGACY = {
+    "macos-libtest": "v0-rust-unit-macos-Darwin-arm64-",
+    "windows-x64-archive": "v0-rust-unit-windows-cargo-Windows_NT-x64-",
+    "windows-arm64-archive": "aft-aarch64-pc-windows-msvc-unit-windows-cargo-Windows_NT-arm64-",
+}
 LANES = (
-    "linux-archive-test-wasm-hooks",
     "linux-conformance-dev-test-wasm-timing-hooks",
     "linux-plugin-e2e-dev-wasm",
     "linux-worker-landlock-dev-test-wasm-hooks",
@@ -48,12 +54,12 @@ def request(method: str, endpoint: str, **params):
         return json.loads(body) if body else None
 
 
-def list_main_caches(api) -> list[dict]:
+def list_main_caches(api, family=CACHE_FAMILY) -> list[dict]:
     # Include every version of the namespace, including old hashed keys.
     by_id = {}
     page = 1
     while True:
-        entries = api("GET", "/actions/caches", key=CACHE_FAMILY,
+        entries = api("GET", "/actions/caches", key=family,
                       ref=MAIN, per_page=PAGE_SIZE, page=page)["actions_caches"]
         for entry in entries:
             if entry["ref"] == MAIN and type(entry["id"]) is int:
@@ -103,12 +109,43 @@ def prune_lane(api, namespace: str, lane: str, listed: list[dict], started: date
         if entry.cache_id in kept:
             print(f"Kept {entry.key} ({entry.size} bytes)")
             continue
-        try:
-            api("DELETE", f"/actions/caches/{entry.cache_id}")
-        except API_ERRORS as exc:
-            print(f"Cache prune warning: could not delete {entry.key}: {exc}")
+        delete(api, entry.cache_id, entry.key, entry.size)
+
+
+def delete(api, cache_id, key, size):
+    try:
+        api("DELETE", f"/actions/caches/{cache_id}")
+    except API_ERRORS as exc:
+        print(f"Cache prune warning: could not delete {key}: {exc}")
+    else:
+        print(f"Deleted {key} ({size} bytes)")
+
+
+def prune_workspace_lanes(api, listed, legacy, started):
+    for lane in WORKSPACE_LANES:
+        pattern = re.compile(rf"{WORKSPACE_FAMILY}1-{lane}-[0-9a-f]{{64}}-[0-9a-f]{{40}}")
+        entries = [entry for entry in listed if pattern.fullmatch(entry["key"])]
+        entries.sort(key=lambda entry: (entry["created_at"], entry["id"]), reverse=True)
+        if not entries:
+            continue
+        current = entries[0]
+        print(f"Workspace cache {current['key']}: {current['size_in_bytes']} compressed bytes "
+              f"(created {current['created_at']})")
+        if datetime.fromisoformat(current["created_at"].replace("Z", "+00:00")) < started:
+            continue  # Do not delete the previous baseline when a replacement save failed.
+        superseded = entries[1:]
+        if lane == "linux-archive":
+            old_lane = re.compile(r"aft-rust-v[0-9]+(?:-[0-9a-f]{64})?-linux-archive-test-wasm-hooks-[A-Za-z]+-[A-Za-z0-9_]+-[0-9a-f]{8}-[0-9a-f]{8}")
+            superseded.extend(entry for entry in legacy if old_lane.fullmatch(entry["key"]))
         else:
-            print(f"Deleted {entry.key} ({entry.size} bytes)")
+            prefix = NATIVE_LEGACY[lane]
+            native_pattern = re.compile(rf"{re.escape(prefix)}[0-9a-f]{{8}}-[0-9a-f]{{8}}")
+            native = [entry for entry in list_main_caches(api, prefix) if native_pattern.fullmatch(entry["key"])]
+            native.sort(key=lambda entry: (entry["created_at"], entry["id"]), reverse=True)
+            # The other native lanes still read this dependency baseline.
+            superseded.extend(native[1:])
+        for entry in superseded:
+            delete(api, entry["id"], entry["key"], entry["size_in_bytes"])
 
 
 def main(api=request) -> None:
@@ -137,6 +174,10 @@ def main(api=request) -> None:
                     prune_lane(api, namespace, lane, listed, started)
                 except API_ERRORS as exc:
                     print(f"Cache prune warning: could not prune {lane}: {exc}")
+            try:
+                prune_workspace_lanes(api, list_main_caches(api, WORKSPACE_FAMILY), listed, started)
+            except API_ERRORS as exc:
+                print(f"Cache prune warning: could not prune workspace targets: {exc}")
     try:
         usage = api("GET", "/actions/cache/usage")
         print(f"Repository cache total: {usage['active_caches_count']} entries, "
