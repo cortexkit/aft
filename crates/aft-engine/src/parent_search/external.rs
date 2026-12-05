@@ -66,7 +66,13 @@ impl ExternalSearch {
         let dispatch = SEARCH.get().copied()?;
         let checkout = reader.project_folder_checkout()?;
         checkout.view()?;
-        Some(Self::query_engine(ctx, root, checkout, dispatch, true))
+        Some(Self::query_engine(
+            ctx,
+            root,
+            checkout,
+            dispatch,
+            Some(&reader.config()),
+        ))
     }
 
     fn bind(
@@ -106,7 +112,7 @@ impl ExternalSearch {
                     note_failure(root);
                 })
                 .ok()?;
-        Some(Self::query_engine(ctx, root, checkout, dispatch, false))
+        Some(Self::query_engine(ctx, root, checkout, dispatch, None))
     }
 
     fn query_engine(
@@ -114,17 +120,18 @@ impl ExternalSearch {
         root: &Path,
         checkout: std::sync::Arc<crate::data_layer::runtime::DataCheckout>,
         dispatch: SearchDispatch,
-        watched: bool,
+        held_config: Option<&crate::config::Config>,
     ) -> Self {
         let session = ctx.config();
+        let effective = held_config.unwrap_or(&session);
         let mut config = crate::config::Config::default();
         config.project_root = Some(root.to_path_buf());
         config.storage_dir = Some(ctx.storage_dir());
         // The engine reads only the pinned checkout, never a view of its own.
-        config.indexes.trigram = true;
-        config.indexes.semantic = session.indexes.semantic;
+        config.indexes.trigram = held_config.is_none() || effective.indexes.trigram;
+        config.indexes.semantic = effective.indexes.semantic;
         config.indexes.callgraph = false;
-        config.semantic = session.semantic.clone();
+        config.semantic = effective.semantic.clone();
         let engine = crate::context::AppContext::with_app_and_provider(
             ctx.app(),
             Box::new(crate::parser::TreeSitterProvider::new()),
@@ -135,7 +142,7 @@ impl ExternalSearch {
             checkout,
             engine,
             just_bound: std::sync::atomic::AtomicBool::new(true),
-            watched,
+            watched: held_config.is_some(),
             dispatch,
         }
     }
@@ -223,13 +230,11 @@ pub fn register(dispatch: SearchDispatch) {
 }
 
 impl ExternalSearch {
-    /// Answers `req` from the repository's checkout. Its files are compared
-    /// with the checkout's state first (a repository outside the root has
-    /// no watcher), so text answers read what changed from disk. Its meaning
-    /// plane reads the vectors the repository's store holds for `ctx`'s
-    /// model without admitting the external repository to a fill. The engine
-    /// borrows `ctx`'s model for query embedding. Returns the reply and how many
-    /// paths differ from the publication the answer read.
+    /// Answers from an external checkout. A held checkout's actor maintains
+    /// its own text and meaning indexes. A published-only checkout compares
+    /// files on disk and reads the stored vectors without filling them. Both
+    /// can borrow the caller's model for compatible queries. Returns the reply
+    /// and the number of paths that differ from the publication.
     #[doc(hidden)]
     pub fn search(
         &self,
@@ -248,17 +253,30 @@ impl ExternalSearch {
                 );
             }
         }
-        let config = ctx.config();
-        let mut lent = ctx.semantic_embedding_model().lock().take();
+        let caller = ctx.config();
+        let config = if self.watched {
+            self.engine.config()
+        } else {
+            caller.clone()
+        };
+        let can_borrow = !self.watched || config.semantic == caller.semantic;
+        let mut lent = can_borrow
+            .then(|| ctx.semantic_embedding_model().lock().take())
+            .flatten();
         if config.indexes.semantic {
             if lent.is_none() {
                 lent =
                     crate::semantic_index::EmbeddingModel::from_config_for_query(&config.semantic)
                         .ok();
             }
-            if let Some(fingerprint) = lent
-                .as_mut()
-                .and_then(|model| model.fingerprint(&config.semantic).ok())
+            // Switching a live checkout to read-only meaning would disable
+            // its own fill. Only configure this for a published-only reader.
+            if let Some(fingerprint) = (!self.watched)
+                .then(|| {
+                    lent.as_mut()
+                        .and_then(|model| model.fingerprint(&config.semantic).ok())
+                })
+                .flatten()
             {
                 if let Err(error) = self
                     .checkout
@@ -274,9 +292,11 @@ impl ExternalSearch {
         *self.engine.semantic_embedding_model().lock() = lent;
         let response = (self.dispatch)(req, &self.engine);
         let returned = self.engine.semantic_embedding_model().lock().take();
-        let mut model = ctx.semantic_embedding_model().lock();
-        if model.is_none() {
-            *model = returned;
+        if can_borrow {
+            let mut model = ctx.semantic_embedding_model().lock();
+            if model.is_none() {
+                *model = returned;
+            }
         }
         let drift = self
             .checkout
