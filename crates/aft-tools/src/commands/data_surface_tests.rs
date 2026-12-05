@@ -553,6 +553,9 @@ mod tests {
         let checkout = ctx.data_checkout().unwrap();
         // Only the synchronous refresh below should process the recorded edit.
         checkout.set_background_refresh(false);
+        // Even with background refresh off, the process's engine keeper can
+        // take this slot while probing it. Keep the memory walks uncontended.
+        let keeper = checkout.checkout().hold_engine_keeper_for_test();
         // A query reads through the block cache.
         let crate::data_layer::host::TextView::Ready(source) = ctx.text_view() else {
             panic!("settled text checkout has no view");
@@ -654,7 +657,10 @@ mod tests {
         );
         let edited = ctx.memory_root_snapshot();
         let edited_shared = edited.data_layer.clone().unwrap();
-        assert_eq!(edited_shared.counts["changed_paths"], 1);
+        assert_eq!(
+            edited_shared.counts["changed_paths"], 1,
+            "{edited_shared:?}"
+        );
         assert!(edited_shared.counts["text_overlay_bytes"] > 0);
         assert!(edited_shared.counts["search_bytes"] >= edited_shared.counts["text_overlay_bytes"]);
         assert_eq!(edited_shared.counts["callgraph_engine_started"], 1);
@@ -666,6 +672,7 @@ mod tests {
         assert_eq!(edited.attributed_bytes, edited_planes);
 
         // Releasing the idle checkout drops its share.
+        drop(keeper);
         drop(checkout);
         assert!(ctx.try_release_idle_checkout_views());
         let released = ctx.memory_root_snapshot();
