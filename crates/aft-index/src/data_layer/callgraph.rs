@@ -3066,6 +3066,10 @@ impl<'s> SiteSource<'s> {
     /// keeping either decoded: the inputs keep only what pass 4 reads, and
     /// a site calling a common method name reads every file declaring it.
     fn compute(&self, path: &str) -> Option<Arc<SiteFile>> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _owner = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Declarers,
+        );
         let computed = || {
             let (_, parse) = self.inputs.parses.read(path)?;
             let resolution = self.resolved.read_once(path)?;
@@ -3225,6 +3229,10 @@ fn resolve_chunk(
     guard: Option<&RefreshMemory>,
 ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, UpdateError> {
     let memoized = MemoizedResolver::new(resolver);
+    #[cfg(all(test, target_os = "linux"))]
+    let _owner = crate::alloc_trace::refresh_probe::owner(
+        crate::alloc_trace::refresh_probe::Owner::SiteResults,
+    );
     resolver.take_dependencies();
     #[cfg(feature = "callgraph-shape-census")]
     let mut census = super::shape_census::Census::default();
@@ -3274,6 +3282,13 @@ fn resolve_chunk(
             Ok(((*path).clone(), sites, dependencies))
         })
         .collect();
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        let _memo = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Memo,
+        );
+        drop(memoized);
+    }
     #[cfg(feature = "callgraph-shape-census")]
     source
         .calls
