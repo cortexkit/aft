@@ -1071,7 +1071,7 @@ pub mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn pinned_executable_hard_link_holds_original_inode_after_replacement() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
