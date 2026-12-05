@@ -208,6 +208,46 @@ fn plain(line: &str, other: Option<&str>, clipped: &mut bool) -> Value {
     result
 }
 
+pub(super) fn patch_miss(miss: aft_engine::patch::apply::PatchMiss<'_>) -> Value {
+    use aft_engine::patch::apply::PatchMiss;
+    let mut hunks = Hunks::default();
+    let mut clipped = false;
+    let kind = match miss {
+        PatchMiss::Context(context) => {
+            hunks.push(
+                json!({"title":"Looked for","lines":[]}),
+                [plain(context, None, &mut clipped)],
+            );
+            "context"
+        }
+        PatchMiss::ExpectedLines { expected, nearest } => {
+            let mut other = nearest
+                .into_iter()
+                .flat_map(|(_, lines)| lines.iter().copied());
+            hunks.push(
+                json!({"title":"Looked for","lines":[]}),
+                expected
+                    .iter()
+                    .map(|line| plain(line, other.next(), &mut clipped)),
+            );
+            if let Some((start, lines)) = nearest {
+                let mut other = expected.iter().map(String::as_str);
+                hunks.push(
+                    json!({"title":format!("Closest text in the file · line {start}"),"lines":[]}),
+                    lines.iter().map(|line| {
+                        plain(line, Some(other.next().unwrap_or_default()), &mut clipped)
+                    }),
+                );
+            }
+            "expected_lines"
+        }
+    };
+    hunks.truncated |= clipped;
+    let mut detail = json!({"kind":kind});
+    hunks.attach(&mut detail);
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

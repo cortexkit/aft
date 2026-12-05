@@ -1,6 +1,6 @@
 //! Optional provider-owned display publication, isolated from runner replies.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -68,6 +68,9 @@ pub(crate) struct Capture {
     deferred_persisted: bool,
     finished: bool,
     files: Vec<FileChange>,
+    page_failure: Option<&'static str>,
+    patch_misses: HashMap<usize, Value>,
+    patch_miss_bytes: usize,
     file_snapshot: Option<(Value, Option<Value>)>,
     bash: Option<BashBodies>,
     terminal_bash: Option<BashBodies>,
@@ -273,6 +276,9 @@ fn register_in(
                 deferred_persisted: false,
                 finished: false,
                 files: Vec::new(),
+                page_failure: None,
+                patch_misses: HashMap::new(),
+                patch_miss_bytes: 0,
                 file_snapshot: None,
                 bash: None,
                 terminal_bash: None,
@@ -535,6 +541,43 @@ fn unified_diff(
 }
 
 pub(crate) use edit_hunks::capture_no_match as edit_no_match;
+
+pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
+    use crate::commands::FilePageFailure;
+    ACTIVE.with(|slot| {
+        let active = slot.borrow();
+        let Some(mut capture) = active.as_ref().and_then(|capture| capture.lock().ok()) else {
+            return;
+        };
+        let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
+        match failure {
+            FilePageFailure::WriteDirectory if capture.tool == "write" => {
+                capture.page_failure = Some("write_directory");
+            }
+            FilePageFailure::PatchParse if patch => {
+                capture.page_failure = Some("patch_parse");
+            }
+            FilePageFailure::PatchMiss {
+                path,
+                failure_index,
+                miss,
+            } if patch && relative(&capture.root, path).is_some() => {
+                let mut diagnostic = edit_hunks::patch_miss(miss);
+                let bytes = serde_json::to_vec(&diagnostic["hunks"])
+                    .expect("patch hunks")
+                    .len();
+                if capture.patch_miss_bytes + bytes > crate::edit::DIFF_RESPONSE_BUDGET {
+                    diagnostic.as_object_mut().unwrap().remove("hunks");
+                    diagnostic["truncated"] = json!(true);
+                } else {
+                    capture.patch_miss_bytes += bytes;
+                }
+                capture.patch_misses.insert(failure_index, diagnostic);
+            }
+            _ => {}
+        }
+    });
+}
 
 fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
     let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
@@ -1275,6 +1318,9 @@ pub(crate) fn bash_terminal(
             deferred_persisted: true,
             finished: false,
             files: Vec::new(),
+            page_failure: None,
+            patch_misses: HashMap::new(),
+            patch_miss_bytes: 0,
             file_snapshot: None,
             bash: None,
             terminal_bash: Some(bodies),
@@ -1463,14 +1509,31 @@ pub(crate) fn handler_ready(
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
             if capture.tool != "bash" && capture.file_snapshot.is_none() {
-                let (mut record, detail) = file_bodies(&capture, response.success);
+                let (mut record, mut detail) = file_bodies(&capture, response.success);
+                let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
+                let misses = std::mem::take(&mut capture.patch_misses);
                 // When an edit skips files, it sets `complete: false` instead of `partial: true`.
-                if response.success
+                let partial = response.success
                     && (response.data["partial"].as_bool() == Some(true)
                         || (capture.tool == "edit"
-                            && response.data["complete"].as_bool() == Some(false)))
-                {
+                            && response.data["complete"].as_bool() == Some(false)));
+                if partial {
                     record["outcome"] = json!("partial");
+                } else if !response.success {
+                    if let Some(kind) = capture.page_failure {
+                        file_detail(&mut detail)["failureKind"] = json!(kind);
+                    }
+                } else if capture.tool == "write" {
+                    if let [file] = capture.files.as_slice() {
+                        if let Some(text) = file.after.as_deref() {
+                            if text.len() <= detail_byte_limit() as usize {
+                                file_detail(&mut detail)["savedText"] = json!(text);
+                            }
+                        }
+                    }
+                }
+                if patch && (partial || !response.success) {
+                    attach_patch_failures(&capture, &mut detail, &response.data, misses);
                 }
                 if capture.tool == "edit" && response.data["syntax_valid"].as_bool() == Some(false)
                 {
@@ -1480,4 +1543,53 @@ pub(crate) fn handler_ready(
             }
         }
     }
+}
+
+fn file_detail(detail: &mut Option<Value>) -> &mut Value {
+    detail.get_or_insert_with(|| json!({"schema":"aft/files-detail/1","revision":1,"files":[]}))
+}
+
+fn attach_patch_failures(
+    capture: &Capture,
+    detail: &mut Option<Value>,
+    data: &Value,
+    mut misses: HashMap<usize, Value>,
+) {
+    let Some(failures) = data["failures"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    else {
+        return;
+    };
+    let root = &capture.root;
+    let mut paths: HashSet<_> = capture
+        .files
+        .iter()
+        .map(|file| {
+            relative(root, &file.path)
+                .map(|name| root.join(name))
+                .unwrap_or_else(|| file.path.clone())
+        })
+        .collect();
+    let visible: Vec<_> = failures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, failure)| {
+            let attempted = root.join(failure["path"].as_str()?);
+            let path = relative(root, &attempted);
+            paths.insert(
+                path.as_ref()
+                    .map(|name| root.join(name))
+                    .unwrap_or(attempted),
+            );
+            let path = path?;
+            let mut item = misses.remove(&index).unwrap_or_else(|| json!({}));
+            item["path"] = json!(path);
+            Some(item)
+        })
+        .collect();
+    let detail = file_detail(detail);
+    detail["patchFailureCount"] = json!(failures.len());
+    detail["patchFileCount"] = json!(paths.len());
+    detail["patchFailures"] = json!(visible);
 }
