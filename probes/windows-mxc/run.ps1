@@ -50,12 +50,19 @@ try {
     Push-Location $gitDir
     try {
         .\post-install.bat
-        Require-NativeSuccess 'PortableGit post-install'
+        $postInstallExit = $LASTEXITCODE
+        Write-Host "PortableGit post-install exit: $postInstallExit"
+        # cmd.exe can exit 1 when the batch file deletes itself at completion.
+        if ($postInstallExit -ne 0 -and ($postInstallExit -ne 1 -or (Test-Path .\post-install.bat))) {
+            throw "PortableGit post-install exited $postInstallExit without completing self-removal"
+        }
     } finally {
         Pop-Location
     }
-    & (Join-Path $gitDir 'cmd\git.exe') --version
+    $gitVersion = & (Join-Path $gitDir 'cmd\git.exe') --version
     Require-NativeSuccess 'Git for Windows host control'
+    Write-Host $gitVersion
+    if ($gitVersion -notmatch '^git version 2\.98\.0[.-]rc0\.windows\.1$') { throw "Unexpected Git version: $gitVersion" }
     & (Join-Path $gitDir 'bin\bash.exe') --version
     Require-NativeSuccess 'Bash host control'
 
