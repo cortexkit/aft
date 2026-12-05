@@ -22,8 +22,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and run the ProcessContainer probe
-        run: ./probes/windows-mxc/run.ps1
+      - name: Build and run the ProcessContainer loopback probe
+        run: ./probes/windows-mxc/run.ps1 loopback
         env:
           MXC_TELEMETRY_COMPONENT_PATH: ''
 
