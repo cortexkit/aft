@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::error::{ErrorKind, SegmentError};
@@ -37,6 +37,37 @@ pub struct SegmentSummary {
     pub path: PathBuf,
     pub len: u64,
     pub sections: usize,
+}
+
+/// Copies an immutable segment under a new identity. Only its header needs
+/// to change: the section and checksum offsets are relative to the file.
+pub(crate) fn copy_with_meta(
+    source: &Path,
+    target: &Path,
+    meta: SegmentMeta,
+) -> Result<u64, SegmentError> {
+    let mut input = crate::fs::open_read(source).map_err(|error| io(source, error))?;
+    let mut bytes = [0; HEADER_LEN];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|error| io(source, error))?;
+    let mut header = Header::decode(&bytes).map_err(|error| SegmentError::new(source, error))?;
+    if header.family != meta.family {
+        return Err(SegmentError::new(
+            source,
+            ErrorKind::Malformed("segment belongs to another family"),
+        ));
+    }
+    header.segment = meta.segment;
+    header.incarnation = meta.incarnation;
+    header.created_unix_ms = meta.created_unix_ms;
+    let mut output = crate::fs::create_new_private(target).map_err(|error| io(target, error))?;
+    output
+        .write_all(&header.encode())
+        .map_err(|error| io(target, error))?;
+    let copied = std::io::copy(&mut input, &mut output).map_err(|error| io(target, error))?;
+    output.sync_all().map_err(|error| io(target, error))?;
+    Ok(HEADER_LEN as u64 + copied)
 }
 
 /// Writes one new segment file: sections one after another, then the
