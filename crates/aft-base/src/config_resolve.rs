@@ -953,9 +953,32 @@ pub struct RawIndex {
 #[serde(default)]
 pub struct RawIndexRoot {
     pub path: Option<String>,
+    #[schemars(schema_with = "index_root_indexes_schema")]
     pub indexes: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
+}
+
+/// JSON Schema for `index.roots[].indexes`.
+///
+/// The resolver accepts exactly the names in [`IndexKind::ALL`]
+/// (see `resolve_index_config`); unknown names stay a resolution-time
+/// `invalid_index_roots` warning. Listing the names here only lets the
+/// Settings page show a fixed choice; parsing keeps the raw strings so
+/// resolution keeps its warn-and-ignore behavior.
+fn index_root_indexes_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = <Vec<String> as schemars::JsonSchema>::json_schema(generator);
+    let allowed: Vec<serde_json::Value> = crate::config::IndexKind::ALL
+        .iter()
+        .map(|kind| serde_json::Value::String(kind.as_str().to_owned()))
+        .collect();
+    if let Some(items) = schema.get_mut("items") {
+        items
+            .as_object_mut()
+            .expect("index names schema")
+            .insert("enum".to_string(), serde_json::Value::Array(allowed));
+    }
+    schema
 }
 
 /// Resolve raw user/project config tiers into the flat core [`Config`].

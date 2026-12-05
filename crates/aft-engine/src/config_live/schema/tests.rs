@@ -752,3 +752,39 @@ fn config_settings_declares_only_keywords_subconscious_enforces() {
     walk(&settings_declaration(), "", &mut found);
     assert!(found.is_empty(), "keywords Subconscious refuses: {found:?}");
 }
+
+#[test]
+fn config_settings_index_root_indexes_offer_exactly_resolved_kinds() {
+    // The resolver accepts exactly these names (see `resolve_index_config`);
+    // the schema only lists them so Settings shows a fixed choice.
+    let allowed: Vec<Value> = crate::config::IndexKind::ALL
+        .iter()
+        .map(|kind| json!(kind.as_str()))
+        .collect();
+    for name in ["search", "semantic", "callgraph"] {
+        assert!(
+            crate::config::IndexKind::from_name(name).is_some(),
+            "resolver must accept {name}"
+        );
+    }
+    assert_eq!(
+        allowed,
+        vec![json!("search"), json!("semantic"), json!("callgraph")]
+    );
+    let editor_items = editor_schema()
+        .pointer("/properties/index/properties/roots/items/properties/indexes/items")
+        .expect("index.roots[].indexes items")
+        .clone();
+    assert_eq!(editor_items["type"], "string");
+    assert_eq!(editor_items["enum"], Value::Array(allowed.clone()));
+    let served_items = settings_declaration()
+        .pointer("/properties/index/properties/roots/items/properties/indexes/items")
+        .expect("served index.roots[].indexes items")
+        .clone();
+    assert_eq!(served_items["type"], "string");
+    assert_eq!(served_items["enum"], Value::Array(allowed));
+    // Plain enum only, without per-value titles.
+    assert!(served_items.get("oneOf").is_none());
+    assert!(served_items.get("anyOf").is_none());
+    validated();
+}
