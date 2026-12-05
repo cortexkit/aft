@@ -11,6 +11,7 @@ use aft_engine::test_bridge::bash_remote::{PreparedTaskTestExt, SpawnPlanTestExt
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+use hyper::header::HeaderValue;
 use hyper::{body::Incoming, Request, Response, StatusCode};
 use std::collections::HashMap;
 use std::os::unix::process::CommandExt as _;
