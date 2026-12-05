@@ -13,7 +13,7 @@ permissions:
 jobs:
   probe:
     runs-on: windows-11-arm
-    timeout-minutes: 25
+    timeout-minutes: 35
     defaults:
       run:
         shell: pwsh

@@ -102,18 +102,25 @@ try {
         llvm-readobj.exe --coff-imports $guest
     }
     $failure = $false
-    foreach ($mode in 'default-ui', 'win32k-diagnostic') {
+    foreach ($mode in 'default-ui', 'win32k-diagnostic', 'win32k-follow-up') {
         $fixture = Join-Path $scratch $mode
         New-Item -ItemType Directory $fixture | Out-Null
-        $env:MXC_PROBE_WIN32K_DIAGNOSTIC = if ($mode -eq 'win32k-diagnostic') { '1' } else { '0' }
+        $env:MXC_PROBE_WIN32K_DIAGNOSTIC = if ($mode -eq 'default-ui') { '0' } else { '1' }
         $probeLog = Join-Path $results "$mode.txt"
-        & $probe run $fixture $gitDir *> $probeLog
-        $probeExit = $LASTEXITCODE
-        Write-Host "=== $mode : exit $probeExit ==="
-        Get-Content $probeLog
+        if ($mode -eq 'win32k-follow-up') {
+            # Keep completed observations in the job log even if the workflow times out.
+            & $probe follow-up $fixture $gitDir 2>&1 | Tee-Object -FilePath $probeLog
+            $probeExit = $LASTEXITCODE
+            Write-Host "=== $mode : exit $probeExit ==="
+        } else {
+            & $probe run $fixture $gitDir *> $probeLog
+            $probeExit = $LASTEXITCODE
+            Write-Host "=== $mode : exit $probeExit ==="
+            Get-Content $probeLog
+        }
         if ($probeExit -ne 0) { $failure = $true }
     }
-    if ($failure) { throw 'At least one MXC ProcessContainer probe mode failed; see both logs.' }
+    if ($failure) { throw 'At least one MXC ProcessContainer probe mode failed; see the per-mode logs.' }
 } catch {
     Write-Host ($_ | Out-String)
     throw

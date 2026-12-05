@@ -8,6 +8,7 @@ use mxc_sdk::v1::{
     NetworkEgressPolicy, NetworkPolicy, RunOptions, UiPolicy, WaitResult,
 };
 
+mod follow_up;
 mod lifecycle;
 mod memory;
 mod powershell;
@@ -317,6 +318,7 @@ fn dispatch() -> Result<i32> {
     let s = |i: usize| args[i].as_str();
     match s(0) {
         "run" => suite(&Fixture::new(s(1), s(2))?),
+        "follow-up" => follow_up::run(&Fixture::new(s(1), s(2))?),
         "background-starter" | "background-launcher" | "memory-launcher" => {
             let f = Fixture::new(s(1), s(2))?;
             match s(0) {
