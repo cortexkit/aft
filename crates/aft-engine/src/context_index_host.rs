@@ -44,6 +44,7 @@ impl IndexHost for AppContext {
                 && registered.as_ref().is_some_and(|(root, files)| {
                     identity.starts_with(root) && !files.contains(&identity)
                 })
+                && !aft_base::task_temp_reads::is_scratch(&identity)
             {
                 match self.path_only_read_decision(request, policy, &identity) {
                     Some(AccessDecision::Allow) => return true,
