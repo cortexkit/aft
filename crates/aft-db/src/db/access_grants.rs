@@ -950,7 +950,10 @@ mod tests {
         drop(conn);
 
         let mut conn = crate::db::open(&path).unwrap();
-        assert_eq!(crate::db::current_schema_version(&conn).unwrap(), 29);
+        assert_eq!(
+            crate::db::current_schema_version(&conn).unwrap(),
+            crate::db::CURRENT_SCHEMA_VERSION
+        );
         assert!(list(&conn, &old("head")).unwrap().is_empty());
         assert_eq!(
             head_policy_scope(

@@ -181,7 +181,6 @@ pub(super) fn admit_pin(
     encoded: &str,
     role: CallerRole,
     served: &ServedTool,
-    validator_tool: &CatalogTool,
     hashline_edit: bool,
 ) -> Result<(), ErrorBody> {
     let pin = VersionedSchemaPin::parse(encoded)
@@ -236,13 +235,16 @@ pub(super) fn admit_pin(
             match legacy_admission_major(encoded).filter(|_| !other_grammar) {
                 Some(major) => major,
                 None => {
+                    // Early argument validation accepts the `sudo` field. The
+                    // unknown-pin refusal still reports the original Bash digest.
+                    let validator_tool = served.without_local_secrets();
                     return Err(legacy_refusal(
                         pin,
                         preferred,
                         head_watch,
                         served,
                         validator_tool,
-                    ))
+                    ));
                 }
             }
         }

@@ -136,6 +136,9 @@
 /search/rerank/model: user
 /search/rerank/timeout_ms: user
 /search/rerank/top_n: user
+/secrets: user
+/secrets/local: user
+/secrets/local/enabled: user
 /semantic: all
 /semantic/api_key_env: user
 /semantic/backend: user

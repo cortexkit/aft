@@ -298,6 +298,8 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             Some(&tool.catalog),
             tool.with_runon.as_ref(),
             tool.with_ref.as_ref(),
+            tool.with_local_secrets[0].as_ref(),
+            tool.with_local_secrets[1].as_ref(),
         ]
         .into_iter()
         .flatten()

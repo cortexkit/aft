@@ -1036,6 +1036,7 @@ mod local_launch_tests {
 
     #[test]
     fn local_proxy_bundle_and_native_host_off_plans_keep_signer_private() {
+        use rustls::pki_types::pem::PemObject as _;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let stamp = serde_json::from_value(serde_json::json!({
@@ -1094,16 +1095,26 @@ mod local_launch_tests {
                 .unwrap()
                 .permissions()
                 .readonly());
-            assert!(std::fs::read(&runtime.bundle)
+            let bundle = std::fs::read(&runtime.bundle).unwrap();
+            let certificates = rustls::pki_types::CertificateDer::pem_slice_iter(&bundle)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let proxy = runtime.proxy.ca_pem();
+            let proxy = rustls::pki_types::CertificateDer::pem_slice_iter(proxy.as_bytes())
+                .next()
                 .unwrap()
-                .starts_with(b"-----BEGIN CERTIFICATE-----"));
+                .unwrap();
+            assert!(certificates.iter().any(|certificate| certificate != &proxy));
+            assert_eq!(certificates.last(), Some(&proxy));
             let env = runtime
                 .exec_environment_with(&HashMap::new())
                 .into_iter()
                 .collect::<HashMap<_, _>>();
-            assert_eq!(env["GIT_CONFIG_COUNT"], "4");
+            assert_eq!(env["GIT_CONFIG_COUNT"], "5");
             assert_eq!(env["GIT_CONFIG_VALUE_1"], runtime.bundle.to_string_lossy());
             assert_eq!(env["GIT_CONFIG_VALUE_2"], "");
+            assert_eq!(env["GIT_CONFIG_KEY_4"], "http.proxyAuthMethod");
+            assert_eq!(env["GIT_CONFIG_VALUE_4"], "basic");
             assert!(!env.contains_key("GIT_ASKPASS"));
             assert!(!env.contains_key("HTTPS_PROXY"));
             // All files in the call-visible control directory contain only

@@ -354,11 +354,6 @@ fn local_proxy_public_forwarding_and_peer_fences() {
             });
         }
     });
-    // This test runs alone in a subprocess: changing inherited trust cannot
-    // influence other tests or AFT's process-wide platform verifier cache.
-    let inherited = scratch.path().join("inherited.pem");
-    std::fs::write(&inherited, root.pem()).unwrap();
-    std::env::set_var("SSL_CERT_FILE", &inherited);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.der().clone()).unwrap();
     let upstream = rustls::ClientConfig::builder()
@@ -398,12 +393,9 @@ fn local_proxy_public_forwarding_and_peer_fences() {
         proxy.arm_job(client.0.id(), job).unwrap();
         assert!(proxy.state.generation_valid());
         let bundle = scratch.path().join(format!("bundle-{intercepted}.pem"));
-        std::fs::write(&bundle, proxy.ca_pem()).unwrap();
-        let pem = std::fs::read(&bundle).unwrap();
-        assert!(
-            rustls::pki_types::CertificateDer::pem_slice_iter(&pem).count() > 2,
-            "native + inherited + proxy roots"
-        );
+        // The test client needs both the upstream's root for tunneled TLS and
+        // the proxy root for intercepted TLS. The shell assembles the real bundle.
+        std::fs::write(&bundle, format!("{}\n{}", root.pem(), proxy.ca_pem())).unwrap();
         let denied = shared != 0;
         let response = client.request_to(
             &proxy,

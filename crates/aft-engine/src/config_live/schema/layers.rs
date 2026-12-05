@@ -16,6 +16,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "lsp.disabled",
         "bash.runon_env",
         "storage",
+        "secrets",
         "durability",
         "memory",
         "sandbox.read_deny",

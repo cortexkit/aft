@@ -412,7 +412,12 @@ impl ServedTool {
     fn maximal(&self) -> &CatalogTool {
         self.with_local_secrets[1]
             .as_ref()
-            .or(self.with_runon.as_ref())
+            .unwrap_or_else(|| self.without_local_secrets())
+    }
+
+    fn without_local_secrets(&self) -> &CatalogTool {
+        self.with_runon
+            .as_ref()
             .or(self.with_ref.as_ref())
             .unwrap_or(&self.catalog)
     }
@@ -4718,7 +4723,7 @@ fn admit_arguments_for(
     // same way; the command refuses `ref` while `revision_reads` is off.
     let tool = served.maximal();
     if let Some(encoded) = call.schema_pin.as_ref().filter(|_| check_pin) {
-        versions::admit_pin(call, encoded, role, served, tool, hashline_edit)?;
+        versions::admit_pin(call, encoded, role, served, hashline_edit)?;
     }
     let arguments = call
         .arguments
