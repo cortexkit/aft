@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use super::{demand, HealthDiagnosticRollup, HealthStatus};
 
-pub(super) const EXECUTOR_SCHEDULER_CONTENTION_DETAIL: &str =
+pub const EXECUTOR_SCHEDULER_CONTENTION_DETAIL: &str =
     "executor scheduler state could not be snapshotted without contention";
 
 // Three ordinary refreshes must miss their snapshots before contention becomes
 // a degradation. The worker's one-second contention retries do not shorten this
 // wall-clock grace period.
-pub(super) const SNAPSHOT_CONTENTION_DEGRADED_AFTER: Duration =
+pub const SNAPSHOT_CONTENTION_DEGRADED_AFTER: Duration =
     demand::BACKGROUND_INTERVAL.saturating_mul(3);
 
 fn contention_is_degraded(elapsed_ms: u64) -> bool {

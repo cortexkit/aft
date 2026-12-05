@@ -17,6 +17,11 @@ name = "consent"
 path = "tests/consent/main.rs"
 required-features = ["test-hooks"]
 
+[[test]]
+name = "health_status"
+path = "tests/health_status/main.rs"
+required-features = ["test-hooks"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 

@@ -49,7 +49,7 @@ enum Severity {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Finding {
+pub struct Finding {
     check: String,
     key: String,
     severity: Severity,

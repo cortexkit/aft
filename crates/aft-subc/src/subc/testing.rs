@@ -185,3 +185,46 @@ pub mod standalone {
 }
 
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
+
+// Health and status.
+pub mod health_status {
+    pub use super::super::health::{
+        abbreviate_health_root, abbreviated_health_path, assemble_health_report,
+        bash_task_retention_metrics, bash_watch_warning_wait_ms, budget_health_metrics,
+        budget_health_metrics_with_limits, budget_health_report, build_health_diagnostic_rollup,
+        build_health_diagnostic_rollup_from_actors, build_health_report, cache_unavailable_codes,
+        compact_health_root, compact_write_ledger_root_ids, dispatch_liveness_metrics,
+        duration_millis_u64, encoded_health_metrics_len, fresh_memory_census, health_lsp_metrics,
+        insert_lifecycle_metrics, memory_census_deadline, memory_rollup_metrics,
+        ordinary_ready_health_root, pending_bind_breadcrumb, progressing_health_root,
+        reduce_health_root_details, refresh_metrics_bytes, render_cold_build_limiter_census,
+        route_bind_deadline_refusal, take_bg_observability_logs_for_test,
+        take_interactive_occupancy_logs_for_test, warn_slow_running_interactive_jobs_after,
+        with_data_store_failures, BgEventKind, BindAckLatencies, DataStoreFailedRoots,
+        DeferredBashWaitGuard, DeletedTaskRetention, DispatchPathMetrics, HealthDiagnosticRollup,
+        HealthRollupCache, HealthRollupWorker, ReapBlockerCensus, RollupWake, UnboundRetention,
+        ALLOCATOR_SLACK_KIND, BG_OBSERVABILITY_INTERVAL, BIND_ACK_WINDOW,
+        EXECUTOR_SCHEDULER_CONTENTION_DETAIL, HEALTH_BUILD_STALL_MS,
+        HEALTH_DATA_STORE_FAILED_DETAIL_BYTES, HEALTH_DATA_STORE_FAILED_NAMED,
+        HEALTH_METRICS_BUDGET_BYTES, HEALTH_PROJECT_BUDGET_BYTES, HEALTH_PROJECT_FIELDS,
+        HEALTH_REPLY_HARD_LIMIT_BYTES, HEALTH_ROOT_DETAIL_CAP, HEALTH_SIZE_WORK,
+        MEMORY_CENSUS_REPLY_MARGIN,
+    };
+    pub use super::super::health::{
+        contention::SNAPSHOT_CONTENTION_DEGRADED_AFTER, demand::BACKGROUND_INTERVAL,
+    };
+    pub use super::super::installed_routes::{clear_installed_routes, remove_route_channel};
+    pub use super::super::rich_ui::display::health as display_health;
+    pub use super::super::route_bind::PendingBind;
+    pub use super::super::route_delivery::install_route;
+    pub use super::super::route_test_fixtures::{route_identity, route_identity_with_harness};
+
+    pub mod perf_sweep {
+        pub use super::super::super::perf_sweep::{
+            acquire, arguments, collect, iso_seconds, parse_log, summarize_profile, Args,
+            LOG_BYTES, LOG_LINES, PROFILE_BYTES,
+        };
+        #[cfg(unix)]
+        pub use super::super::super::perf_sweep::{child_output, profile_result, STDERR_BYTES};
+    }
+}

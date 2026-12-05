@@ -138,7 +138,7 @@ fn display_switch() -> Result<(), &'static str> {
     }
 }
 
-pub(crate) fn health() -> Value {
+pub fn health() -> Value {
     let enabled = SENDER.get().is_some();
     let reason = if enabled {
         None

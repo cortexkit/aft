@@ -10,7 +10,7 @@ use crate::commands::bash_watch::WatchReplyTimingSink;
 const UNANSWERED_TOOL_DEADLINE: Duration = Duration::from_secs(25);
 const BASH_WATCH_UNANSWERED_GRACE: Duration = Duration::from_secs(5);
 
-pub(super) struct UnansweredTool {
+pub struct UnansweredTool {
     received_at: Instant,
     name: String,
     deadline: Option<Instant>,
@@ -51,7 +51,7 @@ pub(super) fn client_deadline(body: &Value) -> Option<Instant> {
 
 /// Estimate the synchronous watch window for warning purposes only. The
 /// watch handler still chooses and enforces its own wait.
-pub(in crate::subc) fn bash_watch_warning_wait_ms(
+pub fn bash_watch_warning_wait_ms(
     arguments: &Value,
     worker: bool,
     worker_limit_ms: u64,
@@ -100,8 +100,8 @@ impl DispatchPathMetrics {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(super) fn tool_received(&self, frame: &Frame, received_at: Instant) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tool_received(&self, frame: &Frame, received_at: Instant) {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         self.tool_received_value(frame, received_at, body.as_ref());
     }
@@ -147,12 +147,7 @@ impl DispatchPathMetrics {
         }
     }
 
-    pub(in crate::subc) fn set_bash_unanswered_deadline(
-        &self,
-        route: RouteChannel,
-        corr: u64,
-        deadline: Instant,
-    ) {
+    pub fn set_bash_unanswered_deadline(&self, route: RouteChannel, corr: u64, deadline: Instant) {
         if let Ok(mut tools) = self.unanswered_tools.lock() {
             if let Some(tool) = tools
                 .get_mut(&(route, corr))
@@ -163,12 +158,7 @@ impl DispatchPathMetrics {
         }
     }
 
-    pub(in crate::subc) fn set_bash_watch_unanswered_wait(
-        &self,
-        route: RouteChannel,
-        corr: u64,
-        wait_ms: u64,
-    ) {
+    pub fn set_bash_watch_unanswered_wait(&self, route: RouteChannel, corr: u64, wait_ms: u64) {
         if let Ok(mut tools) = self.unanswered_tools.lock() {
             if let Some(tool) = tools
                 .get_mut(&(route, corr))
@@ -199,7 +189,7 @@ impl DispatchPathMetrics {
         self.warn_unanswered_tools_with(Instant::now(), &|line| log::warn!("{line}"));
     }
 
-    pub(super) fn warn_unanswered_tools_with(&self, now: Instant, log: &dyn Fn(&str)) {
+    pub fn warn_unanswered_tools_with(&self, now: Instant, log: &dyn Fn(&str)) {
         let Ok(mut tools) = self.unanswered_tools.try_lock() else {
             return;
         };
@@ -225,13 +215,7 @@ impl DispatchPathMetrics {
         self.tool_replied_with(frame, held, Instant::now(), &|line| log::info!("{line}"));
     }
 
-    pub(super) fn tool_replied_with(
-        &self,
-        frame: &Frame,
-        held: bool,
-        now: Instant,
-        log: &dyn Fn(&str),
-    ) {
+    pub fn tool_replied_with(&self, frame: &Frame, held: bool, now: Instant, log: &dyn Fn(&str)) {
         if !completes_request(frame) {
             return;
         }

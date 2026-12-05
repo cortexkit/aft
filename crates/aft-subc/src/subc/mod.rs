@@ -308,6 +308,8 @@ mod route_bind_tests;
 mod route_state;
 #[cfg(test)]
 mod route_state_tests;
+#[cfg(any(test, feature = "test-hooks"))]
+mod route_test_fixtures;
 mod route_trust;
 #[cfg(test)]
 mod route_trust_tests;

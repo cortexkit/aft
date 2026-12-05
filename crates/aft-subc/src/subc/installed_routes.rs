@@ -49,7 +49,7 @@ impl RouteIdentityData {
 }
 
 impl RouteIdentity {
-    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+    pub fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         self.0.task_identity()
     }
 
@@ -213,7 +213,7 @@ fn release_semantic_opener_if_unrouted(
     }
 }
 
-pub(super) fn clear_installed_routes(routes: &mut HashMap<RouteChannel, RouteIdentity>) {
+pub fn clear_installed_routes(routes: &mut HashMap<RouteChannel, RouteIdentity>) {
     for (_, route) in routes.drain() {
         status_unbound(&route);
         runner_notices::route_unbound(&route);
@@ -243,7 +243,7 @@ pub(super) fn configure_for_bind(
     )
 }
 
-pub(super) fn remove_route_channel(
+pub fn remove_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,
     channel: RouteChannel,

@@ -1,6 +1,21 @@
-use super::*;
+use aft_subc::testing::health_status::perf_sweep::*;
+use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+use std::{
+    io::{self, Read},
+    sync::atomic::AtomicBool,
+};
+#[cfg(unix)]
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
-const FIXTURE: &str = include_str!("../../../aft/tests/fixtures/perf_sweep.txt");
+const FIXTURE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../aft/tests/fixtures/perf_sweep.txt"
+));
 const SINCE: u64 = 1_735_689_600_000;
 fn profile_fixture() -> Value {
     json!({"threads": [
@@ -266,8 +281,11 @@ fn perf_sweep_reads_recent_entries_from_bounded_log_tail() {
 #[test]
 fn perf_sweep_parser_matches_script_python_on_shared_fixture() {
     let output = std::process::Command::new("python3")
-        .arg(crate::test_support::manifest_dir().join("../aft/tests/fixtures/perf_sweep_oracle.py"))
-        .arg(crate::test_support::manifest_dir().join("../aft/tests/fixtures/perf_sweep.txt"))
+        .arg(
+            aft_base::test_support::manifest_dir()
+                .join("../aft/tests/fixtures/perf_sweep_oracle.py"),
+        )
+        .arg(aft_base::test_support::manifest_dir().join("../aft/tests/fixtures/perf_sweep.txt"))
         .arg(iso_seconds(SINCE))
         .output()
         .expect("python3 required for parser parity");
@@ -404,7 +422,7 @@ fn host_executable() -> PathBuf {
             // cargo test normally starts in the member crate, but the documented
             // relative target path is rooted at the workspace that built the CLI.
             std::fs::canonicalize(
-                Path::new(crate::test_support::manifest_dir())
+                aft_base::test_support::manifest_dir()
                     .join("../..")
                     .join(&supplied),
             )
@@ -436,7 +454,7 @@ fn host_profile(exe: &Path, root: &Path, dsym: &Path) -> Result<Value, String> {
             .spawn()
             .unwrap(),
     );
-    let (result, forks) = crate::effective_path::fork_counter::forks_during(|| {
+    let (result, forks) = aft_base::effective_path::fork_counter::forks_during(|| {
         profile_result(child_output(
             exe,
             &[

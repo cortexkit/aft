@@ -7,7 +7,7 @@ use super::*;
 // refresh contract. Diagnostic alerts and the response status line use their
 // own observations, not this rollup. Keep these two cache consumers supplied
 // slowly; HealthCheck and memory.census wake the worker on demand.
-pub(super) const BACKGROUND_INTERVAL: Duration = Duration::from_secs(30);
+pub const BACKGROUND_INTERVAL: Duration = Duration::from_secs(30);
 
 const CONTENDED_RETRY: Duration = Duration::from_secs(1);
 const MAX_CONTENDED_RETRIES: u8 = 3;
