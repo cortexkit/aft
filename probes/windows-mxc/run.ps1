@@ -76,7 +76,9 @@ try {
             throw 'The build must set the telemetry component path to empty, not leave it unset.'
         }
         Write-Host 'MXC_TELEMETRY_COMPONENT_PATH is set to the empty string.'
-        rustup run $toolchain cargo build --locked -p mxc-sdk --example aft-mxc-probe --target aarch64-pc-windows-msvc -j 2
+        # The hosted compiler deprecates fetch_update. Keep MXC's other flags and unmodified source.
+        rustup run $toolchain cargo build --locked -p mxc-sdk --example aft-mxc-probe --target aarch64-pc-windows-msvc -j 2 `
+            --config 'target.aarch64-pc-windows-msvc.rustflags=["-A","deprecated"]'
         Require-NativeSuccess 'MXC SDK source build'
     } finally {
         Pop-Location
