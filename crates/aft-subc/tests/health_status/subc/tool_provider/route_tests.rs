@@ -1,5 +1,5 @@
 use aft_subc::testing::health_status::{decode_legacy_route_request, RouteRequest};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn legacy_decoding_preserves_base_commit_identity() {

@@ -662,7 +662,7 @@ impl WriterFrame {
         &self.frame
     }
 
-    pub(super) fn body(&self) -> &[u8] {
+    pub fn body(&self) -> &[u8] {
         match &self.body_storage {
             WriterFrameBody::Owned => &self.frame.body,
             WriterFrameBody::SharedPush(body) => body,
@@ -703,7 +703,7 @@ pub enum WriterEnqueueOutcome {
 }
 
 impl WriterEnqueueOutcome {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn is_enqueued(&self) -> bool {
         matches!(self, Self::Enqueued)
     }

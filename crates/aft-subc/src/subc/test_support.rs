@@ -14,7 +14,6 @@ pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::
 use super::*;
 use crate::protocol::{
     BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
-    StatusChangedFrame,
 };
 use serde_json::json;
 

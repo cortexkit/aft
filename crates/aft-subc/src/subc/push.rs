@@ -78,7 +78,7 @@ impl ReliableIngress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ReplayKey {
+pub struct ReplayKey {
     pub(super) root: ProjectRootId,
     pub(super) principal: Option<String>,
     pub(super) harness: String,
