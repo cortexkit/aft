@@ -10793,14 +10793,22 @@ mod tests {
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        let (exited, exit) = std::sync::mpsc::channel();
+        EXITED.set(Some(exited));
         let started = Instant::now();
         let _budget = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(80),
         )));
         let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
         assert_eq!(response.data["code"], "search_lanes_unavailable");
-        assert!(started.elapsed() >= Duration::from_millis(80));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let (reason, exited_at) = exit.try_recv().expect("first-text wait exited");
+        assert_eq!(reason, FirstTextWaitExit::Timeout);
+        let waited = exited_at.duration_since(started);
+        assert!(waited >= Duration::from_millis(80), "{waited:?}");
+        // The wait's own limit is 8 s, so a timeout well before it can only
+        // come from the 80 ms request budget. A slow runner may add a lot to
+        // 80 ms, so this bound stays far from both.
+        assert!(waited < Duration::from_secs(4), "{waited:?}");
     }
 
     #[tokio::test]
