@@ -7,6 +7,8 @@ use std::process::Output;
 mod failure_tests;
 #[path = "roles_tests.rs"]
 mod roles_tests;
+#[path = "symlink_control_tests.rs"]
+mod symlink_control_tests;
 #[path = "task_executable_tests.rs"]
 mod task_executable_tests;
 #[path = "worker_read_broker_tests.rs"]

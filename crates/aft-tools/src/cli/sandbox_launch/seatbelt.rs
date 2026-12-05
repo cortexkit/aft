@@ -1260,6 +1260,57 @@ mod macos_native_tests {
             fetch(Some(&profile));
         }
     }
+
+    #[test]
+    fn symlinked_controls_cannot_be_replaced_while_their_directory_stays_writable() {
+        // Each link is attacked by deleting it, renaming it away and creating
+        // a replacement at its path. Git's own writes beside it still work.
+        const PROBE: &str = r#"
+            cd "$1" || exit 90
+            /bin/rm -f .git/config
+            /bin/mv .git/config .git/moved-config
+            printf evil > .git/config
+            /bin/rm -f .git/hooks
+            /bin/mv .git/hooks .git/moved-hooks
+            /bin/mkdir .git/hooks
+            /bin/rm -f .cortexkit
+            /bin/mv .cortexkit moved-cortexkit
+            /bin/mkdir .cortexkit
+            printf evil > .cortexkit/aft.jsonc
+            printf lock > .git/index.lock || exit 91
+            /bin/mv .git/index.lock .git/index || exit 92
+            exit 0
+        "#;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for level in [SandboxMode::Standard, SandboxMode::Strict] {
+            let base = root.join(level.to_string());
+            let profile = super::tests::symlinked_control_profile(&base, level);
+            let rendered = base.join("links.sb");
+            fs::write(&rendered, render_profile(&profile).unwrap()).unwrap();
+            let project = base.join("project");
+            let output = command(Some(&rendered), "/bin/sh")
+                .args(["-c", PROBE, "symlinked-controls"])
+                .arg(&project)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{level}: {output:?}");
+            for link in [".git/config", ".git/hooks", ".cortexkit"] {
+                let metadata = fs::symlink_metadata(project.join(link)).unwrap();
+                assert!(metadata.file_type().is_symlink(), "{level}: {link}");
+            }
+            for moved in [".git/moved-config", ".git/moved-hooks", "moved-cortexkit"] {
+                assert!(!project.join(moved).exists(), "{level}: {moved}");
+            }
+            let outside = base.join("outside");
+            assert_eq!(fs::read(outside.join("config")).unwrap(), b"seed");
+            assert_eq!(
+                fs::read(outside.join("cortexkit/aft.jsonc")).unwrap(),
+                b"seed"
+            );
+            assert_eq!(fs::read(project.join(".git/index")).unwrap(), b"lock");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1711,6 +1762,113 @@ mod tests {
             .expect("hooks read deny");
         assert!(hook_write_deny > allow);
         assert!(hook_read_deny > hook_write_deny);
+    }
+
+    /// A checkout whose `.git/config` and `.git/hooks` are symlinks out of the
+    /// checkout, and whose `.cortexkit` folder is a symlink to a real
+    /// `aft.jsonc`. Returns the project, the link paths and the protected
+    /// control under the linked folder.
+    #[cfg(unix)]
+    pub(super) fn symlinked_controls(
+        root: &Path,
+    ) -> (
+        std::path::PathBuf,
+        [std::path::PathBuf; 3],
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::fs::symlink;
+        let project = root.join("project");
+        let outside = root.join("outside");
+        for dir in [
+            project.join(".git"),
+            outside.join("hooks"),
+            outside.join("cortexkit"),
+            root.join("task"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("config"), "seed").unwrap();
+        std::fs::write(outside.join("cortexkit/aft.jsonc"), "seed").unwrap();
+        std::fs::write(project.join(".git/index"), "seed").unwrap();
+        let links = [
+            project.join(".git/config"),
+            project.join(".git/hooks"),
+            project.join(".cortexkit"),
+        ];
+        symlink(outside.join("config"), &links[0]).unwrap();
+        symlink(outside.join("hooks"), &links[1]).unwrap();
+        symlink(outside.join("cortexkit"), &links[2]).unwrap();
+        let control = links[2].join("aft.jsonc");
+        (project, links, control)
+    }
+
+    /// Build the profile the way the engine does: the raw control paths go in
+    /// after compiling, and the launch canonicalization resolves them.
+    #[cfg(unix)]
+    pub(super) fn symlinked_control_profile(
+        root: &Path,
+        mode: aft::config::SandboxMode,
+    ) -> SandboxProfile {
+        let (project, links, control) = symlinked_controls(root);
+        let mut profile = SandboxProfile::build(
+            vec![project],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            root.join("task"),
+        )
+        .unwrap();
+        profile.mode = mode;
+        profile.write_deny_nested = vec![links[0].clone(), links[1].clone(), control];
+        profile.canonicalize_for_launch().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_controls_deny_the_link_entry_as_well_as_its_target() {
+        use aft::config::SandboxMode;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+            let base = root.join(mode.to_string());
+            let profile = symlinked_control_profile(&base, mode);
+            let project = base.join("project");
+            let [config, hooks, cortexkit] = [
+                project.join(".git/config"),
+                project.join(".git/hooks"),
+                project.join(".cortexkit"),
+            ];
+            let control = cortexkit.join("aft.jsonc");
+            let source = render_profile(&profile).unwrap();
+            // Writes, unlinks and renames at each link's own path are denied,
+            // not only at the file or folder it points to.
+            for path in [&config, &hooks, &control] {
+                assert!(profile.write_deny_nested.contains(path), "{mode}: {path:?}");
+                let filter = if mode == SandboxMode::Standard {
+                    format!("(require-all {}", relaxed_filter(path, false).unwrap())
+                } else {
+                    format!("(subpath \"{}\")", escape_path(path).unwrap())
+                };
+                assert!(
+                    source.contains(&format!("(deny file-write* {filter}")),
+                    "{mode}: {path:?}\n{source}"
+                );
+            }
+            // The linked `.cortexkit` folder cannot be unlinked or renamed away
+            // from the control file it contains.
+            for dir in [project.join(".git"), cortexkit] {
+                assert!(
+                    source.contains(&format!(
+                        "(deny file-write-unlink (literal \"{}\"))",
+                        escape_path(&dir).unwrap()
+                    )),
+                    "{mode}: {dir:?}\n{source}"
+                );
+            }
+        }
     }
 
     #[test]

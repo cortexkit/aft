@@ -1194,7 +1194,7 @@ mod tests {
         assert_eq!(compiled, launched);
         assert_eq!(compiled.write_deny, paths);
         assert_eq!(compiled.read_deny, paths);
-        assert_eq!(compiled.write_deny_nested, &[target.to_path_buf()]);
+        assert_eq!(compiled.write_deny_nested, paths);
         assert_eq!(compiled.socket_deny, socket_paths);
         assert_eq!(
             compiled.clone().canonicalize_for_launch().unwrap(),
