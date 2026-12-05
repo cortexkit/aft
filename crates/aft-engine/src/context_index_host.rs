@@ -11,7 +11,7 @@ impl IndexHost for AppContext {
         &'a self,
         request: &'a str,
         session: &'a str,
-        root: &Path,
+        resolved_root: Option<&Path>,
     ) -> crate::data_layer::host::ExternalMemberCheck<'a> {
         use crate::access_policy::{AccessDecision, AccessOperation, AskRoute};
 
@@ -25,19 +25,26 @@ impl IndexHost for AppContext {
         }
         .to_vec();
         let legacy_allow = matches!(route, AskRoute::Lowered);
-        let registered: std::collections::HashSet<_> =
-            aft_base::live_db_files::registered_files_under(&crate::path_identity::normalize_path(
-                root,
-            ))
-            .into_iter()
-            .collect();
+        let registered = resolved_root.map(|root| {
+            let root = crate::path_identity::normalize_path(root);
+            let files: std::collections::HashSet<_> =
+                aft_base::live_db_files::registered_files_under(&root)
+                    .into_iter()
+                    .collect();
+            (root, files)
+        });
         let settled = self
             .unrestored_launch_grants(request)
             .is_ok_and(|grants| grants.is_empty());
         Box::new(move |path, single_name| {
             let Ok(policy) = &policy else { return false };
             let identity = crate::path_identity::normalize_path(path);
-            if single_name && settled && !registered.contains(&identity) {
+            if single_name
+                && settled
+                && registered.as_ref().is_some_and(|(root, files)| {
+                    identity.starts_with(root) && !files.contains(&identity)
+                })
+            {
                 match self.path_only_read_decision(request, policy, &identity) {
                     Some(AccessDecision::Allow) => return true,
                     Some(AccessDecision::Deny(_)) => return false,

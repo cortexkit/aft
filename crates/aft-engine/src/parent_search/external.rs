@@ -271,38 +271,44 @@ mod retention_tests {
         assert!(memory.counts["external_checkout_bytes"] > 0);
     }
 
-    /// Releasing a project-folder hold evicts the folder from the chat's
-    /// cache on the subc frame loop. A search of any other repository binds
-    /// its published store while holding the same cache lock, so the frame
-    /// loop waits for that bind's disk work.
     #[test]
-    #[ignore = "review demonstration: hold release waits for another search's store bind"]
     fn evicting_a_released_folder_does_not_wait_for_another_bind() {
-        use std::time::{Duration, Instant};
+        use std::sync::mpsc;
+        use std::time::Duration;
 
         let ctx = crate::context::AppContext::new(
             Box::new(crate::parser::TreeSitterProvider::new()),
             crate::config::Config::default(),
         );
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(10);
         std::thread::scope(|scope| {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (evicted_tx, evicted_rx) = mpsc::channel();
             scope.spawn(|| {
                 ctx.external_data_search(Path::new("/review/other-repository"), move || {
-                    started_tx.send(()).unwrap();
-                    // Stands in for bind_foreground and open_planes on a
-                    // large or slow store.
-                    std::thread::sleep(Duration::from_millis(1500));
+                    if started_tx.send(()).is_ok() {
+                        let _ = resume_rx.recv();
+                    }
                     None
                 })
             });
-            started_rx.recv().unwrap();
-            let started = Instant::now();
-            ctx.evict_external_search(Path::new("/review/released-folder"));
-            let waited = started.elapsed();
-            assert!(
-                waited < Duration::from_millis(500),
-                "evicting a released folder waited {waited:?} for an unrelated bind"
-            );
+            started_rx.recv_timeout(timeout).expect("bind started");
+            let ctx = &ctx;
+            scope.spawn(move || {
+                ctx.mark_external_searches_for_eviction();
+                let _ = evicted_tx.send(());
+            });
+            let evicted = evicted_rx.recv_timeout(timeout);
+            let (queried_tx, queried_rx) = mpsc::channel();
+            scope.spawn(move || {
+                ctx.external_data_search(Path::new("/review/released-folder"), || None);
+                let _ = queried_tx.send(());
+            });
+            let queried = queried_rx.recv_timeout(timeout);
+            resume_tx.send(()).unwrap();
+            evicted.expect("eviction was marked while the other bind was paused");
+            queried.expect("another query used the cache while the first bind was paused");
         });
     }
 }

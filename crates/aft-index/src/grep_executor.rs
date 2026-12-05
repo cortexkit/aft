@@ -641,7 +641,7 @@ pub struct ResolvedRoot {
     pub ignored_target: bool,
     authorized_task_artifact: bool,
     held_source: Option<HeldTextSource>,
-    external_read_request: Option<(String, String)>,
+    external_read_request: Option<(String, String, Option<PathBuf>)>,
 }
 
 #[derive(Clone)]
@@ -774,14 +774,18 @@ fn resolve_grep_scope_for_root(
     held_source: &dyn Fn(&Path) -> Option<(PathBuf, crate::data_layer::host::TextSource)>,
     missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<GrepScope, Response> {
-    let search_roots = resolve_roots(
-        paths,
-        &project_root,
-        req_id,
-        session_id,
-        policy,
-        missing_roots,
-    )?;
+    let validated_roots = std::cell::RefCell::new(HashSet::new());
+    let validate = |candidate: &Path| {
+        let path = policy.validate_read_path(req_id, session_id, candidate)?;
+        // Some policy routes keep the caller's spelling. Only remember a
+        // resolved path when canonicalization succeeded, not a lexical fallback.
+        if let Ok(resolved) = crate::bounded_io::canonicalize(&path) {
+            validated_roots.borrow_mut().insert(resolved);
+        }
+        Ok(path)
+    };
+    let search_roots = resolve_roots(paths, &project_root, req_id, validate, missing_roots)?;
+    let validated_roots = validated_roots.into_inner();
 
     let mut explicit_single_file = false;
     for root in &search_roots {
@@ -848,6 +852,13 @@ fn resolve_grep_scope_for_root(
             } else {
                 compute_filter_root(&project_root, &scope.root, scope.use_index, is_external)
             };
+            let external_read_request = is_external.then(|| {
+                (
+                    req_id.to_owned(),
+                    session_id.to_owned(),
+                    validated_roots.get(&scope.root).cloned(),
+                )
+            });
             ResolvedRoot {
                 search_root: scope.root,
                 filter_root,
@@ -856,8 +867,7 @@ fn resolve_grep_scope_for_root(
                 ignored_target,
                 authorized_task_artifact,
                 held_source: held.map(|(_, source)| HeldTextSource(source)),
-                external_read_request: is_external
-                    .then(|| (req_id.to_owned(), session_id.to_owned())),
+                external_read_request,
             }
         })
         .collect::<Vec<_>>();
@@ -1146,8 +1156,7 @@ fn resolve_roots(
     paths: Option<&serde_json::Value>,
     project_root: &Path,
     req_id: &str,
-    session_id: &str,
-    policy: &dyn ReadPolicy,
+    validate: impl Fn(&Path) -> Result<PathBuf, Response>,
     missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, Response> {
     let Some(paths) = paths else {
@@ -1157,12 +1166,7 @@ fn resolve_roots(
         return Ok(vec![resolve_search_scope(project_root, None).root]);
     }
     if let Some(path) = paths.as_str() {
-        return match resolve_path_or_multi(
-            path,
-            project_root,
-            |candidate| policy.validate_read_path(req_id, session_id, candidate),
-            req_id,
-        )? {
+        return match resolve_path_or_multi(path, project_root, validate, req_id)? {
             SearchPathResolution::Single(root) => Ok(vec![root]),
             SearchPathResolution::Multi(roots) => Ok(roots),
         };
@@ -1179,7 +1183,7 @@ fn resolve_roots(
                     "grep: path array entries must be strings",
                 ));
             };
-            let validated = match policy.validate_read_path(req_id, session_id, Path::new(path)) {
+            let validated = match validate(Path::new(path)) {
                 Ok(validated) => validated,
                 Err(response) => {
                     let Some(missing) = missing_roots
@@ -1418,8 +1422,8 @@ fn fallback_for_root(
     let check = root
         .external_read_request
         .as_ref()
-        .map(|(request, session)| {
-            ctx.external_grep_member_check(request, session, &root.search_root)
+        .map(|(request, session, resolved)| {
+            ctx.external_grep_member_check(request, session, resolved.as_deref())
         });
     fallback_grep_with_limits_counted(
         project_root,

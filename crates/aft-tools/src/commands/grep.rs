@@ -1967,6 +1967,16 @@ mod tests {
 
     #[test]
     fn external_grep_fallback_only_reads_admitted_members() {
+        check_external_grep(0);
+    }
+
+    #[test]
+    #[ignore = "manual external grep timing comparison"]
+    fn external_grep_fenced_vs_unfenced_timing() {
+        check_external_grep(5);
+    }
+
+    fn check_external_grep(timing_runs: usize) {
         use std::time::Instant;
 
         let project = tempfile::tempdir().unwrap();
@@ -1996,8 +2006,9 @@ mod tests {
         }))
         .unwrap();
 
-        let measure = std::env::var_os("AFT_MEASURE_EXTERNAL_GREP").is_some();
-        if measure {
+        let response = if timing_runs == 0 {
+            handle_grep(&req, &ctx)
+        } else {
             for index in 0..2048 {
                 std::fs::write(root.join(format!("source-{index}.rs")), "fn filler() {}\n")
                     .unwrap();
@@ -2007,34 +2018,42 @@ mod tests {
             else {
                 panic!("the witness pattern must compile");
             };
-            let started = Instant::now();
-            let result = grep_executor::fallback_grep_with_limits(
-                project.path(),
-                &root,
-                &root,
-                &pattern,
-                &Default::default(),
-                100,
-                IndexStatus::Fallback,
-                None,
-                grep_executor::fallback_walk_limit(),
-                grep_executor::FALLBACK_WALK_BUDGET,
-            );
-            eprintln!(
-                "external grep before member check: {:?}, {} files searched",
-                started.elapsed(),
-                result.files_searched
-            );
-        }
-        let started = Instant::now();
-        let response = handle_grep(&req, &ctx);
-        if measure {
-            eprintln!(
-                "external grep with member check: {:?}, {} files searched",
-                started.elapsed(),
-                response.data["files_searched"]
-            );
-        }
+            let mut unfenced = Vec::new();
+            let mut fenced = Vec::new();
+            let mut last = None;
+            for _ in 0..timing_runs {
+                let started = Instant::now();
+                let result = grep_executor::fallback_grep_with_limits(
+                    project.path(),
+                    &root,
+                    &root,
+                    &pattern,
+                    &Default::default(),
+                    100,
+                    IndexStatus::Fallback,
+                    None,
+                    grep_executor::fallback_walk_limit(),
+                    grep_executor::FALLBACK_WALK_BUDGET,
+                );
+                unfenced.push(started.elapsed());
+                assert_eq!(result.files_searched, 2050);
+                assert_eq!(result.matches.len(), 2);
+
+                let started = Instant::now();
+                let response = handle_grep(&req, &ctx);
+                fenced.push(started.elapsed());
+                assert!(response.success, "{response:?}");
+                assert_eq!(response.data["total_matches"], 1, "{response:?}");
+                last = Some(response);
+            }
+            unfenced.sort_unstable();
+            fenced.sort_unstable();
+            let (unfenced, fenced) = (unfenced[timing_runs / 2], fenced[timing_runs / 2]);
+            let ratio = fenced.as_secs_f64() / unfenced.as_secs_f64();
+            eprintln!("external grep median of {timing_runs}: {unfenced:?} unfenced, {fenced:?} fenced ({ratio:.2}x)");
+            assert!(ratio <= 1.5, "fenced grep exceeded 1.5x unfenced grep");
+            last.unwrap()
+        };
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["total_matches"], 1, "{response:?}");
         assert!(

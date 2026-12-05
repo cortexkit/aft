@@ -77,6 +77,7 @@ pub(super) fn begin(
                     let mut request = req.clone();
                     request.params["path"] = serde_json::json!(canonical);
                     let response = external_data_layer_search(&request, ctx, &root, &external);
+                    // A newer text generation can contain members we did not check.
                     if external.same_text_view(&checked_view) {
                         return ControlFlow::Break(response);
                     }
@@ -132,6 +133,7 @@ pub(super) fn begin(
                 req
             };
             let response = external_data_layer_search(request, ctx, root, &external);
+            // A newer text generation can contain members we did not check.
             if external.same_text_view(&checked_view) {
                 return ControlFlow::Break(response);
             }

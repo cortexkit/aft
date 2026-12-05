@@ -1,7 +1,10 @@
 use super::*;
 
 fn record(root: &Path, state: &str) -> Value {
+    let platform = if cfg!(windows) { "windows" } else { "unix" };
+    let file_id = dir_identity(root).map(|(volume, index)| format!("{platform}:{volume}:{index}"));
     json!({"root": root, "remotes": [], "identity": "bound", "incarnation": null,
+        "fileId": file_id,
         "registrationEpoch": null, "approval": {"state": state, "journalSeq": null},
         "rootKey": {"kind": "label", "rootKey": "source"}})
 }
@@ -79,22 +82,19 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
         panic!("initial enumeration must publish the approved set");
     };
     assert_eq!(
-        first.roots.into_keys().collect::<HashSet<_>>(),
-        HashSet::from([old])
+        first.roots.keys().collect::<HashSet<_>>(),
+        HashSet::from([&old])
     );
     assert!(matches!(
-        refresh(
-            "project-one",
-            Some(first.version.clone()),
-            observe(1),
-            async { panic!("same version should not enumerate") }
-        )
+        refresh("project-one", Some(&first), observe(1), async {
+            panic!("same version should not enumerate")
+        })
         .await,
         Change::Unchanged
     ));
     let Change::Replace(Some(next)) = refresh(
         "project-one",
-        Some(first.version),
+        Some(&first),
         observe(2),
         enumerate(&added, 2),
     )
@@ -108,18 +108,12 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
     );
     let mut restarted = catalog(&[], &[], 0);
     restarted.incarnation = "restarted".to_owned();
-    assert!(matches!(refresh("project-one", Some(next.version.clone()),
+    assert!(matches!(refresh("project-one", Some(&next),
         std::future::ready(Ok(resolution(primary.as_path(), 0, "restarted"))),
         std::future::ready(Ok(restarted))).await, Change::Replace(Some(snapshot)) if snapshot.roots.is_empty()));
     assert!(
         matches!(
-            refresh(
-                "project-one",
-                Some(next.version.clone()),
-                observe(3),
-                enumerate(&added, 2)
-            )
-            .await,
+            refresh("project-one", Some(&next), observe(3), enumerate(&added, 2)).await,
             Change::Replace(None)
         ),
         "a response older than resolve does not verify approvals"
@@ -127,7 +121,7 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
     assert!(matches!(
         refresh(
             "project-one",
-            Some(next.version),
+            Some(&next),
             std::future::ready(Err("offline".into())),
             async { panic!("an unreachable resolve should not enumerate") }
         )
@@ -175,11 +169,16 @@ fn approved_records_only_and_no_home_or_volume_root() {
     );
     assert_eq!(
         approved_paths(&reply, "project-one", Some(&home), Some(&home))
+            .0
             .into_keys()
             .collect::<HashSet<_>>(),
         HashSet::from([ProjectRootId::from_path(&approved).unwrap()])
     );
-    assert!(approved_paths(&reply, "someone-else", Some(&home), Some(&home)).is_empty());
+    assert!(
+        approved_paths(&reply, "someone-else", Some(&home), Some(&home))
+            .0
+            .is_empty()
+    );
 }
 
 #[test]
@@ -195,11 +194,85 @@ fn periodic_identity_check_prunes_replaced_directory() {
             generation: 1,
         },
         roots: HashMap::from([(root.clone(), expected)]),
+        missing_file_ids: HashSet::new(),
     };
     assert!(matches!(snapshot.clone().recheck(), Change::Prune(stale) if stale.is_empty()));
     std::fs::rename(&path, tmp.path().join("old-side")).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert!(matches!(snapshot.recheck(), Change::Prune(stale) if stale == [(root, expected)]));
+}
+
+#[tokio::test]
+async fn missing_file_id_keeps_only_existing_holders_and_retries_same_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let create = |name| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let primary = create("primary");
+    let side = create("side");
+    let path = side.as_path();
+    let complete = record(path, "approved");
+    let mut missing = complete.clone();
+    missing.as_object_mut().unwrap().remove("fileId");
+    let read = |generation, record| std::future::ready(Ok(catalog(&[path], &[record], generation)));
+    let resolve =
+        |generation| std::future::ready(Ok(resolution(primary.as_path(), generation, "fixture")));
+    let Change::Replace(Some(initially_missing)) =
+        refresh("project-one", None, resolve(1), read(1, missing.clone())).await
+    else {
+        panic!("initial enumeration must publish a snapshot");
+    };
+    assert!(initially_missing.roots.is_empty());
+    let Change::Replace(Some(verified)) = refresh(
+        "project-one",
+        Some(&initially_missing),
+        resolve(1),
+        read(1, complete.clone()),
+    )
+    .await
+    else {
+        panic!("a missing file id must trigger another enumeration without a version change");
+    };
+    assert!(verified.roots.contains_key(&side));
+    let Change::Replace(Some(incomplete)) =
+        refresh("project-one", Some(&verified), resolve(2), read(2, missing)).await
+    else {
+        panic!("the newer enumeration must publish a snapshot");
+    };
+    assert_eq!(incomplete.roots.get(&side), verified.roots.get(&side));
+
+    let first = route_key(7, 1);
+    let second = route_key(8, 1);
+    let make_route = |session| {
+        let mut route = test_support::route_identity(&primary, session);
+        let mut stamp = ScopeStamp::new(
+            subc_protocol::Principal::Direct,
+            session,
+            1,
+            ScopeKind::Head,
+        );
+        stamp.project_id = Some("project-one".into());
+        Arc::get_mut(&mut route.0).unwrap().scope = Some(stamp);
+        route
+    };
+    let routes = HashMap::from([(first, make_route("first")), (second, make_route("second"))]);
+    let mut meta = RootMeta::new(Instant::now());
+    meta.project_holds.insert(first, primary);
+    let live_roots = HashMap::from([(side.clone(), meta)]);
+    let mut projects = Projects::default();
+    projects.projects.insert(
+        "project-one".into(),
+        Project {
+            snapshot: Some(incomplete),
+            routes: HashSet::from([first, second]),
+            next_check: Some(Instant::now() + CHECK_INTERVAL),
+            checking: false,
+        },
+    );
+    let holds = projects.observe(&routes, &live_roots, Path::new("no-live-registry"));
+    assert_eq!(holds[&side].channels, HashSet::from([first]));
 }
 
 #[test]
@@ -280,8 +353,8 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         settings: None,
         dispatch: |req, ctx| crate::commands::configure::handle_configure(&req, ctx),
     };
-    let channel_a = route_key(7, 1);
-    let channel_b = route_key(8, 1);
+    let channel_a = route_key(8, 1);
+    let channel_b = route_key(7, 1);
     let make = |session: &str| {
         let mut identity = test_support::route_identity(&primary, session);
         let mut stamp = ScopeStamp::new(
@@ -330,7 +403,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
             checking: false,
         },
     );
-    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
     assert_eq!(holds.len(), 1, "overlapping roots are not held");
     assert_eq!(
         holds.get(&side).map(|hold| &hold.channels),
@@ -520,7 +593,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         };
         let Change::Replace(snapshot) = refresh(
             "project-one",
-            Some(previous.version),
+            Some(&previous),
             std::future::ready(Ok(resolution(primary.as_path(), generation, "fixture"))),
             std::future::ready(Ok(reply)),
         )
@@ -529,7 +602,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
             panic!("a new generation must replace the hold set")
         };
         project.snapshot = snapshot;
-        let changed = projects.observe(&routes, Path::new("no-live-registry"));
+        let changed = projects.observe(&routes, &live, Path::new("no-live-registry"));
         projects.reconcile(
             runtime(),
             changed,
@@ -560,11 +633,11 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     }
     assert!(live[&added].unbound_quiesced && live[&added].project_meaning.is_none());
 
+    let indexed = reader.project_folder_checkout().expect("existing index");
     for (channel, is_last) in [(channel_a, false), (channel_b, true)] {
         routes.remove(&channel);
         remove_route_hold(
             channel,
-            &primary,
             &mut live,
             &mut primary_channels,
             &pending,
@@ -601,6 +674,11 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
                 );
             }
             assert!(live[&side].project_retry_at.is_none());
+            wait_for_held_text(&reader).await;
+            assert!(
+                Arc::ptr_eq(&indexed, &reader.project_folder_checkout().unwrap()),
+                "the replacement owner has the same index settings"
+            );
         }
     }
     assert!(!reader.has_meaning_opener());
@@ -647,7 +725,9 @@ fn approved_record_whose_checkout_was_replaced_is_not_held() {
     stale["identity"] = json!("replaced");
     let reply = catalog(&[&*folder], &[stale], 1);
     assert!(
-        approved_paths(&reply, "project-one", None, None).is_empty(),
+        approved_paths(&reply, "project-one", None, None)
+            .0
+            .is_empty(),
         "an approval for a replaced checkout was treated as current"
     );
 }
@@ -657,7 +737,6 @@ fn approved_record_whose_checkout_was_replaced_is_not_held() {
 /// in the inner folder is answered from the inner index alone, so callers in
 /// the rest of the outer folder drop out of `aft_callgraph` answers.
 #[tokio::test]
-#[ignore = "review demonstration: a folder inside another held folder is held a second time"]
 async fn approved_folder_inside_another_held_folder_is_not_held_twice() {
     let tmp = tempfile::tempdir().unwrap();
     let create = |name: &str| {
@@ -706,7 +785,7 @@ async fn approved_folder_inside_another_held_folder_is_not_held_twice() {
             checking: false,
         },
     );
-    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
     assert!(
         holds.contains_key(&outer),
         "control: the outer folder is held"
@@ -825,7 +904,7 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
             checking: false,
         },
     );
-    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         projects.reconcile(
@@ -891,7 +970,6 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
     routes.remove(&channel);
     remove_route_hold(
         channel,
-        &primary,
         &mut live,
         &mut primary_channels,
         &pending,

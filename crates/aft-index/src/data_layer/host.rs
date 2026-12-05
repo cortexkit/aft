@@ -48,7 +48,7 @@ pub trait IndexHost: Send + Sync {
         &'a self,
         request: &'a str,
         session: &'a str,
-        root: &Path,
+        resolved_root: Option<&Path>,
     ) -> ExternalMemberCheck<'a>;
     fn note_view_load_failure(&self, plane: &'static str, error: &str);
     fn cache_unavailable_reason(&self) -> Option<String>;
@@ -115,9 +115,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
         &'a self,
         request: &'a str,
         session: &'a str,
-        root: &Path,
+        resolved_root: Option<&Path>,
     ) -> ExternalMemberCheck<'a> {
-        (**self).external_grep_member_check(request, session, root)
+        (**self).external_grep_member_check(request, session, resolved_root)
     }
     fn note_view_load_failure(&self, plane: &'static str, error: &str) {
         (**self).note_view_load_failure(plane, error)

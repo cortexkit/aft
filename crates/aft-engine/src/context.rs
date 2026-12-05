@@ -2532,7 +2532,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    data_external: external_checkouts::ExternalSearchCache,
     side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
