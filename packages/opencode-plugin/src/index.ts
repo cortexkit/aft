@@ -195,11 +195,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.69.0";
+const ANNOUNCEMENT_VERSION = "0.70.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Nix files get outline, search and inspect support, and can be formatted with nixfmt on edit.",
-  "GitHub command checking for agent shells is now off by default; set github.shim to true to keep it.",
-  "Indexes no longer keep a free-disk reserve: if the disk fills, index writes pause and AFT retries on its own.",
+  "`grep` and `glob` accept `!` entries that exclude paths, such as `**/*.ts,!**/vendor/**`.",
+  "The `aft` command line has help on every command and refuses options it doesn't know.",
+  "Call graphs work for side copies of your repository and leave out files your read rules deny.",
 ];
 
 /**
