@@ -1753,6 +1753,7 @@ pub enum WorkerSearchTool {
 enum ReadPathPurpose {
     File,
     Search(WorkerSearchTool),
+    IndexMember(WorkerSearchTool),
     Revision,
 }
 
@@ -9526,7 +9527,7 @@ impl AppContext {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
         let search_tool = match purpose {
-            ReadPathPurpose::Search(tool) => Some(tool),
+            ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
         };
         if let Some(response) = self.worker_root_search_refusal(req_id, original, search_tool) {
@@ -9700,8 +9701,7 @@ impl AppContext {
             }
             AccessDecision::Ask => {
                 if !allow_approval {
-                    let root = self.config().project_root.clone().unwrap_or_default();
-                    return Err(path_error_response(req_id, original, &root));
+                    return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
                 let operation = if preserve_final {
                     AccessOperation::Write

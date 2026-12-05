@@ -25,7 +25,7 @@ pub struct TextSource {
     pub checkout: Arc<DataCheckout>,
 }
 
-pub type ExternalMemberCheck<'a> = Box<dyn Fn(&Path) -> bool + 'a>;
+pub type ExternalMemberCheck<'a> = Box<dyn Fn(&Path, bool) -> bool + 'a>;
 
 /// Runtime-owned state, exposed without giving the index an application context.
 pub trait IndexHost: Send + Sync {
@@ -48,6 +48,7 @@ pub trait IndexHost: Send + Sync {
         &'a self,
         request: &'a str,
         session: &'a str,
+        root: &Path,
     ) -> ExternalMemberCheck<'a>;
     fn note_view_load_failure(&self, plane: &'static str, error: &str);
     fn cache_unavailable_reason(&self) -> Option<String>;
@@ -114,8 +115,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
         &'a self,
         request: &'a str,
         session: &'a str,
+        root: &Path,
     ) -> ExternalMemberCheck<'a> {
-        (**self).external_grep_member_check(request, session)
+        (**self).external_grep_member_check(request, session, root)
     }
     fn note_view_load_failure(&self, plane: &'static str, error: &str) {
         (**self).note_view_load_failure(plane, error)
