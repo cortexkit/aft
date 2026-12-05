@@ -28,9 +28,9 @@ use super::{carrier_read_only, flow_read, tool_provider, RouteIdentity};
 use crate::secret::consent::{CancellationReason, CardKey};
 use crate::secret::eligibility::{alfonso_of_kind, COMMAND_SCOPE_KINDS};
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::secret::LabelOutcome;
+use crate::secret::file_consent;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::secret::{file_consent, withhold_consent};
+use crate::secret::LabelOutcome;
 use crate::secret::{
     CallScopes, ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,
 };
@@ -795,17 +795,31 @@ pub fn file_secret_consent(
 ///
 /// Test-only until a production launch path needs to withdraw a filed ask:
 /// nothing outside tests calls this yet.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn withdraw_secret_consent(pending: &PendingSecretConsent) {
-    let _ = withhold_consent(&pending.request);
+    let _ = crate::secret::withhold_consent(&pending.request);
 }
 
 /// Test-only result of the addressed vault call before sending upstream.
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug)]
 pub enum LaunchDecision {
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(
+            dead_code,
+            reason = "unit tests check refusal; consent integration tests inspect the allowed payload"
+        )
+    )]
     Proceed(crate::secret::UseAnswer),
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(
+            dead_code,
+            reason = "unit tests check refusal; consent integration tests inspect the pending payload"
+        )
+    )]
     Pending(PendingSecretConsent),
     Refuse(LabelOutcome),
 }

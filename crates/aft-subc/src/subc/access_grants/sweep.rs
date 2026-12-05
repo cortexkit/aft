@@ -52,7 +52,7 @@ pub fn stamp(key: &store::ScopeKey) -> Result<ScopeStamp, serde_json::Error> {
     }))
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub async fn tick<F, Fut>(db: Db, cursor: &mut Option<store::ScopeKey>, describe: F) -> Stats
 where
     F: Fn(ScopeStamp) -> Fut,

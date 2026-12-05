@@ -18,7 +18,7 @@ static PENDING: LazyLock<Mutex<HashMap<ReverseCorrKey, Pending>>> =
 #[cfg(any(test, feature = "test-hooks"))]
 static BEFORE_RERUN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn before_rerun_for_test(hook: Option<Box<dyn FnOnce() + Send>>) {
     *BEFORE_RERUN.lock().unwrap() = hook;
 }

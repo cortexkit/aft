@@ -583,7 +583,7 @@ pub fn launch_key(
 /// Build a scope's policy while holding the connection's lock throughout.
 /// Production paths take a `PolicySnapshot` under the lock and resolve it
 /// after releasing the lock instead; tests use this as a shorthand.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn policy_for_scope(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
@@ -681,14 +681,17 @@ pub(super) mod unlocked_hook {
     }
 
     /// Removes the hook when dropped.
+    #[cfg(feature = "test-hooks")]
     pub struct Installed(());
 
+    #[cfg(feature = "test-hooks")]
     impl Drop for Installed {
         fn drop(&mut self) {
             HOOK.with(|hook| hook.borrow_mut().take());
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     pub fn install(hook: impl Fn(Point) + 'static) -> Installed {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Installed(())
@@ -963,7 +966,7 @@ fn restorable_launch_target(
 /// Revived workers do not fetch another catalog. Validate only saved launch
 /// entries against current head authority, dropping invalid siblings. Filesystem
 /// probes run unlocked; the install transaction rechecks all stored inputs.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn restore_launch(
     identity: &RouteIdentity,
     ctx: &AppContext,

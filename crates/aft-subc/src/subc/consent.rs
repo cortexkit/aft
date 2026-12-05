@@ -187,7 +187,7 @@ impl RunPermissionBudget {
         }
     }
 
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    #[cfg(all(feature = "test-hooks", unix))]
     pub fn advance(&self, elapsed: Duration) {
         let mut clock = self.0.lock().unwrap();
         let now = clock.now.unwrap_or_else(Instant::now);
@@ -361,7 +361,7 @@ pub fn transport() -> Option<Arc<dyn ConsentTransport>> {
 #[cfg(any(test, feature = "test-hooks"))]
 static HOLD_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn set_hold_budget_for_test(budget: Option<Duration>) {
     HOLD_OVERRIDE_MS.store(
         budget.map_or(0, |budget| budget.as_millis().max(1) as u64),

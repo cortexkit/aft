@@ -20,10 +20,10 @@ tokio::task_local! {
     static TEST_BASH_TIMING: Arc<BashTimingForTest>;
 }
 
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 pub struct ProgramReplyWindowForTest(Arc<BashTimingForTest>);
 
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 impl ProgramReplyWindowForTest {
     pub fn new() -> Self {
         Self(BashTimingForTest::new(Instant::now()))

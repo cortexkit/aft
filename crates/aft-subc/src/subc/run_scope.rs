@@ -531,7 +531,7 @@ impl RunBudget {
 
 #[cfg(any(test, feature = "test-hooks"))]
 impl RunScope {
-    #[cfg(unix)]
+    #[cfg(all(feature = "test-hooks", unix))]
     pub fn end_for_test(&self) {
         self.revoke();
     }

@@ -12,10 +12,10 @@ pub struct FinishGate {
 
 static FINISH_GATE: StdMutex<Option<Arc<FinishGate>>> = StdMutex::new(None);
 
-#[cfg(unix)]
+#[cfg(all(feature = "test-hooks", unix))]
 pub struct FinishGateOverride(pub Arc<FinishGate>);
 
-#[cfg(unix)]
+#[cfg(all(feature = "test-hooks", unix))]
 impl FinishGateOverride {
     pub fn install(request: &str, after_claim: bool) -> Self {
         let gate = Arc::new(FinishGate {
@@ -40,7 +40,7 @@ impl FinishGateOverride {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "test-hooks", unix))]
 impl Drop for FinishGateOverride {
     fn drop(&mut self) {
         self.release();
