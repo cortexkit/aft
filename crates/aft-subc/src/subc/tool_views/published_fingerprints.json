@@ -45,18 +45,18 @@
     }
   },
   "tp1:bash:7a7fc45cf76278648e4272981a54bcb78f7287fd56c1c797a5993f436021923a:3": {
-    "template_revision": 7,
+    "template_revision": 8,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "template": "ef94246279c2b05ee12b48cd7f412b6a9182139dcbe575e9ecb0f92910f621d9",
       "tool": "f832df701ac89e76e03b7232c67c7141b5eec6fd4ecd0f1756656df209061126"
     }
   },
   "tp1:bash:9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27:3": {
-    "template_revision": 6,
+    "template_revision": 7,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "template": "ef94246279c2b05ee12b48cd7f412b6a9182139dcbe575e9ecb0f92910f621d9",
       "tool": "26e74991cdcfb0607b47224a021c73f97b4934df0b33c3affb08548c19ed817e"
     }
   },
@@ -133,18 +133,18 @@
     }
   },
   "tp2:bash:7a7fc45cf76278648e4272981a54bcb78f7287fd56c1c797a5993f436021923a:1": {
-    "template_revision": 7,
+    "template_revision": 8,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "template": "ef94246279c2b05ee12b48cd7f412b6a9182139dcbe575e9ecb0f92910f621d9",
       "tool": "3da8fe66dc9c30e020eb451a22e9ff1ea6bfd736ad9e610b60cc40a887613925"
     }
   },
   "tp2:bash:9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27:1": {
-    "template_revision": 6,
+    "template_revision": 7,
     "fields": {
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
-      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "template": "ef94246279c2b05ee12b48cd7f412b6a9182139dcbe575e9ecb0f92910f621d9",
       "tool": "1f8fa43a5c668b3b00395668ff039b96d6ae3affddd3d4a1e867c7d1db34b8f9"
     }
   },
