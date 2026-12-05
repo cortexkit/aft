@@ -9,6 +9,7 @@ import { keepAskingForUnreadableCommand } from "./permissions/unreadable.js";
 import { maybeAppendConflictsHint } from "./shared/bash-hints.js";
 import { rememberReadModel } from "./shared/read-vision.js";
 import { resolveSubagentStatus } from "./shared/subagent-detect.js";
+import { sandboxEscapeAvailable } from "./tools/bash.js";
 import type { PluginContext } from "./types.js";
 import {
   aftToolNameForV2Host,
@@ -77,6 +78,7 @@ function restoreShellDescription(
 export function registerV2ToolHooks(
   context: unknown,
   runtime: {
+    config?: PluginContext["config"];
     hashlineEffective?: boolean;
     pool?: PluginContext["pool"];
     drainBgNotifications?: (sessionID: string) => Promise<void>;
@@ -157,6 +159,7 @@ export function registerV2ToolHooks(
             if (!registeredTools.has(name)) return;
             event.input = prepareOpenCodeArguments(name, event.input, {
               hashlineEffective: runtime.hashlineEffective,
+              sandboxEscapeAvailable: runtime.config && sandboxEscapeAvailable(runtime.config),
             });
           },
           // Reject before the host can strip unknown fields from the raw input.

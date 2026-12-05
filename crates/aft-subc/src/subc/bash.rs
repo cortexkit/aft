@@ -22,6 +22,19 @@ use self::handoff::build_detached_frame;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
+pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
+    matches!(tool, "bash" | "powershell")
+        && arguments
+            .get("sandbox")
+            .or_else(|| {
+                arguments
+                    .get("params")
+                    .and_then(|params| params.get("sandbox"))
+            })
+            .and_then(Value::as_str)
+            == Some("host")
+}
+
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
     pub(super) keepalive: Option<crate::tool_progress::Progress>,
@@ -2095,16 +2108,24 @@ pub(super) fn submit_deferred_bash(
 ) {
     let reply_budget = reply_budget.into();
     metrics.set_bash_unanswered_deadline(route, corr, reply_budget.deadline);
-    let program = super::secret_consent::current_identity().filter(|identity| {
-        identity
-            .run_owner
-            .as_ref()
-            .is_some_and(|owner| matches!(owner.kind, super::codemode::RunKind::Agent { .. }))
-            && matches!(
-                super::access_grants::ask_route(identity),
-                crate::access_policy::AskRoute::Consent { .. }
-            )
-    });
+    let escape = super::consent::sandbox_escape::argument(&arguments).is_some();
+    let program =
+        super::secret_consent::current_identity().filter(|identity| {
+            (escape
+                && super::consent::sandbox_escape::preflight_response(
+                    executor,
+                    identity,
+                    &request_id,
+                    &arguments,
+                )
+                .is_none())
+                || (identity.run_owner.as_ref().is_some_and(|owner| {
+                    matches!(owner.kind, super::codemode::RunKind::Agent { .. })
+                }) && matches!(
+                    super::access_grants::ask_route(identity),
+                    crate::access_policy::AskRoute::Consent { .. }
+                ))
+        });
     if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
         program_approval::submit(
             identity,
