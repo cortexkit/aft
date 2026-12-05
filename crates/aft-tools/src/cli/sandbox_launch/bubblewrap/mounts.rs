@@ -2,6 +2,7 @@ use aft::config::SandboxMode;
 use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,7 @@ impl Snapshot {
         if profile.mode != SandboxMode::Credentials {
             snapshot.add_role_mounts(profile, policy)?;
         }
+        snapshot.check_symlinked_controls(policy, &profile.writable_roots)?;
         if let Some(alias) = &policy.task_executable_alias {
             snapshot.add_task_executable_bind(profile, alias, executable)?;
         }
@@ -384,6 +386,104 @@ impl Snapshot {
             }
         }
         Ok(())
+    }
+
+    /// Bubblewrap binds follow symlinks, so a protected path reached through a
+    /// symlink is mounted read-only at the link's target. The link itself stays
+    /// an ordinary entry in its directory. When that directory is writable, the
+    /// command can delete the link and put its own file or folder in its place,
+    /// which Git and later launches would then read. A bind mount cannot cover
+    /// the link without also making its whole directory read-only (Git still has
+    /// to write `.git/index` and its lock files), so refuse the launch inside
+    /// writable roots and report the gap for paths elsewhere, such as dotfiles
+    /// that a dotfile manager links into the home directory.
+    fn check_symlinked_controls(
+        &mut self,
+        policy: &LinuxMountPolicy,
+        writable_roots: &[PathBuf],
+    ) -> Result<(), String> {
+        let masks = policy
+            .credential_masks
+            .iter()
+            .chain(&policy.read_masks)
+            .collect::<BTreeSet<_>>();
+        for path in policy.read_only.iter().filter(|path| !masks.contains(path)) {
+            let root = writable_roots
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count());
+            let Some(link) = self.replaceable_link(path, root.map(PathBuf::as_path))? else {
+                continue;
+            };
+            if root.is_some() {
+                return Err(format!(
+                    "the sandbox can't protect {} because it is a symbolic link; replace it with a real file or folder",
+                    link.display()
+                ));
+            }
+            self.unenforced.push(format!(
+                "control_symlink_replaceable_on_bwrap:{}",
+                link.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Find the outermost symlink on `path`, below `root` when one is given,
+    /// whose directory entry the sandboxed command could remove.
+    fn replaceable_link(
+        &self,
+        path: &Path,
+        root: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        let mut entries = path
+            .ancestors()
+            .take_while(|entry| Some(*entry) != root && entry.parent().is_some())
+            .collect::<Vec<_>>();
+        entries.reverse();
+        for entry in entries {
+            match entry.symlink_metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => {}
+                Ok(_) => continue,
+                // Nothing exists below a missing component to replace.
+                Err(error) if missing(&error) => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect protected path {}: {error}",
+                        entry.display()
+                    ))
+                }
+            }
+            let dir = entry.parent().expect("entry below the filesystem root");
+            if self.entry_replaceable_in(dir)? {
+                return Ok(Some(entry.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the sandboxed command could unlink or create entries in `dir`:
+    /// it is not covered by a read-only, masking or private mount, and the
+    /// user may write it (bubblewrap keeps the caller's uid and permissions).
+    fn entry_replaceable_in(&self, dir: &Path) -> Result<bool, String> {
+        let dir = dir.canonicalize().map_err(|error| {
+            format!(
+                "cannot resolve protected path directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        // A guard rebinds the host directory as it is and does not decide
+        // writability; the nearest other mount does.
+        let covering = dir
+            .ancestors()
+            .find_map(|p| self.mounts.get(p).copied().filter(|m| *m != Mount::Guard));
+        if covering.is_some_and(|mount| mount != Mount::WriteException) {
+            return Ok(false);
+        }
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| format!("protected path contains a NUL byte: {}", dir.display()))?;
+        // SAFETY: `dir` is a live NUL-terminated path.
+        Ok(unsafe { libc::access(dir.as_ptr(), libc::W_OK) } == 0)
     }
 
     fn guard_ancestors(&mut self) {

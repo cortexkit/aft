@@ -1765,9 +1765,9 @@ mod tests {
     }
 
     /// A checkout whose `.git/config` and `.git/hooks` are symlinks out of the
-    /// checkout, and whose `.cortexkit` folder is a symlink to a real
-    /// `aft.jsonc`. Returns the project, the link paths and the protected
-    /// control under the linked folder.
+    /// checkout, and whose `.cortexkit` folder is a symlink to an outside
+    /// folder holding a real `aft.jsonc`. Returns the project, the link paths
+    /// and the protected control under the linked folder.
     #[cfg(unix)]
     pub(super) fn symlinked_controls(
         root: &Path,

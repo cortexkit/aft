@@ -277,10 +277,13 @@ impl SandboxProfile {
             writable_roots: canonicalize_required_dirs(writable_roots, "writable_roots")?,
             writable_files: Vec::new(),
             write_deny: canonicalize_denies(write_deny, "write_deny", &mut deny_paths, true)?,
-            write_deny_nested: canonicalize_optional_paths(
+            // Keep a protected symlink's own path as well as its target, so the
+            // link cannot be deleted and replaced with a different file.
+            write_deny_nested: canonicalize_denies(
                 write_deny_nested,
                 "write_deny_nested",
                 &mut deny_paths,
+                true,
             )?,
             read_allow: canonicalize_required_paths(read_allow, "read_allow")?,
             read_allow_listed: Vec::new(),
@@ -358,7 +361,7 @@ impl SandboxProfile {
                 self.write_deny_nested,
                 "write_deny_nested",
                 &mut deny_paths,
-                preserve_aliases,
+                self.mode != crate::config::SandboxMode::Off,
             )?,
             read_allow,
             read_allow_listed,
