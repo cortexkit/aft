@@ -93,7 +93,7 @@ pub(crate) use aft_base::task_watch_lines;
 pub(crate) use aft_base::task_watches;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use aft_base::test_allocations;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use aft_base::test_gate;
 #[cfg(test)]
 pub(crate) use aft_base::test_support;

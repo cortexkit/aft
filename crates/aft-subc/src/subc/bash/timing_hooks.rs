@@ -64,6 +64,7 @@ pub fn with_bash_timing_for_test<T>(
 }
 
 impl BashTimingForTest {
+    #[cfg(feature = "test-hooks")]
     pub fn new(commit_time: Instant) -> Arc<Self> {
         Arc::new(Self {
             commit_time,

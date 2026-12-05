@@ -1,11 +1,14 @@
+#[cfg(unix)]
+use aft_base::{bounded_io, pending_response, tool_progress};
 use aft_base::{
-    bounded_io, config, harness, language, log_redact, pending_response, protocol, pty_render,
-    test_gate, test_support, tool_progress,
+    config, harness, language, log_redact, protocol, pty_render, test_gate, test_support,
 };
 use aft_engine::{
-    access_policy, bash_background, bash_permissions, bash_rewrite, blocking_wait, context, db,
-    exec_remote, executor, logging, parser, path_identity, sandbox_spawn, secret,
+    access_policy, bash_background, blocking_wait, context, db, executor, logging, parser,
+    path_identity, sandbox_spawn, secret,
 };
+#[cfg(unix)]
+use aft_engine::{bash_permissions, bash_rewrite, exec_remote};
 use aft_tools::tools_test_support::{test_app, test_context};
 use aft_tools::{commands, response_finalize, run_tool_call, subc_format, tools_test_support};
 

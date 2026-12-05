@@ -99,7 +99,7 @@ impl BashDeferredCompletion {
         self.result.as_ref().map(|result| result.text.as_str())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "test-hooks"))]
     pub fn reply_frame_for_test(
         &self,
         policy: super::wire::ToolResponsePolicy,
@@ -243,7 +243,7 @@ pub async fn observe_deferred_bash_wait(
     })
 }
 
-#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[cfg(all(unix, feature = "test-hooks"))]
 pub fn stateful_module_drain_reply_for_test(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
@@ -2160,7 +2160,7 @@ pub fn submit_deferred_bash(
                         } else {
                             // Shorten only the execution wait in promotion probes;
                             // the generic foreground override also fences startup.
-                            #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+                            #[cfg(any(test, feature = "test-timing-hooks"))]
                             let wait_window_ms =
                                 std::env::var("AFT_TEST_SUBC_BASH_PROMOTION_WAIT_MS")
                                     .ok()
@@ -2820,14 +2820,14 @@ pub async fn wait_for_bash_reply_deadline(
     // deadline handoff answer first with its "still running" reply. While held,
     // the wait task's own reply is the only one, and finishing it ends the
     // select that awaits this timer.
-    #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+    #[cfg(any(test, feature = "test-timing-hooks"))]
     if std::env::var("AFT_TEST_SUBC_BASH_REPLY_TIMER").as_deref() == Ok("held") {
         return std::future::pending::<()>().await;
     }
-    #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+    #[cfg(any(test, feature = "test-timing-hooks"))]
     let promotion_gate =
         std::env::var_os("AFT_TEST_SUBC_BASH_PROMOTE_GATE_DIR").map(std::path::PathBuf::from);
-    #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+    #[cfg(any(test, feature = "test-timing-hooks"))]
     if promotion_gate.is_some() {
         assert!(
             deadline < reply_budget.deadline,
@@ -2837,7 +2837,7 @@ pub async fn wait_for_bash_reply_deadline(
     }
     reply_budget.sleep_until(deadline).await;
     // The fixture tests a promotion after its executor job has started.
-    #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+    #[cfg(any(test, feature = "test-timing-hooks"))]
     if let Some(dir) = promotion_gate {
         let started = dir.join("started");
         while !started.exists() {
@@ -3702,7 +3702,7 @@ async fn submit_bash_promote(
                 detach_on_user_message,
             );
             log_ctx::with_session(Some(session_for_promote.clone()), || {
-                #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+                #[cfg(any(test, feature = "test-timing-hooks"))]
                 if let Some(dir) = std::env::var_os("AFT_TEST_SUBC_BASH_PROMOTE_GATE_DIR") {
                     let dir = std::path::PathBuf::from(dir);
                     std::fs::write(dir.join("started"), b"started")
@@ -3713,16 +3713,16 @@ async fn submit_bash_promote(
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 }
-                #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+                #[cfg(any(test, feature = "test-timing-hooks"))]
                 if let Some(delay) = std::env::var("AFT_TEST_SUBC_BASH_PROMOTE_DELAY_MS")
                     .ok()
                     .and_then(|value| value.parse::<u64>().ok())
                 {
                     std::thread::sleep(Duration::from_millis(delay));
                 }
-                #[cfg(any(test, feature = "test-hooks", feature = "test-timing-hooks"))]
+                #[cfg(any(test, feature = "test-timing-hooks"))]
                 let forced = std::env::var_os("AFT_TEST_FORCE_SUBC_BASH_PROMOTE_ERROR");
-                #[cfg(not(any(test, feature = "test-hooks", feature = "test-timing-hooks")))]
+                #[cfg(not(any(test, feature = "test-timing-hooks")))]
                 let forced: Option<std::ffi::OsString> = None;
                 let response = if let Some(value) = forced {
                     if value.to_string_lossy() == "panic" {
