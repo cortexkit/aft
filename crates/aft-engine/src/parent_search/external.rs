@@ -62,17 +62,21 @@ impl ExternalSearch {
         ctx: &crate::context::AppContext,
         reader: &crate::context::AppContext,
         root: &Path,
-    ) -> Option<Self> {
+    ) -> Option<(Self, crate::data_layer::checkout::CheckoutView)> {
         let dispatch = SEARCH.get().copied()?;
         let checkout = reader.project_folder_checkout()?;
-        checkout.view()?;
-        Some(Self::query_engine(
-            ctx,
-            root,
-            checkout,
-            dispatch,
-            Some(&reader.config()),
-        ))
+        let view = checkout.view()?;
+        let search = Self::query_engine(ctx, root, checkout, dispatch, Some(&reader.config()));
+        Some((search, view))
+    }
+
+    /// Do not return an index answer if the checkout gained a new, unchecked
+    /// member while the search was running.
+    #[doc(hidden)]
+    pub fn same_text_view(&self, checked: &crate::data_layer::checkout::CheckoutView) -> bool {
+        self.checkout.view().is_some_and(|view| {
+            !view.rescanning() && view.text_generation() == checked.text_generation()
+        })
     }
 
     fn bind(

@@ -17,6 +17,7 @@ use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
 use crate::protocol::RawRequest;
 
 mod answer;
+pub(super) use answer::folder_readable;
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.

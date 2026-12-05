@@ -242,6 +242,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         &req.id,
         req.session(),
         &ctx.search_read_policy(crate::context::WorkerSearchTool::Grep),
+        &|path| held_text_source(req, ctx, path),
     ) {
         Ok(scope) => scope,
         Err(response) => return response,
@@ -574,6 +575,32 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &roots, &mut response);
     }
     response
+}
+
+fn held_text_source(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+) -> Option<(PathBuf, crate::data_layer::host::TextSource)> {
+    let (root, reader) = ctx.held_project_folder(req.session(), path)?;
+    ctx.validate_index_member(
+        &req.id,
+        req.session(),
+        &root,
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .ok()?;
+    let checkout = reader.project_folder_checkout()?;
+    let (status, view) = checkout.checkout().status_view();
+    let view = view.filter(|_| status.text == crate::data_layer::checkout::PlaneStatus::Ready)?;
+    super::data_callgraph::folder_readable(
+        req,
+        ctx,
+        &reader,
+        view.clone(),
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .then_some((root, crate::data_layer::host::TextSource { view, checkout }))
 }
 
 fn checkout_status_for_named_file(

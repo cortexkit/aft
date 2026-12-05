@@ -21,6 +21,7 @@ pub(super) fn begin(
         .as_str()
         .map(str::trim)
         .filter(|path| !path.is_empty());
+    let mut held_root = None;
     if let Some(raw) = requested_path {
         let requested = project_root.join(git_root_resolution::expand_tilde(raw));
         if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
@@ -41,9 +42,19 @@ pub(super) fn begin(
                         return ControlFlow::Break(response);
                     }
                 }
-                if let Some(external) =
+                held_root = Some(root.clone());
+                let indexed =
                     crate::commands::data_search::ExternalSearch::from_held(ctx, &reader, &root)
-                {
+                        .filter(|(_, view)| {
+                            crate::commands::data_callgraph::folder_readable(
+                                req,
+                                ctx,
+                                &reader,
+                                view.clone(),
+                                WorkerSearchTool::AftSearch,
+                            )
+                        });
+                if let Some((external, checked_view)) = indexed {
                     let scope = if canonical == root {
                         None
                     } else if crate::bounded_io::metadata(&canonical)
@@ -56,9 +67,11 @@ pub(super) fn begin(
                     let _restore = enter(scope, true);
                     let mut request = req.clone();
                     request.params["path"] = serde_json::json!(canonical);
-                    return ControlFlow::Break(super::external_data_layer_search(
-                        &request, ctx, &root, &external,
-                    ));
+                    let response =
+                        super::external_data_layer_search(&request, ctx, &root, &external);
+                    if external.same_text_view(&checked_view) {
+                        return ControlFlow::Break(response);
+                    }
                 }
             }
         }
@@ -84,7 +97,14 @@ pub(super) fn begin(
     if let Some(root) = external_root.as_deref() {
         // The external search re-resolves the file relative to its own root.
         // Pass an absolute path because the caller's relative path used a different root.
-        if let Some(external) = crate::commands::data_search::ExternalSearch::of(ctx, root) {
+        // A held checkout that did not pass the read check must not get
+        // another chance through the published-only lookup of that folder.
+        let published = (!held_root
+            .as_ref()
+            .is_some_and(|held| root.starts_with(held) || held.starts_with(root)))
+        .then(|| crate::commands::data_search::ExternalSearch::of(ctx, root))
+        .flatten();
+        if let Some(external) = published {
             let mut scoped;
             let request = if let Some(Scope::File(file)) = &scope {
                 scoped = req.clone();

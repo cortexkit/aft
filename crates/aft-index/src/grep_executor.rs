@@ -729,7 +729,7 @@ pub fn resolve_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
-        &|path| ctx.held_text_source(session_id, path),
+        &|_| None,
         None,
     )
 }
@@ -744,6 +744,7 @@ pub fn resolve_partial_grep_scope(
     req_id: &str,
     session_id: &str,
     policy: &dyn ReadPolicy,
+    held_source: &dyn Fn(&Path) -> Option<(PathBuf, crate::data_layer::host::TextSource)>,
 ) -> Result<(GrepScope, Vec<PathBuf>), Response> {
     let mut missing_roots = Vec::new();
     let scope = resolve_grep_scope_for_root(
@@ -754,7 +755,7 @@ pub fn resolve_partial_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
-        &|path| ctx.held_text_source(session_id, path),
+        held_source,
         Some(&mut missing_roots),
     )?;
     Ok((scope, missing_roots))
@@ -829,6 +830,7 @@ fn resolve_grep_scope_for_root(
                 && target_is_ignored(&scope.root);
             let authorized_task_artifact = task_filter_root.is_some();
             let held = (!confined
+                && !explicit_single_file
                 && !ignored_target
                 && !authorized_task_artifact
                 && paths.is_some_and(|paths| !paths.is_null()))

@@ -49,6 +49,25 @@ impl App {
 }
 
 impl AppContext {
+    /// Check a discovered index member without asking for access to a path
+    /// the request did not name.
+    #[doc(hidden)]
+    pub fn validate_index_member(
+        &self,
+        request: &str,
+        session: &str,
+        path: &Path,
+        tool: super::WorkerSearchTool,
+    ) -> Result<PathBuf, crate::protocol::Response> {
+        self.validate_read_path_with_approval(
+            request,
+            session,
+            path,
+            super::ReadPathPurpose::Search(tool),
+            false,
+        )
+    }
+
     /// Find a held checkout for an explicit, already admitted path. Callers
     /// keep enforcing the origin context's path policy, never the reader's.
     #[doc(hidden)]
