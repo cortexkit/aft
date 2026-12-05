@@ -1,4 +1,4 @@
-//! Re-exports for the external consent harness. The implementation modules
+//! Re-exports for external test harnesses. The implementation modules
 //! remain private to the crate.
 
 pub use super::active_calls::{
@@ -190,7 +190,7 @@ pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 pub mod provider {
     pub use super::super::active_calls::{
         apply_route_work_disposition, claim_active_tool_call, finish_active_tool_call,
-        submit_active_tool_call, RequestFrameMeta, RouteDetachPolicy, RouteWorkDisposition,
+        submit_active_tool_call, RouteDetachPolicy, RouteWorkDisposition,
     };
     pub use super::super::deferred_responses::PendingSubcResponses;
     pub use super::super::management_dispatch::submit_provider_read;
@@ -216,8 +216,7 @@ pub mod provider {
     pub mod tool_provider {
         pub use super::super::super::tool_provider::{
             admit, admit_as, admit_on_route_at, build_tools, catalog, catalog_content_digest,
-            catalog_for_confined_request, catalog_for_request, catalog_for_route,
-            catalog_for_session, catalog_for_session_with, describe, hashline_edit_description,
+            catalog_for_route, catalog_for_session_with, describe, hashline_edit_description,
             hashline_tag_source_sentence, ledger_scope, legacy_file_path_digests,
             log_scoped_preset_refusal_at, model_uses_patch, prepare_admission,
             recognized_operation, resolve_caller_role, resolve_tool_references,
@@ -264,15 +263,14 @@ pub mod provider {
         }
         pub use super::super::super::tool_views::{
             answer, bus_snapshot, has_bash_tail, notice_view_pins, versioned_source_for, view,
-            Definition, Shipped, BASH_LOCAL_REQUIRED_DESCRIPTION_PIN,
-            BASH_REMOTE_REQUIRED_DESCRIPTION_PIN, BASH_SEMANTICS, SHIPPED, VERSIONED_VIEW_PINS,
+            Shipped, BASH_LOCAL_REQUIRED_DESCRIPTION_PIN, BASH_REMOTE_REQUIRED_DESCRIPTION_PIN,
+            BASH_SEMANTICS, SHIPPED, VERSIONED_VIEW_PINS,
         };
     }
 
     pub mod remote_calls {
         pub use super::super::super::remote_calls::{
-            admission_refusal, admit_scope, caller, classify_tool_bind, locally_bound_root,
-            registered_root, TEST_REGISTRY,
+            admission_refusal, admit_scope, locally_bound_root, registered_root, TEST_REGISTRY,
         };
         pub mod authorization {
             pub use super::super::super::super::remote_calls::authorization::denied;
@@ -287,9 +285,11 @@ pub mod provider {
             pub use super::super::super::super::remote_calls::fixtures::{registry, stamp};
         }
         pub mod remote_bash {
-            pub use super::super::super::super::remote_calls::remote_bash::unavailable;
             #[cfg(target_os = "linux")]
             pub use super::super::super::super::remote_calls::remote_bash::TEST_LAUNCHER;
+            pub use super::super::super::super::remote_calls::remote_bash::{
+                check_remote_arguments, non_linux_refusal, unavailable, BACKGROUND,
+            };
         }
     }
 
@@ -314,7 +314,7 @@ pub mod provider {
 
     pub mod rich_ui {
         pub mod notices {
-            pub use super::super::super::super::rich_ui::notices::{view, view_pins};
+            pub use super::super::super::super::rich_ui::notices::view;
         }
         pub mod records {
             pub use super::super::super::super::rich_ui::records::{bash_schema, files_schema};

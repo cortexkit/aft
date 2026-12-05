@@ -366,6 +366,7 @@ def require_tool_provider_suite(entries: list[NextestEntry]) -> None:
     families = (
         "subc::codemode::tests::",
         "subc::manifest::tests::",
+        "subc::remote_calls::remote_bash::tests::",
         "subc::remote_calls::tests::",
         "subc::remote_calls::wire_tests::",
         "subc::tool_provider::guidance::tests::",

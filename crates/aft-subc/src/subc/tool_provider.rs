@@ -409,12 +409,12 @@ pub struct ServedTool {
     /// The same entry with bash's `runon` argument, served only to a session
     /// that may run commands remotely. Admission validates every call against
     /// it, so a call from either kind of session is checked the same way.
-    with_runon: Option<CatalogTool>,
+    pub with_runon: Option<CatalogTool>,
     /// The same entry with the `ref` (git revision) argument of read, outline
     /// and zoom, served only to a session whose `revision_reads` is on.
     /// Admission validates those calls against it, and the command refuses
     /// `ref` by name when the setting is off.
-    with_ref: Option<CatalogTool>,
+    pub with_ref: Option<CatalogTool>,
     /// Filled by module preparation, not by catalog discovery. Metadata only
     /// needs schemas and digests; compiling call validators can be much slower.
     validator: OnceLock<jsonschema::Validator>,
@@ -704,7 +704,7 @@ const MAX_DECLARED_REPLY_MS: u64 = 86_400_000;
 
 /// Render a catalog directly from arguments for catalog conformance fixtures.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn catalog_for_session(
+pub(super) fn catalog_for_session(
     body: Value,
     disabled: &[String],
     powershell_available: bool,
@@ -844,7 +844,7 @@ thread_local! {
 /// argument, and only sessions with `revision_reads` on see `ref`. A runner
 /// head's catalog follows the settings of a default configuration here; a
 /// project route renders with its own through [`catalog_for_route`].
-pub fn catalog_for_request(
+pub(super) fn catalog_for_request(
     request: CatalogRequest,
     preset: CatalogPreset,
     disabled: &[String],
@@ -866,8 +866,8 @@ pub fn catalog_for_request(
     .map(|rendered| rendered.answer)
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn catalog_for_confined_request(
+#[cfg(test)]
+pub(super) fn catalog_for_confined_request(
     request: CatalogRequest,
     preset: CatalogPreset,
     disabled: &[String],
@@ -1749,7 +1749,7 @@ pub struct RefusalLogState {
 pub static SCOPED_PRESET_REFUSALS: LazyLock<Mutex<HashMap<(String, String), RefusalLogState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub static SCOPED_PRESET_REFUSAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Admit a provider call with the route identity available for refusal diagnostics.

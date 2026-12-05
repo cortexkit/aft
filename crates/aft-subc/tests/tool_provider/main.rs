@@ -141,6 +141,11 @@ mod subc {
         use aft_subc::testing::provider::remote_calls::*;
         use cortexkit_project_identity::{EnumerateReply, RootKeyKind as RegistryKeyKind};
         use subc_protocol::scope::ScopeStamp;
+        mod remote_bash {
+            pub(super) use aft_subc::testing::provider::remote_calls::remote_bash::*;
+            use serde_json::json;
+            mod tests;
+        }
         #[path = "remote_calls_tests.rs"]
         mod tests;
         #[path = "remote_wire_tests.rs"]

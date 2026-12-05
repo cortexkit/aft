@@ -92,7 +92,7 @@ fn is_callosum(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
 }
 
-pub fn classify_tool_bind(
+pub(super) fn classify_tool_bind(
     harness: &str,
     principal: Option<&Principal>,
     scope: Option<&ScopeStamp>,
@@ -166,7 +166,7 @@ fn without_undecodable_remote_scope(body: &[u8]) -> Option<ModuleControlRequest>
     }
 }
 
-pub fn caller(facts: &subc_protocol::scope::FederatedAttributes) -> Option<&str> {
+fn caller(facts: &subc_protocol::scope::FederatedAttributes) -> Option<&str> {
     match facts.remote_claim.as_ref()? {
         RemoteClaim::Agent { agent_id, .. } | RemoteClaim::Run { agent_id, .. } => Some(agent_id),
         RemoteClaim::Worker { on_behalf_of, .. } => on_behalf_of.as_deref(),

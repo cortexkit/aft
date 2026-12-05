@@ -23,7 +23,7 @@ const TOOL_KEYS: &[&str] = &[
 
 /// The macOS-only worker Commands sentence, in the exact approved wording.
 /// Tests pin its presence when AFT runs on macOS and its absence elsewhere.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub const MACOS_PS_NOTE: &str = "On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.";
 
 static GUIDANCE: LazyLock<GuidanceSet> = LazyLock::new(|| {

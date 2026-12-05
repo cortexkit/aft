@@ -91,7 +91,7 @@ impl DatabaseWaits {
             .min()
     }
 
-    pub(super) fn prune_stop_fences(&mut self) {
+    pub fn prune_stop_fences(&mut self) {
         if self.stop_fences.is_empty() {
             return;
         }
@@ -108,7 +108,7 @@ impl DatabaseWaits {
             || self.stop_fences.contains_key(owner)
     }
 
-    pub(super) fn fence_owner(
+    pub fn fence_owner(
         &mut self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
         order: u64,
@@ -121,7 +121,7 @@ impl DatabaseWaits {
         }
     }
 
-    pub(super) fn owner_was_stopped(
+    pub fn owner_was_stopped(
         &self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
         arrival: u64,

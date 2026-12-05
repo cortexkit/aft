@@ -266,7 +266,7 @@ fn slice_b_declaration_matches_independent_fixture_without_normalizing_other_fie
 
 #[test]
 fn every_served_capability_tag_is_defined_or_aft_namespaced() {
-    // The commons checker accepts the role's defined unprefixed tags and
+    // The capability-tag checker accepts the role's defined unprefixed tags and
     // syntactically valid `<namespace>:<name>/v<N>` tags; AFT's own tags
     // must sit in the `aft` namespace.
     for (name, tag, _) in METADATA {
@@ -2346,9 +2346,8 @@ fn runner_head_bash_watch_pins_are_admitted_for_head_calls() {
     );
 }
 
-/// The hashline tag rule is worded as the plugin's `hashlineTagSourceSentence`
-/// words it: the full rule ends AFT's hashline edit description, and the
-/// bash rewrites and each navigation tool are named only when present.
+/// As in the plugin, the full hashline tag rule ends AFT's edit description.
+/// It names bash rewrites and navigation tools only when the session serves them.
 #[test]
 fn hashline_tag_rule_names_only_what_the_session_has() {
     let all = |_: &str| true;

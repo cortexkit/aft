@@ -9,7 +9,8 @@ use crate::bash_background::persistence::PersistedTask;
 use crate::protocol::PushFrame;
 
 mod views;
-pub use views::{view, view_pins};
+pub use views::view;
+pub(in crate::subc) use views::view_pins;
 
 pub(crate) const WRITER_CAPABILITY: Option<&str> =
     Some(cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY);

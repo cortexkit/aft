@@ -64,7 +64,7 @@ fn update_terminal_templates(template: &mut NoticeViewTemplates, use_bash_title:
     });
 }
 
-pub fn view_pins() -> impl Iterator<Item = &'static String> {
+pub(in crate::subc) fn view_pins() -> impl Iterator<Item = &'static String> {
     VIEWS.keys()
 }
 

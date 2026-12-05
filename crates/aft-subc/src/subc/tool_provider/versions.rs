@@ -157,7 +157,7 @@ pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
     let publish = VERSION_PROBE.unwrap_or(PUBLISH_TOOL_VERSIONS);
     #[cfg(not(feature = "test-hooks"))]
     let publish = PUBLISH_TOOL_VERSIONS;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     let publish = CATALOG_PUBLICATION
         .with(|value| value.get())
         .unwrap_or(publish);
@@ -168,14 +168,14 @@ pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static CATALOG_PUBLICATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Render archived catalog fixtures in their original wire format even after
 /// production catalogs start advertising versions.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn legacy_catalog() -> impl Drop {
     struct Restore(Option<bool>);
     impl Drop for Restore {
