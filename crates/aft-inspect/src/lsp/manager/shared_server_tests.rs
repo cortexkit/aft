@@ -125,15 +125,29 @@ fn process_exit_caps_the_initialize_wait_for_an_already_detached_proxy() {
         Err(RecvTimeoutError::Timeout)
     );
 
-    // Leave the reply gated. The sweep must shorten the detached worker's wait
-    // and let it disconnect before the sweep has to force-kill anything.
-    let outcome =
-        LspManager::shutdown_at_process_exit(Vec::new(), f.manager.child_registry.clone());
+    let started = Instant::now();
+    let mut nominal_force_deadline = None;
+    // Keep the real initialize cutoff. Give the fake server more time to be
+    // reaped after disconnect so a slow exit doesn't trigger the force kill.
+    let outcome = LspManager::shutdown_at_process_exit_with_wait(
+        Vec::new(),
+        f.manager.child_registry.clone(),
+        started,
+        |rx, until| {
+            nominal_force_deadline.get_or_insert(until);
+            rx.recv_deadline(started + Duration::from_secs(30))
+        },
+    );
+    assert_eq!(
+        nominal_force_deadline,
+        Some(started + LSP_SHUTDOWN_ALL_BUDGET - LSP_FORCED_TERMINATION_RESERVE)
+    );
     assert_eq!(outcome.graceful, 1, "{outcome:?}");
     assert_eq!(outcome.forced, 0, "{outcome:?}");
+    // Without the process-exit cutoff, quiesce's 10 s initialize grace applies.
     assert!(
-        outcome.elapsed <= LSP_SHUTDOWN_ALL_BUDGET + Duration::from_millis(100),
-        "{outcome:?}"
+        outcome.elapsed < Duration::from_secs(5),
+        "process exit did not shorten the initialize wait: {outcome:?}"
     );
     finished.recv_timeout(WAIT).unwrap();
     assert!(!crate::process_identity::is_process_alive(pid));
