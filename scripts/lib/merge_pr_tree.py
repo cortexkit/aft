@@ -14,6 +14,17 @@ from merge_pr_gates import OID, api, check_message, pull
 workflow_runs = import_module("legacy-ci-gate").workflow_runs
 
 
+def checkout_identity_args():
+    args = []
+    for key in ("user.name", "user.email"):
+        result = subprocess.run(["git", "config", key], text=True, capture_output=True)
+        value = result.stdout.removesuffix("\n")
+        if result.returncode or not value.strip():
+            raise ValueError(f"missing Git identity ({key}); set user.name and user.email in the operator checkout")
+        args.extend(("-c", f"{key}={value}"))
+    return args
+
+
 class Trial:
     def __init__(self, path, repo, pr, head, base, check_prefix):
         self.path = Path(path).resolve()
@@ -27,6 +38,7 @@ class Trial:
         self.check_ref = f"refs/heads/{self.branch}"
         self.remote = f"https://github.com/{repo}.git"
         self.state = self.path / "trial.json"
+        self.identity_args = []
         if self.check_ref == self.base_ref:
             raise ValueError("trial CI branch cannot be the base branch")
         if not OID.fullmatch(head):
@@ -36,10 +48,10 @@ class Trial:
 
     def git(self, *args, cwd=None):
         gh = shlex.quote(os.path.abspath(os.environ["OPERATOR_GH"]))
-        # Use the real operator credential helper. The trial is an isolated repo
-        # with no PR-controlled hooks or inherited local checkout settings.
+        # Use the real operator credential helper. Carry over the operator's
+        # commit identity, not other local settings such as hooks.
         result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-                                 "-c", f"credential.helper=!{gh} auth git-credential", *args],
+                                 "-c", f"credential.helper=!{gh} auth git-credential", *self.identity_args, *args],
                                 cwd=cwd or self.path, env=self.git_env, text=True, capture_output=True)
         if result.returncode:
             raise ValueError(f"git {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
@@ -55,6 +67,7 @@ class Trial:
 
     def prepare(self, refuse_keywords):
         self.check_pull()
+        self.identity_args = checkout_identity_args()
         self.git("init", "--quiet")
         self.git("fetch", "--quiet", "--no-tags", self.remote,
                  f"{self.base_ref}:refs/merge-pr/base", f"refs/pull/{self.pr}/head:refs/merge-pr/head")

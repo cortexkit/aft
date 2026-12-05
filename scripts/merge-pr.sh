@@ -12,7 +12,8 @@
 #   2. any review/review-comment is NEWER than the head commit (a finding the
 #      author has not pushed over yet),
 #   3. the head was pushed very recently (author likely mid-iteration),
-#   4. a configured findings check fails after its PR run is retried,
+#   4. a configured findings check does not finish within the review wait or
+#      fails after its PR run is retried,
 #   5. an outside PR changes .github/ without a named review of the changes,
 #   6. PR or commit text would close an issue without a separate human decision,
 #   7. CI is red/pending (GitHub required checks for the queue,
@@ -480,11 +481,8 @@ confirm_queue_entry() {
   done
 }
 
-# The admission gates, run before every submission. Each run re-reads the
-# reviews of the pinned head, the review threads and findings, the settle
-# window, the queue policy and the required checks, and exits on a refusal.
-run_admission_gates() {
-  local bot findings_status
+check_review_gates() {
+  local bot
   local -a bots
   # --- 1. Wait for the automated review of the exact pinned head -----------
   if [[ -n "$REVIEW_BOTS" ]]; then
@@ -553,21 +551,34 @@ run_admission_gates() {
   HEAD_EPOCH=$(python3 -c "import datetime;print(int(datetime.datetime.fromisoformat('$HEAD_TS'.replace('Z','+00:00')).timestamp()))")
   AGE_MIN=$(( (NOW_EPOCH - HEAD_EPOCH) / 60 ))
   [ "$AGE_MIN" -ge "$SETTLE_MIN" ] || refuse "head commit is ${AGE_MIN}m old (< ${SETTLE_MIN}m settle window) - author may be mid-iteration"
+}
 
-  # --- 5. Refresh a stale findings check only after threads are resolved ----
-  if [[ -n "$FINDINGS_CHECK" && "$UNRESOLVED" == 0 ]]; then
+# Run before every submission, re-reading the pinned head, reviews, queue
+# policy and required checks. A findings wait must not carry old review reads
+# into the next poll: a reviewer can open a thread without changing the head.
+run_admission_gates() {
+  local findings_status findings_deadline="" remaining delay
+  while :; do
+    check_review_gates
+    # --- 5. Refresh a stale findings check only after threads are resolved ----
+    [[ -n "$FINDINGS_CHECK" && "$UNRESOLVED" == 0 ]] || break
     findings_status=0
     merge_gate findings "$OWNER_REPO" "$PR" "$HEAD_SHA" "$FINDINGS_CHECK" "$FINDINGS_RERAN" \
       "$REVIEW_TIMEOUT" "$REVIEW_POLL" || findings_status=$?
     case "$findings_status" in
-      0) ;;
-      10)
-        FINDINGS_RERAN=1
-        run_admission_gates
-        return ;;
+      0) break ;;
+      8)
+        findings_deadline=${findings_deadline:-$((SECONDS + REVIEW_TIMEOUT))}
+        remaining=$((findings_deadline - SECONDS))
+        (( remaining > 0 )) || hard_refuse "timed out waiting for '$FINDINGS_CHECK' check on PR #$PR at $HEAD_SHA"
+        delay=$(awk -v poll="$REVIEW_POLL" -v remaining="$remaining" 'BEGIN {print (poll < remaining ? poll : remaining)}')
+        echo "merge-pr: waiting ${delay}s for '$FINDINGS_CHECK' check on PR #$PR at $HEAD_SHA" >&2
+        sleep "$delay"
+        ;;
+      10) FINDINGS_RERAN=1 ;;
       *) exit 1 ;;
     esac
-  fi
+  done
 
   # --- 6. Changes to merge and CI controls need review from a maintainer ----
   merge_gate github-changes "$OWNER_REPO" "$PR" "$HEAD_SHA" "$ACK_GITHUB"
