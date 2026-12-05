@@ -142,6 +142,7 @@ fn ssh_g_match_exec_stays_confined_and_has_no_helpers() {
     let plan = SpawnPlan::Launcher {
         profile,
         launcher_path: super::test_helpers::aft_binary::source_binary(),
+        task_launcher: None,
     };
     let environment = HashMap::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
