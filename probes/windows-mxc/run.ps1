@@ -1,3 +1,5 @@
+param([ValidateSet('baseline', 'loopback')][string]$Round = 'baseline')
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $results = Join-Path $env:RUNNER_TEMP 'mxc-results'
@@ -15,6 +17,34 @@ function Download-Checked($Url, $Name, $Sha256) {
 
 function Require-NativeSuccess($Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step exited $LASTEXITCODE" }
+}
+
+function Initialize-Baseline($gitDir) {
+    $git = Download-Checked 'https://github.com/git-for-windows/git/releases/download/v2.98.0-rc0.windows.1/PortableGit-2.98.0-rc0-arm64.7z.exe' `
+        'PortableGit-2.98.0-rc0-arm64.7z.exe' '9322a267d121d855433e1031a5194afcf327f77cadf53a8faf85ccd5b9e80971'
+    & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$gitDir" $git
+    Require-NativeSuccess 'Git for Windows extraction'
+    Push-Location $gitDir
+    try {
+        .\post-install.bat
+        $postInstallExit = $LASTEXITCODE
+        Write-Host "PortableGit post-install exit: $postInstallExit"
+        # cmd.exe can exit 1 when the batch file deletes itself at completion.
+        if ($postInstallExit -ne 0 -and ($postInstallExit -ne 1 -or (Test-Path .\post-install.bat))) {
+            throw "PortableGit post-install exited $postInstallExit without completing self-removal"
+        }
+    } finally {
+        Pop-Location
+    }
+    $gitVersion = & (Join-Path $gitDir 'cmd\git.exe') --version
+    Require-NativeSuccess 'Git for Windows host control'
+    Write-Host $gitVersion
+    if ($gitVersion -notmatch '^git version 2\.98\.0[.-]rc0\.windows\.1$') { throw "Unexpected Git version: $gitVersion" }
+    & (Join-Path $gitDir 'bin\bash.exe') --version
+    Require-NativeSuccess 'Bash host control'
+    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+    Require-NativeSuccess 'Windows PowerShell host control'
 }
 
 Start-Transcript -Path (Join-Path $results 'runner.txt')
@@ -42,33 +72,11 @@ try {
     $sdk = Download-Checked 'https://codeload.github.com/microsoft/mxc/zip/refs/tags/v1.2.0' `
         'mxc-v1.2.0.zip' '1390a10090e9eaf974212d493d015a29cd25331fb141398dbc5203a23f2d61f1'
     Expand-Archive -LiteralPath $sdk -DestinationPath $scratch
-    $git = Download-Checked 'https://github.com/git-for-windows/git/releases/download/v2.98.0-rc0.windows.1/PortableGit-2.98.0-rc0-arm64.7z.exe' `
-        'PortableGit-2.98.0-rc0-arm64.7z.exe' '9322a267d121d855433e1031a5194afcf327f77cadf53a8faf85ccd5b9e80971'
     $gitDir = Join-Path $scratch 'git'
     New-Item -ItemType Directory $gitDir | Out-Null
-    & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$gitDir" $git
-    Require-NativeSuccess 'Git for Windows extraction'
-    Push-Location $gitDir
-    try {
-        .\post-install.bat
-        $postInstallExit = $LASTEXITCODE
-        Write-Host "PortableGit post-install exit: $postInstallExit"
-        # cmd.exe can exit 1 when the batch file deletes itself at completion.
-        if ($postInstallExit -ne 0 -and ($postInstallExit -ne 1 -or (Test-Path .\post-install.bat))) {
-            throw "PortableGit post-install exited $postInstallExit without completing self-removal"
-        }
-    } finally {
-        Pop-Location
+    if ($Round -eq 'baseline') {
+        Initialize-Baseline $gitDir
     }
-    $gitVersion = & (Join-Path $gitDir 'cmd\git.exe') --version
-    Require-NativeSuccess 'Git for Windows host control'
-    Write-Host $gitVersion
-    if ($gitVersion -notmatch '^git version 2\.98\.0[.-]rc0\.windows\.1$') { throw "Unexpected Git version: $gitVersion" }
-    & (Join-Path $gitDir 'bin\bash.exe') --version
-    Require-NativeSuccess 'Bash host control'
-    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
-    Require-NativeSuccess 'Windows PowerShell host control'
     $env:MXC_PROBE_PWSH = Join-Path $PSHOME 'pwsh.exe'
     Write-Host "PowerShell runner shell: $($PSVersionTable.PSVersion); path=$env:MXC_PROBE_PWSH"
 
@@ -102,14 +110,16 @@ try {
         llvm-readobj.exe --coff-imports $guest
     }
     $failure = $false
-    foreach ($mode in 'default-ui', 'win32k-diagnostic', 'win32k-follow-up') {
+    $modes = if ($Round -eq 'loopback') { 'loopback' } else { 'default-ui', 'win32k-diagnostic', 'win32k-follow-up' }
+    foreach ($mode in $modes) {
         $fixture = Join-Path $scratch $mode
         New-Item -ItemType Directory $fixture | Out-Null
         $env:MXC_PROBE_WIN32K_DIAGNOSTIC = if ($mode -eq 'default-ui') { '0' } else { '1' }
         $probeLog = Join-Path $results "$mode.txt"
-        if ($mode -eq 'win32k-follow-up') {
+        if ($mode -in 'win32k-follow-up', 'loopback') {
             # Keep completed observations in the job log even if the workflow times out.
-            & $probe follow-up $fixture $gitDir 2>&1 | Tee-Object -FilePath $probeLog
+            $command = if ($mode -eq 'loopback') { 'loopback' } else { 'follow-up' }
+            & $probe $command $fixture $gitDir 2>&1 | Tee-Object -FilePath $probeLog
             $probeExit = $LASTEXITCODE
             Write-Host "=== $mode : exit $probeExit ==="
         } else {

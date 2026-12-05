@@ -9,6 +9,8 @@ use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 
+mod loopback;
+mod loopback_socket;
 mod protocol;
 use protocol::{marker, wait_file, ALLOCATION, FS_DENIED, MEMORY_BLOCKED, NETWORK_BLOCKED};
 
@@ -94,6 +96,10 @@ fn dispatch() -> anyhow::Result<i32> {
     let s = |i: usize| args[i].as_str();
     match s(0) {
         "read" | "write" | "connect" => Ok(guest_io(s(0), s(1))),
+        "loopback-self" | "loopback-split" | "loopback-server" | "loopback-client" => {
+            loopback::dispatch(&args)?;
+            Ok(0)
+        }
         "background-guest" | "tree-root" | "tree-leaf" => {
             lifecycle(s(0), s(1))?;
             Ok(0)

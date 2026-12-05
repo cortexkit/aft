@@ -10,6 +10,9 @@ use mxc_sdk::v1::{
 
 mod follow_up;
 mod lifecycle;
+mod loopback;
+#[path = "../aft-mxc-guest/loopback_socket.rs"]
+mod loopback_socket;
 mod memory;
 mod powershell;
 #[path = "../aft-mxc-guest/protocol.rs"]
@@ -319,6 +322,7 @@ fn dispatch() -> Result<i32> {
     match s(0) {
         "run" => suite(&Fixture::new(s(1), s(2))?),
         "follow-up" => follow_up::run(&Fixture::new(s(1), s(2))?),
+        "loopback" => loopback::observe(&Fixture::new(s(1), s(2))?),
         "background-starter" | "background-launcher" | "memory-launcher" => {
             let f = Fixture::new(s(1), s(2))?;
             match s(0) {
