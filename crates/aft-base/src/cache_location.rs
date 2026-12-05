@@ -187,6 +187,15 @@ pub struct ProcessStorageLease {
     _root: PinnedDir,
     identity: Identity,
 }
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+impl ProcessStorageLease {
+    #[doc(hidden)]
+    pub fn try_clone_lock_file_for_test(&self) -> io::Result<File> {
+        self._file.try_clone()
+    }
+}
+
 static PROCESS_STORAGE_LEASES: OnceLock<Mutex<HashMap<Identity, Weak<ProcessStorageLease>>>> =
     OnceLock::new();
 
