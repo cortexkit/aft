@@ -6163,17 +6163,10 @@ impl AppContext {
             changed
         };
         if root_changed {
-            let mut todos = self
-                .status_bar_todos
+            self.status_bar_todos
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let generation = todos.generation.wrapping_add(1);
-            let observation = todos.observation.wrapping_add(1);
-            *todos = StatusBarTodos {
-                generation,
-                observation,
-                ..StatusBarTodos::default()
-            };
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_for_new_root();
             self.status_bar_last_emitted.clear();
         }
     }

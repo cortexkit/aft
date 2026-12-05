@@ -13,6 +13,17 @@ pub(super) struct StatusBarTodos {
     pub(super) observation: u64,
 }
 
+impl StatusBarTodos {
+    /// The cache root changed, so the old project's count no longer applies.
+    /// Both counters still move forward: a sample taken for the old root must
+    /// not commit, and the count cache must not reuse the old values.
+    pub(super) fn forget_for_new_root(&mut self) {
+        self.todos = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.observation = self.observation.wrapping_add(1);
+    }
+}
+
 impl AppContext {
     /// Publish the verified count computed by inspect. `None` preserves the
     /// last known count when there is no verified aggregate.
