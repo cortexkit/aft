@@ -518,7 +518,7 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
 type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);
 
 fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     ADMISSION_WORK.with(|count| {
         let (catalogs, validators) = count.get();
         count.set((catalogs + 1, validators));
@@ -2069,9 +2069,9 @@ fn copy_terminal_body(body: &[u8]) -> Vec<u8> {
     });
     body.to_vec()
 }
-struct ReceivedCall {
-    pub key: crate::db::call_ledger::Key,
-    live: tokio::sync::watch::Sender<bool>,
+pub struct ReceivedCall {
+    key: crate::db::call_ledger::Key,
+    pub live: tokio::sync::watch::Sender<bool>,
 }
 
 pub struct LedgerWait {
@@ -2362,7 +2362,7 @@ struct CustodyReply {
 
 /// The kill a withdraw still owes, and the answer to store once it lands.
 pub struct WithdrawKill {
-    key: crate::db::call_ledger::Key,
+    pub key: crate::db::call_ledger::Key,
     pub task: String,
     pub body: Vec<u8>,
 }
