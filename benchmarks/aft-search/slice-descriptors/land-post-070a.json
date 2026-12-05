@@ -1,0 +1,23 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-subc/src/subc/project_folders/tests.rs"
+  ],
+  "slices": [
+    "pin/1441-step-b",
+    "pin/1441-slice-cost",
+    "pin/1441-kept-graph",
+    "pin/census-current-walk",
+    "pin/lsp-cancelled-start-log",
+    "pin/health-scan-deadline-warning",
+    "pin/views-full-manifest-guard",
+    "pin/phone-declarations",
+    "pin/doctor-silent-exit-line",
+    "land/remove-new-error-notes",
+    "pin/project-folder-indexes-fixed-2"
+  ],
+  "note": "The project-folder index changes touch the ranking fence but change routing only for searches that explicitly name a folder. Searches that name no folder still run against the chat's own folder, so unscoped ranked rows must remain byte-for-byte identical. The parity and project-folder fixtures cover the unscoped and explicit-folder routes."
+}
