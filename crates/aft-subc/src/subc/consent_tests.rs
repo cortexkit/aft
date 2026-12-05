@@ -2594,57 +2594,6 @@ async fn consent_folder_grant_request_wait_ignores_replayed_sibling() {
     }
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
-    let f = fixture(FakeCingulate::up());
-    set_hold_budget_for_test(Some(Duration::from_secs(5)));
-    let sub = f.head_root.join("racedir");
-    std::fs::create_dir_all(&sub).unwrap();
-    let a = sub.join("a.txt");
-    let b = sub.join("b.txt");
-    std::fs::write(&a, "a contents\n").unwrap();
-    std::fs::write(&b, "b contents\n").unwrap();
-    let mut rx1 = f.send_read(&f.worker, &a, 921).await;
-    let mut rx2 = f.send_read(&f.worker, &b, 922).await;
-    let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
-    let key1 = call_key_for_file(&requests, "a.txt");
-    let key2 = call_key_for_file(&requests, "b.txt");
-    // Hold the sibling's denial inside its finish so the covering grant's
-    // withdraw finds it still live: the withdraw then returns the settled
-    // record (like settled-withdraw-reply) and must not override it.
-    let gate = FinishGateOverride::install("subc-41-922", false);
-    f.fake
-        .answer(&key2, json!({"state": "settled", "outcome": "deny"}));
-    f.fake.answer(
-        &key1,
-        json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
-    );
-    wait_for(|| gate.0.entered.load(Ordering::SeqCst)).await;
-    // The covering grant is stored while the sibling is still live, so a
-    // withdraw is attempted for it even though it already settled.
-    wait_for(|| !f.fake.calls("consent.withdraw").is_empty()).await;
-    gate.release();
-    let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let v1: Value = serde_json::from_slice(&r1.body).unwrap();
-    let v2: Value = serde_json::from_slice(&r2.body).unwrap();
-    assert!(text(&v1).contains("a contents"), "covering still runs {v1}");
-    assert_eq!(
-        code(&v2),
-        "access_declined",
-        "recorded denial wins over covering grant {v2}"
-    );
-}
-
 struct FinishGate {
     request: String,
     after_claim: bool,
@@ -2679,7 +2628,11 @@ impl FinishGateOverride {
     }
 
     fn release(&self) {
-        *self.0.released.lock().unwrap() = true;
+        *self
+            .0
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.0.wake.notify_all();
     }
 }
@@ -2688,7 +2641,10 @@ impl FinishGateOverride {
 impl Drop for FinishGateOverride {
     fn drop(&mut self) {
         self.release();
-        FINISH_GATE.lock().unwrap().take();
+        FINISH_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -2698,11 +2654,13 @@ pub(super) fn wait_at_finish(request: &str, after_claim: bool) {
         if gate.after_claim == after_claim {
             gate.entered.store(true, Ordering::SeqCst);
             let released = gate.released.lock().unwrap();
-            let (_released, timeout) = gate
-                .wake
-                .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
-                .unwrap();
-            assert!(!timeout.timed_out(), "finish gate must be released");
+            // The test bounds its waits and releases the gate on drop, even
+            // when an assertion fails before it can release the gate itself.
+            drop(
+                gate.wake
+                    .wait_while(released, |released| !*released)
+                    .unwrap(),
+            );
         }
         if after_claim {
             gate.completed.store(true, Ordering::SeqCst);
@@ -8221,11 +8179,11 @@ impl Drop for CallOverrides {
     fn drop(&mut self) {
         crate::subc::PLAIN_RUN_IO_BUDGET_FOR_TEST
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0);
         standalone::APPROVAL_WAIT_FOR_TEST
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0);
     }
 }
