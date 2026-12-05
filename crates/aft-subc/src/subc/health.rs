@@ -1727,7 +1727,7 @@ const MEMORY_CENSUS_DEFAULT_BUDGET: Duration = Duration::from_secs(30);
 pub const MEMORY_CENSUS_REPLY_MARGIN: Duration = Duration::from_secs(1);
 
 pub fn encoded_health_metrics_len(metrics: &serde_json::Map<String, Value>) -> usize {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     HEALTH_SIZE_WORK.with(|work| work.borrow_mut().0 += 1);
     struct ByteCounter(usize);
     impl std::io::Write for ByteCounter {
