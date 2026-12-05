@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -68,8 +69,26 @@ def run_case(args, name, source, a_ref, b_ref):
     candidate = args.candidate
     store = folder / "store"
     a_cold = folder / "a-cold"
+    a_reference_store = folder / "a-reference-store"
+    near_store = folder / "near-store"
     exact = {"cold_build": False, "changed_paths": 0, "resolved": 0, "sites_resolved": 0}
+
+    def discard(*paths):
+        if args.discard_artifacts:
+            for path in paths:
+                shutil.rmtree(path)
+
     try:
+        if name in args.timing_case:
+            old_store = folder / "baseline-store"
+            for label, rev in (("baseline-a", a), ("baseline-b", b)):
+                switch(root, folder, rev)
+                runs.append(probe(args, args.baseline, "step-cold", root, old_store,
+                                  folder / label, args.threads))
+            runs.append(refreshed(args, args.baseline, root, folder, "baseline-back", old_store,
+                                  a, {"cold_build": True}))
+            discard(old_store)
+
         switch(root, folder, a)
         runs.append(probe(args, candidate, "step-cold", root, store, folder / "prime-a", args.threads))
         switch(root, folder, b)
@@ -83,29 +102,29 @@ def run_case(args, name, source, a_ref, b_ref):
         runs.append(refreshed(args, candidate, root, folder, "back", store, a, exact))
         # Use the same physical checkout visit on both sides. Unread text
         # members can carry inode-based keys rather than content hashes.
-        runs.append(probe(args, candidate, "cold", root, folder / "a-reference-store", a_cold, args.threads))
+        runs.append(probe(args, candidate, "cold-folded", root, a_reference_store, a_cold, args.threads))
+        discard(a_reference_store)
         back = folder / "back-snapshot"
-        runs.append(probe(args, candidate, "snapshot", root, store, back, args.threads, a_cold))
+        runs.append(probe(args, candidate, "snapshot-folded", root, store, back, args.threads, a_cold))
         compare(a_cold, back)
+        discard(a_cold, back)
         runs.append(refreshed(args, candidate, root, folder, "swap-back-to-b", store, b, exact))
         runs.append(refreshed(args, candidate, root, folder, "back-near", store, near,
                               {"cold_build": False, "changed_paths": 1}))
         near_cold = folder / "near-cold"
-        runs.append(probe(args, candidate, "cold", root, folder / "near-store", near_cold, args.threads))
+        runs.append(probe(args, candidate, "cold-folded", root, near_store, near_cold, args.threads))
+        discard(near_store)
         near_out = folder / "near-snapshot"
-        runs.append(probe(args, candidate, "snapshot", root, store, near_out, args.threads, near_cold))
+        runs.append(probe(args, candidate, "snapshot-folded", root, store, near_out, args.threads, near_cold))
         compare(near_cold, near_out)
+        discard(near_cold, near_out, store)
 
-        if name in args.timing_case:
-            old_store = folder / "baseline-store"
-            for label, rev in (("baseline-a", a), ("baseline-b", b)):
-                switch(root, folder, rev)
-                runs.append(probe(args, args.baseline, "step-cold", root, old_store,
-                                  folder / label, args.threads))
-            runs.append(refreshed(args, args.baseline, root, folder, "baseline-back", old_store,
-                                  a, {"cold_build": True}))
         result["completed"] = True
     finally:
+        if args.discard_artifacts:
+            for path in folder.iterdir():
+                if path.is_dir():
+                    shutil.rmtree(path)
         save(folder / "result.json", result)
         summary = {"case": name, **result}
         summary["runs"] = [
@@ -130,6 +149,7 @@ def main():
     parser.add_argument("--spill-bytes", type=int, default=32 << 20)
     parser.add_argument("--sample", type=int, default=3)
     parser.add_argument("--timeout-s", type=int, default=3600)
+    parser.add_argument("--discard-artifacts", action="store_true", help="keep summaries but remove stores, checkouts, and compared artifacts")
     args = parser.parse_args()
     if args.timing_case and args.baseline is None:
         parser.error("--timing-case requires --baseline")
