@@ -151,7 +151,7 @@ pub struct PushBuffer {
 }
 
 impl PushBuffer {
-    pub(super) fn queue(&mut self, key: &push::ReplayKey) -> &mut VecDeque<PushFrame> {
+    pub fn queue(&mut self, key: &push::ReplayKey) -> &mut VecDeque<PushFrame> {
         self.deadlines.arm(key);
         self.queues.entry(key.clone()).or_default()
     }

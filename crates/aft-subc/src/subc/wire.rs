@@ -35,7 +35,7 @@ pub struct ToolResponseWriteTrace {
 }
 
 impl ToolResponseWriteTrace {
-    pub(super) fn new(
+    pub fn new(
         phase_trace: PhaseTrace,
         name: String,
         caller: ToolCallCaller,
@@ -176,7 +176,7 @@ impl std::ops::Deref for WriterFrame {
 }
 
 impl WriterFrame {
-    pub(super) fn plain(frame: Frame) -> Self {
+    pub fn plain(frame: Frame) -> Self {
         Self {
             frame,
             body_storage: WriterFrameBody::Owned,
@@ -233,7 +233,7 @@ impl WriterFrame {
         (outgoing, rx)
     }
 
-    pub(super) fn begin_ack_write(&mut self) -> bool {
+    pub fn begin_ack_write(&mut self) -> bool {
         if self
             .ack_receipt
             .as_ref()
@@ -305,7 +305,7 @@ impl WriterFrame {
         outgoing
     }
 
-    pub(super) fn retained_tool_response(
+    pub fn retained_tool_response(
         mut frame: Frame,
         policy: ToolResponsePolicy,
         image_alt: Option<&str>,
@@ -712,7 +712,7 @@ pub(super) fn decrement_counted_channel(counter: &AtomicUsize) {
     debug_assert!(previous > 0, "counted channel depth underflow");
 }
 
-pub(super) async fn send_counted_channel<T>(
+pub async fn send_counted_channel<T>(
     tx: &mpsc::Sender<T>,
     counter: &AtomicUsize,
     item: T,
@@ -822,7 +822,7 @@ pub(super) async fn send_reliable_writer_item(
     }
 }
 
-pub(super) async fn send_reliable_writer_frame(
+pub async fn send_reliable_writer_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: impl Into<WriterFrame>,
@@ -844,7 +844,7 @@ pub(super) fn spawn_reliable_writer_frame(
     });
 }
 
-pub(super) async fn send_traced_tool_response_frame(
+pub async fn send_traced_tool_response_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: impl Into<WriterFrame>,
@@ -859,7 +859,7 @@ pub(super) async fn send_traced_tool_response_frame(
     .await
 }
 
-pub(super) async fn send_frame(
+pub async fn send_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: Frame,
@@ -1939,7 +1939,7 @@ fn build_result_body_frame(
     .map_err(SubcError::FrameBuild)
 }
 
-pub(super) fn build_error_frame(
+pub fn build_error_frame(
     ver: u8,
     channel: u16,
     epoch: u32,
@@ -2008,7 +2008,7 @@ pub(super) fn build_error_frame_with_detail(
         .map_err(SubcError::FrameBuild)
 }
 
-pub(super) fn build_goodbye_frame(
+pub fn build_goodbye_frame(
     ver: u8,
     channel: u16,
     epoch: u32,

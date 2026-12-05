@@ -13,7 +13,7 @@ pub struct BgWakeState {
 }
 
 impl BgWakeState {
-    pub(super) fn armed(now: Instant) -> Self {
+    pub fn armed(now: Instant) -> Self {
         Self {
             next_nudge_at: now,
             nudges_sent: 0,
@@ -28,7 +28,7 @@ pub type BgSubsBySession =
     HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), HashSet<RouteChannel>>;
 
 #[derive(Default)]
-pub(super) struct ReliableIngressState {
+pub struct ReliableIngressState {
     pub(super) overflowed: AtomicU64,
     pub(super) unrecoverable: AtomicU64,
     completions_missed: AtomicBool,
@@ -36,15 +36,13 @@ pub(super) struct ReliableIngressState {
 }
 
 #[derive(Clone)]
-pub(super) struct ReliableIngress {
+pub struct ReliableIngress {
     tx: mpsc::Sender<PushEnvelope>,
     state: Arc<ReliableIngressState>,
 }
 
 impl ReliableIngress {
-    pub(super) fn channel(
-        state: Arc<ReliableIngressState>,
-    ) -> (Self, mpsc::Receiver<PushEnvelope>) {
+    pub fn channel(state: Arc<ReliableIngressState>) -> (Self, mpsc::Receiver<PushEnvelope>) {
         // Hold two full session batches (128 registry completion notices each),
         // shared with watch matches and warnings. Larger bursts rely on replay,
         // not a daemon-wide reservation for every root's pending notices.
@@ -86,7 +84,7 @@ pub struct ReplayKey {
 }
 
 impl ReplayKey {
-    pub(super) fn from_identity(identity: &RouteIdentity) -> Self {
+    pub fn from_identity(identity: &RouteIdentity) -> Self {
         Self {
             root: identity.root.clone(),
             principal: identity.task_identity().principal,
@@ -1170,7 +1168,7 @@ fn emit_bg_event_wakes_at(
 /// even if the channel was already present in the pending set. This ensures
 /// that later maintenance logic holding an older epoch value cannot suppress a
 /// wake that was armed after the maintenance snapshot was taken.
-pub(super) fn arm_bg_wake(
+pub fn arm_bg_wake(
     root: ProjectRootId,
     session: crate::bash_background::TaskIdentity,
     channel: RouteChannel,

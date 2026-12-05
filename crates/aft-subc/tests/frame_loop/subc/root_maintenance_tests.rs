@@ -573,7 +573,7 @@ fn maintenance_pending_survives_requeue_and_clears_after_final_batch() {
 }
 
 #[cfg(unix)]
-#[path = "tests/rust_check_maintenance.rs"]
+#[path = "rust_check_maintenance.rs"]
 mod rust_check_maintenance;
 
 #[tokio::test]

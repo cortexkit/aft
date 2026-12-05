@@ -390,8 +390,12 @@ pub mod provider {
 
     pub mod fixtures {
         pub use super::super::super::consent_fixtures::test_root;
-        pub use super::super::super::provider_fixtures::{bind_config_without_indexes, test_ctx, test_request_meta};
-        pub use super::super::super::route_test_fixtures::{route_identity, route_identity_with_trust};
+        pub use super::super::super::provider_fixtures::{
+            bind_config_without_indexes, test_ctx, test_request_meta,
+        };
+        pub use super::super::super::route_test_fixtures::{
+            route_identity, route_identity_with_trust,
+        };
     }
 
     pub mod manifest {
@@ -554,3 +558,5 @@ pub mod provider {
 }
 
 pub mod views;
+// Frame loop, routes, and scopes.
+pub mod frame_loop;

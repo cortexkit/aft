@@ -87,7 +87,7 @@ impl Readiness {
         }
     }
 
-    pub(super) async fn service(&self) -> Option<Arc<service::Service>> {
+    pub async fn service(&self) -> Option<Arc<service::Service>> {
         loop {
             let update = self.shared.updated.notified();
             tokio::pin!(update);
@@ -130,7 +130,7 @@ impl Readiness {
     }
 }
 
-pub(super) struct Startup {
+pub struct Startup {
     shared: Arc<Shared>,
     retain: bool,
 }
@@ -160,7 +160,7 @@ impl Drop for Startup {
     }
 }
 
-pub(super) fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness) {
+pub fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness) {
     let shared = Arc::new(Shared::new(State::Starting));
     let ready = Readiness {
         shared: shared.clone(),
@@ -178,13 +178,13 @@ pub(super) fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Re
 }
 
 impl Startup {
-    pub(super) fn start(
+    pub fn start(
         &self,
         storage_dir: &Path,
         relay: &Arc<GhRelay>,
         control: &Arc<readiness::DaemonControl>,
         end_notice: service::EndNotice,
-        #[cfg(test)] before_open: Option<Box<dyn FnOnce() + Send>>,
+        #[cfg(any(test, feature = "test-hooks"))] before_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let shared = self.shared.clone();
         let storage_dir = storage_dir.to_path_buf();
@@ -200,7 +200,7 @@ impl Startup {
                 let _entered = runtime.enter();
                 let mut opened =
                     service::OpenedStartup::open(&storage_dir, shared.owner.clone(), move || {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         if let Some(before_open) = before_open {
                             before_open();
                         }

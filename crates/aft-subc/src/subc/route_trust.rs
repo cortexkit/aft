@@ -28,7 +28,12 @@ impl BindTrust {
     }
 }
 
-pub(crate) fn trust_for_principal(principal: &Option<Principal>) -> BindTrust {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn bind_trust_sandbox_trust(trust: BindTrust) -> PrincipalTrust {
+    trust.sandbox_trust()
+}
+
+pub fn trust_for_principal(principal: &Option<Principal>) -> BindTrust {
     match principal {
         Some(Principal::Direct) => BindTrust::FirstParty,
         // Module renames are flag-days: the daemon registry refuses duplicate
@@ -97,7 +102,7 @@ fn reserved_module_is_first_party_on_harness(harness: &str, principal: &Option<P
         })
 }
 
-pub(crate) fn trust_for_bind(harness: &str, principal: &Option<Principal>) -> BindTrust {
+pub fn trust_for_bind(harness: &str, principal: &Option<Principal>) -> BindTrust {
     if harness_forces_untrusted(harness) {
         BindTrust::Untrusted
     } else if reserved_module_is_first_party_on_harness(harness, principal) {

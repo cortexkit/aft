@@ -431,6 +431,23 @@ def require_views_suite(entries: list[NextestEntry]) -> None:
     print(f"aft-subc views integration inventory lists {len(names)} tests.")
 
 
+def require_frame_loop_suite(entries: list[NextestEntry]) -> None:
+    families = (
+        "subc::drain::tests::",
+        "subc::edge_lifecycle_tests::",
+        "subc::keepalive::tests::",
+        "subc::route_bind_tests::",
+        "subc::run_scope::tests::",
+        "subc::scope_describe::watch_tests::",
+        "subc::tool_provider::ledger_edge_tests::",
+    )
+    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "frame_loop"}
+    missing = [family for family in families if not any(name.startswith(family) for name in names)]
+    if missing:
+        raise ValueError(f"aft-subc frame_loop integration inventory is missing families: {', '.join(missing)}")
+    print(f"aft-subc frame_loop integration inventory lists {len(names)} tests.")
+
+
 def verify_split_archives(
     lib_archive_path: str,
     bin_archive_path: str,
@@ -467,6 +484,7 @@ def verify_split_archives(
     require_shells_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
     require_tool_provider_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
     require_views_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
+    require_frame_loop_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
 
     lib_archive_all = parse_nextest_list(
         run_command(archive_command(lib_archive_path)),
@@ -863,6 +881,7 @@ require_health_status_suite(nextest_shardable_entries)
 require_shells_suite(nextest_shardable_entries)
 require_tool_provider_suite(nextest_shardable_entries)
 require_views_suite(nextest_shardable_entries)
+require_frame_loop_suite(nextest_shardable_entries)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None

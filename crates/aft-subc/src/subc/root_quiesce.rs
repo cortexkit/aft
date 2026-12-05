@@ -5,7 +5,7 @@ use super::*;
 /// Queue ignore-rule discovery for a rebind whose previous configure never
 /// published a matcher. The backend picks up the new matcher generation
 /// without waiting on a filesystem walk in the frame loop.
-pub(super) fn submit_ignore_rule_load(executor: &Executor, root_id: &ProjectRootId) {
+pub fn submit_ignore_rule_load(executor: &Executor, root_id: &ProjectRootId) {
     let request_id = format!(
         "subc-ignore-rule-load-{}",
         root_id.as_path().to_string_lossy()
@@ -23,12 +23,9 @@ pub(super) fn submit_ignore_rule_load(executor: &Executor, root_id: &ProjectRoot
     ));
 }
 
-#[cfg(test)]
-mod tests;
-
 // Runners reopen short-lived routes between steps. Keep the root warm across
 // those gaps instead of cancelling the work that the next step will need.
-pub(super) const GOODBYE_QUIESCE_GRACE: Duration = Duration::from_secs(60);
+pub const GOODBYE_QUIESCE_GRACE: Duration = Duration::from_secs(60);
 
 pub(super) fn has_live_route_bind(
     root: &ProjectRootId,
@@ -42,7 +39,7 @@ pub(super) fn has_live_route_bind(
 /// Deadlines live in the same loop-owned records as route admission. The loop
 /// consumes both bind receipts and expired deadlines; no timer task can fence
 /// a root after the loop has published its replacement route.
-pub(super) fn settle_goodbye_quiesces(
+pub fn settle_goodbye_quiesces(
     now: tokio::time::Instant,
     draining: bool,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
@@ -125,7 +122,7 @@ pub enum QuiescedLsp {
     LeaveForExitSweep,
 }
 
-pub(super) fn quiesce_unbound_root(
+pub fn quiesce_unbound_root(
     root_id: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: &Arc<Executor>,
@@ -217,7 +214,7 @@ pub(super) fn quiesce_root(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn quiesce_connection_roots(
+pub fn quiesce_connection_roots(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,

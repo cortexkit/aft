@@ -5,14 +5,14 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RunBudget {
-    deadline: Option<Instant>,
+    pub deadline: Option<Instant>,
     #[cfg(any(test, feature = "test-hooks"))]
-    now_for_test: Option<Instant>,
+    pub now_for_test: Option<Instant>,
 }
 
 impl RunBudget {
-    #[cfg(test)]
-    fn from_record(record: &subc_protocol::scope::ScopeRecord) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn from_record(record: &subc_protocol::scope::ScopeRecord) -> Self {
         Self::from_expires_at_ms(record.expires_at_ms)
     }
 
@@ -37,7 +37,7 @@ impl RunBudget {
     /// its completion wakes the owner as the launch reply promises. A
     /// foreground command blocks until it completes, and its wait is cut at
     /// the run's deadline.
-    pub(super) fn constrain_bash(
+    pub fn constrain_bash(
         &self,
         args: &mut serde_json::Map<String, Value>,
     ) -> Result<(), ErrorBody> {
@@ -74,85 +74,14 @@ impl RunBudget {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn budget(ms: Option<u64>) -> RunBudget {
-        let record = serde_json::from_value(json!({
-            "ref": "run-scope", "scope_epoch": 1, "kind": "worker",
-            "expires_at_ms": ms.map(|ms| {
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap().as_millis() as u64 + ms
-            })
-        }))
-        .unwrap();
-        RunBudget::from_record(&record)
-    }
-
-    #[test]
-    fn run_pty_is_refused_by_name() {
-        let mut args = json!({"pty": true}).as_object().unwrap().clone();
-        let error = budget(Some(5000)).constrain_bash(&mut args).unwrap_err();
-        assert_eq!(error.code, "run_pty_refused");
-        assert!(error.message.contains("codemode runs can't open a PTY"));
-    }
-
-    /// A background command outlives the program that started it, so its
-    /// completion must reach the owner: the run leaves the caller's wake
-    /// setting, and its timeout, as they are.
-    #[test]
-    fn run_background_keeps_its_completion_wake_and_timeout() {
-        let mut args = json!({"background": true, "timeout": 60000})
-            .as_object()
-            .unwrap()
-            .clone();
-        budget(Some(5000)).constrain_bash(&mut args).unwrap();
-        assert!(args.get("notify_on_completion").is_none());
-        assert!(args.get("block_to_completion").is_none());
-        assert_eq!(args["timeout"], 60000);
-        let mut quiet = json!({"background": true, "notify_on_completion": false})
-            .as_object()
-            .unwrap()
-            .clone();
-        budget(Some(5000)).constrain_bash(&mut quiet).unwrap();
-        assert_eq!(quiet["notify_on_completion"], false);
-    }
-
-    #[test]
-    fn run_timeout_is_clamped_to_remaining_time() {
-        let mut args = json!({"timeout": 5000}).as_object().unwrap().clone();
-        budget(Some(1000)).constrain_bash(&mut args).unwrap();
-        let timeout = args["timeout"].as_u64().unwrap();
-        assert!(timeout > 0 && timeout <= 1000, "{timeout}");
-        assert_eq!(args["block_to_completion"], true);
-        let mut shorter = json!({"timeout": 1}).as_object().unwrap().clone();
-        budget(Some(1000)).constrain_bash(&mut shorter).unwrap();
-        assert_eq!(shorter["timeout"], 1);
-    }
-
-    #[test]
-    fn run_missing_deadline_falls_back_only_for_timeout() {
-        let mut args = json!({"command": "sleep 1"}).as_object().unwrap().clone();
-        budget(None).constrain_bash(&mut args).unwrap();
-        assert!(args.get("timeout").is_none());
-        assert_eq!(args["block_to_completion"], true);
-        let mut pty = json!({"pty": true}).as_object().unwrap().clone();
-        assert_eq!(
-            budget(None).constrain_bash(&mut pty).unwrap_err().code,
-            "run_pty_refused"
-        );
-    }
-}
-
 pub struct RunScope {
     stamp: subc_protocol::scope::ScopeStamp,
     control: Arc<readiness::DaemonControl>,
     describe_lock: tokio::sync::Mutex<()>,
     saved_owner_proofs: codemode_owners::Proofs,
     budget: StdMutex<Option<RunBudget>>,
-    revoked: AtomicBool,
-    authorization: StdMutex<()>,
+    pub revoked: AtomicBool,
+    pub authorization: StdMutex<()>,
     /// Permission asks this run's calls left open with `access_pending`.
     /// They are withdrawn once the run's scope is confirmed ended.
     parked_asks: StdMutex<Vec<super::consent::ParkedAsk>>,
@@ -178,7 +107,7 @@ impl RunScope {
     }
 
     /// Serialize the final grant/dispatch decision with a scope-end notification.
-    pub(super) fn with_live_authority<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+    pub fn with_live_authority<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
         let _authorization = self
             .authorization
             .lock()
@@ -190,7 +119,7 @@ impl RunScope {
         }
     }
 
-    fn revoke(&self) {
+    pub fn revoke(&self) {
         let _authorization = self
             .authorization
             .lock()
@@ -311,15 +240,13 @@ impl RunScope {
 
 pub struct RunScopes {
     control: Arc<readiness::DaemonControl>,
-    scopes: records::Registry,
+    pub scopes: records::Registry,
     waits: budget_waits::BudgetWaits,
 }
 
 mod budget_waits;
 mod records;
 pub(super) use budget_waits::Ready;
-#[cfg(test)]
-mod budget_wait_tests;
 
 impl RunScopes {
     pub fn new(control: Arc<readiness::DaemonControl>) -> Self {
@@ -330,7 +257,7 @@ impl RunScopes {
         }
     }
 
-    pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
+    pub fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
         self.waits.cancel(route, corr)
     }
 
@@ -503,7 +430,7 @@ impl fmt::Debug for RunScope {
 }
 
 impl RunBudget {
-    pub(super) fn guard_pending(&self, pending: PendingResponse) -> PendingResponse {
+    pub fn guard_pending(&self, pending: PendingResponse) -> PendingResponse {
         let Some(deadline) = self.deadline else {
             return pending;
         };
@@ -573,94 +500,5 @@ impl RunScope {
             permission_budget: Arc::default(),
             registration: Default::default(),
         })
-    }
-}
-
-#[cfg(test)]
-mod lifetime_tests {
-    use super::*;
-
-    #[test]
-    fn authorization_lease_holds_the_revocation_lock_and_refuses_after_end() {
-        let scope = RunScope::for_test(None);
-        let (entered, started) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let applying = scope.clone();
-        let worker = std::thread::spawn(move || {
-            applying.with_live_authority(|| {
-                entered.send(()).unwrap();
-                released.recv().unwrap();
-            })
-        });
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
-        let locked = scope.authorization.try_lock().is_err();
-        release.send(()).unwrap();
-        assert!(worker.join().unwrap().is_some());
-        assert!(locked);
-        scope.revoke();
-        assert!(scope
-            .with_live_authority(|| panic!("ended authority must not be used"))
-            .is_none());
-    }
-
-    #[test]
-    fn confirmed_scope_end_invalidates_cached_run_budget() {
-        let scope = RunScope::for_test(None);
-        assert!(scope.cached_budget().is_ok());
-        scope.revoked.store(true, Ordering::Release);
-        assert_eq!(scope.cached_budget().unwrap_err().code, "run_scope_revoked");
-    }
-
-    #[test]
-    fn close_outcomes_are_definitive_only() {
-        use subc_protocol::{scope::ScopeStatus, session::ModuleControlResponseToModule};
-
-        for (status, epoch, synced, expected) in [
-            (ScopeStatus::Live, Some(1), true, false),
-            (ScopeStatus::Live, Some(2), true, false),
-            (ScopeStatus::Live, None, true, false),
-            (ScopeStatus::Ended, Some(1), true, true),
-            (ScopeStatus::NotLive, None, true, true),
-            (ScopeStatus::NotLive, None, false, false),
-        ] {
-            let reply = ModuleControlResponseToModule::ScopeDescribe {
-                status,
-                scope_epoch: epoch,
-                daemon_incarnation: "daemon".into(),
-                owner_synced: synced,
-                owner_configured: true,
-                scope: None,
-            };
-            assert_eq!(
-                super::super::scope_describe::describe_answer_ends_scope(&reply),
-                expected,
-                "{status:?}, {epoch:?}, synced={synced}"
-            );
-        }
-        assert!(!super::super::scope_describe::describe_answer_ends_scope(
-            &ModuleControlResponseToModule::CatalogUpdate {}
-        ));
-    }
-
-    #[test]
-    fn run_budget_cancels_pending_long_work() {
-        let cancel = JobCancellation::new();
-        let pending = PendingResponse::polling(
-            "run-inspect".into(),
-            "run".into(),
-            "inspect".into(),
-            Box::new(|_| None),
-        )
-        .with_cancellation(cancel.clone());
-        let mut pending = RunBudget {
-            deadline: Some(Instant::now()),
-            now_for_test: None,
-        }
-        .guard_pending(pending);
-        let response = (pending.poll)(&test_support::test_ctx())
-            .expect("expired run must resolve pending work");
-        assert!(!response.success);
-        assert_eq!(response.data["code"], "run_deadline_expired");
-        assert!(cancel.cancel_already_requested());
     }
 }

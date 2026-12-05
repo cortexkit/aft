@@ -92,8 +92,10 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         "watch-speech-generation".into(),
         true,
     );
-    let speech = crate::subc::speech_startup::Readiness::from_started_service_for_test(speech);
-    let (_handle, mut ended, worker) = start_for_speech(control.clone(), executor, runs, speech);
+    let ready =
+        crate::subc::speech_startup::Readiness::from_started_service_for_test(speech.clone());
+    let (handle, mut ended, worker) = start_for_speech(control.clone(), executor, runs, ready);
+    speech.set_end_notice(handle.speech_end_notice());
     turns().await;
     let scope = stamp(0);
     let task = spawn_scoped(&ctx, &root, &scope, "sleep 30");
@@ -666,6 +668,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             Some(TestGrantSweep { control, start }),
             None,
         );
+        service.set_end_notice(watch.0.speech_end_notice());
         (watch, hold_sweep)
     };
     let (first_control, first_pending, mut first_frames) =

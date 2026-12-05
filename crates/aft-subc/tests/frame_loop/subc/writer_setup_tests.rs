@@ -29,8 +29,8 @@ async fn deferred_setup_completion_notifies_shutdown_even_before_await() {
 
 #[test]
 fn unanswered_metrics_only_track_ingress_admitted_requests() {
-    let source = include_str!("frame_loop.rs");
-    let reader = include_str!("reader.rs");
+    let source = include_str!("../../../src/subc/frame_loop.rs");
+    let reader = include_str!("../../../src/subc/reader.rs");
     assert!(!reader.contains("tool_received"));
     let loop_source = source
         .split("async fn run_module_loop_with_task_scopes<")

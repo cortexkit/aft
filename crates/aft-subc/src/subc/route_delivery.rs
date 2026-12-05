@@ -141,7 +141,7 @@ fn is_worker(route: &RouteIdentity) -> bool {
 /// Reclamation can discard routes from several indexes. Reconcile policy
 /// from the authoritative table, including the root that may just have lost
 /// its last route.
-pub(super) fn sync_all_callgraph_refresh_policies(
+pub fn sync_all_callgraph_refresh_policies(
     executor: &Executor,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     additional_root: Option<&ProjectRootId>,

@@ -610,7 +610,7 @@ pub struct DispatchPathMetrics {
     pub(super) stall_stats: Arc<super::stall_watchdog::StallStats>,
     pub writer_queued: AtomicUsize,
     pub writer_active: AtomicBool,
-    pub(super) writer_saturation_count: AtomicU64,
+    pub writer_saturation_count: AtomicU64,
     root_broadcast_over_1mib_total: AtomicU64,
     pub status_push_compacted_total: AtomicU64,
     pub status_push_aggregate_limited_total: AtomicU64,
@@ -624,7 +624,7 @@ pub struct DispatchPathMetrics {
     pub held_bash_calls: super::drain::HeldBashCalls,
     pub step_order: Arc<super::step_order::StepOrder>,
     /// `bash_watch` calls a `tool.yield` can end early.
-    pub(super) watch_yields: super::call_yield::WatchYields,
+    pub watch_yields: super::call_yield::WatchYields,
     /// Test-only probe that learns when a bash call reaches its foreground
     /// wait. Production never installs one; integration tests wait on its
     /// `BashForegroundWait` event instead of sleeping past the spawn job.
@@ -928,7 +928,7 @@ impl DispatchPathMetrics {
         }
     }
 
-    pub(super) fn frame_loop_context(&self) -> String {
+    pub fn frame_loop_context(&self) -> String {
         let context = match self.frame_loop_phase.load(Ordering::Acquire) {
             0 => "phase=turn_work frame=none".to_string(),
             1 => "phase=select_wait frame=none".to_string(),
@@ -1516,7 +1516,7 @@ pub fn take_interactive_occupancy_logs_for_test() -> Vec<String> {
     INTERACTIVE_OCCUPANCY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
 
-pub(super) fn warn_slow_pending_binds(
+pub fn warn_slow_pending_binds(
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     executor: &Executor,
 ) {
@@ -4645,7 +4645,7 @@ pub fn build_health_report(
     )
 }
 
-pub(super) fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
+pub fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
     if let Some(Value::Object(metrics)) = report.metrics.as_mut() {
         metrics.insert("route_ownership_summary".into(), summary);
     }

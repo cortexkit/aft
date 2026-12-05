@@ -2,6 +2,42 @@
 
 use super::*;
 use crate::protocol::{BashCompletedFrame, BgTaskStatus, StatusChangedFrame};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+pub struct GateWrite<W> {
+    pub inner: W,
+    pub armed: Arc<AtomicBool>,
+    pub entered: Option<oneshot::Sender<()>>,
+    pub release: oneshot::Receiver<()>,
+    pub passed: bool,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for GateWrite<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.armed.load(Ordering::Acquire) && !self.passed {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            match Pin::new(&mut self.release).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => self.passed = true,
+            }
+        }
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub fn status_frame(seq: u64) -> PushFrame {
     status_frame_with_session(seq, None)
@@ -13,6 +49,10 @@ pub fn status_frame_with_session(seq: u64, session_id: Option<&str>) -> PushFram
         session_id: session_id.map(str::to_string),
         snapshot: json!({ "seq": seq }),
     })
+}
+
+pub fn completion_frame(task_id: &str) -> PushFrame {
+    completion_frame_with_session(task_id, "session-1")
 }
 
 pub fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFrame {

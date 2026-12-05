@@ -14,7 +14,7 @@ pub(super) struct Records {
 }
 
 #[derive(Default)]
-pub(super) struct Registry(Arc<StdMutex<Records>>);
+pub struct Registry(Arc<StdMutex<Records>>);
 
 impl Registry {
     pub(super) fn revoke(&self, stamp: &ScopeStamp) {
@@ -75,8 +75,8 @@ impl Registry {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(super) fn counts(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn counts(&self) -> (usize, usize) {
         let records = self.0.lock().unwrap();
         (records.live.len(), records.ended.len())
     }

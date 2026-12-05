@@ -10,8 +10,7 @@ const WRITING: u8 = 1;
 const WRITTEN: u8 = 2;
 const CANCELLED: u8 = 3;
 const RESERVED: u8 = 4;
-pub(super) const BIND_BUSY_MESSAGE: &str =
-    "too many requests are waiting for a route bind; retry shortly";
+pub const BIND_BUSY_MESSAGE: &str = "too many requests are waiting for a route bind; retry shortly";
 
 #[derive(Clone, Copy, Debug)]
 struct BindMeta {
@@ -34,7 +33,7 @@ struct PublicationState {
 }
 
 #[derive(Clone)]
-pub(super) struct AckPublication(Arc<PublicationState>);
+pub struct AckPublication(Arc<PublicationState>);
 
 impl fmt::Debug for AckPublication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -159,7 +158,7 @@ impl AckPublication {
     }
 }
 
-pub(super) enum ControlCompletion {
+pub enum ControlCompletion {
     ConfigureReady(RouteBindCompletion),
     AckWritten(RouteBindCompletion),
     AckCancelled(Box<ControlCompletion>),
@@ -215,14 +214,14 @@ struct PublicationEntry {
     metrics: Arc<DispatchPathMetrics>,
 }
 
-pub(super) struct BindReservation<'a> {
+pub struct BindReservation<'a> {
     egress: &'a A0Egress,
     route: RouteChannel,
     publication: AckPublication,
     committed: bool,
 }
 impl BindReservation<'_> {
-    pub(super) fn commit(mut self) -> AckPublication {
+    pub fn commit(mut self) -> AckPublication {
         self.committed = true;
         self.publication.clone()
     }
@@ -240,7 +239,7 @@ impl Drop for BindReservation<'_> {
     }
 }
 
-pub(super) struct A0Egress {
+pub struct A0Egress {
     pub(super) writer: WriterSender,
     completions: mpsc::Sender<ControlCompletion>,
     publications: StdMutex<HashMap<RouteChannel, PublicationEntry>>,
@@ -258,7 +257,7 @@ pub(super) struct WaiterGate {
 }
 
 impl A0Egress {
-    pub(super) fn new(writer: WriterSender, completions: mpsc::Sender<ControlCompletion>) -> Self {
+    pub fn new(writer: WriterSender, completions: mpsc::Sender<ControlCompletion>) -> Self {
         Self {
             writer,
             completions,
@@ -295,7 +294,7 @@ impl A0Egress {
     ) -> Option<std::sync::Weak<crate::gh_shim::manifest_sync::Worker>> {
         self.manifest_sync.as_ref().map(Arc::downgrade)
     }
-    pub(super) fn reserve(
+    pub fn reserve(
         &self,
         route: RouteChannel,
         ver: u8,
@@ -360,7 +359,7 @@ impl A0Egress {
             );
         }
     }
-    pub(super) fn cancel(&self, route: RouteChannel) {
+    pub fn cancel(&self, route: RouteChannel) {
         self.reject(route, ErrorBody::new("cancelled", "request cancelled"));
     }
     pub(super) fn supersede(&self, route: RouteChannel) {
@@ -1207,7 +1206,7 @@ mod ordering_tests {
         let (entered, entering) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let writer = spawn_writer_task(
-            crate::subc::bind_ack_fixup_tests::GateWrite {
+            crate::subc::test_support::GateWrite {
                 inner: socket,
                 armed: Arc::new(AtomicBool::new(true)),
                 entered: Some(entered),

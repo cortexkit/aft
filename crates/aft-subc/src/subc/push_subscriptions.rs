@@ -18,7 +18,7 @@ pub type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
 pub type RetryBuffer = HashMap<RouteChannel, VecDeque<(push::ReplayKey, PushFrame)>>;
 
 #[derive(Clone)]
-pub(super) struct PushSenders {
+pub struct PushSenders {
     pub(super) lossy_tx: mpsc::Sender<LossyPushEnvelope>,
     pub(super) reliable_tx: push::ReliableIngress,
     pub(super) lossy_overflow: Arc<push::LossyOverflow>,
@@ -26,13 +26,29 @@ pub(super) struct PushSenders {
     pub(super) fleet_status_client: FleetStatusClient,
 }
 
+#[cfg(feature = "test-hooks")]
+impl PushSenders {
+    pub fn new_for_test(
+        lossy_tx: mpsc::Sender<LossyPushEnvelope>,
+        reliable_tx: push::ReliableIngress,
+    ) -> Self {
+        Self {
+            lossy_tx,
+            reliable_tx,
+            lossy_overflow: Arc::default(),
+            lossy_seq: Arc::new(AtomicU64::new(0)),
+            fleet_status_client: FleetStatusClient::channel(1).0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BgSub {
-    pub(super) corr: u64,
-    pub(super) ver: u8,
-    pub(super) flags: Flags,
-    pub(super) root: ProjectRootId,
-    pub(super) session: String,
+    pub corr: u64,
+    pub ver: u8,
+    pub flags: Flags,
+    pub root: ProjectRootId,
+    pub session: String,
 }
 
 pub(super) fn insert_bg_subscription_index(

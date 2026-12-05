@@ -8,14 +8,14 @@ pub(super) const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct PendingDeferredSetups {
-    pub(super) count: AtomicUsize,
-    pub(super) changed: Notify,
+    pub count: AtomicUsize,
+    pub changed: Notify,
 }
 
-pub(super) struct PendingDeferredSetupGuard(Arc<PendingDeferredSetups>);
+pub struct PendingDeferredSetupGuard(Arc<PendingDeferredSetups>);
 
 impl PendingDeferredSetupGuard {
-    pub(super) fn new(count: Arc<PendingDeferredSetups>) -> Self {
+    pub fn new(count: Arc<PendingDeferredSetups>) -> Self {
         count.count.fetch_add(1, Ordering::SeqCst);
         Self(count)
     }
@@ -42,22 +42,22 @@ pub(super) enum DeferredSetupOutcome {
 }
 
 pub struct PendingSubcResponse {
-    pub(super) io_budget: Option<crate::bounded_io::Budget>,
-    pub(super) route: RouteChannel,
-    pub(super) corr: u64,
-    pub(super) flags: Flags,
-    pub(super) ver: u8,
+    pub io_budget: Option<crate::bounded_io::Budget>,
+    pub route: RouteChannel,
+    pub corr: u64,
+    pub flags: Flags,
+    pub ver: u8,
     pub root: ProjectRootId,
-    pub(super) session_id: String,
-    pub(super) bare_name: String,
-    pub(super) format_context: crate::subc_format::FormatContext,
-    pub(super) bind_trust: BindTrust,
+    pub session_id: String,
+    pub bare_name: String,
+    pub format_context: crate::subc_format::FormatContext,
+    pub bind_trust: BindTrust,
     pub pending: PendingResponse,
-    pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
-    pub(super) surface_downgraded: bool,
-    pub(super) phase_trace: PhaseTrace,
+    pub ledger_key: Option<crate::db::call_ledger::Key>,
+    pub surface_downgraded: bool,
+    pub phase_trace: PhaseTrace,
     /// When the deferred response was handed to the module loop.
-    pub(super) held_since: Instant,
+    pub held_since: Instant,
 }
 
 pub struct ResolvedSubcResponse {
@@ -70,7 +70,7 @@ pub struct PendingSubcResponses {
     pub(super) entries: Vec<PendingSubcResponse>,
     pub(super) dirty: bool,
     wake_generation: u64,
-    pub(super) next_deadline_poll: Option<Instant>,
+    pub next_deadline_poll: Option<Instant>,
     pub(super) minimum_poll_interval: Option<Duration>,
     pub(super) replies: deferred_reply::Delivery,
 }
@@ -102,7 +102,7 @@ impl PendingSubcResponses {
         }
     }
 
-    pub(super) fn register(&mut self, pending: PendingSubcResponse) {
+    pub fn register(&mut self, pending: PendingSubcResponse) {
         self.dirty = true;
         if let Some(interval) = pending.pending.poll_interval() {
             let due = Instant::now() + interval;
@@ -121,7 +121,7 @@ impl PendingSubcResponses {
         self.refresh_poll_interval();
     }
 
-    pub(super) fn poll_if_woken(
+    pub fn poll_if_woken(
         &mut self,
         executor: &Executor,
         wake: &crate::pending_response::DeferredResponseWake,
@@ -149,7 +149,7 @@ impl PendingSubcResponses {
         self.poll_ready(executor)
     }
 
-    pub(super) fn needs_deadline_poll(&self) -> bool {
+    pub fn needs_deadline_poll(&self) -> bool {
         self.timer_poll_interval().is_some()
     }
 
@@ -165,7 +165,7 @@ impl PendingSubcResponses {
             .min();
     }
 
-    pub(super) fn poll_ready(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
+    pub fn poll_ready(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
         let mut ready = Vec::new();
         let mut waiting = Vec::with_capacity(self.entries.len());
         for mut entry in self.entries.drain(..) {
@@ -193,7 +193,7 @@ impl PendingSubcResponses {
         ready
     }
 
-    pub(super) fn cancel_request(&mut self, route: RouteChannel, corr: u64) -> bool {
+    pub fn cancel_request(&mut self, route: RouteChannel, corr: u64) -> bool {
         let mut cancelled = false;
         self.entries.retain(|entry| {
             let keep = entry.route != route || entry.corr != corr;
@@ -225,7 +225,7 @@ impl PendingSubcResponses {
         self.drain_matching(executor, |entry| entry.route == route)
     }
 
-    pub(super) fn drain_on_shutdown(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
+    pub fn drain_on_shutdown(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
         self.drain_matching(executor, |_| true)
     }
 
@@ -273,10 +273,7 @@ impl PendingSubcResponses {
     /// cancelled. Read-only responses (`inspect`, LSP navigation) can be retried
     /// on the restarted module. Incremental deletes stop at a checkpoint and
     /// log their partial progress when their detailed terminal cannot be sent.
-    pub(super) fn drain_for_module_drain(
-        &mut self,
-        executor: &Executor,
-    ) -> Vec<ResolvedSubcResponse> {
+    pub fn drain_for_module_drain(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
         let mut resolved = Vec::with_capacity(self.entries.len());
         for mut entry in self.entries.drain(..) {
             if let Some(cancellation) = &entry.pending.cancellation {
@@ -298,8 +295,8 @@ impl PendingSubcResponses {
         resolved
     }
 
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }

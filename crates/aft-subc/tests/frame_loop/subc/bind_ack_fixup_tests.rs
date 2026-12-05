@@ -1,40 +1,5 @@
 use super::*;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
-pub(super) struct GateWrite<W> {
-    pub(super) inner: W,
-    pub(super) armed: Arc<AtomicBool>,
-    pub(super) entered: Option<oneshot::Sender<()>>,
-    pub(super) release: oneshot::Receiver<()>,
-    pub(super) passed: bool,
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for GateWrite<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if self.armed.load(Ordering::Acquire) && !self.passed {
-            if let Some(entered) = self.entered.take() {
-                let _ = entered.send(());
-            }
-            match Pin::new(&mut self.release).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(_) => self.passed = true,
-            }
-        }
-        Pin::new(&mut self.inner).poll_write(cx, bytes)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
+use test_support::GateWrite;
 
 fn bind(root: &Path, tool: bool, head: bool, epoch: u32, corr: u64) -> Frame {
     let request = {

@@ -17,7 +17,7 @@ pub struct DecodedFrame {
 }
 
 impl DecodedFrame {
-    pub(super) fn body(&self) -> Result<&Value, &serde_json::Error> {
+    pub fn body(&self) -> Result<&Value, &serde_json::Error> {
         self.parsed_body
             .get_or_init(|| serde_json::from_slice(&self.frame.body))
             .as_ref()

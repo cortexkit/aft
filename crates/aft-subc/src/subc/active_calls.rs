@@ -67,11 +67,11 @@ impl PersistentCancelSignal {
         self.cancel_once();
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
-    pub(super) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         // `enable()` REGISTERS this waiter before we read the flag, closing the
         // lost-wakeup window: `notify_waiters()` only wakes already-registered
         // waiters and stores no permit, so without enable() a `cancel()` firing

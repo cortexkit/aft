@@ -4,7 +4,7 @@ use super::*;
 
 /// Per-attempt handshake deadline. The initial attach loop has a separate total
 /// budget so a stalled peer cannot consume an unbounded supervisor launch window.
-pub(super) const AUTH_DEADLINE: Duration = Duration::from_secs(5);
+pub const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 const ATTACH_RETRY_BUDGET: Duration = Duration::from_secs(60);
 const ATTACH_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const ATTACH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -104,9 +104,9 @@ pub(super) fn run_subc_mode_on_runtime_thread(
                 QuiescedLsp::LeaveForExitSweep,
                 Some(dispatch_path_metrics),
                 using_registration,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 None,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 None,
             )
         })
@@ -221,7 +221,7 @@ pub fn run_subc_mode_for_test_with_response_body_limit(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AttachErrorClass {
+pub enum AttachErrorClass {
     Transient,
     Permanent,
 }
@@ -236,11 +236,11 @@ impl fmt::Display for AttachErrorClass {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct AttachRetryPolicy {
-    pub(super) budget: Duration,
-    pub(super) initial_backoff: Duration,
-    pub(super) max_backoff: Duration,
-    pub(super) jitter_percent: u64,
+pub struct AttachRetryPolicy {
+    pub budget: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub jitter_percent: u64,
 }
 
 const ATTACH_RETRY_POLICY: AttachRetryPolicy = AttachRetryPolicy {
@@ -252,7 +252,7 @@ const ATTACH_RETRY_POLICY: AttachRetryPolicy = AttachRetryPolicy {
 
 /// Retry only failures that can be caused by a daemon bounce or an interrupted
 /// handshake. Protocol and credential failures are permanent for this process.
-pub(super) fn classify_attach_error(error: &SubcError) -> AttachErrorClass {
+pub fn classify_attach_error(error: &SubcError) -> AttachErrorClass {
     let transient = match error {
         SubcError::Connect { source, .. } => is_transient_attach_io(source.kind()),
         SubcError::Auth { source, .. } => match source {
@@ -293,7 +293,7 @@ async fn connect_and_authenticate(
         .await
 }
 
-pub(super) async fn connect_and_authenticate_with_policy(
+pub async fn connect_and_authenticate_with_policy(
     connection_file_path: &Path,
     policy: AttachRetryPolicy,
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,

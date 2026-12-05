@@ -174,7 +174,7 @@ fn log_route_bind_rejection(code: &str, message: &str) {
     }
 }
 
-pub(super) async fn send_cached_health_response(
+pub async fn send_cached_health_response(
     tx: &WriterSender,
     frame: &Frame,
     shared_app: &App,

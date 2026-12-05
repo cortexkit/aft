@@ -37,6 +37,11 @@ name = "views"
 path = "tests/views/main.rs"
 required-features = ["test-hooks"]
 
+[[test]]
+name = "frame_loop"
+path = "tests/frame_loop/main.rs"
+required-features = ["test-hooks"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 

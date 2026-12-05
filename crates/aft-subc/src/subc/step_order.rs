@@ -413,7 +413,7 @@ fn shrink_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
 pub struct StepOrder {
     registry: Mutex<Registry>,
     changed: Notify,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     waiter_added: Notify,
 }
 
@@ -671,7 +671,7 @@ impl StepOrder {
                             }
                         }
                         Admission::Wait => {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-hooks"))]
                             self.waiter_added.notify_waiters();
                             continue;
                         }
@@ -883,8 +883,8 @@ impl StepOrder {
         self.finish_custody(root, key, Vec::new());
     }
 
-    #[cfg(test)]
-    pub(super) fn is_waiting(&self, route: RouteChannel, corr: u64) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_waiting(&self, route: RouteChannel, corr: u64) -> bool {
         self.registry
             .lock()
             .unwrap()
@@ -892,8 +892,8 @@ impl StepOrder {
             .contains_key(&(route, corr))
     }
 
-    #[cfg(test)]
-    pub(super) async fn wait_for_waiter(&self, route: RouteChannel, corr: u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn wait_for_waiter(&self, route: RouteChannel, corr: u64) {
         loop {
             let added = self.waiter_added.notified();
             if self.is_waiting(route, corr) {

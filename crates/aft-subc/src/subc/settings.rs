@@ -195,7 +195,7 @@ async fn report(
     Ok(())
 }
 
-pub(super) struct Session {
+pub struct Session {
     schema: Arc<Schema>,
     user: ApprovedUser,
     view: tokio::sync::Mutex<ConfigView>,

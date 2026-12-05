@@ -13,7 +13,7 @@ pub fn register_tool_callbacks() {
     );
 }
 
-pub(crate) fn register() {
+pub fn register() {
     register_tool_callbacks();
     crate::reader_floor::register_cache_hooks();
     crate::commands::configure::register_runtime_hooks();
@@ -163,9 +163,6 @@ mod tests {
             .starts_with("crate::reader_floor::register_cache_hooks();"));
     }
 }
-#[cfg(test)]
-#[path = "call_ledger_recovery_tests.rs"]
-mod call_ledger_recovery_tests;
 
 #[cfg(test)]
 #[path = "context_database_tests.rs"]

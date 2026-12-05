@@ -5,15 +5,15 @@ use super::*;
 /// Cadence for the loop's deadline-driven drain work (retry-buffer flush,
 /// bg-wake emission, maintenance submission). Checked at the top of every
 /// loop turn so busy select arms cannot starve it.
-pub(super) const DRAIN_TICK_PERIOD: Duration = Duration::from_millis(250);
+pub const DRAIN_TICK_PERIOD: Duration = Duration::from_millis(250);
 
 /// Keep reliable Push bursts from monopolizing the current-thread subc loop;
 /// any remaining must-deliver frames stay queued for the next loop turn.
-pub(super) const RELIABLE_PUSH_DRAIN_BUDGET: usize = 32;
+pub const RELIABLE_PUSH_DRAIN_BUDGET: usize = 32;
 
 /// Runs the `ModuleHello` → `HelloAck` sequence and the control/route loop.
 /// Stops on connection EOF, channel-0 Goodbye, or an executor response that requests whole-connection teardown.
-pub(super) async fn run_module_loop_with_task_scopes<R, W>(
+pub async fn run_module_loop_with_task_scopes<R, W>(
     mut read: R,
     mut write: W,
     connection_file_path: &Path,
@@ -29,8 +29,12 @@ pub(super) async fn run_module_loop_with_task_scopes<R, W>(
     connection_end_lsp: QuiescedLsp,
     runtime_metrics: Option<Arc<DispatchPathMetrics>>,
     using_registration: bool,
-    #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
-    #[cfg(test)] mut watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
+    #[cfg(any(test, feature = "test-hooks"))] standing_actor_override: Option<
+        Arc<standing::StandingActor>,
+    >,
+    #[cfg(any(test, feature = "test-hooks"))] mut watchdog_test: Option<
+        stall_watchdog::FrameLoopTestHooks,
+    >,
 ) -> Result<ModuleLoopExit, SubcError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -61,7 +65,7 @@ where
     }
     shared_app.set_subc_connection_file(connection_file_path.to_path_buf());
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let dispatch_path_metrics = watchdog_test
         .as_ref()
         .map(|hooks| Arc::clone(&hooks.metrics))
@@ -70,9 +74,9 @@ where
     let step_order = &dispatch_path_metrics.step_order;
     // Lives until this function returns, i.e. for the whole attached session,
     // including teardown. Dropping it stops the thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let watchdog_config = watchdog_test.as_mut().and_then(|hooks| hooks.config.take());
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let watchdog_config = None;
     let _stall_watchdog = spawn_stall_watchdog(
         &dispatch_path_metrics,
@@ -95,7 +99,7 @@ where
         Arc::clone(&executor),
         Arc::clone(&dispatch_path_metrics),
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(observer) = watchdog_test
         .as_ref()
         .and_then(|hooks| hooks.writer_setup.as_ref())
@@ -187,7 +191,7 @@ where
         &gh_relay,
         &control,
         scope_describes.speech_end_notice(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         watchdog_test
             .as_mut()
             .and_then(|hooks| hooks.before_speech_open.take()),
@@ -216,7 +220,7 @@ where
         standing::StandingActor::new(Arc::clone(&shared_app), Arc::clone(&executor))
             .with_startup_storage_dir(storage_dir),
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let standing_actor = standing_actor_override.unwrap_or(standing_actor);
     let standing_for_worker = Arc::clone(&standing_actor);
     let mut standing_startup_pending = true;
@@ -367,7 +371,7 @@ where
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
         dispatch_path_metrics.mark_frame_loop_step("logging::perf_tick", "", 0);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(hook) = watchdog_test
             .as_ref()
             .and_then(|hooks| hooks.before_turn_work.as_ref())
@@ -760,7 +764,7 @@ where
                     }
                 }
                 dispatch_path_metrics.mark_frame_loop_frame(&frame.frame);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(hooks) = watchdog_test.as_ref() {
                     (hooks.before_frame)();
                 }
@@ -2111,7 +2115,7 @@ where
 /// shutdown), so however the connection then ends, the exit is the clean one.
 /// Without that notice a lost connection stays the connection-lost exit, so
 /// the supervisor still respawns the module.
-pub(super) fn classify_connection_end(
+pub fn classify_connection_end(
     loop_result: Result<ModuleLoopExit, SubcError>,
     writer_result: Result<(), SubcError>,
     drain_announced: bool,

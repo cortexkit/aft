@@ -121,12 +121,15 @@ fn thalamus_harness_on_opencode_binds_like_the_direct_opencode_plugin() {
     let harness_module = trust_for_bind("opencode", &reserved("thalamus-harness"));
     assert_eq!(direct, BindTrust::FirstParty);
     assert_eq!(harness_module, BindTrust::FirstParty);
-    assert_eq!(harness_module.label(), direct.label());
+    assert_eq!(bind_trust_label(harness_module), bind_trust_label(direct));
     assert_eq!(
-        harness_module.allows_bash_observation(),
-        direct.allows_bash_observation()
+        bind_trust_allows_bash_observation(harness_module),
+        bind_trust_allows_bash_observation(direct)
     );
-    assert_eq!(harness_module.sandbox_trust(), direct.sandbox_trust());
+    assert_eq!(
+        bind_trust_sandbox_trust(harness_module),
+        bind_trust_sandbox_trust(direct)
+    );
 
     let result = ToolCallResult {
         text: "rendered text".to_string(),

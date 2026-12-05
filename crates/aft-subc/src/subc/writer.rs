@@ -7,9 +7,9 @@ use super::*;
 /// route loop indefinitely.
 pub(super) const CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(super) const WRITER_QUEUE_CAPACITY: usize = 256;
+pub const WRITER_QUEUE_CAPACITY: usize = 256;
 
-pub(super) fn spawn_writer_task<W>(
+pub fn spawn_writer_task<W>(
     mut write: W,
     mut rx: mpsc::Receiver<WriterFrame>,
     mut pong_rx: mpsc::Receiver<WriterFrame>,
@@ -125,7 +125,7 @@ pub struct FrameWriteTiming {
     write_started: Instant,
     write_started_cpu: Option<crate::clock::ThreadCpuSample>,
     write_finished: Instant,
-    pub(super) frame_bytes: usize,
+    pub frame_bytes: usize,
 }
 
 /// Encode one complete frame into the existing reusable buffer and write it
@@ -173,7 +173,7 @@ where
     }))
 }
 
-pub(super) async fn finish_writer_task(
+pub async fn finish_writer_task(
     mut writer_task: JoinHandle<Result<(), subc_transport::FrameIoError>>,
 ) -> Result<(), SubcError> {
     match tokio::time::timeout(exit_tail_remaining(), &mut writer_task).await {
