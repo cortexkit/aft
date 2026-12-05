@@ -35,6 +35,39 @@ macro_rules! value {
 const HELP: OptionSpec = OptionSpec::flag(&["--help", "-h"], "Show this help.");
 const JSON: OptionSpec = OptionSpec::flag(&["--json"], "Print JSON.");
 
+const PRUNE_LEGACY_DETAILS: &str =
+    "Deletes the index folders AFT used before version 0.64. AFT 0.64 and later
+keep all indexes in the data/ folder and never read the old ones.
+
+Without --yes, it only lists the folders and their sizes. Nothing is deleted.
+
+With --yes, it moves each folder into a .prune-legacy-<time> folder beside
+it, then deletes that folder. A folder that cannot be moved is skipped and
+listed with the reason. If a run stops early, the next run deletes what it
+left behind.
+
+It looks in the AFT storage folder (AFT_STORAGE_DIR, or the default) and in
+the cache folder set by storage.cache_dir, if there is one.
+
+It deletes views/, blobs/, callgraph/, index/, symbols/, artifact-owners/,
+migration/, semantic-batch-leases-v1/, everything in semantic/ except
+semantic/models/, and the callgraph/ folder inside each harness folder. It
+never deletes data/, the downloaded models in semantic/models/, your
+settings, your backups, or anything else.
+
+If a repository's meaning search has not finished its first fill, deleting
+the old indexes in semantic/ means its remaining chunks are embedded again
+instead of reused.
+
+AFT can keep running while this command runs.
+
+Exit codes: 0 done, 1 error, 2 wrong arguments, 3 refused (not an AFT
+storage folder, or another cleanup is running), 5 a folder was skipped.
+";
+
+const CLEAN_OLD_DETAILS: &str = "Explicit legacy exception: remove only views/, blobs/, callgraph/, semantic/, index/, symbols/ and inspect/ directly under the resolved, proven AFT storage root (aft.db or its owner marker). Harness folders and durable state are never selected. An active enrolled cache root on a separate device is required. Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup. The prompt lists the exact folders and sizes and requires delete, or explicit --yes.
+";
+
 pub struct Command {
     pub path: &'static str,
     synopsis: &'static str,
@@ -43,6 +76,9 @@ pub struct Command {
     operands: Operand,
     json_flag: Option<&'static str>,
     code: i32,
+    /// Longer explanation printed after the options, for commands that delete
+    /// data and must say exactly what they touch before anyone runs them.
+    details: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +106,7 @@ impl Command {
             operands: Operand::None,
             json_flag: None,
             code: 2,
+            details: "",
         }
     }
 
@@ -135,6 +172,9 @@ impl Command {
                 }
             }
             let _ = writeln!(text, "  {}", option.desc);
+        }
+        if !self.details.is_empty() {
+            let _ = write!(text, "\n{}", self.details);
         }
         text
     }
@@ -203,10 +243,10 @@ pub const COMMANDS: &[Command] = &[
     command!("cache", "<command> [--help|-h]", "Manage AFT caches."),
     command!("cache prune-legacy", "[options]", "Preview or remove index folders used before AFT 0.64.", options: &[
         OptionSpec::flag(&["--yes", "-y"], "Remove folders instead of previewing the removal."),
-    ]),
+    ], details: PRUNE_LEGACY_DETAILS),
     command!("cache clean-old", "[options]", "Remove old caches after moving them to a separate device.", options: &[
         OptionSpec::flag(&["--yes"], "Confirm removal without prompting."),
-    ]),
+    ], details: CLEAN_OLD_DETAILS),
     command!("sandbox-launch", "[options] -- <command> [args...]", "Run a command in a sandbox. Specify exactly one profile source.", options: &[
         value!("--profile-fd", "fd", "Read the sandbox profile from a file descriptor.", true),
         value!("--profile-file", "path", "Read the sandbox profile from a file.", true),
