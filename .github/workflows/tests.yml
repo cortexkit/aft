@@ -65,6 +65,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:
+  CARGO_INCREMENTAL: "0"
   # Keep the compiler cache server alive between build steps so its final
   # statistics cover the whole job instead of a newly started daemon.
   SCCACHE_IDLE_TIMEOUT: "0"
@@ -291,7 +292,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
@@ -354,7 +354,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
