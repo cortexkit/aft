@@ -52,7 +52,7 @@ use aft_base::{
     effective_path, environment, file_identity, fleet_status, gh_shim_paths, git_revision, harness,
     host_tool_names, list_envelope, list_surfaces, lock_diagnostics, log_ctx, log_redact, memory,
     pinned_dir, pinned_executable, policy_path, privacy_spawn, private_storage, process_identity,
-    process_spawn, project_content, protocol, secret, shell_format, storage_path, system_temp,
+    process_spawn, project_content, protocol, shell_format, storage_path, system_temp,
     task_temp_reads, tool_call_result, windows_path,
 };
 #[cfg(unix)]
@@ -76,6 +76,7 @@ use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
 use aft_index::{watcher_backend, watcher_filter};
 #[cfg(unix)]
 use aft_inspect::{inspect, lsp};
+use aft_net::secret;
 
 use bash_background::gh_ticket as gh_shim_ticket;
 
