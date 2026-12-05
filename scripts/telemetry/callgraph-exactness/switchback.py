@@ -64,13 +64,16 @@ def run_case(args, name, source, a_ref, b_ref):
     folder = args.results / name
     folder.mkdir()
     root, a, b, near = checkout_case(folder, source, a_ref, b_ref)
-    result = {"a": a, "b": b, "near": near, "runs": [], "completed": False}
+    result = {"a": a, "b": b, "near": near, "runs": [], "completed": False,
+              "graph_bytes_only": args.graph_bytes_only}
     runs = result["runs"]
     candidate = args.candidate
     store = folder / "store"
     a_cold = folder / "a-cold"
     a_reference_store = folder / "a-reference-store"
     near_store = folder / "near-store"
+    cold_mode, snapshot_mode = (("cold-graph", "snapshot-graph") if args.graph_bytes_only
+                                else ("cold-folded", "snapshot-folded"))
     exact = {"cold_build": False, "changed_paths": 0, "resolved": 0, "sites_resolved": 0}
 
     def discard(*paths):
@@ -102,21 +105,21 @@ def run_case(args, name, source, a_ref, b_ref):
         runs.append(refreshed(args, candidate, root, folder, "back", store, a, exact))
         # Use the same physical checkout visit on both sides. Unread text
         # members can carry inode-based keys rather than content hashes.
-        runs.append(probe(args, candidate, "cold-folded", root, a_reference_store, a_cold, args.threads))
+        runs.append(probe(args, candidate, cold_mode, root, a_reference_store, a_cold, args.threads))
         discard(a_reference_store)
         back = folder / "back-snapshot"
-        runs.append(probe(args, candidate, "snapshot-folded", root, store, back, args.threads, a_cold))
-        compare(a_cold, back)
+        runs.append(probe(args, candidate, snapshot_mode, root, store, back, args.threads, a_cold))
+        compare(a_cold, back, graph_only=args.graph_bytes_only)
         discard(a_cold, back)
         runs.append(refreshed(args, candidate, root, folder, "swap-back-to-b", store, b, exact))
         runs.append(refreshed(args, candidate, root, folder, "back-near", store, near,
                               {"cold_build": False, "changed_paths": 1}))
         near_cold = folder / "near-cold"
-        runs.append(probe(args, candidate, "cold-folded", root, near_store, near_cold, args.threads))
+        runs.append(probe(args, candidate, cold_mode, root, near_store, near_cold, args.threads))
         discard(near_store)
         near_out = folder / "near-snapshot"
-        runs.append(probe(args, candidate, "snapshot-folded", root, store, near_out, args.threads, near_cold))
-        compare(near_cold, near_out)
+        runs.append(probe(args, candidate, snapshot_mode, root, store, near_out, args.threads, near_cold))
+        compare(near_cold, near_out, graph_only=args.graph_bytes_only)
         discard(near_cold, near_out, store)
 
         result["completed"] = True
@@ -150,6 +153,7 @@ def main():
     parser.add_argument("--sample", type=int, default=3)
     parser.add_argument("--timeout-s", type=int, default=3600)
     parser.add_argument("--discard-artifacts", action="store_true", help="keep summaries but remove stores, checkouts, and compared artifacts")
+    parser.add_argument("--graph-bytes-only", action="store_true", help="compare every stored graph artifact without replaying queries or dead-code analysis")
     args = parser.parse_args()
     if args.timing_case and args.baseline is None:
         parser.error("--timing-case requires --baseline")

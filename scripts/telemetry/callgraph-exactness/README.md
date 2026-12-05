@@ -156,6 +156,10 @@ separately.
 For disk-constrained runs, use `--discard-artifacts` to retain the JSON
 summaries but discard stores, exports and checkouts as soon as the comparison
 no longer needs them. Both sides still compare all folded sections.
+`--graph-bytes-only` skips running graph queries and computing dead-code
+findings. It still compares
+the path and record columns, every decoded resolution, and the bytes of every
+folded section, and rejects missing or damaged reads.
 
 ## Knobs and evidence
 

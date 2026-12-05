@@ -258,7 +258,8 @@ def probe(args, binary, mode, root, store, out, threads, reference=None, changes
     env = {k: v for k, v in os.environ.items() if not k.startswith("AFT_")}
     env.update(AFT_CALLGRAPH_BUILD_CACHE_BYTES=str(args.build_cache_bytes),
                AFT_CALLGRAPH_SPILL_BYTES=str(args.spill_bytes))
-    if args.graph_only:
+    graph_only = getattr(args, "graph_only", False)
+    if graph_only:
         env["AFT_EXACTNESS_GRAPH_ONLY"] = "1"
     if flip:
         env["AFT_EXACTNESS_FLIP_SITE"] = "exactness_gate/service.ts"
@@ -281,7 +282,7 @@ def probe(args, binary, mode, root, store, out, threads, reference=None, changes
     row = {"mode": mode, "threads": threads, "seconds": elapsed, "exit_code": code, "command": command}
     if code == 0 and mode.startswith("step-"):
         row["step"] = json.loads((out / "step.json").read_text())
-    elif code == 0 and args.graph_only:
+    elif code == 0 and (graph_only or mode.endswith("-graph")):
         row["health"] = json.loads((out / "health.json").read_text())
         if mode == "refresh":
             row["incremental"] = "EXACTNESS incremental refresh published:" in (out / "probe.log").read_text()
