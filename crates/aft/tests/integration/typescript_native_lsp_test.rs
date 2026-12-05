@@ -20,6 +20,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -319,7 +320,10 @@ fn typescript_server_temp_directories_are_isolated() {
     let server = bin.join("typescript-language-server");
     write(
         &server,
-        "#!/bin/sh\nprintf 'server TMPDIR=%s\\n' \"$TMPDIR\" >&2\nexit 1\n",
+        "#!/bin/sh\n\
+         while [ -e .hold-tmpdir-report ]; do sleep 0.1; done\n\
+         printf '%s\\n' \"$TMPDIR\" > .server-tmpdir\n\
+         exit 1\n",
     );
     fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -333,20 +337,38 @@ fn typescript_server_temp_directories_are_isolated() {
         let file = root.join("src/main.ts");
         write(&root.join("tsconfig.json"), "{}");
         write(&file, "export const value = 1;\n");
+        // Force one inspect reply to arrive before the child reports TMPDIR.
+        // Inspect can run out of time waiting for startup without stopping it.
+        let hold = root.join(".hold-tmpdir-report");
+        if name == "second" {
+            write(&hold, "");
+        }
         let mut aft = spawn_configured(&root, std::slice::from_ref(&bin));
         let _ = aft.send(
             &json!({"id": "probe", "command": "inspect", "scope": file, "sections": ["diagnostics"]})
                 .to_string(),
         );
-        let (_, stderr) = aft.stderr_output();
-        // AFT also quotes the server's stderr inside its own exit log line, so
-        // take only the path token that follows the fake server's marker.
-        let server_tmp = stderr
-            .lines()
-            .find_map(|line| line.split("server TMPDIR=").nth(1))
-            .and_then(|rest| rest.split_whitespace().next())
-            .map(|token| token.trim_end_matches([')', ':', ',']).to_string())
-            .unwrap_or_else(|| panic!("the fake server never reported its TMPDIR: {stderr}"));
+        let report = root.join(".server-tmpdir");
+        if name == "second" {
+            assert!(!report.exists(), "child reported before the probe returned");
+            fs::remove_file(&hold).unwrap();
+        }
+        // Wait for the child's write, not an exit log from AFT. Closing AFT's
+        // stdin first can kill a child that has not written its report yet.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let server_tmp = loop {
+            match fs::read_to_string(&report) {
+                Ok(text) if text.ends_with('\n') => break text.trim_end_matches('\n').to_owned(),
+                Ok(_) => {} // The child has opened the file but not finished writing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("read {}: {error}", report.display()),
+            }
+            if Instant::now() >= deadline {
+                let (_, stderr) = aft.stderr_output();
+                panic!("the fake server never reported its TMPDIR for {name}: {stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let path = Path::new(&server_tmp);
         assert_eq!(
             path.parent()
@@ -367,6 +389,7 @@ fn typescript_server_temp_directories_are_isolated() {
             "server inherited AFT's own TMPDIR"
         );
         seen.push(server_tmp);
+        assert!(aft.shutdown().success());
     }
     assert_ne!(seen[0], seen[1], "two servers shared one temp folder");
 }

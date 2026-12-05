@@ -80,7 +80,7 @@ jsonc-parser = { version = "0.33", features = ["cst"] }
 rustc-demangle = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = { version = "=0.6.1", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "=0.6.1", features = ["background_threads_runtime_support", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = { version = "=0.6.1", features = ["stats"] }
 tikv-jemalloc-sys = "=0.6.1"
 
