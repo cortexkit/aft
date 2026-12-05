@@ -1,6 +1,7 @@
 //! Route fixtures shared by the library and integration harnesses.
 
 use super::*;
+use crate::protocol::{BashCompletedFrame, BgTaskStatus, StatusChangedFrame};
 
 pub fn status_frame(seq: u64) -> PushFrame {
     status_frame_with_session(seq, None)

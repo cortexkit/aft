@@ -413,7 +413,7 @@ fn status_push_watermarks_follow_channels_and_preserve_pending_latest() {
         "the still-live channel must reject the stale envelope"
     );
 
-    // Unsequenced callers do not participate in the ordering fence.
+    // An unsequenced update neither checks nor advances the channel's publication order.
     let published = statuses.published.clone();
     queue(&mut statuses, None, 0);
     for _ in 0..2 {

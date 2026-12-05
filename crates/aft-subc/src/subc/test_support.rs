@@ -12,10 +12,9 @@ pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::
     path
 }
 use super::*;
-use crate::protocol::BgTaskStatus;
 use crate::protocol::{
-    BashCompletedFrame, BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame,
-    ProgressFrame, StatusChangedFrame,
+    BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
+    StatusChangedFrame,
 };
 use serde_json::json;
 
