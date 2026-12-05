@@ -567,12 +567,42 @@ pub fn drain_inspect_events_for_generation(ctx: &AppContext, generation: u64) {
         if let Some(project_root) = ctx.config().project_root.clone() {
             // The inspect snapshot keys its project-scoped jobs by the
             // normalized root, so look the todos result up under the same form.
-            let todos = ctx.inspect_manager().latest_project_todos_count(
-                ctx.inspect_dir(),
-                crate::path_identity::canonicalize_normalized(&project_root),
-            );
-            ctx.update_status_bar_todos(todos);
+            ctx.refresh_background_status_bar_todos(|| {
+                ctx.inspect_manager().latest_project_todos_count(
+                    ctx.inspect_dir(),
+                    crate::path_identity::canonicalize_normalized(&project_root),
+                )
+            });
             ctx.signal_status_changed();
+        }
+    }
+}
+
+#[cfg(test)]
+mod inspect_status_tests {
+    use super::*;
+
+    #[test]
+    fn background_todo_sample_does_not_replace_a_newer_inspect_write() {
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        // Even a verified count that agrees with the last one supersedes a
+        // background sample that was already in flight.
+        for initial in [1, 2] {
+            ctx.refresh_background_status_bar_todos(|| Some(initial));
+            assert_eq!(ctx.status_bar_count_values().todos, Some(initial));
+
+            ctx.refresh_background_status_bar_todos(|| {
+                let sampled = Some(1);
+                // The request worker finishes inspect after the drain reads the
+                // old aggregate but before it writes the sampled count.
+                ctx.update_status_bar_todos(Some(2));
+                sampled
+            });
+
+            assert_eq!(ctx.status_bar_count_values().todos, Some(2));
         }
     }
 }
