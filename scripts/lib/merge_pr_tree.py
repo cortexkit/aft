@@ -31,6 +31,8 @@ class Trial:
             raise ValueError("trial CI branch cannot be the base branch")
         if not OID.fullmatch(head):
             raise ValueError("invalid pinned PR head")
+        local_vars = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).splitlines()
+        self.git_env = {key: value for key, value in os.environ.items() if key not in local_vars}
 
     def git(self, *args, cwd=None):
         gh = shlex.quote(os.path.abspath(os.environ["OPERATOR_GH"]))
@@ -38,7 +40,7 @@ class Trial:
         # with no PR-controlled hooks or inherited local checkout settings.
         result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
                                  "-c", f"credential.helper=!{gh} auth git-credential", *args],
-                                cwd=cwd or self.path, text=True, capture_output=True)
+                                cwd=cwd or self.path, env=self.git_env, text=True, capture_output=True)
         if result.returncode:
             raise ValueError(f"git {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
         return result.stdout.strip()
@@ -128,7 +130,7 @@ def main(args):
     try:
         trial = Trial(path, repo, pr, head, base, prefix)
         return getattr(trial, command)(*params) or 0
-    except (ValueError, KeyError, TypeError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
         prefix = "WARNING - could not delete trial CI branch" if command == "cleanup" else "REFUSED"
         print(f"merge-pr: {prefix} - {error}", file=sys.stderr)
         return 1

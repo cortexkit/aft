@@ -103,7 +103,7 @@ def main(head: str, *, report_pending: bool = False, repo: str | None = None,
                             pending=pending if report_pending else None, required_workflows=required_workflows)
     except ValueError as error:
         target = f" in {repo}" if repo and repo.casefold() != "cortexkit/aft" else ""
-        problems = [f"could not verify all workflow runs for head {head}{target}: {error}"]
+        problems = [f"could not verify all workflow runs for head {head}: {error}{target}"]
     for problem in problems:
         print(f"merge-pr: REFUSED - {problem}", file=sys.stderr)
     if problems:

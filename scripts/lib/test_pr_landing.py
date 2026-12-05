@@ -189,17 +189,18 @@ if '/actions/runs?' in endpoint:
     answer([{'total_count': total, 'workflow_runs': [{'head_sha': sha, **run} for run in page]}
             for page in pages], s.get('legacy_listing_exit_code', 0))
 if endpoint.endswith('/check-runs?per_page=100'):
+    check_head = endpoint.split('/')[4]
     if '--slurp' in a:
         status = s.get('findings_conclusion', 'failure')
         if s.get('findings_polls', 0) > 2: status = s.get('rerun_conclusion', 'success')
         answer([{'check_runs': [{'name': 'review-findings', 'app': {'slug': 'github-actions'},
-                                'head_sha': head(), 'status': 'completed', 'conclusion': status,
+                                'head_sha': check_head, 'status': 'completed', 'conclusion': status,
                                 'check_suite': {'id': 74}}]}])
     s['greptile_polls'] = s.get('greptile_polls', 0) + 1
     pending = s.get('greptile_never_completes', False) or s['greptile_polls'] <= s.get('greptile_pending_polls', 0)
     persist()
     answer({'check_runs': [{'name': 'Greptile Review', 'app': {'slug': 'greptile-apps'},
-                            'head_sha': head(), 'status': 'in_progress' if pending else 'completed',
+                             'head_sha': check_head, 'status': 'in_progress' if pending else 'completed',
                             'conclusion': None if pending else s.get('greptile_conclusion', 'success')}]})
 # Fields this fake can answer, all real fields of GitHub's PullRequest type.
 PULL_REQUEST_FIELDS = {'id', 'number', 'state', 'headRefOid', 'baseRefName', 'isMergeQueueEnabled',
@@ -223,13 +224,13 @@ if 'graphql' in a:
         answer({'data': {'repository': {'branchProtectionRules': {'pageInfo': {'hasNextPage': False},
                 'nodes': s.get('classic_release_rules', [])}}}})
     if 'pullRequest(' in q:
-        assert f'owner={repo.split("/")[0]}' in a and f'repo={repo.split("/")[1]}' in a, a
         # GitHub rejects the whole query when a selected field does not exist
         # (for example the REST-only `mergeable_state`); answer the same way.
         for field in pull_request_fields(q):
             if field not in PULL_REQUEST_FIELDS:
                 print(f"gh: Field '{field}' doesn't exist on type 'PullRequest'", file=sys.stderr)
                 sys.exit(1)
+        assert f'owner={repo.split("/")[0]}' in a and f'repo={repo.split("/")[1]}' in a, a
     if 'reviewThreads' in q:
         unresolved = s.get('unresolved', 0)
         if s.get('unresolved_after_admission') and s.get('admitted'): unresolved = 1
@@ -556,6 +557,13 @@ class FleetMergeTests(PRFixture):
         self.assertIn("REFUSED - GitHub request failed: HTTP 503", result.stderr)
         self.assertEqual(self.merges(), [])
 
+    def test_ack_findings_flag_takes_precedence_over_the_old_environment_variable(self):
+        self.write_state(findings=True)
+        result = self.merge("--ack-findings", "resolved in review", env={"AFT_MERGE_PR_ACK_FINDINGS": "old reason"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("acknowledged by maintainer: resolved in review", result.stdout)
+        self.assertNotIn("old reason", result.stdout)
+
     def test_outside_workflow_rename_requires_named_acknowledgement(self):
         self.write_state(source_repo="fork/repo", author_permission="admin", file_count=2, file_pages=[
             [{"filename": "src/main.rs"}], [{"filename": "ci.yml", "previous_filename": ".github/workflows/ci.yml"}]])
@@ -759,6 +767,13 @@ with pathlib.Path(os.environ['PR_TEST_STATE']).with_suffix('.calls').open('a') a
         result = self.merge()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("merged-tree CI cannot be combined with merge_method 'squash'", result.stderr)
+        self.assert_cleaned()
+
+    def test_trial_ci_cannot_bypass_enabled_queue(self):
+        self.write_state(queue=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("merged-tree CI cannot bypass enabled queue protection", result.stderr)
         self.assert_cleaned()
 
 
