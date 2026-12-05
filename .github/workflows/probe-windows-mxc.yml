@@ -1,0 +1,31 @@
+name: Probe Windows MXC
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Build and run the ProcessContainer probe
+        run: ./probes/windows-mxc/run.ps1
+        env:
+          MXC_TELEMETRY_COMPONENT_PATH: ''
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: windows-mxc-probe
+          path: ${{ runner.temp }}/mxc-results/
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,92 @@
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$results = Join-Path $env:RUNNER_TEMP 'mxc-results'
+$scratch = Join-Path $env:RUNNER_TEMP 'mxc-probe'
+New-Item -ItemType Directory -Force $results, $scratch | Out-Null
+
+function Download-Checked($Url, $Name, $Sha256) {
+    $file = Join-Path $scratch $Name
+    Invoke-WebRequest -Uri $Url -OutFile $file -TimeoutSec 120
+    $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+    if ($actual -ne $Sha256) { throw "SHA256 mismatch for ${Name}: got $actual, expected $Sha256" }
+    Write-Host "$Name SHA256 $actual"
+    return $file
+}
+
+function Require-NativeSuccess($Step) {
+    if ($LASTEXITCODE -ne 0) { throw "$Step exited $LASTEXITCODE" }
+}
+
+Start-Transcript -Path (Join-Path $results 'runner.txt')
+try {
+    $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $product = (Get-CimInstance Win32_OperatingSystem)
+    $build = [int]$os.CurrentBuildNumber
+    $ubr = [int]$os.UBR
+    Write-Host "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion architecture=$env:RUNNER_ARCH"
+    Write-Host "OS=$($product.Caption) DisplayVersion=$($os.DisplayVersion) Build=$build.$ubr ProductType=$($product.ProductType)"
+    $floor = @{26100 = 9278; 26200 = 9278; 26300 = 9550; 28000 = 2804}
+    if ($product.ProductType -ne 1 -or $env:RUNNER_ARCH -ne 'ARM64' -or
+        -not $floor.ContainsKey($build) -or $ubr -lt $floor[$build]) {
+        throw 'This runner does not match an ARM64 Windows 11 build listed in the MXC ProcessContainer support table.'
+    }
+
+    # Use the image's existing Rust/MSVC tools, without a rustup download.
+    $toolchain = 'stable-aarch64-pc-windows-msvc'
+    rustup run $toolchain rustc -vV
+    Require-NativeSuccess 'rustc -vV'
+    rustup run $toolchain cargo --version
+    Require-NativeSuccess 'cargo --version'
+
+    $sdk = Download-Checked 'https://codeload.github.com/microsoft/mxc/zip/refs/tags/v1.2.0' `
+        'mxc-v1.2.0.zip' '1390a10090e9eaf974212d493d015a29cd25331fb141398dbc5203a23f2d61f1'
+    Expand-Archive -LiteralPath $sdk -DestinationPath $scratch
+    $git = Download-Checked 'https://github.com/git-for-windows/git/releases/download/v2.98.0-rc0.windows.1/PortableGit-2.98.0-rc0-arm64.7z.exe' `
+        'PortableGit-2.98.0-rc0-arm64.7z.exe' '9322a267d121d855433e1031a5194afcf327f77cadf53a8faf85ccd5b9e80971'
+    $gitDir = Join-Path $scratch 'git'
+    New-Item -ItemType Directory $gitDir | Out-Null
+    & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$gitDir" $git
+    Require-NativeSuccess 'Git for Windows extraction'
+    Push-Location $gitDir
+    try {
+        .\post-install.bat
+        Require-NativeSuccess 'PortableGit post-install'
+    } finally {
+        Pop-Location
+    }
+    & (Join-Path $gitDir 'cmd\git.exe') --version
+    Require-NativeSuccess 'Git for Windows host control'
+    & (Join-Path $gitDir 'bin\bash.exe') --version
+    Require-NativeSuccess 'Bash host control'
+
+    # Compile an example of the checked source release with its existing lockfile.
+    $source = Join-Path $scratch 'mxc-1.2.0\src'
+    Copy-Item -Recurse (Join-Path $PSScriptRoot 'aft-mxc-probe') (Join-Path $source 'mxc-sdk\examples\aft-mxc-probe')
+    Push-Location $source
+    try {
+        $env:MXC_TELEMETRY_COMPONENT_PATH = ''
+        if ([Environment]::GetEnvironmentVariable('MXC_TELEMETRY_COMPONENT_PATH') -cne '') {
+            throw 'The build must set the telemetry component path to empty, not leave it unset.'
+        }
+        Write-Host 'MXC_TELEMETRY_COMPONENT_PATH is set to the empty string.'
+        rustup run $toolchain cargo build --locked -p mxc-sdk --example aft-mxc-probe --target aarch64-pc-windows-msvc -j 2
+        Require-NativeSuccess 'MXC SDK source build'
+    } finally {
+        Pop-Location
+    }
+
+    $binDir = Join-Path $scratch 'bin'
+    New-Item -ItemType Directory $binDir | Out-Null
+    $probe = Join-Path $binDir 'aft-mxc-probe.exe'
+    Copy-Item (Join-Path $source 'target\aarch64-pc-windows-msvc\debug\examples\aft-mxc-probe.exe') $probe
+    $probeLog = Join-Path $results 'probe.txt'
+    & $probe run $scratch $gitDir *> $probeLog
+    $probeExit = $LASTEXITCODE
+    Get-Content $probeLog
+    if ($probeExit -ne 0) { throw "MXC ProcessContainer probe exited $probeExit" }
+} catch {
+    Write-Host ($_ | Out-String)
+    throw
+} finally {
+    Stop-Transcript
+}
