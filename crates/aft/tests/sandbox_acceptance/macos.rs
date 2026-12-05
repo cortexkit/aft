@@ -26,7 +26,7 @@ fn fixture_host() -> String {
 }
 
 fn account_home() -> PathBuf {
-    aft_base::worker_jail_canary::account_home()
+    aft_github::worker_jail_canary::account_home()
         .expect("resolve the Mac mini runner's account home from the password database")
 }
 

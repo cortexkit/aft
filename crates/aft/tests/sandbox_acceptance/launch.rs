@@ -119,7 +119,7 @@ impl Shell {
             );
             // Use a disposable account home for profiles that prepare a home
             // canary. Linux Standard workers defer their marker to bubblewrap.
-            let plan = aft_base::worker_jail_canary::with_test_preparation_home(
+            let plan = aft_github::worker_jail_canary::with_test_preparation_home(
                 &self.account,
                 canary_reads,
                 || {

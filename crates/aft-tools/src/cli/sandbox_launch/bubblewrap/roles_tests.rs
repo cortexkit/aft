@@ -36,11 +36,13 @@ impl Roles {
         let task_private = session.join("auth-token");
         let hard_dir = checkout.join("configured-private");
         let credential = checkout.join(".netrc");
-        let local_canary = aft::worker_jail_canary::prepare(&store.join("daemon-home")).unwrap();
-        let account_canary = aft::worker_jail_canary::prepare(&base.join("account-home")).unwrap();
+        let local_canary =
+            aft_github::worker_jail_canary::prepare(&store.join("daemon-home")).unwrap();
+        let account_canary =
+            aft_github::worker_jail_canary::prepare(&base.join("account-home")).unwrap();
         let canaries = [local_canary, account_canary]
             .into_iter()
-            .map(|dir| dir.join(aft::worker_jail_canary::CANARY_FILE))
+            .map(|dir| dir.join(aft_github::worker_jail_canary::CANARY_FILE))
             .collect::<Vec<_>>();
         for path in [&target, &io] {
             fs::create_dir_all(path).unwrap();
@@ -304,7 +306,7 @@ fn bwrap_roles_live_standard_shim_finds_the_uid_marker_after_env_clear() {
     let f = Roles::new(root.path(), true);
     let mut profile = f.profile;
     profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
-    let marker = aft::worker_jail_canary::prepare_linux_standard().unwrap();
+    let marker = aft_github::worker_jail_canary::prepare_linux_standard().unwrap();
     let output = launch(&launcher, &profile)
         .current_dir(f.checkout)
         .env("HOME", "/proc")

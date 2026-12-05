@@ -263,7 +263,7 @@ pub(super) fn build_relaxed_profile(
     let worker_gh_fence = if !jailed {
         stores
             .read_allow
-            .extend(crate::worker_jail_canary::prepare_homes(home, false)?);
+            .extend(aft_github::worker_jail_canary::prepare_homes(home, false)?);
         None
     } else {
         // The Linux launcher installs its marker only after bubblewrap can
@@ -272,13 +272,13 @@ pub(super) fn build_relaxed_profile(
         let fence = crate::sandbox_profile::WorkerGhFence::Unenforced;
         #[cfg(not(target_os = "linux"))]
         let fence = {
-            let dirs = crate::worker_jail_canary::prepare_homes(home, true)?;
+            let dirs = aft_github::worker_jail_canary::prepare_homes(home, true)?;
             read_deny.extend(dirs.iter().cloned());
             write_deny.extend(dirs.iter().cloned());
             crate::sandbox_profile::WorkerGhFence::Canary {
                 paths: dirs
                     .iter()
-                    .map(|dir| dir.join(crate::worker_jail_canary::CANARY_FILE))
+                    .map(|dir| dir.join(aft_github::worker_jail_canary::CANARY_FILE))
                     .collect(),
             }
         };

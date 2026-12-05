@@ -347,7 +347,7 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
                         || (mode == SandboxMode::Standard
                             && (!worker || !cfg!(target_os = "linux"))),
                 );
-                let plan = crate::worker_jail_canary::with_test_preparation_home(
+                let plan = aft_github::worker_jail_canary::with_test_preparation_home(
                     &account,
                     canary_reads,
                     || resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io),

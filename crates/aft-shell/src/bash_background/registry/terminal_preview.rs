@@ -9,7 +9,7 @@ pub(super) fn append_bash_output_envelope(
     output: &mut String,
     notice_blob_lines: Option<usize>,
 ) -> Option<ListEnvelope> {
-    use crate::list_surfaces::bash;
+    use aft_index::list_surfaces::bash;
 
     let total = cache.compression_input_line_count?;
     if let TerminalOutputKind::PlainBlob { shown_lines } = cache.kind {

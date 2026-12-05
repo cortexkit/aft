@@ -215,7 +215,7 @@ fn prepare_inner(mut profile: SandboxProfile, snapshot: &Snapshot) -> InnerProfi
 
 fn prepare_standard_worker_fence(profile: &mut SandboxProfile) -> Result<(), String> {
     if profile.mode == SandboxMode::Standard && profile.worker_jail {
-        let marker = aft_base::worker_jail_canary::prepare_linux_standard()?;
+        let marker = aft_github::worker_jail_canary::prepare_linux_standard()?;
         match &mut profile.worker_gh_fence {
             Some(WorkerGhFence::Canary { paths }) => {
                 if !paths.contains(&marker) {
