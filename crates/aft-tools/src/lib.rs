@@ -67,6 +67,7 @@ mod boundary_source_guard_tests;
 #[cfg(all(test, unix))]
 pub(crate) use aft_base::agent_commands;
 pub(crate) use aft_engine::agent_child_env;
+pub(crate) use aft_engine::alert_state;
 // The `aft` binary installs its allocator; the library sets the operation
 // labels it attributes allocations to.
 pub(crate) use aft_base::alloc_trace;
