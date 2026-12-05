@@ -31,6 +31,9 @@
 # Defaults to the current repository. Policy is read from .github/merge-pr.json
 # on its default branch, never from the PR. Without the file, the base is main,
 # the script waits for Greptile, and the head must settle for five minutes.
+# For merged-tree CI, required workflows must run on pushes to the configured
+# trial branch prefix. These pushes run PR code, so do not give them privileges
+# they would not have on a normal PR.
 # Optional wait overrides (seconds): --review-wait-seconds, --review-poll-seconds,
 # --review-absent-grace-seconds, --mergeable-timeout-seconds, --mergeable-poll-seconds,
 # --queue-confirm-timeout-seconds, --queue-confirm-poll-seconds, --legacy-ci-timeout-seconds.
