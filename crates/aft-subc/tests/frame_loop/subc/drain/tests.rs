@@ -52,10 +52,8 @@ fn deadline_handoff_cannot_be_reclaimed_by_poll_or_promotion() {
 
 #[test]
 fn census_line_lists_counts_and_oldest_age_per_kind() {
-    let mut census = HeldRequestCensus {
-        control_requests: 1,
-        ..HeldRequestCensus::default()
-    };
+    let mut census = HeldRequestCensus::default();
+    census.control_requests = 1;
     census.add("bash:wait", Some(Duration::from_millis(12_300)));
     census.add("bash:wait", Some(Duration::from_millis(400)));
     census.add("bg_events", None);

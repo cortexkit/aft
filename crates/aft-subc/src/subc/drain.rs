@@ -773,7 +773,7 @@ struct HeldKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeldRequestCensus {
     kinds: BTreeMap<String, HeldKind>,
-    control_requests: usize,
+    pub control_requests: usize,
 }
 
 impl HeldRequestCensus {

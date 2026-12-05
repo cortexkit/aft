@@ -14,7 +14,7 @@ pub(super) const RELIABLE_WRITER_RETRY_MAX_BACKOFF: Duration = Duration::from_mi
 pub(super) const COMPLETED_TASK_SUPPRESSION_MAX: usize = 4096;
 
 pub(super) type PushEnvelope = (ProjectRootId, PushFrame);
-pub(super) type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
+pub type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
 pub type RetryBuffer = HashMap<RouteChannel, VecDeque<(push::ReplayKey, PushFrame)>>;
 
 #[derive(Clone)]
@@ -26,13 +26,29 @@ pub struct PushSenders {
     pub(super) fleet_status_client: FleetStatusClient,
 }
 
+#[cfg(feature = "test-hooks")]
+impl PushSenders {
+    pub fn new_for_test(
+        lossy_tx: mpsc::Sender<LossyPushEnvelope>,
+        reliable_tx: push::ReliableIngress,
+    ) -> Self {
+        Self {
+            lossy_tx,
+            reliable_tx,
+            lossy_overflow: Arc::default(),
+            lossy_seq: Arc::new(AtomicU64::new(0)),
+            fleet_status_client: FleetStatusClient::channel(1).0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BgSub {
-    pub(super) corr: u64,
-    pub(super) ver: u8,
-    pub(super) flags: Flags,
-    pub(super) root: ProjectRootId,
-    pub(super) session: String,
+    pub corr: u64,
+    pub ver: u8,
+    pub flags: Flags,
+    pub root: ProjectRootId,
+    pub session: String,
 }
 
 pub(super) fn insert_bg_subscription_index(

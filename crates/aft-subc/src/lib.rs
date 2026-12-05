@@ -89,8 +89,6 @@ pub(crate) use aft_base::storage_path;
 pub(crate) use aft_base::subc_config;
 pub(crate) use aft_base::task_temp_reads;
 pub(crate) use aft_base::task_watch_lines;
-#[cfg(test)]
-pub(crate) use aft_base::task_watches;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use aft_base::test_allocations;
 #[cfg(test)]
@@ -131,8 +129,6 @@ pub(crate) use aft_engine::engram_catalog;
 pub(crate) use aft_engine::exec_remote;
 pub(crate) use aft_engine::executor;
 pub(crate) use aft_engine::file_read_exact;
-#[cfg(test)]
-pub(crate) use aft_engine::fs_lock;
 pub(crate) use aft_engine::gh_shim;
 pub(crate) use aft_engine::gh_shim_relay;
 pub(crate) use aft_engine::gh_shim_speech;
@@ -193,12 +189,6 @@ pub(crate) use aft_tools::{
 
 #[cfg(test)]
 pub(crate) use aft_tools::tools_test_support::{self, test_app, test_context};
-// The same fake LSP builder is used by the facade integration harness.
-#[cfg(test)]
-use test_support as test_helpers;
-#[cfg(test)]
-#[path = "../../aft/tests/helpers/fake_lsp.rs"]
-pub(crate) mod fake_lsp_test_helper;
 
 #[cfg(test)]
 mod allocator_tests {

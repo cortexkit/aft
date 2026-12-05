@@ -3,8 +3,6 @@
 
 use super::*;
 use crate::bash_background::scoped_tasks::{Running, Selector};
-#[cfg(test)]
-use aft_engine::test_bridge::bash_remote::{remote_running, running, COMMAND_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub(super) const CAPABILITY: &str = "scope-background-tasks/v1";
@@ -138,7 +136,7 @@ impl Observation {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
-    scope: Selector,
+    pub scope: Selector,
 }
 
 #[derive(Debug, Serialize)]

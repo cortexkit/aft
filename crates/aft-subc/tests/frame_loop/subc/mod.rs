@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::context::{App, AppContext, Executor};
 use crate::executor::{JobCancellation, Lane};
-use crate::fleet_status::FleetStatusClient;
 use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 use crate::run_tool_call::{PhaseTrace, ToolCallResult};
@@ -51,14 +50,14 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use aft_subc::testing::{
-    self as consent_fixtures, access_grants, persistence, readiness, remote_policy,
-};
+use aft_subc::testing::{self as consent_fixtures, persistence, readiness};
+#[cfg(unix)]
+use aft_subc::testing::{access_grants, remote_policy};
 
-#[path = "../../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
+use crate::fake_lsp_test_helper as fake_lsp;
 #[allow(dead_code)]
 #[path = "../../../src/subc/test_support.rs"]
+mod shared_test_support;
 mod test_support;
 
 mod active_calls_tests;

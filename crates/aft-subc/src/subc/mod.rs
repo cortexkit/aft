@@ -247,10 +247,6 @@ pub use registration::AdoptedRegistration;
 
 mod gh_relay_wait;
 
-#[cfg(test)]
-#[path = "../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
-
 mod active_calls;
 #[cfg(test)]
 mod admission_mechanism_tests;

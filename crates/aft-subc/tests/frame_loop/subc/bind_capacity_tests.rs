@@ -70,13 +70,7 @@ async fn exhausted_bind(tool: bool, completion_capacity: bool) {
     .unwrap();
     let (lossy_tx, _lossy) = mpsc::channel(8);
     let (reliable_tx, _reliable) = push::ReliableIngress::channel(Arc::default());
-    let senders = PushSenders {
-        lossy_tx,
-        reliable_tx,
-        lossy_overflow: Arc::default(),
-        lossy_seq: Arc::new(AtomicU64::new(0)),
-        fleet_status_client: FleetStatusClient::channel(1).0,
-    };
+    let senders = PushSenders::new_for_test(lossy_tx, reliable_tx);
     let mut live = HashMap::new();
     let mut pending = HashMap::new();
     let mut installed = HashMap::new();
