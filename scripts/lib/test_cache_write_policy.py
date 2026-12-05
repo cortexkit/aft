@@ -328,6 +328,61 @@ class WorkspaceFreshnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing successful Cargo freshness evidence"):
             workspace_cache.verify(map(json.dumps, [finished]), expected)
 
+    def test_invalidate_removes_only_changed_packages_in_both_fingerprint_layouts(self):
+        unit = "0123456789abcdef"
+        for layout in ("legacy", "cargo-1.100"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "target"
+                profile = target / "x86_64-pc-windows-msvc" / "debug"
+                if layout == "legacy":
+                    changed = profile / ".fingerprint" / f"aft-base-{unit}"
+                    unchanged = profile / ".fingerprint" / f"aft-base-extra-{unit}"
+                else:
+                    changed = profile / "build" / "aft-base" / unit / "fingerprint"
+                    unchanged = profile / "build" / "aft-base-extra" / unit / "fingerprint"
+                changed.mkdir(parents=True)
+                unchanged.mkdir(parents=True)
+
+                workspace_cache.invalidate(target, {"aft-base"})
+
+                self.assertFalse(changed.exists())
+                self.assertTrue(unchanged.is_dir())
+
+    def test_stamp_prunes_only_unobserved_units_in_both_fingerprint_layouts(self):
+        artifact_hash, script_hash, run_hash, dormant_hash = (
+            "1" * 16, "2" * 16, "3" * 16, "4" * 16,
+        )
+        for layout in ("legacy", "cargo-1.100"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "target"
+                profile = target / "debug"
+                if layout == "legacy":
+                    fingerprints = [profile / ".fingerprint" / f"aft-base-{unit}"
+                                    for unit in (artifact_hash, script_hash, run_hash, dormant_hash)]
+                    artifact = f"target/debug/deps/aft_base-{artifact_hash}.exe"
+                    script = f"target/debug/build/aft-base-{script_hash}/build-script-build.exe"
+                    out_dir = f"target/debug/build/aft-base-{run_hash}/out"
+                else:
+                    fingerprints = [profile / "build" / "aft-base" / unit / "fingerprint"
+                                    for unit in (artifact_hash, script_hash, run_hash, dormant_hash)]
+                    artifact = rf"target\debug\build\aft-base\{artifact_hash}\out\aft_base-{artifact_hash}.exe"
+                    script = rf"target\debug\build\aft-base\{script_hash}\out\build_script_build.exe"
+                    out_dir = rf"target\debug\build\aft-base\{run_hash}\out"
+                for path in fingerprints:
+                    path.mkdir(parents=True)
+                messages = [
+                    {"reason": "compiler-artifact", "filenames": [artifact]},
+                    {"reason": "compiler-artifact", "filenames": [script]},
+                    {"reason": "build-script-executed", "out_dir": out_dir},
+                ]
+                commit = "1" * 40
+                with patch.object(workspace_cache, "checkout_commit", return_value=commit), redirect_stdout(io.StringIO()):
+                    workspace_cache.stamp(target, map(json.dumps, messages))
+
+                self.assertFalse(fingerprints[-1].exists())
+                self.assertTrue(all(path.is_dir() for path in fingerprints[:-1]))
+                self.assertEqual((target / workspace_cache.STAMP).read_text(encoding="ascii"), commit + "\n")
+
     def test_mtime_restore_marks_new_files_and_surviving_deleted_parents(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
