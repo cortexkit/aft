@@ -77,6 +77,8 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                     "${{ github.event_name != 'pull_request' }}",
                     "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
                     "${{ always() && github.event_name != 'pull_request' }}",
+                    # A results collector runs whenever the leaf jobs it reads can run.
+                    "${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
                     "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
                     "${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
                     "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",

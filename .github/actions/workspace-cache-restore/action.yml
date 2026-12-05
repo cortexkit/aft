@@ -1,0 +1,42 @@
+name: Restore CI Cargo target
+description: Restore a commit-stamped target and normalize source mtimes before building
+inputs:
+  lane:
+    description: Archive lane used for cache isolation and retention
+    required: true
+  lib-only:
+    description: Do not require bin-only packages in the archive freshness proof
+    default: "false"
+outputs:
+  key:
+    description: Target key for the current checkout
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: Whether the cache matched the current checkout exactly
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        AFT_WORKSPACE_CACHE_LANE: ${{ inputs.lane }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-workspace-cache.py key --lane "$AFT_WORKSPACE_CACHE_LANE"
+
+    - uses: actions/cache/restore@v4
+      id: restore
+      with:
+        path: target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+
+    - shell: bash
+      env:
+        AFT_WORKSPACE_CACHE_MATCH: ${{ steps.restore.outputs.cache-matched-key }}
+        AFT_CACHE_LIB_ONLY: ${{ inputs.lib-only }}
+      run: |
+        expected="$RUNNER_TEMP/workspace-cache-expected.json"
+        options=()
+        if [[ "$AFT_CACHE_LIB_ONLY" == true ]]; then options+=(--lib-only); fi
+        ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-workspace-cache.py restore --log "$expected" "${options[@]}"
+        echo "AFT_WORKSPACE_CACHE_EXPECTED=$expected" >> "$GITHUB_ENV"
