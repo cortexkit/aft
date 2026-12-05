@@ -101,7 +101,11 @@ fn checked_failures(view: &CheckoutView) -> GateResult<()> {
     Ok(())
 }
 
-fn export(checkout: &Checkout, out: &Path, reference: Option<&Path>) -> GateResult<usize> {
+pub(super) fn export(
+    checkout: &Checkout,
+    out: &Path,
+    reference: Option<&Path>,
+) -> GateResult<usize> {
     std::fs::create_dir_all(out.join("sections"))?;
     let view = checkout.view().ok_or("no published view")?;
     let published = &view.published;

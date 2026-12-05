@@ -28,6 +28,8 @@ use crate::data_layer::refresh_budget::RECORD;
 
 #[cfg(target_os = "linux")]
 mod dispatch;
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+pub(in crate::data_layer) mod slice_measure;
 
 fn copy_tree(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {

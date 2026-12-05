@@ -2239,6 +2239,11 @@ pub(crate) fn resolve_checkout_into(
                         Ok((path, file))
                     })
                     .collect::<Result<Vec<_>, ManifestJoinError>>()?;
+                #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+                super::checkout::refresh_cost_measure::slice_measure::sink(|| {
+                    sink(&*inputs, files)
+                })?;
+                #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
                 sink(&*inputs, files)?;
             }
             inputs.parses.release_decoded();
