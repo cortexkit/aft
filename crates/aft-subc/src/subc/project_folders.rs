@@ -422,7 +422,7 @@ impl Projects {
                 if crate::commands::configure::ignore_rules_load_pending(&ctx) {
                     submit_ignore_rule_load(executor, &root);
                 }
-                start_post_ack_database_open(executor, &root);
+                start_post_ack_configure_services(executor, &root);
                 queue_post_bind_configure_and_completion_maintenance(&root, live_roots);
             }
         }
