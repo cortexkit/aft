@@ -190,8 +190,12 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
                and check["app"]["slug"] == "github-actions"]
     if len(matches) > 1:
         raise ValueError(f"ambiguous '{name}' check on PR #{pr} at {head}")
-    if not matches or matches[0]["status"] != "completed" or matches[0]["conclusion"] in (
-            "success", "neutral", "skipped"):
+    if not matches:
+        return 0
+    check = matches[0]
+    if check["status"] != "completed":
+        return 8  # Pending, not a result the admission gates can rely on.
+    if check["conclusion"] in ("success", "neutral", "skipped"):
         return 0
     if already_reran == "1":
         raise ValueError(f"'{name}' check on PR #{pr} is still red after the rerun")
@@ -199,7 +203,7 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     # Match the check suite, not a workflow with a similar name. A single head
     # can be shared by multiple PRs, and a pull_request_target run can have a
     # base SHA even though its check is reported on the PR head.
-    suite = matches[0]["check_suite"]["id"]
+    suite = check["check_suite"]["id"]
     if type(suite) is not int or suite <= 0:
         raise ValueError(f"could not identify the check suite for '{name}' on PR #{pr}")
     runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",

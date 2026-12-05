@@ -193,10 +193,19 @@ if '/actions/runs?' in endpoint:
 if endpoint.endswith('/check-runs?per_page=100'):
     check_head = endpoint.split('/')[4]
     if '--slurp' in a:
-        status = s.get('findings_conclusion', 'failure')
-        if s.get('findings_polls', 0) > 2: status = s.get('rerun_conclusion', 'success')
+        status = 'completed'
+        conclusion = s.get('findings_conclusion', 'failure')
+        if s.get('findings_pending_polls') and (not s.get('findings_pending_after_trial') or s.get('trial_polls')):
+            s['findings_check_polls'] = s.get('findings_check_polls', 0) + 1
+            if s['findings_check_polls'] <= s['findings_pending_polls']:
+                status = 'in_progress'
+                conclusion = s.get('findings_pending_conclusion')
+            else:
+                conclusion = s.get('findings_finished_conclusion', conclusion)
+            persist()
+        if s.get('findings_polls', 0) > 2: conclusion = s.get('rerun_conclusion', 'success')
         answer([{'check_runs': [{'name': 'review-findings', 'app': {'slug': 'github-actions'},
-                                'head_sha': check_head, 'status': 'completed', 'conclusion': status,
+                                'head_sha': check_head, 'status': status, 'conclusion': conclusion,
                                 'check_suite': {'id': 74}}]}])
     s['greptile_polls'] = s.get('greptile_polls', 0) + 1
     pending = s.get('greptile_never_completes', False) or s['greptile_polls'] <= s.get('greptile_pending_polls', 0)
@@ -748,6 +757,54 @@ with pathlib.Path(os.environ['PR_TEST_STATE']).with_suffix('.calls').open('a') a
         result = self.merge()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("trial merge workflow 'Tests' run 1 concluded 'failure'", result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_running_findings_check_times_out_before_trial_push(self):
+        self.write_state(
+            config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "findings_check": "review-findings"}},
+            findings_pending_polls=2, findings_pending_conclusion="skipped", findings_conclusion="skipped")
+        result = self.merge("--review-wait-seconds", "0")
+        self.assertIn("timed out waiting for 'review-findings' check on PR #7", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("pushed trial merge", result.stdout)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_findings_running_after_trial_ci_are_waited_for_and_rechecked(self):
+        self.write_state(
+            config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "findings_check": "review-findings"}},
+            findings_base=self.base, findings_conclusion="success", findings_pending_after_trial=True,
+            findings_pending_polls=1, findings_finished_conclusion="failure", rerun_conclusion="failure")
+        result = self.merge()
+        self.assertIn("'review-findings' run 87 rerun concluded 'failure'", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        calls = [" ".join(call["args"]) for call in self.calls()]
+        ci_poll = next(i for i, call in enumerate(calls) if "event=push" in call)
+        pending, failed = [i for i, call in enumerate(calls) if i > ci_poll and "/check-runs?" in call and "--slurp" in call]
+        self.assertTrue(any("reviewThreads" in call for call in calls[pending + 1:failed]))
+        self.assert_cleaned()
+
+    def test_trial_uses_checkout_local_identity_without_global_identity(self):
+        self.git("config", "--global", "--unset", "user.name")
+        self.git("config", "--global", "--unset", "user.email")
+        self.git("config", "--local", "user.name", "Fleet Operator")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = self.remote_ref("refs/heads/main")
+        self.assertEqual(self.git("--git-dir", str(self.origin), "show", "-s", "--format=%an <%ae>%n%cn <%ce>", landed),
+                         f"Fleet Operator <{OWNER}>\nFleet Operator <{OWNER}>")
+        self.assert_cleaned()
+
+    def test_trial_refuses_missing_checkout_identity_before_push(self):
+        for scope in ("--local", "--global"):
+            for key in ("user.name", "user.email"):
+                self.git("config", scope, "--unset", key)
+        result = self.merge()
+        self.assertIn("set user.name and user.email in the operator checkout", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("pushed trial merge", result.stdout)
         self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
         self.assert_cleaned()
 
