@@ -229,7 +229,7 @@ fn local_proxy_client_fixture() {
     for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
         roots.add(certificate.unwrap()).unwrap();
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::platform_tls::install_default_provider();
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -298,7 +298,7 @@ fn local_proxy_public_forwarding_and_peer_fences() {
         );
         return;
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::platform_tls::install_default_provider();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
