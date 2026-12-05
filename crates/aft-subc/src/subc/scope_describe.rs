@@ -194,7 +194,7 @@ struct TestGrantSweep {
     start: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn start(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
