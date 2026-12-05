@@ -7,6 +7,19 @@ use std::process::{Child, Command, Stdio};
 
 const FIXTURE: &str = "secret_proxy::local_tests::local_proxy_client_fixture";
 
+fn assert_peer_refusal(proxy: &SecretProxy, previous_count: usize) {
+    // Peer admission can drop the socket before its task logs the refusal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while proxy.state.test_refusals.lock().len() == previous_count
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let refusals = proxy.state.test_refusals.lock();
+    assert_eq!(refusals.len(), previous_count + 1, "{refusals:?}");
+    assert!(refusals[previous_count].contains("reason=connect_caller_unverified "));
+}
+
 fn config() -> ProxyConfig {
     let scope = crate::secret::SecretScope::from_stamp(
         &serde_json::from_value(serde_json::json!({
@@ -430,12 +443,7 @@ fn local_proxy_public_forwarding_and_peer_fences() {
                 },
                 "shared-socket peers must be closed without a body"
             );
-            assert!(proxy
-                .state
-                .test_refusals
-                .lock()
-                .iter()
-                .any(|line| line.contains("reason=connect_caller_unverified ")));
+            assert_peer_refusal(&proxy, 0);
         }
         #[cfg(unix)]
         if !denied && verified {
@@ -475,17 +483,7 @@ fn local_proxy_public_forwarding_and_peer_fences() {
         if !denied {
             assert!(proxy.approval_status().is_empty());
         }
-        // Peer admission can drop the socket before its task logs the refusal.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while proxy.state.test_refusals.lock().len() == before_outsider
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let refusals = proxy.state.test_refusals.lock();
-        assert_eq!(refusals.len(), before_outsider + 1, "{refusals:?}");
-        assert!(refusals[before_outsider].contains("reason=connect_caller_unverified "));
-        drop(refusals);
+        assert_peer_refusal(&proxy, before_outsider);
         proxy.stop();
     }
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 2);
