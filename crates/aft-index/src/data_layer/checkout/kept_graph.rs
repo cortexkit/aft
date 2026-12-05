@@ -50,6 +50,15 @@ impl Slot {
         remove_if_present(&self.pending)
     }
 
+    fn open_segment(&self, family: &Family) -> Result<Segment, aft_store::segment::SegmentError> {
+        Segment::open(
+            &self.dir.join(GRAPH),
+            family.id(),
+            &known_sections(),
+            Arc::new(BlockCache::new(16 << 20)),
+        )
+    }
+
     fn replace(&self, family: &Family, published: &Published) -> Result<(), DataError> {
         self.remove().map_err(DataError::store)?;
         fs::create_dir(&self.pending).map_err(DataError::store)?;
@@ -166,6 +175,32 @@ pub(super) fn evict(family: &Family) {
 }
 
 impl Checkout {
+    pub(super) fn adopt_at_bind(&self) -> Result<(), DataError> {
+        self.adopt_newest()?;
+        self.clean_kept_at_bind();
+        Ok(())
+    }
+
+    fn clean_kept_at_bind(&self) {
+        let parent = keep_root(&self.family);
+        let name = self.checkout.to_string();
+        let dir = parent.join(&name);
+        if !dir.is_dir() && !parent.join(format!("{name}.pending")).is_dir() {
+            return;
+        }
+        let Ok(Some(slot)) = Slot::lock(&parent, &name) else {
+            return;
+        };
+        // A process copying a kept graph holds the lock. A staging
+        // directory left after it exits was never installed as a complete set.
+        let _ = remove_if_present(&slot.pending);
+        if dir.is_dir()
+            && (read_manifest(&dir).is_err() || slot.open_segment(&self.family).is_err())
+        {
+            let _ = slot.remove();
+        }
+    }
+
     pub(super) fn previous_for_keep(&self, before: Option<&StateRef>) -> Option<Arc<Published>> {
         self.live
             .read()
@@ -210,6 +245,14 @@ impl Checkout {
                 }
                 Ok::<_, DataError>(())
             })();
+            // The kept file is independent now. Reclaim the old mixed
+            // segments after dropping the previous published snapshot.
+            drop(previous);
+            if let Ok(family) = Family::open(&dir, id) {
+                if let Ok(Some(mut writer)) = family.try_write() {
+                    let _ = writer.reclaim();
+                }
+            }
             if let Err(error) = result {
                 crate::slog_warn!(
                     "could not keep earlier call graph: root={} {error}",
@@ -231,27 +274,30 @@ impl Checkout {
 /// A stored record key is determined by the content and the current keyed
 /// language. The saved graph must have been produced by the current
 /// extractor and grammar versions before we compare these inputs.
-fn differing(before: &CheckoutState, after: &CheckoutState) -> Vec<Vec<u8>> {
+fn differing<'a>(
+    before: &'a CheckoutState,
+    after: &'a CheckoutState,
+) -> impl Iterator<Item = &'a [u8]> {
     let mut before = before.paths().iter().peekable();
     let mut after = after.paths().iter().peekable();
-    let mut paths = Vec::new();
-    loop {
+    std::iter::from_fn(move || loop {
         match (before.peek(), after.peek()) {
             (Some(a), Some(b)) if a.path == b.path => {
-                if a.content != b.content || a.language != b.language {
-                    paths.push(a.path.clone());
+                let changed = a.content != b.content || a.language != b.language;
+                let path = &before.next().unwrap().path;
+                let _ = after.next();
+                if changed {
+                    return Some(path.as_slice());
                 }
-                before.next();
-                after.next();
             }
             (Some(a), Some(b)) if a.path < b.path => {
-                paths.push(before.next().unwrap().path.clone())
+                return Some(before.next().unwrap().path.as_slice());
             }
-            (_, Some(_)) => paths.push(after.next().unwrap().path.clone()),
-            (Some(_), None) => paths.push(before.next().unwrap().path.clone()),
-            (None, None) => return paths,
+            (_, Some(_)) => return Some(after.next().unwrap().path.as_slice()),
+            (Some(_), None) => return Some(before.next().unwrap().path.as_slice()),
+            (None, None) => return None,
         }
-    }
+    })
 }
 
 pub(super) enum Restore<'a> {
@@ -297,7 +343,7 @@ impl Checkout {
                 live.sequence,
             )
         };
-        let mut paths = differing(&kept, &state);
+        let mut paths: Vec<_> = differing(&kept, &state).map(<[u8]>::to_vec).collect();
         paths.extend(
             changes
                 .keys()
@@ -306,7 +352,7 @@ impl Checkout {
         );
         paths.sort_unstable();
         paths.dedup();
-        if paths.len() >= differing(&served.state, &state).len()
+        if paths.len() >= differing(&served.state, &state).count()
             || !state.skipped_directories().is_empty()
             || !kept.skipped_directories().is_empty()
         {
@@ -343,12 +389,10 @@ impl Checkout {
             {
                 return Ok(KeptCommit::Skipped);
             }
-            let segment = match Segment::open(
-                &graph_path,
-                self.family.id(),
-                &known_sections(),
-                Arc::new(BlockCache::new(16 << 20)),
-            ) {
+            let segment = match slot.open_segment(&self.family).and_then(|segment| {
+                segment.verify()?;
+                Ok(segment)
+            }) {
                 Ok(segment) => Arc::new(segment),
                 Err(_) => {
                     let _ = slot.remove();

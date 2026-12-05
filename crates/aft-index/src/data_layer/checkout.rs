@@ -1006,7 +1006,7 @@ impl Checkout {
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             todo_counts: Mutex::new(TodoCountMemo::default()),
         };
-        handle.adopt_newest()?;
+        handle.adopt_at_bind()?;
         Ok(handle)
     }
 

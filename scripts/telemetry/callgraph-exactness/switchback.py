@@ -19,9 +19,9 @@ def checkout_case(folder, source, a_ref, b_ref):
     root.mkdir()
     git(root, "init", "--quiet")
     git(root, "fetch", "--quiet", "--depth=1", source, a_ref)
-    a = git(root, "rev-parse", "FETCH_HEAD")
+    a = git(root, "rev-parse", "FETCH_HEAD^{commit}")
     git(root, "fetch", "--quiet", "--depth=1", source, b_ref)
-    b = git(root, "rev-parse", "FETCH_HEAD")
+    b = git(root, "rev-parse", "FETCH_HEAD^{commit}")
     if a == b:
         raise ValueError(f"states must differ: {source} {a}")
     git(root, "checkout", "--quiet", "--detach", a)
