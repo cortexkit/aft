@@ -66,7 +66,7 @@ pub(crate) fn copy_with_meta(
         .write_all(&header.encode())
         .map_err(|error| io(target, error))?;
     let copied = std::io::copy(&mut input, &mut output).map_err(|error| io(target, error))?;
-    output.sync_all().map_err(|error| io(target, error))?;
+    crate::sync::sync_all(&output, target).map_err(|error| io(target, error))?;
     Ok(HEADER_LEN as u64 + copied)
 }
 

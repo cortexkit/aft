@@ -228,3 +228,26 @@ fn kept_graph_cannot_bypass_incremental_admission() {
     let previous = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
     assert!(previous.get(b"b.ts").is_some());
 }
+
+#[test]
+fn kept_graph_bind_discards_an_interrupted_or_incomplete_projection() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let installed = fixture.kept_dir(&checkout);
+    let pending = keep_root(&checkout.family).join(format!("{}.pending", checkout.checkout));
+    drop(checkout);
+    fs::create_dir(&pending).unwrap();
+    fs::write(pending.join(GRAPH), b"unfinished graph segment").unwrap();
+    fs::remove_file(installed.join(MANIFEST)).unwrap();
+    let checkout = fixture.bind();
+    assert!(!installed.exists());
+    assert!(!pending.exists());
+    assert!(checkout
+        .view()
+        .unwrap()
+        .published
+        .graph
+        .fragment_digest("b.ts")
+        .unwrap()
+        .is_some());
+}
