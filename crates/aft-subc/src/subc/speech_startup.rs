@@ -178,7 +178,7 @@ pub fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness
 }
 
 impl Startup {
-    pub(super) fn start(
+    pub fn start(
         &self,
         storage_dir: &Path,
         relay: &Arc<GhRelay>,

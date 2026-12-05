@@ -11,8 +11,8 @@ pub struct RunBudget {
 }
 
 impl RunBudget {
-    #[cfg(test)]
-    fn from_record(record: &subc_protocol::scope::ScopeRecord) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn from_record(record: &subc_protocol::scope::ScopeRecord) -> Self {
         Self::from_expires_at_ms(record.expires_at_ms)
     }
 

@@ -1,9 +1,9 @@
 use super::*;
 
-#[cfg_attr(test, derive(Default))]
+#[cfg_attr(any(test, feature = "test-hooks"), derive(Default))]
 pub(super) enum Delivery {
     Queued(mpsc::UnboundedSender<PreparedReply>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     #[default]
     Inline,
 }
@@ -33,7 +33,7 @@ impl Delivery {
     pub(super) async fn closed(&self) {
         match self {
             Self::Queued(sender) => sender.closed().await,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Inline => std::future::pending().await,
         }
     }
@@ -64,7 +64,7 @@ impl Delivery {
         };
         match self {
             Self::Queued(sender) => sender.send(reply).map_err(|_| SubcError::WriterClosed),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Inline => reply.send(_tx, _metrics, _shutdown).await,
         }
     }

@@ -21,8 +21,14 @@ use crate::run_tool_call::{
 use crate::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};
 use aft_base::subc_fake;
 use aft_engine::bash_background::registry::RouteDeliverySessions;
+use aft_engine::path_identity::ProjectRootId;
 use aft_subc::subc::{manifest, SubcError, SubcLifecycleEvent, SubcTestLifecycleProbe};
+use aft_subc::subc::{run_subc_mode_for_test, run_subc_mode_for_test_with_lifecycle_probe};
+use aft_subc::testing::frame_loop::route_delivery::sync_bg_live_delivery_sessions;
+use aft_subc::testing::frame_loop::wire::*;
 use aft_subc::testing::frame_loop::*;
+use aft_subc::testing::installed_routes::insert_route_channel;
+use aft_subc::testing::wire::ToolResponsePolicy;
 use aft_subc::testing::{
     active_tool_call_is_registered, cancel_active_tool_call, cancel_all_active_tool_calls,
     control_flags, handle_tool_call, principal_id, route_key, ActiveToolCall, ActiveToolCalls,
@@ -87,6 +93,7 @@ mod bash {
 mod drain {
     use super::*;
     pub(super) use aft_subc::testing::{drain::*, frame_loop::drain::*};
+    use std::{collections::BTreeMap, sync::atomic::AtomicU8};
     mod tests;
 }
 mod installed_routes {
@@ -96,6 +103,7 @@ mod installed_routes {
 }
 mod keepalive {
     use super::*;
+    use crate::tool_progress::Progress;
     pub(super) use aft_subc::testing::{frame_loop::keepalive::*, keepalive::*};
     mod tests;
 }
@@ -112,6 +120,8 @@ mod root_quiesce {
 mod route_census {
     use super::*;
     pub(super) use aft_subc::testing::frame_loop::route_census::*;
+    use std::collections::BTreeMap;
+    use subc_protocol::scope::ScopeStamp;
     mod tests;
 }
 mod run_scope {
@@ -123,11 +133,16 @@ mod run_scope {
 }
 mod scope_background_tasks {
     use super::*;
+    use crate::bash_background::scoped_tasks::{Running, Selector};
+    use aft_engine::test_bridge::bash_remote::{remote_running, running, COMMAND_BYTES};
     pub(super) use aft_subc::testing::frame_loop::scope_background_tasks::*;
     mod tests;
 }
 mod scope_describe {
     use super::*;
+    use aft_subc::testing::frame_loop::scope_describe::{
+        indexed_scopes::IndexedScopes, scope_routes::RoutedScopes,
+    };
     pub(super) use aft_subc::testing::{frame_loop::scope_describe::*, scope_describe::*};
     use subc_protocol::scope::ScopeStamp;
 
@@ -153,7 +168,9 @@ mod scope_describe {
 }
 mod tool_provider {
     use super::*;
+    use crate::bash_background::TaskIdentityAuth;
     pub(super) use aft_subc::testing::{frame_loop::tool_provider::*, tool_provider::*};
+    use std::{collections::BTreeMap, sync::Mutex};
     mod ledger_edge_tests;
     mod ledger_terminal_tests;
 }
