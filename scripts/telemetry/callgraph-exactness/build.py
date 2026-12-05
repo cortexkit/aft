@@ -146,16 +146,7 @@ def overlay_dead_code(source, sha):
     graph.write_text(text)
 
 
-def build(revision, output, profile):
-    sha = subprocess.check_output(["git", "rev-parse", revision], cwd=REPO, text=True).strip()
-    output.mkdir(parents=True, exist_ok=False)
-    source = output / "source"
-    source.mkdir()
-    archive = subprocess.Popen(["git", "archive", sha], cwd=REPO, stdout=subprocess.PIPE)
-    with tarfile.open(fileobj=archive.stdout, mode="r|*") as tar:
-        tar.extractall(source, filter="data")
-    if archive.wait():
-        raise RuntimeError("git archive failed")
+def overlay_legacy_probe(source, sha):
     overlay_dead_code(source, sha)
     for name in ("crates/aft/src/data_layer/checkout/exactness.rs", "crates/aft/examples/callgraph_exactness.rs"):
         path = source / name
@@ -181,6 +172,35 @@ def build(revision, output, profile):
         helper = local.split("/// All dead-code finding rows,", 1)[1].split("/// Where two aggregates differ,", 1)[0]
         text += "\n/// All dead-code finding rows," + helper
     gate.write_text(text)
+
+
+def overlay_probe(source, sha):
+    layer = Path("crates/aft-index/src/data_layer")
+    if not (source / layer / "checkout.rs").is_file():
+        overlay_legacy_probe(source, sha)
+        return
+
+    # Archives with the aft-index data layer already wire the example and
+    # its test hooks. Overlay only the driver, preserving each revision's resolver.
+    checkout = (source / layer / "checkout.rs").read_text()
+    resolver = (source / layer / "callgraph.rs").read_text()
+    if "pub mod exactness;" not in checkout or "flip_site_for_control" not in resolver:
+        raise ValueError(f"exactness {sha}: archive lacks the post-split probe hooks")
+    for path in (layer / "checkout/exactness.rs", Path("crates/aft/examples/callgraph_exactness.rs")):
+        shutil.copyfile(REPO / path, source / path)
+
+
+def build(revision, output, profile):
+    sha = subprocess.check_output(["git", "rev-parse", revision], cwd=REPO, text=True).strip()
+    output.mkdir(parents=True, exist_ok=False)
+    source = output / "source"
+    source.mkdir()
+    archive = subprocess.Popen(["git", "archive", sha], cwd=REPO, stdout=subprocess.PIPE)
+    with tarfile.open(fileobj=archive.stdout, mode="r|*") as tar:
+        tar.extractall(source, filter="data")
+    if archive.wait():
+        raise RuntimeError("git archive failed")
+    overlay_probe(source, sha)
     manifest = source / "crates/aft/Cargo.toml"
     text = manifest.read_text()
     if 'name = "callgraph_exactness"' not in text:

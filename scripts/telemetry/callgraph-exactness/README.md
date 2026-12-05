@@ -17,6 +17,10 @@ the streaming dead-code check. It lets the gate discard each caller's decoded
 symbols after comparison without replacing the archived resolver or dead-code
 rules. Each archive has a separate Cargo target directory.
 
+Archives with the `aft-index` data layer already wire the example to the
+test-hooks driver. For those revisions `build.py` updates only the test driver and
+preserves the archived resolver.
+
 The oldest supported reference is the crate-split base `post066-batch-23`
 (`06503f7fbf9e900fcc2dc9c78e26ff86d1d0d654`). The builder rejects pre-split
 archives and archives without `content::record_key`, which the probe uses
@@ -117,9 +121,19 @@ The island and native edits are restored in `finally`, including failure paths.
 Each refresh is a new executable invocation over the preceding **published
 store**. The probe refuses a missing publication rather than substituting a cold
 build. It records the edited paths, refreshes, checks read health and publishes.
+A refresh that falls back to cold, does no work, or does not publish a delta
+fails the gate.
 For each round and thread count, it compares against both a reference cold build
 and an independent candidate cold build of the same edited tree. The second
 round reopens the first refresh's publication, not the original store.
+
+`--graph-only` runs both scripted edit rounds, without native edits, query
+comparisons, or redundant candidate cold builds on the edited trees. Each
+round must resolve at least one file's method-call sites incrementally. The
+same byte comparer checks raw and folded cold graphs, then compares each
+folded refresh with the unchanged reference builder's cold graph of that
+round. This is a byte gate, not evidence about query behavior or native
+edit fan-out.
 
 ## Knobs and evidence
 

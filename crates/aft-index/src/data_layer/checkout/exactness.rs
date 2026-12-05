@@ -555,6 +555,7 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
     let threads = args[4].parse()?;
     let cache = args[5].parse()?;
     let sample = args[6].parse()?;
+    let graph_only = std::env::var_os("AFT_EXACTNESS_GRAPH_ONLY").is_some();
     let reference = args.get(7).filter(|arg| arg.as_str() != "-").map(Path::new);
     std::fs::create_dir_all(out)?;
     let checkout = Checkout::bind(
@@ -582,13 +583,25 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                     .map(String::into_bytes)
                     .collect::<Vec<_>>(),
             )?;
-            checkout.refresh_callgraph()?;
+            let stats = checkout.refresh_callgraph()?.ok_or("refresh did no work")?;
+            if stats.cold_build {
+                return Err("refresh rebuilt cold; refusing a cold-build substitute".into());
+            }
+            if graph_only && stats.sites_resolved == 0 {
+                return Err("refresh did not resolve any method-call sites".into());
+            }
             checked_failures(&checkout.view().ok_or("no published view")?)?;
             save(
                 &out.join("prepublish-health.json"),
                 &json!({"stored_slices_failures": []}),
             )?;
-            checkout.publish_changes()?;
+            checkout
+                .publish_changes()?
+                .ok_or("refresh did not publish a delta")?;
+            println!(
+                "EXACTNESS incremental refresh published: {} site files",
+                stats.sites_resolved
+            );
         }
         "snapshot" => {}
         _ => return Err("unknown exactness mode".into()),
@@ -604,10 +617,12 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
         other => return Err(format!("fold did not finish: {other:?}").into()),
     }
     let count = export(&checkout, out, reference)?;
-    if reference.is_none() {
-        native_plan(&checkout.view().ok_or("no published view")?, out)?;
+    if !graph_only {
+        if reference.is_none() {
+            native_plan(&checkout.view().ok_or("no published view")?, out)?;
+        }
+        queries(&checkout, out, reference, sample, dead_code)?;
     }
-    queries(&checkout, out, reference, sample, dead_code)?;
     println!("EXACTNESS snapshot: {count} full FileResolutions; StoredSlices::failures()=[]");
     Ok(())
 }
