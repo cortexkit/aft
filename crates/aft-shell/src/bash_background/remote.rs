@@ -3,6 +3,9 @@
 #[path = "remote/admission.rs"]
 mod admission;
 #[cfg(unix)]
+#[path = "remote/disclosures.rs"]
+mod disclosures;
+#[cfg(unix)]
 #[path = "remote/output_progress.rs"]
 mod output_progress;
 #[path = "remote/refusal_text.rs"]
@@ -33,6 +36,8 @@ use crate::exec_remote::{
 #[cfg(unix)]
 use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
+#[cfg(unix)]
+use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
 use refusal_text::remote_refusal_message;
 #[cfg(unix)]
 pub(crate) use refusal_text::rendered_refusal_reason;
@@ -2810,14 +2815,6 @@ impl BgTaskRegistry {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, exec::Error>>();
-        {
-            let mut db = DeferredDbWrites::new(self, &task);
-            let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
-            state.metadata.stripped_env_names = stripped;
-            append_environment_disclosure(&mut state.metadata);
-            self.persist_task_locked(&task, &state.metadata, &mut db)
-                .map_err(|e| e.to_string())?;
-        }
         let explicit_runon = launch.explicit_runon;
         timings.enter("workdir_repository_git");
         let request = environment.and_then(|environment| {
@@ -2854,7 +2851,7 @@ impl BgTaskRegistry {
             )
         });
         timings.enter("cd_snapshot_git");
-        let request = request
+        let mut request = request
             .map_err(RemoteRequestError::Build)
             .and_then(|request| {
                 if explicit_runon {
@@ -2869,6 +2866,20 @@ impl BgTaskRegistry {
                 }
                 Ok(worker_shell::remote_request(request, worker_shims))
             });
+        {
+            let mut db = DeferredDbWrites::new(self, &task);
+            let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
+            state.metadata.stripped_env_names = stripped;
+            append_environment_disclosure(&mut state.metadata);
+            // Preflight checks all requested sibling paths, but Windows runners cannot mount them.
+            if let Ok(request) = &mut request {
+                if request.platform == Some(Platform::Windows) {
+                    state.metadata.omitted_windows_siblings = std::mem::take(&mut request.siblings);
+                }
+            }
+            self.persist_task_locked(&task, &state.metadata, &mut db)
+                .map_err(|e| e.to_string())?;
+        }
         let fallback = LocalFallback {
             plan,
             shell_path,
@@ -5602,55 +5613,6 @@ pub(crate) fn remote_report(
     _metadata: &crate::bash_background::persistence::PersistedTask,
 ) -> Option<String> {
     None
-}
-
-#[cfg(unix)]
-fn append_environment_disclosure(metadata: &mut PersistedTask) {
-    if metadata.stripped_env_names.is_empty() {
-        return;
-    }
-    let disclosure = format!(
-        "AFT stripped env names: {}",
-        serde_json::to_string(&metadata.stripped_env_names).unwrap()
-    );
-    let note = metadata
-        .execution_note
-        .get_or_insert_with(|| format!("remote execution on {RUNNER_ID}"));
-    // Each disclosure gets its own line, so the header stays the first line.
-    if !note.contains(&disclosure) {
-        note.push_str(&format!("\n{disclosure}"));
-    }
-}
-
-#[cfg(unix)]
-fn append_executor_environment_disclosure(metadata: &mut PersistedTask) {
-    let Some(names) = metadata
-        .remote
-        .as_ref()
-        .and_then(|r| r.env_not_forwarded.as_ref())
-        .filter(|n| !n.is_empty())
-    else {
-        return;
-    };
-    let shown = names.len().min(10);
-    let mut disclosure = format!(
-        "the remote job does not receive: {}",
-        names[..shown]
-            .iter()
-            .map(|name| name.escape_default().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    if names.len() > shown {
-        disclosure.push_str(&format!("; +{} more", names.len() - shown));
-    }
-    let note = metadata
-        .execution_note
-        .get_or_insert_with(|| format!("remote execution on {RUNNER_ID}"));
-    // Each disclosure gets its own line, so the header stays the first line.
-    if !note.contains(&disclosure) {
-        note.push_str(&format!("\n{disclosure}"));
-    }
 }
 
 #[cfg(unix)]
