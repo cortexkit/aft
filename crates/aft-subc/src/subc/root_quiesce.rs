@@ -57,7 +57,7 @@ pub(super) fn settle_goodbye_quiesces(
         {
             continue;
         }
-        if root_channels.contains_key(root) {
+        if root_channels.contains_key(root) || !meta.project_holds.is_empty() {
             meta.goodbye_quiesce_at = None;
         } else if has_live_route_bind(root, pending_binds) {
             // A valid bind may have opened lifecycle admission on its way to
@@ -90,6 +90,9 @@ pub(super) fn quiesce_after_bind_failure(
     executor: &Arc<Executor>,
 ) {
     if let Some(meta) = live_roots.get_mut(root) {
+        if !meta.project_holds.is_empty() {
+            return;
+        }
         if let Some(due) = meta.goodbye_quiesce_at {
             if tokio::time::Instant::now() >= due
                 && !root_channels.contains_key(root)
@@ -130,7 +133,10 @@ pub(super) fn quiesce_unbound_root(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: &Arc<Executor>,
 ) {
-    if let Some(meta) = live_roots.get_mut(root_id) {
+    if let Some(meta) = live_roots
+        .get_mut(root_id)
+        .filter(|meta| meta.project_holds.is_empty())
+    {
         quiesce_root(
             root_id,
             meta,
@@ -189,6 +195,10 @@ pub(super) fn quiesce_root(
             root_id.as_path().display()
         );
     }
+    if let Some((_, cancel)) = &meta.project_bind {
+        executor.cancel_job(root_id, cancel);
+    }
+    meta.project_meaning = None;
     let cancelled = if root_id.as_path().is_dir() {
         executor.cancel_queued_root_maintenance(root_id)
     } else {

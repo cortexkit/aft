@@ -2,13 +2,47 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::data_layer::surfaces;
 use crate::memory::MemoryEstimate;
 use crate::parent_search::external::ExternalSearch;
 
-use super::AppContext;
+use super::{App, AppContext};
+
+/// Origin root, session and the read-only index actors held for that session.
+/// The loop owns the holds; merely looking one up cannot keep it bound.
+pub type ProjectFolderReaders = HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>;
+
+impl App {
+    #[doc(hidden)]
+    pub fn publish_project_folder_readers(&self, readers: ProjectFolderReaders) {
+        *self.project_folder_readers.write() = readers;
+    }
+}
+
+impl AppContext {
+    /// Find a held checkout for an explicit, already admitted path. Callers
+    /// keep enforcing the origin context's path policy, never the reader's.
+    #[doc(hidden)]
+    pub fn held_project_folder(&self, session: &str, path: &Path) -> Option<(PathBuf, Arc<Self>)> {
+        let origin = self.canonical_cache_root_opt()?;
+        let key = (origin, session.to_owned());
+        if !self.app.project_folder_readers.read().contains_key(&key) {
+            return None;
+        }
+        let path =
+            crate::path_identity::normalize_path(&crate::bounded_io::canonicalize(path).ok()?);
+        self.app
+            .project_folder_readers
+            .read()
+            .get(&key)?
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
+    }
+}
 
 const EXTERNAL_CHECKOUT_CAP: usize = 8;
 

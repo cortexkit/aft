@@ -186,7 +186,21 @@ pub(super) fn ops_graph<'a>(
         }
     }
     let graph = match &target.side {
-        Some(side) => access_side_copy(ctx, side),
+        Some(scope::External::SideCopy(side)) => access_side_copy(ctx, side),
+        Some(scope::External::Held { reader, .. }) => match access(reader) {
+            Access::Ready(graph, view, _) => Access::Ready(
+                graph,
+                view,
+                reader.data_checkout().map(|checkout| {
+                    Arc::new(SideCallgraph {
+                        checkout,
+                        read_counts: reader.session_callgraph_read_counts(),
+                    })
+                }),
+            ),
+            Access::Failed(..) => Access::SideUnavailable,
+            state => state,
+        },
         None => access(ctx),
     };
     match graph {

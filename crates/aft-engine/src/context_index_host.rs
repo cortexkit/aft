@@ -27,6 +27,13 @@ impl IndexHost for AppContext {
             _ => TextView::Unavailable,
         }
     }
+    fn held_text_source(&self, session: &str, path: &Path) -> Option<(PathBuf, TextSource)> {
+        let (root, reader) = self.held_project_folder(session, path)?;
+        match reader.text_view() {
+            TextView::Ready(source) => Some((root, source)),
+            _ => None,
+        }
+    }
     fn watcher_gap_pending(&self) -> bool {
         AppContext::watcher_gap_pending(self)
     }

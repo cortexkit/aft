@@ -2,6 +2,65 @@
 use super::*;
 use crate::subc_config::BindConfigCache;
 
+/// A new actor starts from the storage root covered by the daemon's lease.
+/// An empty storage path could fall back to the default data home and split
+/// the module's data when it was started with an explicit storage path.
+pub(super) fn register_actor_for_bind(
+    shared_app: &Arc<App>,
+    executor: &Arc<Executor>,
+    push_senders: &PushSenders,
+    bind_root_id: &ProjectRootId,
+    route_channel: u16,
+    root_was_live: bool,
+    storage_dir: &Path,
+) -> bool {
+    if executor.actor_registered(bind_root_id) {
+        log::debug!(
+            "subc attach: reusing actor for route {} root {}",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+        return false;
+    }
+
+    if root_was_live {
+        log::warn!(
+            "subc attach: recreating missing actor for live root {} on route {}",
+            bind_root_id.as_path().display(),
+            route_channel
+        );
+    }
+
+    let actor_ctx = Arc::new(AppContext::from_app(
+        Arc::clone(shared_app),
+        Config {
+            storage_dir: Some(storage_dir.to_path_buf()),
+            ..Config::default()
+        },
+    ));
+    install_bash_compressor(&actor_ctx);
+    actor_ctx.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
+    actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
+        push_senders.clone(),
+        bind_root_id.clone(),
+    )));
+    let inserted = executor.register_actor(bind_root_id.clone(), actor_ctx);
+    if inserted {
+        log::debug!(
+            "subc attach: registered actor for route {} root {}",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+    } else {
+        log::debug!(
+            "subc attach: actor appeared while binding route {} root {}; reusing it",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+    }
+    inserted
+}
+
 pub(super) struct RouteBindCompletion {
     pub(super) expected_snapshot_id: Option<u64>,
     pub(super) applied_snapshot_id: Option<u64>,
@@ -91,6 +150,13 @@ impl std::ops::Deref for RootChannels {
 }
 
 impl RootChannels {
+    pub(super) fn approved_project_settings(
+        &self,
+        root: &ProjectRootId,
+    ) -> Option<&crate::subc_config::ApprovedUser> {
+        self.projects.get(root).map(|project| &project.settings)
+    }
+
     pub(super) fn select_project(
         &self,
         root: &ProjectRootId,

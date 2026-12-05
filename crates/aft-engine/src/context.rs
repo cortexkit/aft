@@ -2053,6 +2053,7 @@ pub struct App {
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
+    project_folder_readers: parking_lot::RwLock<external_checkouts::ProjectFolderReaders>,
     #[cfg(any(test, feature = "test-support"))]
     test_storage: Option<tempfile::TempDir>,
 }
@@ -2072,6 +2073,7 @@ impl App {
             stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
             provider_factory,
             memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
+            project_folder_readers: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_storage: crate::test_storage::storage_for_context(),
         }
@@ -2506,6 +2508,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
     /// legacy stores; only with `AFT_DATA_LAYER=1` (see
@@ -3060,6 +3063,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
@@ -6854,31 +6858,6 @@ impl AppContext {
 
     pub fn inspect_manager(&self) -> Arc<InspectManager> {
         Arc::clone(&self.inspect_manager)
-    }
-
-    /// Standing ownership exempts a root from idle artifact eviction only. It
-    /// does not bypass strict verification, budgets, breaker checks, or leases.
-    pub fn set_standing_artifact_exempt(&self, exempt: bool) {
-        self.standing_artifact_exempt
-            .store(exempt, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub fn set_worker_only_routes(&self, worker_only: bool) {
-        self.worker_only_routes
-            .store(worker_only, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub(crate) fn background_callgraph_refresh_allowed(&self) -> bool {
-        !self.worker_only_routes.load(Ordering::Acquire)
-            || self.standing_artifact_exempt.load(Ordering::Acquire)
-    }
-
-    fn sync_background_callgraph_refresh(&self) {
-        if let Some(checkout) = self.data_checkout.lock().as_ref() {
-            checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
-        }
     }
 
     pub fn cold_build_limiter(&self) -> Arc<crate::cold_build_limiter::ColdBuildLimiter> {

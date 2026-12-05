@@ -21,6 +21,47 @@ pub(super) fn begin(
         .as_str()
         .map(str::trim)
         .filter(|path| !path.is_empty());
+    if let Some(raw) = requested_path {
+        let requested = project_root.join(git_root_resolution::expand_tilde(raw));
+        if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
+            let canonical = crate::policy_path::policy_path(&requested);
+            let local = crate::policy_path::policy_path(project_root);
+            if canonical.starts_with(&root)
+                && !canonical.starts_with(local)
+                && ctx.request_outside_roots(&req.id) != crate::access_policy::OutsideRoots::Deny
+            {
+                for path in [&requested, &root, &canonical] {
+                    if let Err(response) = ctx.validate_search_path(
+                        &req.id,
+                        req.session(),
+                        path,
+                        WorkerSearchTool::AftSearch,
+                    ) {
+                        return ControlFlow::Break(response);
+                    }
+                }
+                if let Some(external) =
+                    crate::commands::data_search::ExternalSearch::from_held(ctx, &reader, &root)
+                {
+                    let scope = if canonical == root {
+                        None
+                    } else if crate::bounded_io::metadata(&canonical)
+                        .is_ok_and(|meta| meta.is_file())
+                    {
+                        Some(Scope::File(canonical.clone().into()))
+                    } else {
+                        Some(Scope::Folder(canonical.clone().into()))
+                    };
+                    let _restore = enter(scope, true);
+                    let mut request = req.clone();
+                    request.params["path"] = serde_json::json!(canonical);
+                    return ControlFlow::Break(super::external_data_layer_search(
+                        &request, ctx, &root, &external,
+                    ));
+                }
+            }
+        }
+    }
     let (external_root, scope) = match requested_path
         .map(|raw| resolve(req, ctx, project_root, raw))
         .transpose()

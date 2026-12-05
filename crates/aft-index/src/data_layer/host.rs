@@ -19,6 +19,7 @@ pub enum TextView {
 }
 
 /// A ready text view and the checkout that owns its maintenance.
+#[derive(Clone)]
 pub struct TextSource {
     pub view: CheckoutView,
     pub checkout: Arc<DataCheckout>,
@@ -29,6 +30,10 @@ pub trait IndexHost: Send + Sync {
     fn probe_data_checkout(&self) -> Option<DataCheckoutProbe>;
     fn data_checkout(&self) -> Option<Arc<DataCheckout>>;
     fn text_view(&self) -> TextView;
+    /// The published text view of an explicitly named route-held checkout.
+    fn held_text_source(&self, _session: &str, _path: &Path) -> Option<(PathBuf, TextSource)> {
+        None
+    }
     fn watcher_gap_pending(&self) -> bool {
         false
     }
@@ -71,6 +76,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn text_view(&self) -> TextView {
         (**self).text_view()
+    }
+    fn held_text_source(&self, session: &str, path: &Path) -> Option<(PathBuf, TextSource)> {
+        (**self).held_text_source(session, path)
     }
     fn watcher_gap_pending(&self) -> bool {
         (**self).watcher_gap_pending()

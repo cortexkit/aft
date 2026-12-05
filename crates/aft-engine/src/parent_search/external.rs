@@ -13,6 +13,7 @@ pub struct ExternalSearch {
     /// Set until the first search: the bind has just compared the files on
     /// disk with the publication, so that search need not again.
     pub(crate) just_bound: std::sync::atomic::AtomicBool,
+    watched: bool,
     dispatch: SearchDispatch,
 }
 
@@ -54,6 +55,23 @@ impl ExternalSearch {
         ctx.external_data_search(&root, || Self::bind(ctx, &root, dispatch))
     }
 
+    /// A route-held checkout already has its own lifecycle and watcher. Query
+    /// its published planes without opening or refreshing another checkout.
+    #[doc(hidden)]
+    pub fn from_held(
+        ctx: &crate::context::AppContext,
+        reader: &crate::context::AppContext,
+        root: &Path,
+    ) -> Option<Self> {
+        let dispatch = SEARCH.get().copied()?;
+        if reader.watcher_gap_pending() {
+            return None;
+        }
+        let checkout = reader.data_checkout()?;
+        checkout.view()?;
+        Some(Self::query_engine(ctx, root, checkout, dispatch, true))
+    }
+
     fn bind(
         ctx: &crate::context::AppContext,
         root: &Path,
@@ -91,10 +109,20 @@ impl ExternalSearch {
                     note_failure(root);
                 })
                 .ok()?;
+        Some(Self::query_engine(ctx, root, checkout, dispatch, false))
+    }
+
+    fn query_engine(
+        ctx: &crate::context::AppContext,
+        root: &Path,
+        checkout: std::sync::Arc<crate::data_layer::runtime::DataCheckout>,
+        dispatch: SearchDispatch,
+        watched: bool,
+    ) -> Self {
         let session = ctx.config();
         let mut config = crate::config::Config::default();
         config.project_root = Some(root.to_path_buf());
-        config.storage_dir = Some(storage);
+        config.storage_dir = Some(ctx.storage_dir());
         // The engine reads only the pinned checkout, never a view of its own.
         config.indexes.trigram = true;
         config.indexes.semantic = session.indexes.semantic;
@@ -106,12 +134,13 @@ impl ExternalSearch {
             config,
         );
         engine.pin_data_checkout(std::sync::Arc::clone(&checkout));
-        Some(Self {
+        Self {
             checkout,
             engine,
             just_bound: std::sync::atomic::AtomicBool::new(true),
+            watched,
             dispatch,
-        })
+        }
     }
 }
 
@@ -210,9 +239,10 @@ impl ExternalSearch {
         req: &crate::protocol::RawRequest,
         ctx: &crate::context::AppContext,
     ) -> (crate::protocol::Response, usize) {
-        if !self
-            .just_bound
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        if !self.watched
+            && !self
+                .just_bound
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             if let Err(error) = self.checkout.checkout().rescan() {
                 crate::slog_warn!(

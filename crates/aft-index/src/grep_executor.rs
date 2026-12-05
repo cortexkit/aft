@@ -640,6 +640,18 @@ pub struct ResolvedRoot {
     pub is_external: bool,
     pub ignored_target: bool,
     authorized_task_artifact: bool,
+    held_source: Option<HeldTextSource>,
+}
+
+#[derive(Clone)]
+struct HeldTextSource(crate::data_layer::host::TextSource);
+
+impl std::fmt::Debug for HeldTextSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeldTextSource")
+            .field(&self.0.view.root())
+            .finish()
+    }
 }
 
 pub fn project_root(ctx: &impl IndexHost) -> PathBuf {
@@ -711,6 +723,7 @@ pub fn resolve_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
+        &|path| ctx.held_text_source(session_id, path),
         None,
     )
 }
@@ -735,6 +748,7 @@ pub fn resolve_partial_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
+        &|path| ctx.held_text_source(session_id, path),
         Some(&mut missing_roots),
     )?;
     Ok((scope, missing_roots))
@@ -749,6 +763,7 @@ fn resolve_grep_scope_for_root(
     session_id: &str,
     policy: &dyn ReadPolicy,
     explicit_task_artifacts: &dyn Fn(&str, &Path) -> Option<Vec<PathBuf>>,
+    held_source: &dyn Fn(&Path) -> Option<(PathBuf, crate::data_layer::host::TextSource)>,
     missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<GrepScope, Response> {
     let search_roots = resolve_roots(
@@ -807,6 +822,14 @@ fn resolve_grep_scope_for_root(
                 && !is_same_directory(&scope.root, &project_root)
                 && target_is_ignored(&scope.root);
             let authorized_task_artifact = task_filter_root.is_some();
+            let held = (is_external
+                && !confined
+                && !ignored_target
+                && !authorized_task_artifact
+                && paths.is_some_and(|paths| !paths.is_null()))
+            .then(|| held_source(&scope.root))
+            .flatten()
+            .filter(|(root, _)| policy.validate_read_path(req_id, session_id, root).is_ok());
             let filter_root = if let Some(filter_root) = task_filter_root {
                 filter_root
             } else if ignored_target {
@@ -815,7 +838,16 @@ fn resolve_grep_scope_for_root(
                 // patterns relative to the directory the caller explicitly named.
                 scope.root.clone()
             } else {
-                compute_filter_root(&project_root, &scope.root, scope.use_index, is_external)
+                held.as_ref()
+                    .map(|(root, _)| root.clone())
+                    .unwrap_or_else(|| {
+                        compute_filter_root(
+                            &project_root,
+                            &scope.root,
+                            scope.use_index,
+                            is_external,
+                        )
+                    })
             };
             ResolvedRoot {
                 search_root: scope.root,
@@ -824,6 +856,7 @@ fn resolve_grep_scope_for_root(
                 is_external,
                 ignored_target,
                 authorized_task_artifact,
+                held_source: held.map(|(_, source)| HeldTextSource(source)),
             }
         })
         .collect::<Vec<_>>();
@@ -864,6 +897,7 @@ pub fn grep_root_for_test(ctx: &impl IndexHost, search_root: &Path, pattern: &st
             is_external: true,
             ignored_target: false,
             authorized_task_artifact: false,
+            held_source: None,
         }],
         multi_root: false,
         per_root_max: 16,
@@ -1309,8 +1343,12 @@ fn execute_root_profiled(
         );
     }
 
-    let index_status = if root.use_index && !root.ignored_target {
-        match crate::data_layer::text_scope::text_view(ctx) {
+    let index_status = if (root.use_index || root.held_source.is_some()) && !root.ignored_target {
+        let view = root.held_source.as_ref().map_or_else(
+            || crate::data_layer::text_scope::text_view(ctx),
+            |source| TextView::Ready(source.0.clone()),
+        );
+        match view {
             TextView::Ready(source) => {
                 if let Some(answer) = execute_root_from_view(
                     ctx,
@@ -4328,6 +4366,7 @@ mod tests {
                 is_external: false,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -4350,6 +4389,7 @@ mod tests {
                 is_external: false,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -4488,6 +4528,7 @@ mod tests {
             "test",
             &PathsWithin(project.path()),
             &|_, _| None,
+            &|_| None,
             None,
         )
         .expect("scope");
@@ -4832,6 +4873,7 @@ mod tests {
                 is_external: true,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
             }],
             multi_root: false,
             per_root_max: 10,
