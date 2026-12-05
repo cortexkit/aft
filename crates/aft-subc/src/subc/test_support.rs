@@ -15,7 +15,6 @@ use super::*;
 use crate::protocol::{
     BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
 };
-use serde_json::json;
 
 #[cfg(unix)]
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
