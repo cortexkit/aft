@@ -1,5 +1,5 @@
 use super::*;
-use crate::callgraph_store::CallgraphBlob;
+use crate::callgraph_store::join::CallgraphBlob;
 
 #[test]
 fn evicted_dispatch_answer_is_resolved_again_with_the_same_dependencies() {
