@@ -277,19 +277,22 @@ bun run lint           # biome check
 bun run format         # biome format + cargo fmt
 ```
 
-**Build cache (recommended):** the workspace sets `incremental = false`
-(`.cargo/config.toml`) to avoid a large, fast-growing `target/debug/incremental`
-directory. Pair it with [sccache](https://github.com/mozilla/sccache) for a
-shared compiled-artifact cache — especially valuable if you build in multiple
-checkouts or git worktrees, since the cache is shared across all of them:
+**Build cache:** Cargo's dev and test profiles use incremental compilation by
+default, which cuts warm rebuild times roughly threefold. The release profile
+leaves it off. GitHub CI sets `CARGO_INCREMENTAL=0` for one-shot builds because
+[sccache](https://github.com/mozilla/sccache) cannot cache incremental crates.
+
+You can use sccache locally to cache non-incremental crates across checkouts or
+git worktrees:
 
 ```sh
 brew install sccache            # or: cargo install sccache
 export RUSTC_WRAPPER=sccache    # add to your shell rc
 ```
 
-It's enabled via the env var (not a committed `[build] rustc-wrapper`) so it
-never leaks into the Docker-based cross-compile release builds.
+The wrapper is opt-in so checkouts without sccache, including Docker-based
+cross-compile release builds, do not require it. If you prefer shared caching
+over incremental dev or test rebuilds, set `CARGO_INCREMENTAL=0` for that build.
 
 **Project layout:**
 
