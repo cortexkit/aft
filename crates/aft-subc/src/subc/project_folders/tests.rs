@@ -601,14 +601,10 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     }
 }
 
-// Review demonstrations. Each test states the property the change should keep
-// and is ignored because it currently fails; run with `--ignored`.
-
 /// An approval is bound to one checkout. A record whose identity says the
 /// checkout at that path was replaced (or retired, or cannot be verified) and
 /// that carries no file identity must not make the folder a held index root.
 #[test]
-#[ignore = "review finding: approved_paths ignores the record's identity"]
 fn approved_record_whose_checkout_was_replaced_is_not_held() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("replaced-checkout");
@@ -628,7 +624,6 @@ fn approved_record_whose_checkout_was_replaced_is_not_held() {
 /// the published-only lookup must not answer from the publication the hold
 /// built, neither for another session nor after the hold is released.
 #[tokio::test]
-#[ignore = "review finding: published-only lookup serves the held folder's publication unfenced"]
 async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
     crate::subc::lower_hooks::register();
     let tmp = tempfile::tempdir().unwrap();
@@ -833,7 +828,6 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
 /// file the chat's rules refuse. No hold is involved: this is the fallback the
 /// read fence relies on.
 #[test]
-#[ignore = "review finding (predates the change): the external plain scan ignores read_deny"]
 fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
@@ -891,7 +885,11 @@ fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
         "control: the chat's rules refuse the file"
     );
     assert!(
-        response.success && !response.data.to_string().contains("blocked.rs"),
+        response.success
+            && !response
+                .data
+                .to_string()
+                .contains("denied_witness_token() {}"),
         "the plain scan returned a refused file's contents: {response:?}"
     );
     assert_eq!(
@@ -915,7 +913,10 @@ fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
     );
     assert!(
         response.success
-            && !response.data.to_string().contains("blocked.rs")
+            && !response
+                .data
+                .to_string()
+                .contains("denied_witness_token() {}")
             && response.data.to_string().contains("/* readable */"),
         "{response:?}"
     );
