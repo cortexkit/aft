@@ -1,8 +1,9 @@
 //! Allocator labels for the isolated refresh measurement process.
 
 use super::{account, live_bytes, scope, Label, ScopeGuard};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub enum Owner {
@@ -21,6 +22,22 @@ const OWNERS: [(Owner, &str); 4] = [
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LABELS: OnceLock<[Label; OWNERS.len()]> = OnceLock::new();
+static STARTED: OnceLock<Instant> = OnceLock::new();
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static RECOMPUTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn measuring() -> bool {
+    STARTED.get().is_some()
+}
+
+pub fn note_memo(evictions: u64, recomputed: u64) {
+    EVICTIONS.fetch_add(evictions, Relaxed);
+    RECOMPUTED.fetch_add(recomputed, Relaxed);
+}
+
+pub fn memo_counts() -> (u64, u64) {
+    (EVICTIONS.load(Relaxed), RECOMPUTED.load(Relaxed))
+}
 
 pub(crate) fn account_test_allocation(bytes: isize) {
     if ENABLED.load(Relaxed) {
@@ -29,6 +46,9 @@ pub(crate) fn account_test_allocation(bytes: isize) {
 }
 
 pub fn run<T>(op: impl FnOnce() -> T) -> T {
+    STARTED
+        .set(Instant::now())
+        .expect("one refresh per probe process");
     if std::env::var_os("AFT_REFRESH_TRACE_OWNERS").is_none() {
         return op();
     }
@@ -59,5 +79,17 @@ pub fn log_owners(phase: &str) {
                 live_bytes(label)
             );
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn log_memory_limit(growth: u64, ceiling: u64, files: usize, sites: usize) {
+    if let Some(started) = STARTED.get() {
+        let peak = crate::test_allocations::rss_high_water_bytes();
+        eprintln!(
+            "DISPATCH guard crossing: elapsed_ms={} growth={growth} ceiling={ceiling} files={files} sites={sites} peak_bytes={peak:?}",
+            started.elapsed().as_millis(),
+        );
+        log_owners("guard crossing");
     }
 }
