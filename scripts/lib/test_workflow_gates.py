@@ -763,6 +763,21 @@ class LightPREventGateTests(unittest.TestCase):
         self.assertEqual(download["with"]["name"],
                          "${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive")
 
+    def test_windows_integration_installs_rust_src_before_nextest(self) -> None:
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = action["runs"]["steps"]
+        windows = "inputs.platform == 'windows'"
+        toolchain = next(step for step in steps if step.get("uses") == "./.github/actions/windows-unit-rust")
+        nextest = next(step for step in steps if step.get("if") == windows and
+                       "./scripts/rust-test-gate.sh" in step.get("run", ""))
+        installs = [step for step in steps if "rustup component add rust-src" in step.get("run", "")]
+        self.assertEqual(len(installs), 1)
+        install = installs[0]
+        self.assertEqual(install["if"], windows + " && runner.environment == 'github-hosted'")
+        self.assertLess(steps.index(toolchain), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(nextest))
+        self.assertIn("/lib/rustlib/src/rust/library/Cargo.lock", install["run"])
+
 
 class CISpeedWorkflowTests(unittest.TestCase):
     def test_cross_checks_cmake_in_its_build_image_and_dev_rebuild_enables_grammars(self) -> None:
