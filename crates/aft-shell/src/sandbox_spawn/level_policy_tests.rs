@@ -141,7 +141,7 @@ fn assert_mxc_missing_launcher_policy() {
 
 #[cfg(windows)]
 #[test]
-fn mxc_host_request_is_refused_for_a_head_with_an_active_profile() {
+fn mxc_host_request_without_an_approved_grant_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     set_role_modes(&ctx, SandboxMode::Strict, false);
@@ -153,8 +153,11 @@ fn mxc_host_request_is_refused_for_a_head_with_an_active_profile() {
         dir.path(),
         None,
     );
-    assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-    assert_eq!(plan.refusal_message(), Some("Windows doesn't support requests to run outside the sandbox. Run the command without asking to leave it."));
+    assert_eq!(plan.refusal_code(), Some("sandbox_escalation_denied"));
+    assert_eq!(
+        plan.refusal_message(),
+        Some("sandbox host escalation grant refused: digest_mismatch")
+    );
 }
 
 #[cfg(unix)]

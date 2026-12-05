@@ -320,6 +320,97 @@ fn windows_mxc_refuses_pty_before_running_the_command() {
     assert!(!fixture.project.join("pty.txt").exists());
 }
 
+fn escape(aft: &mut AftProcess, command: &str, grant: Option<&str>) -> Value {
+    let mut permissions = vec![command];
+    permissions.extend(grant);
+    aft.send(
+        &json!({
+            "id": "mxc-escape", "method": "bash", "session_id": SESSION,
+            "params": {"command": command, "escape_sandbox": "Read the blocked fixture once.",
+                       "foreground_orchestrate": true, "permissions_granted": permissions,
+                       "env": {"AFT_ESCAPE_TEST": "approved", "sUbC_CrEdEnTiAl_Test": "must-not-leak"},
+                       "compressed": false},
+        })
+        .to_string(),
+    )
+}
+
+fn waiting_escape(response: &Value) -> &str {
+    assert_eq!(response["code"], "sandbox_escape_required", "{response}");
+    assert!(Path::new(response["sandbox_escape"]["shell"].as_str().unwrap()).is_absolute());
+    response["sandbox_escape"]["grant_id"].as_str().unwrap()
+}
+
+fn escape_refused(response: &Value, class: &str) {
+    assert_eq!(response["code"], "sandbox_escalation_denied", "{response}");
+    assert_eq!(response["mismatch_class"], class, "{response}");
+    assert_eq!(
+        response["message"],
+        format!("sandbox host escalation grant refused: {class}"),
+        "{response}"
+    );
+}
+
+#[test]
+fn windows_mxc_escape_runs_the_approved_command_outside_once() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    std::fs::write(fixture.project.join("blocked.txt"), "blocked-content").unwrap();
+    expect(&mut aft, r".\guest.exe read blocked.txt", "READ_DENIED", 31);
+    let marker = fixture.project.join("escape-count.txt");
+    let command = concat!(
+        r"& .\guest.exe read blocked.txt; if ($LASTEXITCODE -ne 0) { exit 31 }; ",
+        r"if ($env:AFT_ESCAPE_TEST -ne 'approved' -or $env:SUBC_CREDENTIAL_TEST) { exit 32 }; ",
+        r"Add-Content -LiteralPath escape-count.txt -Value once"
+    );
+    let first = escape(&mut aft, command, None);
+    let grant = waiting_escape(&first);
+    assert!(!marker.exists(), "unapproved command ran");
+
+    let approved = escape(&mut aft, command, Some(grant));
+    assert_eq!(approved["success"], true, "{approved:#}");
+    assert_eq!(
+        approved["exitCode"]
+            .as_i64()
+            .or_else(|| approved["exit_code"].as_i64()),
+        Some(0),
+        "{approved:#}"
+    );
+    assert!(
+        approved["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("READ blocked-content"),
+        "{approved:#}"
+    );
+    escape_refused(&escape(&mut aft, command, Some(grant)), "consumed");
+    assert_eq!(
+        std::fs::read_to_string(marker)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["once"]
+    );
+}
+
+#[test]
+fn windows_mxc_escape_refuses_a_changed_command_and_burns_the_grant() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let original = r".\guest.exe write original.txt";
+    let changed = r".\guest.exe write changed.txt";
+    let first = escape(&mut aft, original, None);
+    let grant = waiting_escape(&first);
+    escape_refused(&escape(&mut aft, changed, Some(grant)), "digest_mismatch");
+    escape_refused(&escape(&mut aft, original, Some(grant)), "consumed");
+    assert!(!fixture.project.join("original.txt").exists());
+    assert!(!fixture.project.join("changed.txt").exists());
+}
+
 #[test]
 fn windows_mxc_refuses_vault_secrets_before_running_the_command() {
     let Some(fixture) = Fixture::new() else {

@@ -147,7 +147,18 @@ pub(super) fn spawn_detached_child(
         let _ = (shell_path, scope);
         use crate::windows_shell::shell_candidates;
         match spawn_plan {
-            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {}
+            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } => {}
+            SpawnPlan::Host { .. } => {
+                return Err(crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned());
+            }
+            SpawnPlan::WindowsHost(_) => {
+                return crate::sandbox_spawn::windows_host::spawn_supervisor(io_handles)
+                    .map(Into::into)
+                    .map_err(|error| {
+                        crate::slog_warn!("could not start approved host supervisor: {error}");
+                        crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+                    });
+            }
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
             SpawnPlan::Launcher {
                 profile,

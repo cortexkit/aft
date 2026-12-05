@@ -65,7 +65,7 @@ use std::sync::Condvar;
 
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
@@ -135,6 +135,9 @@ pub use remote::run_for_test as run_remote_shell_for_test;
 
 mod tool_launch_policy;
 
+#[cfg(any(test, windows))]
+#[doc(hidden)]
+pub mod windows_host;
 #[cfg(windows)]
 pub mod windows_mxc;
 #[cfg(unix)]
@@ -195,7 +198,7 @@ pub enum RequestedSandboxTier {
 
 pub(crate) type ChildEnvironment = BTreeMap<OsString, OsString>;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const ESCALATION_GRANT_TTL: Duration = Duration::from_secs(120);
 
 #[cfg(unix)]
@@ -207,7 +210,7 @@ const ENVIRONMENT_TAG: &[u8] = b"AFTENV1\0";
 #[cfg(unix)]
 const ESCALATION_TIER: &[u8] = b"host";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone)]
 struct EscalationGrant {
     principal: AuthenticatedPrincipal,
@@ -217,14 +220,21 @@ struct EscalationGrant {
     consumed: bool,
     /// The grant was used up by a refused consume attempt, so its payload
     /// bundle was never handed to a task.
+    #[cfg(unix)]
     refused: bool,
     /// Set once the grant can no longer hand its payload bundle to a task
     /// (it expired or was refused) and the bundle has been scheduled for
     /// deletion. The metadata stays so a replay still gets its exact refusal.
+    #[cfg(unix)]
     payload_reclaimed: bool,
+    #[cfg(unix)]
     session_dir: PathBuf,
+    #[cfg(unix)]
     task_id: String,
+    #[cfg(unix)]
     provider_snapshot: Option<ProviderApprovalSnapshot>,
+    #[cfg(windows)]
+    shell: windows_host::PinnedShell,
 }
 
 #[cfg(unix)]
@@ -300,11 +310,10 @@ pub fn frozen_provider_approval(
         .cloned()
 }
 
-#[cfg(unix)]
-#[path = "sandbox_spawn/escalation_grant_type.rs"]
+#[cfg(any(unix, windows))]
 pub(crate) mod escalation_grant_type;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use escalation_grant_type::EscalationGrantState;
 
 #[cfg(unix)]
@@ -312,11 +321,6 @@ pub(crate) use escalation_grant_type::EscalationGrantStore;
 
 #[cfg(unix)]
 impl EscalationGrantStore {
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn len_for_test(&self) -> usize {
-        self.grants.len()
-    }
-
     /// Mark every grant whose payload can no longer be claimed (expired, or
     /// refused on a consume attempt) and return those bundles' locations so
     /// the caller can delete them after releasing the store lock. A grant
@@ -360,7 +364,7 @@ pub struct HostEscalationAttempt {
     pub environment: ChildEnvironment,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscalationRefusal {
     Expired,
@@ -369,7 +373,7 @@ pub(crate) enum EscalationRefusal {
     WrongPrincipal,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl EscalationRefusal {
     pub(crate) fn class(self) -> &'static str {
         match self {
@@ -521,6 +525,8 @@ pub enum SpawnPlan {
         shell_path: PathBuf,
         environment: ChildEnvironment,
     },
+    #[cfg(windows)]
+    WindowsHost(windows_host::VerifiedInvocation),
     Launcher {
         profile: SandboxProfile,
         launcher_path: PathBuf,
@@ -1037,15 +1043,7 @@ fn mint_host_escalation_grant_at(
     };
     let mut store = ctx.escalation_grants().inner_lock();
     let unclaimable = store.take_unclaimable_payloads(now);
-    let grant_id = loop {
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
-        let candidate = format!("esc_{}", hex_bytes(&random));
-        if !store.grants.contains_key(&candidate) {
-            break candidate;
-        }
-    };
+    let grant_id = store.mint_id()?;
     let grant = EscalationGrant {
         principal: principal.clone(),
         root: root.to_path_buf(),
@@ -1064,56 +1062,6 @@ fn mint_host_escalation_grant_at(
     Ok(grant_id)
 }
 
-/// Validate one consume attempt and mark the grant used. A refusal that uses
-/// up the grant also marks it refused, so its payload bundle is reclaimed.
-
-#[cfg(unix)]
-fn check_escalation_grant(
-    store: &mut EscalationGrantStore,
-    principal: &AuthenticatedPrincipal,
-    attempt: &HostEscalationAttempt,
-    now: Instant,
-) -> Result<
-    (
-        blake3::Hash,
-        PathBuf,
-        String,
-        Option<Arc<crate::shell_env_provider::PreflightLayout>>,
-    ),
-    EscalationRefusal,
-> {
-    let Some(grant) = store.grants.get_mut(&attempt.grant_id) else {
-        return Err(EscalationRefusal::DigestMismatch);
-    };
-    if grant.consumed {
-        return Err(EscalationRefusal::Consumed);
-    }
-    let refusal = if now >= grant.expires_at {
-        Some(EscalationRefusal::Expired)
-    } else if grant.principal != *principal {
-        Some(EscalationRefusal::WrongPrincipal)
-    } else if grant.root != attempt.root {
-        Some(EscalationRefusal::DigestMismatch)
-    } else {
-        None
-    };
-    grant.consumed = true;
-    let preflight = grant
-        .provider_snapshot
-        .take()
-        .and_then(|snapshot| snapshot.preflight_layout);
-    if let Some(refusal) = refusal {
-        grant.refused = true;
-        return Err(refusal);
-    }
-    Ok((
-        grant.digest,
-        grant.session_dir.clone(),
-        grant.task_id.clone(),
-        preflight,
-    ))
-}
-
 #[cfg(unix)]
 fn consume_host_escalation_grant_at(
     ctx: &dyn SandboxHost,
@@ -1123,7 +1071,19 @@ fn consume_host_escalation_grant_at(
 ) -> Result<PreparedTask, EscalationRefusal> {
     let (digest, session_dir, task_id, preflight) = {
         let mut store = ctx.escalation_grants().inner_lock();
-        let checked = check_escalation_grant(&mut store, principal, attempt, now);
+        let checked = store
+            .check_and_consume(principal, attempt, now)
+            .map(|grant| {
+                (
+                    grant.digest,
+                    grant.session_dir.clone(),
+                    grant.task_id.clone(),
+                    grant
+                        .provider_snapshot
+                        .take()
+                        .and_then(|s| s.preflight_layout),
+                )
+            });
         let unclaimable = store.take_unclaimable_payloads(now);
         drop(store);
         delete_unclaimable_payloads(unclaimable);
@@ -1528,7 +1488,7 @@ fn hash_principal(hasher: &mut blake3::Hasher, principal: &AuthenticatedPrincipa
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
@@ -1540,7 +1500,7 @@ fn os_bytes(value: &OsStr) -> Vec<u8> {
     value.as_bytes().to_vec()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1635,13 +1595,15 @@ fn resolve_sandbox_spawn_with_mode(
 
     #[cfg(windows)]
     {
-        let _ = host_escalation;
         if task_kind == SandboxTaskKind::BashPty && mode != SandboxMode::Off {
             return SpawnPlan::Refused {
                 code: "sandbox_unavailable",
                 message: windows_mxc::INTERACTIVE_UNSUPPORTED.to_owned(),
                 mismatch_class: None,
             };
+        }
+        if requested_tier == RequestedSandboxTier::Host {
+            return windows_host::resolve(ctx, principal, task_kind, host_escalation);
         }
         return windows_mxc::resolve(ctx, principal, task_bundle_dir, mode, requested_tier);
     }
@@ -1693,7 +1655,7 @@ fn sandbox_setup_refusal(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn escalation_refused(refusal: EscalationRefusal) -> SpawnPlan {
     let class = refusal.class();
     SpawnPlan::Refused {
@@ -5711,6 +5673,8 @@ fn isolated_environment_for_plan(
     }
     match plan.policy() {
         SpawnPlan::Host { environment, .. } => Some(environment.clone()),
+        #[cfg(windows)]
+        SpawnPlan::WindowsHost(invocation) => Some(invocation.environment().clone()),
         SpawnPlan::Launcher {
             profile,
             launcher_path,
@@ -6123,6 +6087,8 @@ fn command_argv_for_plan(
             Ok((program.to_os_string(), args.to_vec(), None))
         }
         SpawnPlan::Refused { code, .. } => Err((*code).to_string()),
+        #[cfg(windows)]
+        SpawnPlan::WindowsHost(_) => Err(windows_mxc::INTERACTIVE_UNSUPPORTED.to_owned()),
         SpawnPlan::Launcher {
             profile,
             launcher_path,

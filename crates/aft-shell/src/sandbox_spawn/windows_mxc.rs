@@ -9,6 +9,10 @@ use super::{AuthenticatedPrincipal, RequestedSandboxTier, SandboxHost, SandboxMo
 
 mod profile;
 mod shells;
+
+pub(super) fn host_shell_candidate() -> Option<&'static crate::windows_shell::WindowsShell> {
+    shells::shell().ok()
+}
 mod spawn;
 pub(crate) use spawn::{cancel, spawn};
 
@@ -109,21 +113,6 @@ pub(super) fn admit(mode: SandboxMode) -> Result<(), SpawnPlan> {
     }
 }
 
-fn refuse_non_native(principal: &AuthenticatedPrincipal, tier: RequestedSandboxTier) -> SpawnPlan {
-    if tier == RequestedSandboxTier::Host && super::principal_requires_strict(principal) {
-        return refusal("sandbox host escalation is unavailable to untrusted principals");
-    }
-    if super::worker_jail_active() || !super::principal_is_first_party(principal) {
-        return super::worker_jail_refusal("the command asked to leave the sandbox");
-    }
-    if tier == RequestedSandboxTier::Disabled {
-        return super::worker_jail_refusal(
-            "the command asked to disable the configured sandbox profile",
-        );
-    }
-    refusal("Windows doesn't support requests to run outside the sandbox. Run the command without asking to leave it.")
-}
-
 pub(super) fn resolve(
     ctx: &dyn SandboxHost,
     principal: &AuthenticatedPrincipal,
@@ -131,8 +120,13 @@ pub(super) fn resolve(
     mode: SandboxMode,
     tier: RequestedSandboxTier,
 ) -> SpawnPlan {
-    if mode != SandboxMode::Off && tier != RequestedSandboxTier::Native {
-        return refuse_non_native(principal, tier);
+    if mode != SandboxMode::Off && tier == RequestedSandboxTier::Disabled {
+        let reason = if super::worker_jail_active() || !super::principal_is_first_party(principal) {
+            "the command asked to leave the sandbox"
+        } else {
+            "the command asked to disable the configured sandbox profile"
+        };
+        return super::worker_jail_refusal(reason);
     }
     if let Err(plan) = admit(mode) {
         return plan;

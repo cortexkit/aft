@@ -130,6 +130,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
     let principal = crate::sandbox_spawn::current_authenticated_principal();
+    let host_requested =
+        matches!(params.sandbox, Some(BashSandbox::Host)) || params.escape_sandbox.is_some();
     if let Some(reason) = params.escape_sandbox.as_deref() {
         if let Some(refusal) =
             aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&params.command, reason)
@@ -150,7 +152,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 aft_engine::sandbox_spawn::sandbox_escape::HEAD_ONLY,
             );
         }
-        if !cfg!(any(target_os = "macos", target_os = "linux"))
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows))
             || crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
                 == crate::config::SandboxMode::Off
         {
@@ -338,7 +340,41 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         launch.configured_env_names = configured_env_names;
     }
-    let shell_path = match crate::bash_background::resolve_shell_path(params.pty, params.shell) {
+    let host_grant_id = params
+        .permissions_granted
+        .iter()
+        .find(|grant| grant.starts_with("esc_"));
+    #[cfg(windows)]
+    let (resolved_shell, pinned_shell) =
+        if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
+            use crate::sandbox_spawn::windows_host;
+            if params.pty {
+                return Response::error(
+                    &req.id,
+                    "sandbox_unavailable",
+                    crate::sandbox_spawn::windows_mxc::INTERACTIVE_UNSUPPORTED,
+                );
+            }
+            match host_grant_id {
+                Some(id) => (
+                    Ok(windows_host::pinned_shell(ctx, id, params.shell).unwrap_or_default()),
+                    None,
+                ),
+                None => match windows_host::resolve_shell(params.shell) {
+                    Some(shell) => (Ok(shell.path.clone()), Some(shell)),
+                    None if params.shell.is_powershell() => (Err(String::new()), None),
+                    None => return sandbox_escape_unavailable(&req.id),
+                },
+            }
+        } else {
+            (
+                crate::bash_background::resolve_shell_path(params.pty, params.shell),
+                None,
+            )
+        };
+    #[cfg(not(windows))]
+    let resolved_shell = crate::bash_background::resolve_shell_path(params.pty, params.shell);
+    let shell_path = match resolved_shell {
         Ok(path) => path,
         // The only refusal here is a missing PowerShell. Rebuild its message so
         // it names the command tool by the name this request's host gave it.
@@ -438,8 +474,6 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .clone()
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
-    let host_requested =
-        matches!(params.sandbox, Some(BashSandbox::Host)) || params.escape_sandbox.is_some();
     if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
         return Response::error(
             &req.id,
@@ -465,19 +499,12 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         crate::agent_child_env::inject_worker_test_threads(&bound_root, &mut params.env);
     }
 
-    #[cfg(unix)]
     let mut spawn_workdir = requested_workdir.clone();
-    #[cfg(not(unix))]
-    let spawn_workdir = requested_workdir.clone();
-    #[cfg(unix)]
     let mut host_escalation: Option<crate::sandbox_spawn::HostEscalationAttempt> = None;
-    #[cfg(not(unix))]
-    let host_escalation: Option<crate::sandbox_spawn::HostEscalationAttempt> = None;
     #[cfg(unix)]
     let mut host_provider_failure: Option<String> = None;
     #[cfg(not(unix))]
     let host_provider_failure: Option<String> = None;
-    #[cfg(unix)]
     if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
         let configured_root = ctx
             .config()
@@ -504,24 +531,38 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 );
             }
         };
+        #[cfg(unix)]
         let shell_path = std::fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
-        let mut overrides = params.env.clone();
+        #[cfg(windows)]
+        let (cwd, shell_path) = (
+            aft_engine::windows_path::normalize_windows_path(&cwd),
+            shell_path.clone(),
+        );
         let child_storage =
             crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
-        if req.worker_session() {
-            if let Err(error) =
-                crate::agent_child_env::inject_worker_host_shims(&child_storage, &mut overrides)
-            {
-                return Response::error(&req.id, "child_environment_unavailable", error);
+        #[cfg(unix)]
+        let mut environment = {
+            let mut overrides = params.env.clone();
+            if req.worker_session() {
+                if let Err(error) =
+                    crate::agent_child_env::inject_worker_host_shims(&child_storage, &mut overrides)
+                {
+                    return Response::error(&req.id, "child_environment_unavailable", error);
+                }
             }
-        }
-        let mut environment =
-            crate::sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir());
-        if let Some(grant_id) = params
-            .permissions_granted
-            .iter()
-            .find(|grant| grant.starts_with("esc_"))
-        {
+            crate::sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir())
+        };
+        #[cfg(windows)]
+        let environment = match crate::sandbox_spawn::windows_host::prepare_environment(
+            ctx,
+            &params.env,
+            &child_storage,
+        ) {
+            Ok(environment) => environment,
+            Err(error) => return Response::error(&req.id, "child_environment_unavailable", error),
+        };
+        if let Some(grant_id) = host_grant_id {
+            #[cfg(unix)]
             if let Some(snapshot) = crate::sandbox_spawn::frozen_provider_approval(
                 ctx,
                 grant_id,
@@ -541,7 +582,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             });
             spawn_workdir = cwd;
         } else {
+            #[cfg(unix)]
             let mut snapshot = None;
+            #[cfg(unix)]
             if ctx.config().shell.env_provider.is_some() {
                 let mut overrides = params.env.clone();
                 let (failure, preflight_layout) =
@@ -573,8 +616,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     preflight_layout,
                 });
             }
-            let storage_dir = crate::bash_background::task_storage_dir(ctx);
-            let grant_id = match crate::sandbox_spawn::mint_host_escalation_grant(
+            #[cfg(unix)]
+            let minted = crate::sandbox_spawn::mint_host_escalation_grant(
                 ctx,
                 &principal,
                 execution_command.as_bytes(),
@@ -582,9 +625,29 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 &cwd,
                 &shell_path,
                 &environment,
-                &storage_dir,
+                &crate::bash_background::task_storage_dir(ctx),
                 req.session(),
-            ) {
+            );
+            #[cfg(windows)]
+            let minted = {
+                let Some(shell) = pinned_shell else {
+                    return sandbox_escape_unavailable(&req.id);
+                };
+                crate::sandbox_spawn::windows_host::mint(
+                    ctx,
+                    &principal,
+                    &crate::sandbox_spawn::HostEscalationAttempt {
+                        grant_id: String::new(),
+                        command: execution_command.as_bytes().to_vec(),
+                        root,
+                        cwd: cwd.clone(),
+                        shell_path: shell_path.clone(),
+                        environment,
+                    },
+                    shell,
+                )
+            };
+            let grant_id = match minted {
                 Ok(grant_id) => grant_id,
                 Err(error) => {
                     return Response::error(&req.id, "sandbox_escalation_denied", error);
@@ -602,6 +665,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE,
                 );
             }
+            #[cfg(unix)]
             if let Some(snapshot) = snapshot {
                 crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
             }

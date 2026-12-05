@@ -471,9 +471,11 @@ impl<'a> Invocation<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
-        // On Windows, sandbox-launch --mxc-stdin takes one request on stdin.
+        // The Windows launch helpers receive one request on their inherited stdin.
         #[cfg(windows)]
-        if self.path() == "sandbox-launch" && self.args == ["--mxc-stdin"] {
+        if self.path() == "sandbox-launch"
+            && (self.args == ["--mxc-stdin"] || self.args == ["--host-stdin"])
+        {
             return Ok(());
         }
         let mut args = self.args.iter().take_while(|arg| {
@@ -547,12 +549,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn mxc_launcher_handoff_passes_cli_preflight() {
-        let args = [
-            OsString::from("sandbox-launch"),
-            OsString::from("--mxc-stdin"),
-        ];
-        assert_eq!(Invocation::parse(&args).early_exit(), None);
+    fn mxc_and_host_launcher_handoffs_pass_cli_preflight() {
+        for flag in ["--mxc-stdin", "--host-stdin"] {
+            let args = [OsString::from("sandbox-launch"), OsString::from(flag)];
+            assert_eq!(Invocation::parse(&args).early_exit(), None);
+        }
     }
 
     fn os_args(args: &[&str]) -> Vec<OsString> {

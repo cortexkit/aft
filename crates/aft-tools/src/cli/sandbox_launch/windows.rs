@@ -28,6 +28,17 @@ pub(super) fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
     if args == ["--support"] {
         return print_json(support_status());
     }
+    if args == ["--host-stdin"] {
+        return match aft::sandbox_spawn::windows_host::run_from_stdin() {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                aft::slog_warn!("approved host shell setup failed: {error}");
+                Err(SandboxLaunchError::unavailable(
+                    aft::sandbox_spawn::sandbox_escape::UNAVAILABLE,
+                ))
+            }
+        };
+    }
     if args != ["--mxc-stdin"] {
         return Err(unavailable());
     }

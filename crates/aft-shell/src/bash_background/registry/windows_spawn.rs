@@ -122,7 +122,7 @@ impl BgTaskRegistry {
 
         let child_pid = child.id();
         child.declare_agent();
-        if let Some(mut monitor) = memory_monitor.take() {
+        if let Some(monitor) = &mut memory_monitor {
             if let Err(error) = monitor.attach(child_pid) {
                 log_bash_kill(
                     &task_id,
@@ -135,22 +135,40 @@ impl BgTaskRegistry {
                 self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
                 return Err(error.into());
             }
-            use std::io::Write;
-            let released = if let Some(mut stdin) = child.stdin.take() {
+        }
+        use std::io::Write;
+        let released = if let SpawnPlan::WindowsHost(invocation) = &spawn_plan {
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("missing approved host supervisor pipe"))
+                .and_then(|pipe| invocation.send(pipe, &paths.exit, &env))
+                .map_err(|error| {
+                    crate::slog_warn!("could not send approved host payload: {error}");
+                    crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+                })
+        } else if memory_monitor.is_some() {
+            if let Some(mut stdin) = child.stdin.take() {
                 stdin
                     .write_all(b"aft-memory-ready\n")
                     .map_err(|error| error.to_string())
             } else {
                 crate::windows_shell::release_memory_file_gate(&paths.exit)
-            };
-            if let Err(error) = released {
-                log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
-                monitor.terminate();
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
             }
+        } else {
+            Ok(())
+        };
+        if let Err(error) = released {
+            if let Some(monitor) = &mut memory_monitor {
+                monitor.terminate();
+            }
+            log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
+            let _ = child.kill();
+            let _ = child.wait();
+            self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
+            return Err(error.into());
+        }
+        if let Some(monitor) = memory_monitor {
             metadata.memory_policy = Some(monitor.policy.clone());
             self.inner
                 .memory_monitors

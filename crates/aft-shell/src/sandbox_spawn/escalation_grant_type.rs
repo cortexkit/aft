@@ -31,5 +31,56 @@ impl EscalationGrantInspection<'_> {
 #[derive(Debug, Default)]
 pub struct EscalationGrantStore {
     pub(super) grants: HashMap<String, EscalationGrant>,
+    #[cfg(unix)]
     pub(super) provider_timer_running: bool,
+}
+
+impl EscalationGrantStore {
+    #[cfg(any(all(test, unix), feature = "test-support"))]
+    pub(crate) fn len_for_test(&self) -> usize {
+        self.grants.len()
+    }
+
+    pub(super) fn mint_id(&self) -> Result<String, String> {
+        loop {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random)
+                .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
+            let candidate = format!("esc_{}", hex_bytes(&random));
+            if !self.grants.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    /// Even a mismatched invocation burns the grant. Keep the record so
+    /// callers can distinguish an attempted replay from an unknown grant.
+    pub(super) fn check_and_consume(
+        &mut self,
+        principal: &AuthenticatedPrincipal,
+        attempt: &HostEscalationAttempt,
+        now: Instant,
+    ) -> Result<&mut EscalationGrant, EscalationRefusal> {
+        let Some(grant) = self.grants.get_mut(&attempt.grant_id) else {
+            return Err(EscalationRefusal::DigestMismatch);
+        };
+        if grant.consumed {
+            return Err(EscalationRefusal::Consumed);
+        }
+        grant.consumed = true;
+        let refusal = if now >= grant.expires_at {
+            EscalationRefusal::Expired
+        } else if grant.principal != *principal {
+            EscalationRefusal::WrongPrincipal
+        } else if grant.root != attempt.root {
+            EscalationRefusal::DigestMismatch
+        } else {
+            return Ok(grant);
+        };
+        #[cfg(unix)]
+        {
+            grant.refused = true;
+        }
+        Err(refusal)
+    }
 }

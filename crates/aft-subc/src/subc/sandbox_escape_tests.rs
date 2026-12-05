@@ -827,24 +827,22 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
-async fn sandbox_escape_windows_is_refused_before_filing() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = fixture(FakeCingulate::up());
-    let response = escape::preflight_response(
-        &f.executor,
-        &f.head,
-        "windows-escape",
-        &json!({"command":"pwd", "escape_sandbox":"Windows request"}),
-    )
-    .unwrap();
+#[test]
+fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
+    let mut fields = escape::CardFields {
+        call_key: "windows-escape".into(),
+        command: "pwd".into(),
+        cwd: r"C:\project".into(),
+        shell: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+        escapes_level: crate::config::SandboxMode::Strict,
+        background: false,
+        reason: "Windows request".into(),
+        expires_in_ms: 10_000,
+    };
+    assert_eq!(fields.validate(), Ok(()));
+    fields.shell = r"C:pwsh.exe".into();
     assert_eq!(
-        response.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE
+        fields.validate(),
+        Err("shell must be an absolute path without NUL")
     );
-    assert_eq!(
-        response.data["message"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
-    );
-    assert!(f.fake.calls("consent.request").is_empty());
 }

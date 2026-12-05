@@ -27,7 +27,7 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
