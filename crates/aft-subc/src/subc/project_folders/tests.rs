@@ -652,6 +652,71 @@ fn approved_record_whose_checkout_was_replaced_is_not_held() {
     );
 }
 
+/// Two approved folders, one inside the other, both outside the chat's own
+/// folder. Holding both indexes the inner folder twice, and a query for a file
+/// in the inner folder is answered from the inner index alone, so callers in
+/// the rest of the outer folder drop out of `aft_callgraph` answers.
+#[tokio::test]
+#[ignore = "review demonstration: a folder inside another held folder is held a second time"]
+async fn approved_folder_inside_another_held_folder_is_not_held_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let create = |name: &str| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let primary = create("origin");
+    let outer = create("side");
+    let inner = create("side/packages/ui");
+    let Change::Replace(Some(snapshot)) = refresh(
+        "project-one",
+        None,
+        std::future::ready(Ok(resolution(primary.as_path(), 1, "fixture"))),
+        std::future::ready(Ok(catalog(
+            &[outer.as_path(), inner.as_path()],
+            &[
+                record(outer.as_path(), "approved"),
+                record(inner.as_path(), "approved"),
+            ],
+            1,
+        ))),
+    )
+    .await
+    else {
+        panic!("the fake registry must resolve the chat's project")
+    };
+    let channel = route_key(7, 1);
+    let mut identity = test_support::route_identity(&primary, "first");
+    let mut stamp = ScopeStamp::new(
+        subc_protocol::Principal::Direct,
+        "first",
+        1,
+        ScopeKind::Head,
+    );
+    stamp.project_id = Some("project-one".into());
+    Arc::get_mut(&mut identity.0).unwrap().scope = Some(stamp);
+    let routes = HashMap::from([(channel, identity)]);
+    let mut projects = Projects::default();
+    projects.projects.insert(
+        "project-one".into(),
+        Project {
+            snapshot: Some(snapshot),
+            routes: HashSet::from([channel]),
+            next_check: Some(Instant::now() + CHECK_INTERVAL),
+            checking: false,
+        },
+    );
+    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    assert!(
+        holds.contains_key(&outer),
+        "control: the outer folder is held"
+    );
+    assert!(
+        !holds.contains_key(&inner),
+        "the folder inside a held folder was held as a second index"
+    );
+}
+
 /// A chat whose read rules refuse a file in a project folder must not get an
 /// index answer for that folder. The held path falls back to the plain scan;
 /// the published-only lookup must not answer from the publication the hold
