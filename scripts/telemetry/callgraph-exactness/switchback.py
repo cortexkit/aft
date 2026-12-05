@@ -104,7 +104,14 @@ def run_case(args, name, source, a_ref, b_ref):
         result["completed"] = True
     finally:
         save(folder / "result.json", result)
-        print(json.dumps({"case": name, **result}), flush=True)
+        summary = {"case": name, **result}
+        summary["runs"] = [
+            {"name": Path(row["command"][4]).name, "seconds": row["seconds"],
+             "edit_seconds": row.get("edit_seconds"), "step": row.get("step"),
+             "health": row.get("health")}
+            for row in runs
+        ]
+        print(json.dumps(summary), flush=True)
 
 
 def main():
@@ -124,8 +131,15 @@ def main():
     if args.timing_case and args.baseline is None:
         parser.error("--timing-case requires --baseline")
     args.results.mkdir(parents=True, exist_ok=False)
+    failures = []
     for case in args.case:
-        run_case(args, *case)
+        try:
+            run_case(args, *case)
+        except Exception as error:
+            failures.append(case[0])
+            print(f"SWITCHBACK FAILED: {case[0]}: {error}", flush=True)
+    if failures:
+        raise SystemExit(f"switch-back exactness failed for: {', '.join(failures)}")
     print("SWITCHBACK EXACTNESS GATES PASSED", flush=True)
 
 

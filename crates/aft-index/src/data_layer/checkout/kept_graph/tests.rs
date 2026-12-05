@@ -149,6 +149,47 @@ fn kept_graph_near_restore_resolves_only_the_difference_and_matches_cold() {
 }
 
 #[test]
+fn kept_graph_exact_restore_preserves_a_gap_without_reextracting_it() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let dir = fixture.kept_dir(&checkout);
+    let state = read_manifest(&dir).unwrap();
+    let fragments = state
+        .paths()
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            (record.path != b"a.ts")
+                .then(|| state.fragment(index))
+                .flatten()
+        })
+        .collect();
+    let version = content::graph_version(&state);
+    let state = state
+        .with_fragments_for(fragments, &version)
+        .unwrap()
+        .with_skipped_parses(BTreeMap::from([(
+            b"a.ts".to_vec(),
+            "test grammar gap".into(),
+        )]))
+        .unwrap();
+    fs::remove_file(dir.join(MANIFEST)).unwrap();
+    write_manifest(&dir, &state, fs::metadata(dir.join(GRAPH)).unwrap().len()).unwrap();
+
+    fixture.a();
+    checkout.rescan().unwrap();
+    let result = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(result.changed_paths, 0);
+    assert!(checkout
+        .view()
+        .unwrap()
+        .published
+        .state
+        .skipped_parses()
+        .contains_key(b"a.ts".as_slice()));
+}
+
+#[test]
 fn kept_graph_disk_cleanup_keeps_a_locked_copy_and_respects_reader_leases() {
     let fixture = Fixture::new();
     let checkout = fixture.cold_switch();

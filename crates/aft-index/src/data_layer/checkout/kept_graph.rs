@@ -343,15 +343,9 @@ impl Checkout {
                 live.sequence,
             )
         };
-        let mut paths: Vec<_> = differing(&kept, &state).map(<[u8]>::to_vec).collect();
-        paths.extend(
-            changes
-                .keys()
-                .filter(|path| kept.skipped_parses().contains_key(*path))
-                .cloned(),
-        );
-        paths.sort_unstable();
-        paths.dedup();
+        // A missing parse is an extraction outcome, not a different key.
+        // The kept graph already records that outcome for unchanged inputs.
+        let paths: Vec<_> = differing(&kept, &state).map(<[u8]>::to_vec).collect();
         if paths.len() >= differing(&served.state, &state).count()
             || !state.skipped_directories().is_empty()
             || !kept.skipped_directories().is_empty()
