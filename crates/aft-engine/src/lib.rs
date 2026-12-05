@@ -260,7 +260,7 @@ pub use aft_index::search_state;
 pub mod secret;
 pub use aft_index::semantic_admission;
 pub use aft_index::semantic_index;
-pub use aft_shell::secret_proxy;
+pub use aft_net::secret_proxy;
 pub mod setup_plan;
 pub use aft_base::shell_format;
 #[doc(hidden)]
@@ -294,10 +294,10 @@ use aft_base::view_disk_full;
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;
 pub use aft_base::write_counters;
-pub use aft_index::url_fetch;
 #[doc(hidden)]
 pub use aft_index::watcher_backend;
 pub use aft_index::watcher_filter;
+pub use aft_net::url_fetch;
 pub mod write_intent;
 pub mod write_ledger;
 // Compiled on all platforms so cross-platform unit tests in

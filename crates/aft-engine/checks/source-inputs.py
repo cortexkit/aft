@@ -37,11 +37,13 @@ ABOVE_INDEX = (*ABOVE_INSPECT, "aft-inspect")
 ABOVE_EDIT = (*ABOVE_INDEX, "aft-index")
 ABOVE_LOWER = (*ABOVE_EDIT, "aft-edit")
 AUDITS = (
-    Audit("aft-base", (*ABOVE_LOWER, "aft-compress"),
+    Audit("aft-base", (*ABOVE_LOWER, "aft-compress", "aft-net"),
           ("test-hooks", "test-support"), ("test-hooks", "test-support")),
-    Audit("aft-compress", (*ABOVE_LOWER, "aft-db", "aft-parse", "aft-tokenizer"),
+    Audit("aft-compress", (*ABOVE_LOWER, "aft-db", "aft-net", "aft-parse", "aft-tokenizer"),
           ("test-support",), ("test-support",)),
-    Audit("aft-db", (*ABOVE_LOWER, "aft-compress"),
+    Audit("aft-net", (*ABOVE_LOWER, "aft-db", "aft-parse", "aft-tokenizer"),
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
+    Audit("aft-db", (*ABOVE_LOWER, "aft-compress", "aft-net"),
           ("test-hooks", "test-support"), ("test-hooks", "test-support")),
     Audit("aft-edit", ABOVE_EDIT,
           ("test-hooks", "test-support"), ("test-hooks", "test-support")),

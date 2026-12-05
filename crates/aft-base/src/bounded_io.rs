@@ -900,7 +900,9 @@ pub(crate) fn enter_disclosure_if_absent() -> Scope {
 
 /// Person approval has its own deadline; preserve the remaining filesystem and
 /// reply budget when a held fetch resumes on this tool thread.
-pub(crate) fn exclude_secret_approval_wait(elapsed: Duration) {
+// Public only so the aft-net URL fetcher can exclude secret-approval time from the caller's work deadline.
+#[doc(hidden)]
+pub fn exclude_secret_approval_wait(elapsed: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
             budget.deadline += elapsed;

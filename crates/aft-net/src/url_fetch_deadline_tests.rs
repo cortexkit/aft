@@ -63,7 +63,7 @@ fn fetch_within(
     storage: &Path,
     options: UrlFetchOptions,
 ) -> (Result<PathBuf, UrlFetchError>, Duration) {
-    let _call = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(budget)));
+    let _call = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(budget)));
     let started = Instant::now();
     let result = fetch_url_to_cache(url, storage, options);
     (result, started.elapsed())
@@ -96,7 +96,7 @@ fn fetch_deadline_is_the_call_budget_less_the_read_back_reserve_and_reply_margin
         (Duration::from_secs(60), URL_FETCH_CEILING),
         (Duration::from_millis(2_500), Duration::ZERO),
     ] {
-        let _call = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(budget)));
+        let _call = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(budget)));
         near(FetchDeadline::for_current_call(), expected);
     }
 }

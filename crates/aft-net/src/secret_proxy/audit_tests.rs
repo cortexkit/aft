@@ -183,7 +183,7 @@ fn audit_zeroizing_encoding_classification() {
     let mut headers = hyper::HeaderMap::new();
     headers.insert("content-encoding", HeaderValue::from_bytes(K1).unwrap());
     let (result, bytes) =
-        crate::test_allocations::count_bytes(|| response::content_codings(&headers));
+        aft_base::test_allocations::count_bytes(|| response::content_codings(&headers));
     assert!(result.is_err());
     assert_eq!(
         bytes, 0,

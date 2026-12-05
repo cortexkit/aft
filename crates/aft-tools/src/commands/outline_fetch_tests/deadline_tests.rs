@@ -15,7 +15,7 @@ use std::time::Instant;
 use crate::url_fetch::{cache_content_path_for_url, URL_REPLY_MARGIN};
 
 #[allow(unused_imports)]
-pub(crate) use aft_base::url_fetch::deadline_tests::*;
+pub(crate) use aft_net::url_fetch::deadline_tests::*;
 
 #[test]
 fn outline_html_viewers_use_html_even_with_source_suffixes_and_zoom_reuses_the_cache() {
@@ -124,7 +124,7 @@ fn outline_reports_the_url_processing_deadline_without_an_outline_or_partial_res
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config::default(),
     );
-    let _reply = aft_base::secret::call_context::FetchReplyDeadline::enter(Instant::now());
+    let _reply = aft_net::secret::call_context::FetchReplyDeadline::enter(Instant::now());
     for params in [
         serde_json::json!({"file": "http://127.0.0.1:1/fixture.rs"}),
         serde_json::json!({"files": ["http://127.0.0.1:1/fixture.rs"]}),

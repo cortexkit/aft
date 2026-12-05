@@ -3,7 +3,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aft_base::url_fetch::deadline_tests::{serve, url};
+use aft_net::url_fetch::deadline_tests::{serve, url};
 
 use crate::context::AppContext;
 use crate::protocol::RawRequest;

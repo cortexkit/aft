@@ -3,6 +3,7 @@
 | Item | Owner | Engine boundary |
 |---|---|---|
 | Output compression, filter registry and built-in TOML filters | `aft-compress::compress` | `AppContext` owns the shared filter registry for the project. `aft_engine::compress` remains a compatibility re-export. |
+| URL fetching, secret consent and the local secret proxy | `aft_net::{url_fetch, secret, secret_proxy}` | `aft_engine` and `aft` still expose all three modules; the daemon consent adapter stays in `aft-subc`. |
 
 The engine owns the late-result bus and its notice-view readiness gate. It
 tracks durable acknowledgments for the `nv1:` entries in the existing view

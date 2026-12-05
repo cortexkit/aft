@@ -211,7 +211,7 @@ fn raw_call(daemon: &FakeClaustrum, identity: Option<ConsumerIdentity>, params: 
         .build()
         .unwrap()
         .block_on(async {
-            let consumer = crate::registration::connect_consumer(
+            let consumer = aft_base::registration::connect_consumer(
                 "secret_transport_test",
                 &daemon.path,
                 ConsumerOptions::default(),
@@ -356,7 +356,7 @@ fn assert_failure_log(
     call: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, String>,
     expected: &str,
 ) -> String {
-    let (result, lines) = crate::logging::capture_log_lines(call);
+    let (result, lines) = aft_base::logging::capture_log_lines(call);
     assert_eq!(result.unwrap_err(), UNAVAILABLE);
     assert_eq!(lines.len(), 1, "one WARN per failed call: {lines:?}");
     let line = &lines[0];
@@ -572,7 +572,7 @@ async fn secret_use_skips_expired_queue_jobs_without_discarding_the_connection()
 
 #[test]
 fn secret_use_logs_missing_attested_identity_without_request_data() {
-    let _nonce = crate::launch_nonce::install_for_tests(None);
+    let _nonce = aft_base::launch_nonce::install_for_tests(None);
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);
     assert_failure_log(

@@ -133,7 +133,7 @@ impl ManagementSession {
         connection_file: &std::path::Path,
         test_principal: Option<ConsumerIdentity>,
     ) -> Result<Self, ()> {
-        let consumer = crate::registration::connect_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "secret_transport",
             connection_file,
             ConsumerOptions::default(),
@@ -297,7 +297,7 @@ impl SubcSecretUseTransport {
                 },
             )
             .await;
-        let result = match reply.map_err(crate::protocol::preserve_module_call_error) {
+        let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 Ok(bytes)
@@ -405,7 +405,7 @@ impl SubcSecretUseTransport {
                 }
                 if consumer.is_none() {
                     consumer = Some(
-                        crate::registration::connect_consumer(
+                        aft_base::registration::connect_consumer(
                             "secret_use",
                             &config.connection_file,
                             ConsumerOptions::default(),
@@ -455,7 +455,7 @@ impl SubcSecretUseTransport {
 }
 
 fn aft_identity_available() -> bool {
-    use crate::registration;
+    use aft_base::registration;
     registration::module_consumer_allowed() && registration::module_id().as_deref() == Some("aft")
 }
 

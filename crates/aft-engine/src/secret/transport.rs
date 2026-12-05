@@ -1,4 +1,4 @@
-pub use aft_base::secret::transport::*;
+pub use aft_net::secret::transport::*;
 
 #[cfg(test)]
 #[allow(unused_imports)]

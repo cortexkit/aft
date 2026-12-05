@@ -1,1 +1,1 @@
-pub use aft_base::secret::consent::*;
+pub use aft_net::secret::consent::*;

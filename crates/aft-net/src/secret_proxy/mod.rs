@@ -351,7 +351,7 @@ impl SecretProxy {
     pub fn start(config: ProxyConfig) -> Result<Self, ProxyError> {
         protect_secret_process()?;
         let upstream =
-            crate::platform_tls::client_config().map_err(|_| ProxyError::Initialization)?;
+            aft_base::platform_tls::client_config().map_err(|_| ProxyError::Initialization)?;
         Self::start_with_tls(config, upstream)
     }
 
@@ -375,7 +375,7 @@ impl SecretProxy {
         {
             return Err(ProxyError::InvalidRules);
         }
-        crate::platform_tls::install_default_provider();
+        aft_base::platform_tls::install_default_provider();
         let mut params =
             CertificateParams::new(Vec::new()).map_err(|_| ProxyError::Initialization)?;
         params.distinguished_name = rcgen::DistinguishedName::new();

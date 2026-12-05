@@ -214,13 +214,13 @@ pub(crate) use aft_engine::scoped_key;
 pub(crate) use aft_engine::search_b2;
 pub(crate) use aft_engine::search_index;
 pub(crate) use aft_engine::search_state;
-pub(crate) use aft_engine::secret;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
 pub(crate) use aft_engine::setup_plan;
 pub(crate) use aft_engine::shell_env_provider;
 pub(crate) use aft_engine::standing_roots;
 pub(crate) use aft_engine::status_snapshot;
+pub(crate) use aft_net::secret;
 pub mod subc_format;
 pub mod subc_translate;
 pub(crate) mod trace_measure_run;
@@ -238,11 +238,11 @@ pub(crate) use aft_base::tool_progress;
 #[allow(unused_imports)]
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;
-pub(crate) use aft_engine::url_fetch;
 pub(crate) use aft_engine::watcher_backend;
 pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_intent;
 pub(crate) use aft_engine::write_ledger;
+pub(crate) use aft_net::url_fetch;
 // Compiled on all platforms so cross-platform unit tests in
 // `commands::bash::try_spawn_with_fallback` can exercise the retry
 // decision logic without a real Windows runtime. The module itself only

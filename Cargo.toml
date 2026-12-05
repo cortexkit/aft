@@ -10,6 +10,7 @@ members = [
     "crates/aft-github",
     "crates/aft-index",
     "crates/aft-inspect",
+    "crates/aft-net",
     "crates/aft-parse",
     "crates/aft-shell",
     "crates/aft-store",
@@ -19,7 +20,7 @@ members = [
     "crates/aft-fake-lsp",
     "crates/secret-rules",
 ]
-default-members = ["crates/aft", "crates/aft-base", "crates/aft-compress", "crates/aft-db", "crates/aft-edit", "crates/aft-engine", "crates/aft-github", "crates/aft-index", "crates/aft-inspect", "crates/aft-parse", "crates/aft-shell", "crates/aft-subc", "crates/aft-tokenizer", "crates/aft-tools"]
+default-members = ["crates/aft", "crates/aft-base", "crates/aft-compress", "crates/aft-db", "crates/aft-edit", "crates/aft-engine", "crates/aft-github", "crates/aft-index", "crates/aft-inspect", "crates/aft-net", "crates/aft-parse", "crates/aft-shell", "crates/aft-subc", "crates/aft-tokenizer", "crates/aft-tools"]
 
 # MSRV contract: the locked oxc 0.126 dependency family requires rustc 1.92,
 # so `cargo check --locked` on an older toolchain dies with a transitive
@@ -43,7 +44,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 [workspace.metadata.motor]
 warm-commands = [
   "cargo nextest run --no-run --workspace --features wasm-grammars,test-hooks",
-  "cargo check --target x86_64-pc-windows-gnu -p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --tests --features test-hooks",
+  "cargo check --target x86_64-pc-windows-gnu -p agent-file-tools -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --tests --features test-hooks",
 ]
 
 [profile.release]
