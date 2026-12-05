@@ -766,3 +766,59 @@ fn config_settings_declares_only_keywords_subconscious_enforces() {
     walk(&settings_declaration(), "", &mut found);
     assert!(found.is_empty(), "keywords Subconscious refuses: {found:?}");
 }
+
+#[test]
+fn config_settings_titled_string_choices_keep_titles_and_refuse_unknown() {
+    // A titled string choice is a string node whose `oneOf` branches are
+    // each exactly `{const, title}`. The normalized schema keeps the titles
+    // for the Settings form, and values outside the declared constants are
+    // still refused.
+    let schema = validated();
+    let context = ValidationContext::default();
+    for (name, consts, titles) in [
+        (
+            "edit_mode",
+            &["default", "hashline"][..],
+            &["Find and replace", "Tagged lines"][..],
+        ),
+        (
+            "configure_warnings_delivery",
+            &["toast", "log", "chat"][..],
+            &["Pop-up notice", "Log file only", "Message in the chat"][..],
+        ),
+    ] {
+        let branches = schema.normalized()["properties"][name]["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} keeps a titled oneOf"));
+        assert_eq!(
+            branches
+                .iter()
+                .map(|branch| branch["const"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            consts,
+            "{name} consts"
+        );
+        assert_eq!(
+            branches
+                .iter()
+                .map(|branch| branch["title"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            titles,
+            "{name} titles"
+        );
+        for value in consts {
+            let mut layer = serde_json::Map::new();
+            layer.insert(name.to_owned(), json!(value));
+            schema
+                .validate_layer(Layer::User, &Value::Object(layer), &context)
+                .unwrap_or_else(|_| panic!("{name} accepts {value}"));
+        }
+        let mut layer = serde_json::Map::new();
+        layer.insert(name.to_owned(), json!("not a choice"));
+        let refused = schema
+            .validate_layer(Layer::User, &Value::Object(layer), &context)
+            .unwrap_err();
+        assert_eq!(refused.path, format!("/{name}"));
+        assert_eq!(refused.code, RefusalCode::ValueInvalid);
+    }
+}
