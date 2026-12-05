@@ -27,8 +27,9 @@ pub(super) fn begin(
             let canonical = crate::policy_path::policy_path(&requested);
             let local = crate::policy_path::policy_path(project_root);
             if canonical.starts_with(&root)
-                && !canonical.starts_with(local)
-                && ctx.request_outside_roots(&req.id) != crate::access_policy::OutsideRoots::Deny
+                && (canonical.starts_with(local)
+                    || ctx.request_outside_roots(&req.id)
+                        != crate::access_policy::OutsideRoots::Deny)
             {
                 for path in [&requested, &root, &canonical] {
                     if let Err(response) = ctx.validate_search_path(
