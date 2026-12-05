@@ -188,8 +188,11 @@ pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 
 // Tool provider and catalog harness.
 pub mod provider {
-    pub use super::super::active_calls::submit_active_tool_call;
-    pub use super::super::active_calls::RequestFrameMeta;
+    pub use super::super::active_calls::{
+        apply_route_work_disposition, claim_active_tool_call, finish_active_tool_call,
+        submit_active_tool_call, RequestFrameMeta, RouteDetachPolicy, RouteWorkDisposition,
+    };
+    pub use super::super::deferred_responses::PendingSubcResponses;
     pub use super::super::management_dispatch::submit_provider_read;
 
     pub mod fixtures {
@@ -241,6 +244,11 @@ pub mod provider {
     }
 
     pub mod tool_views {
+        pub mod current {
+            pub use super::super::super::super::tool_views::current::{
+                CATALOG_DIGEST, PREVIOUS_CATALOG_DIGEST,
+            };
+        }
         pub use super::super::super::tool_views::{
             answer, bus_snapshot, has_bash_tail, notice_view_pins, versioned_source_for, view,
             Definition, Shipped, BASH_LOCAL_REQUIRED_DESCRIPTION_PIN,
@@ -313,7 +321,7 @@ pub mod provider {
     }
 
     pub mod queued_call {
-        pub use super::super::super::queued_call::Deadline;
+        pub use super::super::super::queued_call::{release_route, Deadline};
     }
 
     pub mod scope_background_tasks {

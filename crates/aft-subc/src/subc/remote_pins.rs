@@ -11,9 +11,13 @@ fn spellings(tool: &CatalogTool, name: &str) -> bool {
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn hashline_edit_pin() -> String {
     let tool = &RUNNER_HEAD_TOOLS.hashline_edit.catalog;
-    SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
-        .encode()
-        .unwrap()
+    cortexkit_role_tool_provider::call::SchemaPin::new(
+        &tool.name,
+        &tool.schema_digest,
+        tool.semantics,
+    )
+    .encode()
+    .unwrap()
 }
 
 pub(in crate::subc) fn preset_serves(preset: CatalogPreset, name: &str) -> bool {

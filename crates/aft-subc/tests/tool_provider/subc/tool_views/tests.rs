@@ -1,4 +1,3 @@
-
 use super::*;
 use cortexkit_role_tool_provider::{catalog::schema_digest, views::ViewChange};
 use serde_json::json;
@@ -84,12 +83,18 @@ fn patch_views_use_the_same_current_templates_as_opencode_one() {
     assert_eq!(current.record_schema, legacy.record_schema);
     for (slot, source) in [
         (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/row"),
-            include_str!("tool_views/patch.row.ui"),
+            "row",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/subc/tool_views/patch.row.ui"
+            )),
         ),
         (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/page"),
-            include_str!("tool_views/patch.page.ui"),
+            "page",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/subc/tool_views/patch.page.ui"
+            )),
         ),
     ] {
         assert_eq!(
@@ -240,12 +245,14 @@ fn latest_views_use_the_current_catalog_and_preserve_the_record_schema() {
         );
         let mut history = entry.history.as_slice();
         let revised_page = match entry.tool.name.as_str() {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/write") => {
-                Some(include_str!("tool_views/write-rev8.page.ui"))
-            }
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/apply_patch") => {
-                Some(include_str!("tool_views/patch-rev8.page.ui"))
-            }
+            "write" => Some(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/subc/tool_views/write-rev8.page.ui"
+            ))),
+            "apply_patch" => Some(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/subc/tool_views/patch-rev8.page.ui"
+            ))),
             _ => None,
         };
         if let Some(old_page) = revised_page {
@@ -350,10 +357,14 @@ fn latest_views_use_the_current_catalog_and_preserve_the_record_schema() {
         assert_eq!(
             revision7.template["page"]["source"],
             match entry.tool.name.as_str() {
-                concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/edit") =>
-                    include_str!("tool_views/edit.page.ui"),
-                concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/write") =>
-                    include_str!("tool_views/write-rev7.page.ui"),
+                "edit" => include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/subc/tool_views/edit.page.ui"
+                )),
+                "write" => include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/subc/tool_views/write-rev7.page.ui"
+                )),
                 _ => include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/src/subc/tool_views/patch-rev7.page.ui"

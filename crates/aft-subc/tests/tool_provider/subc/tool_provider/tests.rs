@@ -1,4 +1,3 @@
-
 use super::*;
 #[test]
 fn catalog_modes_match_exact_tool_table_and_keep_all_classic_tools() {

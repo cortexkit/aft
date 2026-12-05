@@ -2,8 +2,8 @@ use aft_base::protocol;
 use aft_base::{config, harness, pending_response, test_support, tool_gate};
 use aft_engine::test_bridge::test_env;
 use aft_engine::{
-    access_policy, bash_background, db, exec_remote, gh_shim_relay, late_result_bus, logging,
-    output_store, parser, sandbox_spawn,
+    access_policy, bash_background, db, exec_remote, executor, gh_shim_relay, late_result_bus,
+    logging, output_store, parser, sandbox_spawn,
 };
 use aft_tools::tools_test_support::{test_app, test_context};
 use aft_tools::{commands, subc_translate};

@@ -12,7 +12,7 @@ const BASELINE: &str = include_str!(concat!(
     "/src/subc/tool_views/published_fingerprints.json"
 ));
 const REGENERATE: &str =
-    "cargo test -p aft-subc --lib regenerate_tool_view_fingerprints -- --ignored";
+    "cargo test -p aft-subc --test tool_provider --features test-hooks regenerate_tool_view_fingerprints -- --ignored";
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Fingerprint {

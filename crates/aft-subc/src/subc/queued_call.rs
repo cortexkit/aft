@@ -261,7 +261,7 @@ pub(super) fn guard(
     })
 }
 
-pub(super) fn release_route(
+pub fn release_route(
     active: &ActiveToolCalls,
     executor: &Executor,
     route: RouteChannel,

@@ -66,7 +66,7 @@ pub(super) struct ResolvedSubcResponse {
 }
 
 #[cfg_attr(test, derive(Default))]
-pub(super) struct PendingSubcResponses {
+pub struct PendingSubcResponses {
     pub(super) entries: Vec<PendingSubcResponse>,
     pub(super) dirty: bool,
     wake_generation: u64,
