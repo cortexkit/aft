@@ -4,7 +4,7 @@ use crate::callgraph_store::join::CallgraphBlob;
 #[test]
 fn evicted_dispatch_answer_is_resolved_again_with_the_same_dependencies() {
     let CallgraphBlob::Parse(parse) = CallgraphBlob::extract(
-        "export class Widget { get() {} set() {} }",
+        "export class Widget { readByte() {} sendByte() {} }",
         "typescript",
         "memo-eviction",
     )
@@ -16,12 +16,12 @@ fn evicted_dispatch_answer_is_resolved_again_with_the_same_dependencies() {
         ordinal: 0,
         caller: None,
         line: 1,
-        member: Some("get".into()),
-        receiver: None,
+        member: Some("readByte".into()),
+        receiver: Some("Widget".into()),
         dynamic: false,
     };
     let set = SiteHint {
-        member: Some("set".into()),
+        member: Some("sendByte".into()),
         ..get.clone()
     };
     let probe = MemoizedResolver::bounded(&resolver, usize::MAX);
