@@ -171,6 +171,14 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     let side = create("side");
     let storage = tmp.path().join("storage");
     let file = side.as_path().join("src/lib.rs");
+    let blocked = side.as_path().join("blocked.txt");
+    std::fs::write(&blocked, "unrelated denied file\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(side.as_path())
+        .status()
+        .unwrap()
+        .success());
     std::fs::write(
         side.as_path().join("Cargo.toml"),
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -371,6 +379,36 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         side.as_path().display().to_string(),
         "{search:?}"
     );
+    assert!(search.data["unindexed_scan"].is_null(), "{search:?}");
+
+    caller.update_config(|config| config.sandbox.read_deny.push(blocked.clone()));
+    let denied_grep = crate::commands::grep::handle_grep(
+        &req(
+            "grep",
+            json!({
+                "pattern": "held_folder_witness", "path": side.as_path(),
+            }),
+        ),
+        &caller,
+    );
+    assert_eq!(
+        denied_grep.data["index_status"], "Fallback",
+        "{denied_grep:?}"
+    );
+    let denied_search = crate::commands::semantic_search::handle_semantic_search(
+        &req(
+            "semantic_search",
+            json!({
+                "pattern": "held_folder_witness", "path": side.as_path(),
+            }),
+        ),
+        &caller,
+    );
+    assert!(
+        denied_search.data["unindexed_scan"].is_object(),
+        "{denied_search:?}"
+    );
+    caller.update_config(|config| config.sandbox.read_deny.clear());
 
     let metrics = DispatchPathMetrics::new();
     let status = route_census::snapshot(
