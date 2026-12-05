@@ -7,7 +7,7 @@ use super::*;
 /// runner shows the agent only the code and message, so a task ID carried
 /// only in `detail` left the caller unable to watch, read or stop the
 /// command that keeps running.
-pub(super) fn build_detached_frame(
+pub fn build_detached_frame(
     target: &drain::BashDetachTarget,
     channel: u16,
     epoch: u32,

@@ -884,7 +884,7 @@ pub fn use_label_for_fetch(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::context::call_context::current_call_scopes;
 pub(crate) use crate::context::call_context::SecretScopeGuard;
 
@@ -896,13 +896,13 @@ pub(super) fn current_identity() -> Option<RouteIdentity> {
     CURRENT_IDENTITY.with(|slot| slot.borrow().clone())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct SecretContextRestoreCheck {
     scopes: Result<(CallScopes, EligibilityForm), Ineligibility>,
     had_identity: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl SecretContextRestoreCheck {
     pub(super) fn new() -> Self {
         Self {
@@ -912,7 +912,7 @@ impl SecretContextRestoreCheck {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for SecretContextRestoreCheck {
     fn drop(&mut self) {
         assert_eq!(

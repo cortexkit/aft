@@ -3,47 +3,47 @@ use super::*;
 // These gates belong to one call, not the process: parallel tests cannot move
 // another startup's clock or release its deadline.
 #[derive(Default)]
-pub(super) struct BashTestDeadline {
-    pub(super) armed: tokio::sync::Notify,
-    pub(super) fire: tokio::sync::Notify,
+pub struct BashTestDeadline {
+    pub armed: tokio::sync::Notify,
+    pub fire: tokio::sync::Notify,
 }
 
 impl BashTestDeadline {
-    pub(super) async fn wait(&self) {
+    pub async fn wait(&self) {
         self.armed.notify_one();
         self.fire.notified().await;
     }
 }
 
-pub(super) struct BashTimingForTest {
-    pub(super) commit_time: Instant,
-    pub(super) capture_wait: Option<Duration>,
-    pub(super) capture_registered: tokio::sync::Notify,
-    pub(super) startup: BashTestDeadline,
-    pub(super) inline_settle: BashTestDeadline,
-    pub(super) reply: BashTestDeadline,
-    pub(super) reply_uses_clock: bool,
-    #[cfg(test)]
-    pub(super) committed: tokio::sync::Notify,
-    #[cfg(test)]
-    pub(super) task_id: std::sync::Mutex<Option<String>>,
-    #[cfg(test)]
-    pub(super) admission: (std::sync::Mutex<bool>, std::sync::Condvar),
-    #[cfg(test)]
-    pub(super) result: (std::sync::Mutex<bool>, std::sync::Condvar),
-    #[cfg(test)]
-    pub(super) dispatch: Option<DispatchFn>,
-    #[cfg(test)]
-    pub(super) checkpoint: tokio::sync::Notify,
-    #[cfg(test)]
-    pub(super) finished: tokio::sync::Notify,
+pub struct BashTimingForTest {
+    pub commit_time: Instant,
+    pub capture_wait: Option<Duration>,
+    pub capture_registered: tokio::sync::Notify,
+    pub startup: BashTestDeadline,
+    pub inline_settle: BashTestDeadline,
+    pub reply: BashTestDeadline,
+    pub reply_uses_clock: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub committed: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub task_id: std::sync::Mutex<Option<String>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub admission: (std::sync::Mutex<bool>, std::sync::Condvar),
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub result: (std::sync::Mutex<bool>, std::sync::Condvar),
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub dispatch: Option<DispatchFn>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub checkpoint: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub finished: tokio::sync::Notify,
 }
 
 thread_local! {
-    pub(super) static BASH_TIMING_FOR_TEST: std::cell::RefCell<Option<Arc<BashTimingForTest>>> = const { std::cell::RefCell::new(None) };
+    pub static BASH_TIMING_FOR_TEST: std::cell::RefCell<Option<Arc<BashTimingForTest>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn with_bash_timing_for_test<T>(
+pub fn with_bash_timing_for_test<T>(
     timing: Option<Arc<BashTimingForTest>>,
     run: impl FnOnce() -> T,
 ) -> T {
@@ -64,7 +64,8 @@ pub(super) fn with_bash_timing_for_test<T>(
 }
 
 impl BashTimingForTest {
-    pub(super) fn new(commit_time: Instant) -> Arc<Self> {
+    #[cfg(feature = "test-hooks")]
+    pub fn new(commit_time: Instant) -> Arc<Self> {
         Arc::new(Self {
             commit_time,
             capture_wait: None,
@@ -73,19 +74,19 @@ impl BashTimingForTest {
             inline_settle: BashTestDeadline::default(),
             reply: BashTestDeadline::default(),
             reply_uses_clock: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             committed: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             task_id: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             admission: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             result: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             dispatch: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             checkpoint: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             finished: tokio::sync::Notify::new(),
         })
     }

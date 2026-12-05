@@ -1564,8 +1564,6 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
             &module_storage,
             QuiescedLsp::ReapInBackground,
             None,
-            None,
-            None,
         ))
     });
     let hello = receive(&mut daemon, 0, HELLO_CORR).await;

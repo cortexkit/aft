@@ -305,14 +305,12 @@ async fn assert_runner_head_background_hands_back(principal: &str, harness: &str
     let owner = route_key(1, 1);
     let routes = HashMap::from([(owner, route.clone())]);
     assert!(delivered_channels(&fixture.root, &routes, &completion).is_empty());
-    let capture = super::super::runner_notices::test_endpoint::capture(&task_id, true);
+    let capture = capture(&task_id, true);
     let metrics = DispatchPathMetrics::new();
-    metrics
-        .completion_delivery
-        .registries
-        .lock()
-        .unwrap()
-        .insert(fixture.root.clone(), fixture.ctx.bash_background().clone());
+    metrics.register_completion_registry_for_test(
+        fixture.root.clone(),
+        fixture.ctx.bash_background().clone(),
+    );
     let (writer, mut output) = mpsc::channel(8);
     let channels = HashMap::from([(fixture.root.clone(), HashSet::from([owner]))]);
     for _ in 0..2 {

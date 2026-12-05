@@ -281,16 +281,4 @@ pub(super) fn status_seq(frame: &PushFrame) -> Option<u64> {
     }
 }
 
-pub(super) fn completion_task(frame: &PushFrame) -> Option<&str> {
-    match frame {
-        PushFrame::BashCompleted(completion) => Some(completion.task_id.as_str()),
-        _ => None,
-    }
-}
-
-pub(super) fn push_frame_task_id(frame: &Frame) -> Option<String> {
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).expect("push body");
-    body.get("task_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
+pub(super) use super::route_test_fixtures::{completion_task, push_frame_task_id};

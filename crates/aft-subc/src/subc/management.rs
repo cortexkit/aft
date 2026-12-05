@@ -8,14 +8,14 @@ const OPERATOR_CARRIER_MESSAGE: &str =
     "is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`";
 
 #[derive(Default)]
-pub(super) struct ManagementIdentity {
-    pub(super) principal: Option<Principal>,
-    pub(super) harness: Option<String>,
-    pub(super) operator_app: Option<OperatorApp>,
-    pub(super) stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
-    pub(super) scope: Option<ScopeStamp>,
-    pub(super) admission: ManagementAdmission,
-    pub(super) shells_cancel: ShellsRouteLifetime,
+pub struct ManagementIdentity {
+    pub principal: Option<Principal>,
+    pub harness: Option<String>,
+    pub operator_app: Option<OperatorApp>,
+    pub stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub scope: Option<ScopeStamp>,
+    pub admission: ManagementAdmission,
+    pub shells_cancel: ShellsRouteLifetime,
 }
 
 impl ManagementIdentity {
@@ -43,7 +43,7 @@ impl ManagementIdentity {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
+pub struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
 
 impl Drop for ShellsRouteLifetime {
     fn drop(&mut self) {

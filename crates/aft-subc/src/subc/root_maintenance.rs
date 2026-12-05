@@ -74,7 +74,7 @@ pub struct RootMeta {
     pub(super) last_tool_call: Option<Instant>,
     pub(super) route_activity: HashMap<RouteChannel, route_census::RouteActivity>,
     pub(super) diagnostics_on_edit: bool,
-    pub(super) active_bash_waits: usize,
+    pub active_bash_waits: usize,
     pub(super) idle_artifacts_evicted: bool,
     pub(super) idle_release_context: std::sync::Weak<AppContext>,
     pub(super) unbound_quiesced: bool,
@@ -159,7 +159,7 @@ pub(super) struct MaintenanceJobOutcome {
 }
 
 impl RootMeta {
-    pub(super) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             maintenance_pending: false,
             maintenance_jobs_in_flight: 0,

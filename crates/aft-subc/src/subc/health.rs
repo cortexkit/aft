@@ -619,16 +619,16 @@ pub struct DispatchPathMetrics {
     pub(super) maintenance_queued: AtomicUsize,
     pub(super) bash_deferred_queued: AtomicUsize,
     pub(super) bash_poll_touch_queued: AtomicUsize,
-    pub(super) deferred_bash_waits_in_flight: AtomicUsize,
+    pub deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
     pub held_bash_calls: super::drain::HeldBashCalls,
-    pub(super) step_order: Arc<super::step_order::StepOrder>,
+    pub step_order: Arc<super::step_order::StepOrder>,
     /// `bash_watch` calls a `tool.yield` can end early.
     pub(super) watch_yields: super::call_yield::WatchYields,
     /// Test-only probe that learns when a bash call reaches its foreground
     /// wait. Production never installs one; integration tests wait on its
     /// `BashForegroundWait` event instead of sleeping past the spawn job.
-    pub(super) lifecycle_probe: StdMutex<Option<super::SubcTestLifecycleProbe>>,
+    pub lifecycle_probe: StdMutex<Option<super::SubcTestLifecycleProbe>>,
     pub(super) reliable_push_budget_deferrals: AtomicU64,
     pub(super) maintenance_budget_deferrals: AtomicU64,
     pub(super) response_tasks_live: AtomicUsize,
@@ -651,7 +651,7 @@ pub struct DispatchPathMetrics {
     /// call, each counted once.
     scoped_routes_with_tool_calls: AtomicU64,
     pub scope_descriptions: StdMutex<super::route_census::ScopeDescriptions>,
-    pub(super) scope_background_tasks: super::scope_background_tasks::Metrics,
+    pub scope_background_tasks: super::scope_background_tasks::Metrics,
 }
 
 impl DispatchPathMetrics {

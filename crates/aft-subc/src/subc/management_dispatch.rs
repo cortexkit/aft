@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Default, PartialEq, Eq)]
-pub(super) enum ManagementAdmission {
+pub enum ManagementAdmission {
     #[default]
     FirstParty,
     FlowOnly,
@@ -687,12 +687,12 @@ pub(super) async fn send_management_response(
     send_reliable_writer_frame(tx, metrics, response, "management response").await
 }
 
-pub(super) fn management_response_body(operation: &str, result: Response) -> Value {
+pub fn management_response_body(operation: &str, result: Response) -> Value {
     let status = if result.success { "ok" } else { "error" };
     json!({ "op": operation, "status": status, "data": result.data })
 }
 
-pub(super) async fn send_provider_error(
+pub async fn send_provider_error(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: &Frame,

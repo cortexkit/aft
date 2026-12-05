@@ -14,7 +14,7 @@ use tool_provider::{remote_pins, CatalogPreset};
 mod bash_service;
 
 #[derive(PartialEq, Eq)]
-pub(in crate::subc) struct Binding {
+pub struct Binding {
     session: String,
     held_reply: bool,
     held_update: bool,

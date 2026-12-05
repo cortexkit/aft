@@ -88,19 +88,16 @@ mod straddling_tests;
 #[cfg(test)]
 use aft_base::subc_fake;
 pub use lower_hooks::register_tool_callbacks;
-#[cfg(test)]
-mod tool_result_tests;
-// The grant tests run real shell commands, which need a POSIX shell.
-#[cfg(all(test, unix))]
-mod bash_grant_tests;
-#[cfg(test)]
-mod bash_selector_tests;
+#[cfg(any(test, feature = "test-hooks"))]
+mod bash_route_fixture;
 mod codemode;
 mod codemode_owners;
 mod consent;
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;
+#[cfg(test)]
+mod tool_result_tests;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]

@@ -91,7 +91,7 @@ pub(super) fn parse_request(body: &Value) -> Result<YieldRequest, ErrorBody> {
 /// Why an open call cannot hand back now. Each is sent as the
 /// `not_yieldable` answer's `reason`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NotYieldable {
+pub enum NotYieldable {
     /// The route's consumer did not declare `call-yield/v1` (with
     /// `tool-result/v1` and `held-reply/v1`) when it opened the route.
     NotNegotiated,
@@ -183,7 +183,7 @@ impl YieldAnswer {
 ///
 /// A pending stop keeps the signal alive until it has checked for completion.
 /// Other dead entries are pruned whenever a new watch registers.
-pub(super) struct WatchYields {
+pub struct WatchYields {
     state: Mutex<WatchState>,
     recovery_until: Instant,
 }

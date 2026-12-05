@@ -252,7 +252,7 @@ impl WriterFrame {
         true
     }
 
-    pub(super) fn finish_ack_write(&mut self, written: bool) {
+    pub fn finish_ack_write(&mut self, written: bool) {
         let retracted = self
             .ack_receipt
             .as_ref()
@@ -284,7 +284,7 @@ impl WriterFrame {
         drop(self.finish_cancelled_call_notices(written));
     }
 
-    pub(super) fn finish_cancelled_call_notices(
+    pub fn finish_cancelled_call_notices(
         &mut self,
         written: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
@@ -658,7 +658,7 @@ impl WriterFrame {
         Ok(Some((projected.0, projected.1, policy, limit)))
     }
 
-    pub(super) fn frame(&self) -> &Frame {
+    pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
@@ -1439,11 +1439,11 @@ const LLM_RUNNER_PRINCIPALS: &[&str] = &[
 
 #[derive(Clone)]
 pub struct ToolResponsePolicy {
-    pub(super) trust: BindTrust,
-    pub(super) tool_result_body: bool,
-    pub(super) model_only: bool,
-    pub(super) codemode: bool,
-    pub(super) output_scope: Option<Arc<crate::output_store::OutputScope>>,
+    pub trust: BindTrust,
+    pub tool_result_body: bool,
+    pub model_only: bool,
+    pub codemode: bool,
+    pub output_scope: Option<Arc<crate::output_store::OutputScope>>,
 }
 
 impl ToolResponsePolicy {

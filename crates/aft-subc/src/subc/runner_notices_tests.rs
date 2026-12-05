@@ -443,7 +443,7 @@ fn notice_templates_diagnostics_remain_free_text_tool_result_sends() {
 #[cfg(unix)]
 #[tokio::test]
 async fn code_search_nudge_plain_grep_on_runner_heads() {
-    use super::super::{bash_selector_tests::call_v1_bash, test_support, tool_provider, BindTrust};
+    use super::super::{bash_route_fixture::call_v1_bash, test_support, tool_provider, BindTrust};
     use crate::executor::Executor;
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
 

@@ -2453,10 +2453,6 @@ pub fn process_lossy_push_envelope_batch(
 }
 
 #[cfg(all(test, unix))]
-#[path = "runner_head_background_tests.rs"]
-mod runner_head_background_tests;
-
-#[cfg(all(test, unix))]
 #[path = "codemode_worker_task_tests.rs"]
 mod codemode_worker_task_tests;
 

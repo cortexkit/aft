@@ -19,17 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-struct Subscription {
-    cancel: CancellationToken,
-    done: watch::Receiver<bool>,
+pub struct Subscription {
+    pub cancel: CancellationToken,
+    pub done: watch::Receiver<bool>,
 }
 
 #[derive(Clone, Copy)]
-struct OperationLog {
-    op: &'static str,
-    caller: &'static str,
-    channel: u16,
-    started: Instant,
+pub struct OperationLog {
+    pub op: &'static str,
+    pub caller: &'static str,
+    pub channel: u16,
+    pub started: Instant,
 }
 
 impl OperationLog {
@@ -67,7 +67,7 @@ impl OperationLog {
 }
 
 #[derive(Clone, Copy)]
-enum EndReason {
+pub enum EndReason {
     ClientCancel,
     RouteClosed,
     TaskFinished,
@@ -85,24 +85,24 @@ impl EndReason {
     }
 }
 
-pub(in crate::subc) struct Service {
-    app: Arc<App>,
-    executor: Arc<Executor>,
-    state: RwLock<state::State>,
-    sources: RwLock<HashMap<String, ShellReader>>,
-    db_facts: RwLock<DbFacts>,
+pub struct Service {
+    pub app: Arc<App>,
+    pub executor: Arc<Executor>,
+    pub state: RwLock<state::State>,
+    pub sources: RwLock<HashMap<String, ShellReader>>,
+    pub db_facts: RwLock<DbFacts>,
     changed: watch::Sender<u64>,
-    refresh_gate: Mutex<()>,
-    subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
-    draining: AtomicBool,
-    stop: CancellationToken,
-    #[cfg(test)]
-    collect_calls: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    driver_done: CancellationToken,
+    pub refresh_gate: Mutex<()>,
+    pub subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
+    pub draining: AtomicBool,
+    pub stop: CancellationToken,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub collect_calls: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub driver_done: CancellationToken,
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -110,7 +110,7 @@ fn now() -> u64 {
 }
 
 impl Service {
-    pub(in crate::subc) fn new(app: Arc<App>, executor: Arc<Executor>) -> Arc<Self> {
+    pub fn new(app: Arc<App>, executor: Arc<Executor>) -> Arc<Self> {
         let mut epoch = [0u8; 16];
         getrandom::fill(&mut epoch).expect("OS entropy is required for shell watch cursor epochs");
         let service = Arc::new(Self {
@@ -124,18 +124,18 @@ impl Service {
             subscriptions: Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
             stop: CancellationToken::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             collect_calls: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             driver_done: CancellationToken::new(),
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
         let mut changes = crate::bash_background::shell_metadata::subscribe();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let driver_done = service.driver_done.clone();
         tokio::spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let _driver_done = driver_done.drop_guard();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -166,11 +166,11 @@ impl Service {
         service
     }
 
-    async fn refresh(&self, rows: bool) {
+    pub async fn refresh(&self, rows: bool) {
         self.refresh_inner(rows, false).await;
     }
 
-    async fn refresh_if_subscribed(&self, rows: bool) {
+    pub async fn refresh_if_subscribed(&self, rows: bool) {
         self.refresh_inner(rows, true).await;
     }
 
@@ -185,7 +185,7 @@ impl Service {
         let executor = self.executor.clone();
         let db = self.app.db();
         let previous = self.db_facts.read().await.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
         let collected =
             tokio::task::spawn_blocking(move || collect(&executor, db.as_deref(), rows, previous))
@@ -218,7 +218,7 @@ impl Service {
         }
     }
 
-    pub(in crate::subc) async fn dispatch(
+    pub async fn dispatch(
         self: &Arc<Self>,
         tx: &WriterSender,
         metrics: &Arc<DispatchPathMetrics>,
@@ -413,7 +413,7 @@ impl Service {
         }
     }
 
-    async fn list(&self, params: ListParams) -> Result<ListReply, subc_protocol::ErrorBody> {
+    pub async fn list(&self, params: ListParams) -> Result<ListReply, subc_protocol::ErrorBody> {
         let filter = Filter {
             agent_ids: params.agent_ids.clone(),
             include_workers: params.include_workers,
@@ -464,7 +464,7 @@ impl Service {
         })
     }
 
-    async fn watch(
+    pub async fn watch(
         &self,
         tx: &WriterSender,
         metrics: &DispatchPathMetrics,
@@ -541,7 +541,7 @@ impl Service {
         }
     }
 
-    pub(in crate::subc) async fn cancel(&self, route: RouteChannel, corr: u64) -> bool {
+    pub async fn cancel(&self, route: RouteChannel, corr: u64) -> bool {
         let subscription = self.subscriptions.lock().await.remove(&(route, corr));
         let Some(mut subscription) = subscription else {
             return false;
@@ -555,7 +555,7 @@ impl Service {
         true
     }
 
-    pub(in crate::subc) async fn drain(&self) {
+    pub async fn drain(&self) {
         self.draining.store(true, Ordering::Release);
         let subscriptions = std::mem::take(&mut *self.subscriptions.lock().await);
         for subscription in subscriptions.values() {
@@ -570,13 +570,13 @@ impl Service {
         }
     }
 
-    pub(in crate::subc) fn stop(&self) {
+    pub fn stop(&self) {
         self.stop.cancel();
     }
 }
 
 impl Service {
-    async fn output(
+    pub async fn output(
         &self,
         tx: &WriterSender,
         metrics: &DispatchPathMetrics,
@@ -641,7 +641,7 @@ impl Service {
     }
 }
 
-async fn send(
+pub async fn send(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     request: &Frame,
@@ -680,7 +680,7 @@ async fn stream_end(
     send_reliable_writer_frame(tx, metrics, frame, "shells/v1 StreamEnd").await
 }
 
-fn holder(
+pub fn holder(
     conn: Option<&rusqlite::Connection>,
     metadata: &crate::bash_background::persistence::PersistedTask,
 ) -> Holder {
@@ -694,7 +694,7 @@ fn holder(
     resolved_holder(resolved, metadata)
 }
 
-fn resolved_holder(
+pub fn resolved_holder(
     resolved: Option<GrantHolder>,
     metadata: &crate::bash_background::persistence::PersistedTask,
 ) -> Holder {
@@ -728,7 +728,7 @@ fn resolved_holder(
     }
 }
 
-fn project_row(
+pub fn project_row(
     snapshot: &crate::bash_background::registry::ShellSnapshot,
     conn: Option<&rusqlite::Connection>,
 ) -> Row {
@@ -815,7 +815,7 @@ fn project_row(
     }
 }
 
-fn readiness(value: &Value) -> Readiness {
+pub fn readiness(value: &Value) -> Readiness {
     let code = value
         .get("status")
         .or_else(|| value.get("state"))
@@ -844,68 +844,68 @@ fn readiness(value: &Value) -> Readiness {
 }
 
 #[derive(Clone, Default)]
-struct DbFacts {
-    key: Option<FactsKey>,
-    root_agents: BTreeMap<String, Vec<String>>,
-    truncated_roots: std::collections::BTreeSet<String>,
-    holders: HashMap<ScopeKey, GrantHolder>,
-    saved: Vec<crate::db::bash_tasks::BashTaskRow>,
-    saved_key: Option<(usize, u64, i64)>,
-    samples: ShellSnapshotCache,
+pub struct DbFacts {
+    pub key: Option<FactsKey>,
+    pub root_agents: BTreeMap<String, Vec<String>>,
+    pub truncated_roots: std::collections::BTreeSet<String>,
+    pub holders: HashMap<ScopeKey, GrantHolder>,
+    pub saved: Vec<crate::db::bash_tasks::BashTaskRow>,
+    pub saved_key: Option<(usize, u64, i64)>,
+    pub samples: ShellSnapshotCache,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FactsKey {
-    revision: u64,
-    roots: std::collections::BTreeSet<String>,
-    db_identity: Option<usize>,
+pub struct FactsKey {
+    pub revision: u64,
+    pub roots: std::collections::BTreeSet<String>,
+    pub db_identity: Option<usize>,
 }
 
 // Root-agent associations are sidebar hints, not an exhaustive agent inventory.
 // One lookahead row identifies the first root whose list may be incomplete.
-const ROOT_ASSOCIATION_LIMIT: usize = 256;
+pub const ROOT_ASSOCIATION_LIMIT: usize = 256;
 
-struct Collected {
-    rows: Vec<Row>,
-    status: Status,
-    sources: HashMap<String, ShellReader>,
-    db: DbFacts,
-    db_available: bool,
-    rows_refreshed: bool,
+pub struct Collected {
+    pub rows: Vec<Row>,
+    pub status: Status,
+    pub sources: HashMap<String, ShellReader>,
+    pub db: DbFacts,
+    pub db_available: bool,
+    pub rows_refreshed: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static AFTER_DB_FACTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub static AFTER_DB_FACTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static DB_LOCK_DURATIONS: std::cell::RefCell<Vec<std::time::Duration>> = const {std::cell::RefCell::new(Vec::new())};
+    pub static DB_LOCK_DURATIONS: std::cell::RefCell<Vec<std::time::Duration>> = const {std::cell::RefCell::new(Vec::new())};
 }
 
-#[cfg(test)]
-static COLLECT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-hooks"))]
+pub static COLLECT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn with_db_read<T>(
+pub fn with_db_read<T>(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
 ) -> Option<T> {
     let conn = db.try_lock().ok()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let started = std::time::Instant::now();
     let result = match read(&conn) {
         Ok(value) => Some(value),
         Err(error) => {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             eprintln!("shell facts SQL failed: {error}");
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-hooks")))]
             let _ = error;
             None
         }
     };
     drop(conn);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     DB_LOCK_DURATIONS.with(|samples| samples.borrow_mut().push(started.elapsed()));
     result
 }
@@ -953,7 +953,7 @@ fn read_root_agents(
     Ok(())
 }
 
-fn read_db_facts(
+pub fn read_db_facts(
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     scopes: &std::collections::HashSet<ScopeKey>,
     roots: &std::collections::BTreeSet<String>,
@@ -984,7 +984,7 @@ fn read_db_facts(
     }
 }
 
-fn collect(
+pub fn collect(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
@@ -999,7 +999,7 @@ fn collect(
     )
 }
 
-fn collect_at_revision(
+pub fn collect_at_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
@@ -1016,7 +1016,7 @@ fn collect_at_revision(
     )
 }
 
-fn collect_at_store_revision(
+pub fn collect_at_store_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
@@ -1024,7 +1024,7 @@ fn collect_at_store_revision(
     revision: u64,
     generation: u64,
 ) -> Collected {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     COLLECT_CALLS.fetch_add(1, Ordering::Relaxed);
     let contexts = executor.actor_contexts();
     let bound_roots: std::collections::BTreeSet<_> = contexts
@@ -1116,7 +1116,7 @@ fn collect_at_store_revision(
             facts.key = Some(key);
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     AFTER_DB_FACTS.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
             hook();
@@ -1281,7 +1281,3 @@ fn collect_at_store_revision(
         rows_refreshed: observe,
     }
 }
-
-#[cfg(test)]
-#[path = "runtime_tests.rs"]
-mod tests;
