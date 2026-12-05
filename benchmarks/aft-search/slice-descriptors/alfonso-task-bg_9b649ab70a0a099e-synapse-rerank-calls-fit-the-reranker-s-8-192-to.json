@@ -1,12 +1,13 @@
 {
-  "slice_class": "ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
-  "kind": "ranking",
+  "kind": "harness",
   "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
     "crates/aft-index/src/search_state/rerank/synapse.rs"
   ],
   "slices": [
     "synapse-rerank-token-budget"
   ],
-  "note": "Synapse-only candidate inputs change to keep rerank requests within the estimated token budget. The standard benchmark leaves reranking off; the backend tests verify the request sent to Synapse and local refusal when the headers alone cannot fit with the query."
+  "note": "The standard benchmark runs with reranking off, so this Synapse-only input change leaves its ranked rows byte-equal. The backend tests verify the request sent to Synapse and local refusal when the query and headers alone cannot fit."
 }
