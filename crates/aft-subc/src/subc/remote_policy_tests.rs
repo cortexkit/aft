@@ -1996,8 +1996,12 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         );
 
         assert_eq!(
-            tool_provider::resolve_caller_role(Some("head"), stamped.scope.is_some(), false)
-                .unwrap(),
+            tool_provider::resolve_caller_role(
+                Some("head"),
+                stamped.scope.as_ref().map(|stamp| stamp.kind),
+                false
+            )
+            .unwrap(),
             tool_provider::CallerRole::Head
         );
         assert!(key(&stamped, Some("head")).is_none());
