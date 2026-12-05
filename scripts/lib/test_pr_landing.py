@@ -1128,6 +1128,27 @@ sys.exit(2)
         self.assertIn("removed from queue", result.stdout)
         self.assertIn("exact failing group/run could not be established", result.stderr)
 
+    def test_merge_found_after_the_deadline_still_reports_its_commit(self) -> None:
+        # The last CI wait can use the whole budget before the merge command
+        # runs; the merged PR must still be read once and its commit saved.
+        script = r'''import json, sys, time
+from pathlib import Path
+sys.path.insert(0, 'scripts/lib')
+import land_pr
+head = 'a' * 40
+merged = {'state': 'MERGED', 'headRefOid': head, 'baseRefName': 'main',
+          'isInMergeQueue': False, 'autoMergeRequest': None, 'mergeQueueEntry': None,
+          'mergeCommit': {'oid': 'b' * 40}, 'timelineItems': {'nodes': []}}
+land_pr.snapshot = lambda repo, number: merged
+state = {'pr': 7, 'head': head}
+print(land_pr.wait_merged('example/repo', state, Path('land-state.json'), time.monotonic() - 1, 0))
+print(json.loads(Path('land-state.json').read_text())['merge_oid'])
+'''
+        result = subprocess.run([sys.executable, "-c", script], cwd=self.repo, env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(result.stdout.split(), ["b" * 40, "b" * 40])
+
     def test_landing_refuses_when_submission_never_enters_queue(self) -> None:
         self.write_state(ghost_enqueue=True)
         result = self.run_script("land-pr.sh", "delivery",

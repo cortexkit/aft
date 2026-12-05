@@ -264,7 +264,12 @@ def wait_merged(repo: str, state: dict, path: Path, deadline: float, poll: float
     state.setdefault("groups", [])
     state.setdefault("seen_queued", False)
     state.setdefault("removed", False)
-    while time.monotonic() < deadline:
+    # Read the PR at least once, even past the deadline: the merge command may
+    # have used the whole budget, and a merged PR must still report its merge
+    # commit instead of a timeout.
+    first_read = True
+    while first_read or time.monotonic() < deadline:
+        first_read = False
         current = snapshot(repo, state["pr"])
         if current["headRefOid"] != state["head"] or current["baseRefName"] != "main":
             raise ValueError("PR head/base changed after admission; refusing stale delivery")
