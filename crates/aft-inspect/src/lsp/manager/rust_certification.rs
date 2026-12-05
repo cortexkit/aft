@@ -9,7 +9,36 @@ use super::*;
 use crate::lsp::completed_rust_check::certifier::Notify;
 use crate::lsp::completed_rust_check::SavedCheck;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct WarmingRustCheckInputStamp {
+    instance: crate::lsp::client::ServerInstanceId,
+    input_generation: u64,
+    check_generation: u64,
+}
+
 impl LspManager {
+    /// Marks the inputs seen by a still-indexing server whose own saved check
+    /// can answer. A different client or a delivered edit invalidates the mark.
+    pub(crate) fn warming_rust_check_input_stamp(
+        &self,
+        key: &ServerKey,
+    ) -> Option<WarmingRustCheckInputStamp> {
+        if self.rust_cargo_disabled_for_worker()
+            || !self.saved_rust_check_applies(key)
+            || !self.server_is_warming(key)
+            || self.inspect_rust_checks.contains_key(key)
+            || self.pending_watched_changes.contains_key(key)
+        {
+            return None;
+        }
+        let client = self.clients.get(key)?;
+        Some(WarmingRustCheckInputStamp {
+            instance: client.instance,
+            input_generation: client.diagnostic_input_generation(),
+            check_generation: client.completed_rust_check.as_ref()?.saved_generation()?,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn install_completed_rust_check_for_test(
         &mut self,

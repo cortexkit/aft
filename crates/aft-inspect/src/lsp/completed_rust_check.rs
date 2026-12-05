@@ -1373,6 +1373,10 @@ pub(crate) struct CompletedRustCheck {
 }
 
 impl CompletedRustCheck {
+    pub(crate) fn saved_generation(&self) -> Option<u64> {
+        self.saved.as_ref().map(|_| self.generation)
+    }
+
     #[cfg(test)]
     pub(crate) fn restored_fixture(root: &Path, storage: &Path, runtime: Runtime) -> Self {
         let cache = Self::new(root, root, storage, runtime.clone()).unwrap();
