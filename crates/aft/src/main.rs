@@ -275,7 +275,33 @@ mod db_unit_test_fence {
     }
 }
 
+/// Stack for the thread that runs AFT's entry point and the standalone request
+/// loop. The loop handles every tool call itself, including compiling and
+/// running downloaded WebAssembly grammars, which needs several MiB of stack
+/// for a large grammar. Linux and macOS give the process main thread 8 MiB, but
+/// Windows gives it only 1 MiB, so the same request ended the process there
+/// with a stack overflow. Executor workers use the same 8 MiB.
+const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> std::process::ExitCode {
+    // Run everything on a thread with an explicit stack size, so every platform
+    // gives a request the same stack instead of the operating system's
+    // main-thread default. The name stays "main" so panic messages and logs
+    // read the same as before.
+    let entry = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(ENTRY_THREAD_STACK_BYTES)
+        .spawn(run_entry)
+        .expect("spawn AFT entry thread");
+    match entry.join() {
+        Ok(code) => code,
+        // The panic hook already reported it on the entry thread; unwinding
+        // here keeps the exit status of a panicking `main`.
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
