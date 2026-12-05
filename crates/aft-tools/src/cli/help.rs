@@ -308,6 +308,10 @@ fn is_help(arg: &OsStr) -> bool {
     HELP.names.iter().any(|name| arg == *name)
 }
 
+fn is_version(arg: &OsStr) -> bool {
+    arg == "--version" || arg == "-V"
+}
+
 fn option_name(arg: &str) -> &str {
     arg.split_once('=').map_or(arg, |(name, _)| name)
 }
@@ -416,6 +420,19 @@ impl<'a> Invocation<'a> {
         self.level.path
     }
 
+    pub fn version_requested(&self) -> bool {
+        match self.path() {
+            "--version" => true,
+            // These commands accepted the native version flags before dispatch.
+            // --formats and --probe-login-shell-path ran before that check;
+            // the sandbox and GitHub shim own their version arguments.
+            "--subc" | "setup" | "fix-config" | "index" | "grammar-smoke" | "backups"
+            | "backups purge" | "cache" | "cache prune-legacy" | "cache clean-old" | "profile"
+            | "warmup" => self.args.iter().any(|arg| is_version(arg)),
+            _ => false,
+        }
+    }
+
     pub fn subc_connection_file(&self) -> Option<&Path> {
         self.subc_connection_file
     }
@@ -486,9 +503,13 @@ impl<'a> Invocation<'a> {
         let mut args = self.args.iter().take_while(|arg| {
             self.level.operands != Operand::SandboxTarget || arg.as_os_str() != "--"
         });
+        let version = self.version_requested();
         // A flag-shaped token cannot be a separate option value. Check it before
         // a missing or invalid value can hide the unknown option that was typed.
         for arg in args.clone().filter(|arg| looks_like_option(arg)) {
+            if version && is_version(arg) {
+                continue;
+            }
             let raw = arg.to_string_lossy();
             if self.level.option(&raw).is_none() {
                 return Err(format!(
@@ -497,6 +518,9 @@ impl<'a> Invocation<'a> {
                     raw.escape_debug()
                 ));
             }
+        }
+        if version {
+            return Ok(());
         }
         let mut operands = usize::from(self.inline_selector.is_some());
         if self.inline_selector == Some("") {
@@ -538,5 +562,67 @@ impl<'a> Invocation<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn native_version_precedes_daemon_attach_and_structural_validation() {
+        for flag in ["--version", "-V"] {
+            for args in [
+                &[flag][..],
+                &["--subc", "connection.json", flag],
+                &["--subc=connection.json", flag],
+                &["launcher-arg", "--subc=connection.json", flag],
+                &["warmup", "--root", flag],
+                &["cache", "unknown-subcommand", flag],
+                &["cache", "prune-legacy", "--yes", flag],
+            ] {
+                let args = os_args(args);
+                let invocation = Invocation::parse(&args, false);
+                assert!(invocation.version_requested(), "{args:?}");
+                assert_eq!(invocation.early_exit(), None, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_version_does_not_override_help_or_hide_unknown_options() {
+        let args = os_args(&["--subc", "connection.json", "-V", "-h"]);
+        assert_eq!(Invocation::parse(&args, false).early_exit(), Some(0));
+
+        for args in [
+            &["--version", "--stray"][..],
+            &["warmup", "--root", "-V", "--stray"],
+        ] {
+            let args = os_args(args);
+            let invocation = Invocation::parse(&args, false);
+            assert!(invocation.version_requested());
+            assert!(invocation
+                .validate()
+                .unwrap_err()
+                .ends_with("unknown option '--stray'"));
+        }
+    }
+
+    #[test]
+    fn native_version_does_not_consume_delegated_flags() {
+        for (args, gh_symlink) in [
+            (&["sandbox-launch", "--", "target", "--version"][..], false),
+            (&["gh-shim", "--version"][..], false),
+            (&["--version"][..], true),
+        ] {
+            let args = os_args(args);
+            let invocation = Invocation::parse(&args, gh_symlink);
+            assert!(!invocation.version_requested(), "{args:?}");
+            assert_eq!(invocation.early_exit(), None, "{args:?}");
+        }
     }
 }

@@ -283,6 +283,10 @@ fn main() {
     if let Some(code) = invocation.early_exit() {
         std::process::exit(code);
     }
+    if invocation.version_requested() {
+        println!("aft {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if invocation.path() == "--manifest" {
         let manifest = aft::subc::manifest::build_manifest();
         println!(
@@ -407,12 +411,6 @@ fn main() {
         return;
     }
 
-    // Handle --version before starting the normal application.
-    if invocation.path() == "--version" {
-        println!("aft {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-
     // Serving and maintenance modes hold their startup executable open now
     // (macOS): a build's resume checkpoints are tied to the running image,
     // which must be read before an upgrade replaces it at the same path.
@@ -440,11 +438,10 @@ fn main() {
     if invocation.path() == "grammar-smoke" {
         match cli::grammar_smoke::run(std::env::args_os().skip(2).collect()) {
             Ok(()) => return,
-            Err(error) => {
-                invocation.report_error(error, true);
-                std::process::exit(1);
-            }
+            Err(cli::grammar_smoke::Error::Text(error)) => invocation.report_error(error, true),
+            Err(cli::grammar_smoke::Error::Parse(error)) => eprintln!("{error}"),
         }
+        std::process::exit(1);
     }
 
     // `aft setup` prints the feature plan (stdout must stay pure JSON) or
