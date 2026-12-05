@@ -15,7 +15,7 @@ use serde_json::Value;
 use subc_protocol::ErrorBody;
 
 #[cfg(test)]
-mod checker;
+pub(super) mod checker;
 pub(super) mod current;
 #[cfg(test)]
 mod revision_tests;
@@ -57,6 +57,7 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         if entry.tool.name == "bash" {
             current::append_bash_row(entry);
         }
+        current::append_file_page(entry);
     }
     let bash_tail = shipped
         .values()
@@ -91,6 +92,9 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         let manifest = entry.history.last_mut().unwrap();
         manifest.template_revision = manifest.template_revision.max(revision);
     }
+    for entry in shipped.values_mut() {
+        current::move_to_current_catalog(entry);
+    }
     // The new name uses the same file records and templates. Keep the old
     // view entry for OpenCode 1 and transcripts pinned before the rename.
     let patch_view = shipped
@@ -111,6 +115,9 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             },
             history: vec![patch_view.clone()],
         });
+    }
+    for entry in shipped.values_mut() {
+        current::append_current_file_page(entry);
     }
     shipped
 });
@@ -347,6 +354,7 @@ mod tests {
         assert!(current.check_pin(&new_pin).unwrap());
         assert!(legacy.check_pin(&legacy_pin).unwrap());
         assert_eq!(current.template, legacy.template);
+        assert_eq!(current.template_revision, legacy.template_revision);
         assert_eq!(current.record_schema, legacy.record_schema);
         for (slot, source) in [
             ("row", include_str!("tool_views/patch.row.ui")),
@@ -372,7 +380,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 6);
+        assert_eq!(view.template_revision, 8);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -453,7 +461,12 @@ mod tests {
         );
         for (pin, entry) in SHIPPED.iter() {
             if entry.tool.name == "patch" {
-                // The new catalog name starts at the current template revision.
+                // The patch alias first shipped with the be97546e catalog, at revision 8.
+                let [catalog, latest] = entry.history.as_slice() else {
+                    panic!("expected revisions 8 and 9 for {pin}");
+                };
+                assert_eq!(catalog.template_revision, 8);
+                assert_eq!(latest.template_revision, 9);
                 continue;
             }
             let view = view(pin).unwrap();
@@ -468,19 +481,20 @@ mod tests {
                 _ => 1,
             };
             if has_bash_tail(pin) {
-                assert_eq!(view.template_revision, 4 + revision_step);
+                assert_eq!(view.template_revision, 5 + revision_step);
                 schema.revision = 2;
                 schema.completion_fields.insert(
                     "tail".into(),
                     cortexkit_role_tool_display::FieldKind::TextLines,
                 );
-            } else if matches!(
-                entry.tool.name.as_str(),
-                "bash" | "edit" | "write" | "apply_patch"
-            ) {
-                assert_eq!(view.template_revision, 6);
+            } else if matches!(entry.tool.name.as_str(), "write" | "apply_patch") {
+                assert_eq!(view.template_revision, 9);
+            } else if entry.tool.name == "edit" {
+                assert_eq!(view.template_revision, 8);
+            } else if entry.tool.name == "bash" {
+                assert_eq!(view.template_revision, 7);
             } else {
-                assert_eq!(view.template_revision, 5);
+                assert_eq!(view.template_revision, 6);
             }
             assert_eq!(view.record_schema, schema);
             assert!(view.check_pin(pin).unwrap());
@@ -488,25 +502,38 @@ mod tests {
                 serde_json::to_value(view.tool.as_ref().unwrap()).unwrap(),
                 json!({"name":entry.tool.name,"input_schema":entry.tool.input_schema,"semantics":entry.tool.semantics})
             );
-            let published = entry.history.iter().rev().nth(1).expect("prior revision");
-            assert_eq!(
-                published.template_revision + revision_step,
-                view.template_revision
-            );
-            assert_eq!(published.record_schema, view.record_schema);
+            let mut history = entry.history.as_slice();
+            let revised_page = match entry.tool.name.as_str() {
+                "write" => Some(include_str!("tool_views/write-rev8.page.ui")),
+                "apply_patch" => Some(include_str!("tool_views/patch-rev8.page.ui")),
+                _ => None,
+            };
+            if let Some(old_page) = revised_page {
+                history = &history[..history.len() - 1];
+                let catalog = history.last().unwrap();
+                assert_eq!(catalog.template_revision + 1, view.template_revision);
+                assert_eq!(catalog.record_schema, view.record_schema);
+                assert_eq!(catalog.template["page"]["source"], old_page);
+                let mut expected = catalog.template.clone();
+                assert_ne!(expected["page"]["source"], view.template["page"]["source"]);
+                expected["page"]["source"] = view.template["page"]["source"].clone();
+                assert_eq!(view.template, expected);
+            }
+            // Moving onto the current catalog changed only the digest on
+            // each template, plus the page sources for write and patch.
+            let [.., published, catalog] = history else {
+                panic!("expected a catalog revision for {pin}");
+            };
+            assert_eq!(published.template_revision + 1, catalog.template_revision);
+            assert_eq!(published.record_schema, catalog.record_schema);
             for (slot, profile) in [("row", "tool_row"), ("page", "tool_page")] {
-                let template = &view.template[slot];
+                let template = &catalog.template[slot];
                 let mut prior = published.template[slot].clone();
-                if entry.tool.name == "bash" {
-                    assert_eq!(prior["catalog"]["digest"], current::CATALOG_DIGEST);
+                assert_eq!(prior["catalog"]["digest"], current::PREVIOUS_CATALOG_DIGEST);
+                prior["catalog"]["digest"] = json!(current::CATALOG_DIGEST);
+                if slot == "page" && matches!(entry.tool.name.as_str(), "write" | "apply_patch") {
                     assert_ne!(prior["source"], template["source"]);
                     prior["source"] = template["source"].clone();
-                } else {
-                    assert_eq!(
-                        prior["catalog"]["digest"],
-                        "sha256:6e3239281ade150b0935a2ca239ead0f7f922ab0fdeeffc470a19fc0fbf3ddb0"
-                    );
-                    prior["catalog"]["digest"] = json!(current::CATALOG_DIGEST);
                 }
                 assert_eq!(*template, prior);
                 assert_eq!(template["schema"], "occipital.template/1");
@@ -529,11 +556,11 @@ mod tests {
             let page = view.template["page"]["source"].as_str().unwrap();
             assert!(page.contains(match entry.tool.name.as_str() {
                 "edit" => "view.detail.hunks",
-                "write" => "codeString={input.content}",
+                "write" => "<FileContent path={input.path} text={view.detail.savedText} />",
                 "apply_patch" => "view.detail.files",
                 _ => "view.output ??",
             }));
-            let (revision4_row, revision5_row, old_page, current_digests) =
+            let (revision4_row, revision5_row, old_page, revision6_digests) =
                 match entry.tool.name.as_str() {
                     "apply_patch" => (
                         "3ec957da89287b0d7abaef752ddd79a862bb83c74f0fc0b7eb11af193e73193d",
@@ -565,11 +592,29 @@ mod tests {
                     "bash" => continue, // Covered by the tail-pin compatibility test.
                     name => panic!("missing template digests for {name}"),
                 };
-            let revision4 = &entry.history[entry.history.len() - 3];
+            let [.., revision4, revision5, revision6, revision7, _] = history else {
+                panic!("expected revisions 4 through 8 for {pin}");
+            };
             assert_eq!(revision4.template_revision, 4);
+            assert_eq!(revision5.template_revision, 5);
+            assert_eq!(revision6.template_revision, 6);
             assert_template_digests(&revision4.template, [revision4_row, old_page]);
-            assert_template_digests(&published.template, [revision5_row, old_page]);
-            assert_template_digests(&view.template, current_digests);
+            assert_template_digests(&revision5.template, [revision5_row, old_page]);
+            assert_template_digests(&revision6.template, revision6_digests);
+            // Revision 7 keeps the page it had on the previous catalog.
+            assert_eq!(revision7.template_revision, 7);
+            assert_eq!(
+                revision7.template["page"]["catalog"]["digest"],
+                current::PREVIOUS_CATALOG_DIGEST
+            );
+            assert_eq!(
+                revision7.template["page"]["source"],
+                match entry.tool.name.as_str() {
+                    "edit" => include_str!("tool_views/edit.page.ui"),
+                    "write" => include_str!("tool_views/write-rev7.page.ui"),
+                    _ => include_str!("tool_views/patch-rev7.page.ui"),
+                }
+            );
         }
     }
 

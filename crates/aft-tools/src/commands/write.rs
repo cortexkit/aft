@@ -62,7 +62,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let metadata = path.metadata();
     let existed = metadata.is_ok();
-    if metadata.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    if metadata
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && path.is_symlink()
     {
         return dangling_symlink_error(&req.id, file);
@@ -76,6 +78,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         match edit::read_edit_bytes(path.as_path()) {
             Ok((content, observation)) => (content, observation),
             Err(error) => {
+                if metadata.as_ref().is_ok_and(|info| info.is_dir()) {
+                    super::report_file_page_failure(super::FilePageFailure::WriteDirectory);
+                }
                 crate::slog_warn!(
                     "write: failed to read existing file before diff for {}: {}",
                     file,
@@ -265,9 +270,8 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     // GitHub #45.
     let rolled_back = write_result.rolled_back;
     let rollback_skipped = write_result.rollback_skipped_reason().is_some();
-    let final_content = write_result
-        .final_content(path.as_path())
-        .unwrap_or(content);
+    let observed_content = write_result.final_content(path.as_path());
+    let final_content = observed_content.unwrap_or(content);
     if existed && !rollback_skipped && original_bytes.as_ref() == final_content.as_bytes() {
         result["no_op"] = serde_json::json!(true);
     }
@@ -277,7 +281,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             &path.to_string_lossy(),
             None,
             if existed { original } else { Some("") },
-            Some(final_content),
+            observed_content,
             if existed { "modified" } else { "created" },
         );
     }

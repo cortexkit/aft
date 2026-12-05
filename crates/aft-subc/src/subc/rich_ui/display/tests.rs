@@ -1,6 +1,9 @@
 use super::*;
 use crate::edit::report_file as file;
 
+#[path = "tests/file_page_samples.rs"]
+mod file_page_samples;
+
 #[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
@@ -971,18 +974,21 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
 }
 
 #[test]
-fn native_partial_patch_publishes_only_the_applied_files() {
+fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches() {
     let f = fixture("apply_patch", "display-partial-patch");
+    let external = tempfile::tempdir().unwrap();
     let ctx = crate::subc::test_support::test_ctx();
     ctx.update_config(|config| {
         config.project_root = Some(f._dir.path().into());
         config.storage_dir = Some(f._dir.path().join("storage"));
         config.format_on_edit = false;
+        config.restrict_to_project_root = false;
     });
     let first = f._dir.path().join("first.txt");
     let second = f._dir.path().join("second.txt");
     let third = f._dir.path().join("third.txt");
-    for path in [&first, &second, &third] {
+    let outside = external.path().join("outside.txt");
+    for path in [&first, &second, &third, &outside] {
         std::fs::write(path, "old\n").unwrap();
     }
     let patch_text = format!(
@@ -990,10 +996,12 @@ fn native_partial_patch_publishes_only_the_applied_files() {
          *** Update File: {}\n@@\n-old\n+new\n\
          *** Update File: {}\n@@\n-missing\n+new\n\
          *** Update File: {}\n@@\n-old\n+new\n\
+         *** Update File: {}\n@@\n-also missing\n+new\n\
          *** End Patch",
         first.display(),
         second.display(),
-        third.display()
+        third.display(),
+        outside.display()
     );
     let request = serde_json::from_value(json!({
         "id":"native","command":"apply_patch","patch_text":patch_text
@@ -1006,6 +1014,11 @@ fn native_partial_patch_publishes_only_the_applied_files() {
     assert_eq!(std::fs::read_to_string(first).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(second).unwrap(), "old\n");
     assert_eq!(std::fs::read_to_string(third).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "old\n");
+    assert_eq!(response.data["failures"].as_array().unwrap().len(), 2);
+    let project_error = response.data["failures"][0]["error"].as_str().unwrap();
+    assert!(project_error.contains("Failed to find expected lines"));
+    assert!(project_error.contains("Tried match tiers:"));
 
     handler_ready(Some(&f.key), &response);
     reply(&f.key, false, false, None);
@@ -1013,6 +1026,16 @@ fn native_partial_patch_publishes_only_the_applied_files() {
     let record = &writes[0].body;
     assert_eq!(record["outcome"], "partial");
     assert_eq!(record["fileCount"], 2);
+    let detail = &writes[1].body;
+    assert_eq!(detail["files"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["patchFailureCount"], 2);
+    assert_eq!(detail["patchFileCount"], 4);
+    assert_eq!(
+        detail["patchFailures"],
+        json!([{"path":"second.txt","kind":"expected_lines","hunks":[
+            {"title":"Looked for","lines":[{"kind":"plain","text":"missing"}]}
+        ]}])
+    );
 }
 
 #[test]
