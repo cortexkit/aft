@@ -156,6 +156,7 @@ pub(super) fn evict(family: &Family) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        let name = name.strip_suffix(".pending").unwrap_or(name);
         if name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             if let Ok(Some(slot)) = Slot::lock(&parent, name) {
                 let _ = slot.remove();
@@ -331,6 +332,9 @@ impl Checkout {
             ..RefreshWork::default()
         };
         let restore = |attempt: &mut DiskWrite<'_>| {
+            // Release the slot before the write attempt handles disk-full:
+            // at that point the kept files can be the first to go.
+            let slot = slot;
             let Some(mut writer) = self.family.try_write().map_err(DataError::store)? else {
                 return Ok(KeptCommit::Skipped);
             };
@@ -476,7 +480,6 @@ impl Checkout {
         } else {
             self.disk_write_attempt(WriteClass::Large, restore)
         }?;
-        drop(slot);
         Ok(match result {
             KeptCommit::Skipped => Restore::Skipped,
             KeptCommit::Published(installed) => {

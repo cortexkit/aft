@@ -562,13 +562,16 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
     let graph_only = std::env::var_os("AFT_EXACTNESS_GRAPH_ONLY").is_some();
     let reference = args.get(7).filter(|arg| arg.as_str() != "-").map(Path::new);
     std::fs::create_dir_all(out)?;
+    let started = std::time::Instant::now();
     let checkout = Checkout::bind(
         Arc::new(DataLayer::new(cache, threads)),
         store,
         FamilyId::from_digest(Digest128::of(b"callgraph exactness gate")),
         &root,
     )?;
-    match mode.as_str() {
+    let action = mode.strip_prefix("step-").unwrap_or(mode);
+    let mut refresh = None;
+    match action {
         "cold" => {
             checkout.build()?;
         }
@@ -587,13 +590,19 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                     .map(String::into_bytes)
                     .collect::<Vec<_>>(),
             )?;
-            let stats = checkout.refresh_callgraph()?.ok_or("refresh did no work")?;
-            if stats.cold_build {
-                return Err("refresh rebuilt cold; refusing a cold-build substitute".into());
-            }
-            if graph_only && stats.sites_resolved == 0 {
-                return Err("refresh did not resolve any method-call sites".into());
-            }
+            refresh = checkout.refresh_callgraph()?;
+            let incremental = if mode.starts_with("step-") {
+                None
+            } else {
+                let stats = refresh.as_ref().ok_or("refresh did no work")?;
+                if stats.cold_build {
+                    return Err("refresh rebuilt cold; refusing a cold-build substitute".into());
+                }
+                if graph_only && stats.sites_resolved == 0 {
+                    return Err("refresh did not resolve any method-call sites".into());
+                }
+                Some(stats.sites_resolved)
+            };
             checked_failures(&checkout.view().ok_or("no published view")?)?;
             save(
                 &out.join("prepublish-health.json"),
@@ -602,13 +611,26 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
             checkout
                 .publish_changes()?
                 .ok_or("refresh did not publish a delta")?;
-            println!(
-                "EXACTNESS incremental refresh published: {} site files",
-                stats.sites_resolved
-            );
+            if let Some(sites_resolved) = incremental {
+                println!("EXACTNESS incremental refresh published: {sites_resolved} site files");
+            }
         }
         "snapshot" => {}
         _ => return Err("unknown exactness mode".into()),
+    }
+    if mode.starts_with("step-") {
+        return save(
+            &out.join("step.json"),
+            &json!({
+                "seconds": started.elapsed().as_secs_f64(),
+                "refresh": refresh.map(|stats| json!({
+                    "cold_build": stats.cold_build,
+                    "changed_paths": stats.changed_paths,
+                    "resolved": stats.resolved,
+                    "sites_resolved": stats.sites_resolved,
+                })),
+            }),
+        );
     }
     if mode == "cold" {
         export(&checkout, &out.join("raw"), None)?;

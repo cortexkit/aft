@@ -279,7 +279,9 @@ def probe(args, binary, mode, root, store, out, threads, reference=None, changes
                 print(f"exactness {out.name}: {mode} still running ({time.monotonic()-started:.0f}s)", flush=True)
     elapsed = time.monotonic() - started
     row = {"mode": mode, "threads": threads, "seconds": elapsed, "exit_code": code, "command": command}
-    if code == 0 and args.graph_only:
+    if code == 0 and mode.startswith("step-"):
+        row["step"] = json.loads((out / "step.json").read_text())
+    elif code == 0 and args.graph_only:
         row["health"] = json.loads((out / "health.json").read_text())
         if mode == "refresh":
             row["incremental"] = "EXACTNESS incremental refresh published:" in (out / "probe.log").read_text()

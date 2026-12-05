@@ -135,6 +135,23 @@ folded refresh with the unchanged reference builder's cold graph of that
 round. This is a byte gate, not evidence about query behavior or native
 edit fan-out.
 
+## Switch-back replay
+
+`switchback.py` takes `--case NAME SOURCE A_REF B_REF` (repeat per corpus).
+It reopens the store in a new process after each Git switch. It checks an exact
+return to A, the reverse role swap back to B, and a return to A advanced by
+three commits to a witness file. Exact returns must resolve zero files; the
+near return must refresh from the kept state without a cold build. It compares
+the folded and decoded results with cold builds using the same comparator as
+`run.py`. Pass `--baseline PROBE --timing-case NAME` to time the same A → B → A
+sequence without retention in the same job. Both binaries must support the
+test-only `step-cold` and `step-refresh` modes; when building a pre-retention
+baseline, copy `crates/aft-index/src/data_layer/checkout/exactness.rs` into
+that source tree before compiling it.
+`step.json` times binding and publication, not Git checkout, export or folding.
+The result reports the Git edit time and the kept graph and manifest lengths
+separately.
+
 ## Knobs and evidence
 
 `--threads 1 16` controls actual builder threads. `--cache-bytes` controls the

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Check a cold switch away, an exact switch back, and a nearby switch back."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import time
+
+from run import compare, island, probe, save
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", root, *args]).decode().strip()
+
+
+def checkout_case(folder, source, a_ref, b_ref):
+    root = folder / "checkout"
+    root.mkdir()
+    git(root, "init", "--quiet")
+    git(root, "fetch", "--quiet", "--depth=1", source, a_ref)
+    a = git(root, "rev-parse", "FETCH_HEAD")
+    git(root, "fetch", "--quiet", "--depth=1", source, b_ref)
+    b = git(root, "rev-parse", "FETCH_HEAD")
+    if a == b:
+        raise ValueError(f"states must differ: {source} {a}")
+    git(root, "checkout", "--quiet", "--detach", a)
+    # Keep the query witness across the two Git trees. The near state then
+    # advances the A branch by three small commits to the witness file only.
+    island(root, 0)
+    witness = root / "exactness_gate/aft_switchback.ts"
+    for rev in range(1, 4):
+        witness.write_text(f"export const aftSwitchbackProof = {rev};\n")
+        git(root, "add", "--", str(witness.relative_to(root)))
+        git(root, "-c", "user.name=AFT exactness", "-c", "user.email=aft@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", f"Advance witness {rev}")
+    near = git(root, "rev-parse", "HEAD")
+    return root, a, b, near
+
+
+def switch(root, folder, rev):
+    before = git(root, "rev-parse", "HEAD")
+    records = git(root, "diff", "--name-only", "--no-renames", "-z", before, rev)
+    changes = folder / f"changes-{before}-{rev}.json"
+    save(changes, records.rstrip("\0").split("\0") if records else [])
+    start = time.monotonic()
+    git(root, "checkout", "--quiet", "--detach", rev)
+    return changes, time.monotonic() - start
+
+
+def refreshed(args, binary, root, folder, name, store, rev, expected):
+    changes, edit_seconds = switch(root, folder, rev)
+    row = probe(args, binary, "step-refresh", root, store, folder / name, args.threads,
+                changes=changes)
+    row["edit_seconds"] = edit_seconds
+    refresh = row["step"]["refresh"]
+    if refresh is None or any(refresh[key] != value for key, value in expected.items()):
+        raise ValueError(f"{name} used the wrong refresh path: {refresh}; wanted {expected}")
+    return row
+
+
+def run_case(args, name, source, a_ref, b_ref):
+    folder = args.results / name
+    folder.mkdir()
+    root, a, b, near = checkout_case(folder, source, a_ref, b_ref)
+    result = {"a": a, "b": b, "near": near, "runs": [], "completed": False}
+    runs = result["runs"]
+    candidate = args.candidate
+    store = folder / "store"
+    a_cold = folder / "a-cold"
+    exact = {"cold_build": False, "changed_paths": 0, "resolved": 0, "sites_resolved": 0}
+    try:
+        switch(root, folder, a)
+        runs.append(probe(args, candidate, "cold", root, store, a_cold, args.threads))
+        switch(root, folder, b)
+        runs.append(probe(args, candidate, "step-cold", root, store, folder / "b-cold", args.threads))
+        kept = list((store / "kept").glob("*/graph.seg"))
+        if len(kept) != 1:
+            raise ValueError(f"expected one kept graph: {kept}")
+        result["kept_graph_bytes"] = kept[0].stat().st_size
+        result["kept_manifest_bytes"] = (kept[0].parent / "manifest").stat().st_size
+
+        runs.append(refreshed(args, candidate, root, folder, "back", store, a, exact))
+        back = folder / "back-snapshot"
+        runs.append(probe(args, candidate, "snapshot", root, store, back, args.threads, a_cold))
+        compare(a_cold, back)
+        runs.append(refreshed(args, candidate, root, folder, "swap-back-to-b", store, b, exact))
+        runs.append(refreshed(args, candidate, root, folder, "back-near", store, near,
+                              {"cold_build": False, "changed_paths": 1}))
+        near_cold = folder / "near-cold"
+        runs.append(probe(args, candidate, "cold", root, folder / "near-store", near_cold, args.threads))
+        near_out = folder / "near-snapshot"
+        runs.append(probe(args, candidate, "snapshot", root, store, near_out, args.threads, near_cold))
+        compare(near_cold, near_out)
+
+        if name in args.timing_case:
+            old_store = folder / "baseline-store"
+            for label, rev in (("baseline-a", a), ("baseline-b", b)):
+                switch(root, folder, rev)
+                runs.append(probe(args, args.baseline, "step-cold", root, old_store,
+                                  folder / label, args.threads))
+            runs.append(refreshed(args, args.baseline, root, folder, "baseline-back", old_store,
+                                  a, {"cold_build": True}))
+        result["completed"] = True
+    finally:
+        save(folder / "result.json", result)
+        print(json.dumps({"case": name, **result}), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument("--baseline", type=lambda s: Path(s).resolve())
+    parser.add_argument("--case", nargs=4, action="append", required=True, metavar=("NAME", "SOURCE", "A_REF", "B_REF"))
+    parser.add_argument("--timing-case", action="append", default=[])
+    parser.add_argument("--results", required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--cache-bytes", type=int, default=64 << 20)
+    parser.add_argument("--build-cache-bytes", type=int, default=32 << 20)
+    parser.add_argument("--spill-bytes", type=int, default=32 << 20)
+    parser.add_argument("--sample", type=int, default=3)
+    parser.add_argument("--timeout-s", type=int, default=3600)
+    args = parser.parse_args()
+    if args.timing_case and args.baseline is None:
+        parser.error("--timing-case requires --baseline")
+    args.results.mkdir(parents=True, exist_ok=False)
+    for case in args.case:
+        run_case(args, *case)
+    print("SWITCHBACK EXACTNESS GATES PASSED", flush=True)
+
+
+if __name__ == "__main__":
+    main()
