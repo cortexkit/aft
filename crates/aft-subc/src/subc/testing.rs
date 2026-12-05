@@ -225,8 +225,7 @@ pub mod shells_bash {
             refuse_run_permission_ask, run_deferred_bash_wait, runner_head_route,
             send_ready_bash_result, settled_runon_launch_reply, startup_deadline_response,
             submit_deferred_bash, wait_for_bash_reply_deadline, BashDeferredCompletion,
-            BashPollControl, BashSpawnControl, BashTranslatedSettings, RouteBashCancel,
-            REMOTE_ADMISSION_PENDING_NOTE,
+            RouteBashCancel, REMOTE_ADMISSION_PENDING_NOTE,
         };
     }
 

@@ -117,15 +117,15 @@ impl BashDeferredCompletion {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BashTranslatedSettings {
-    pub background: bool,
-    pub pty: bool,
-    pub wait: bool,
-    pub block_to_completion: bool,
-    pub timeout: Option<u64>,
+struct BashTranslatedSettings {
+    background: bool,
+    pty: bool,
+    wait: bool,
+    block_to_completion: bool,
+    timeout: Option<u64>,
 }
 
-pub enum BashSpawnControl {
+enum BashSpawnControl {
     Immediate,
     Foreground {
         task_id: String,
@@ -153,7 +153,7 @@ pub enum BashSpawnControl {
     },
 }
 
-pub enum BashPollControl {
+enum BashPollControl {
     Done,
     HandedOff,
     Promote,

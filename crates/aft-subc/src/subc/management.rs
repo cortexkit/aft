@@ -43,7 +43,7 @@ impl ManagementIdentity {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
+pub struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
 
 impl Drop for ShellsRouteLifetime {
     fn drop(&mut self) {

@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Default, PartialEq, Eq)]
-pub(super) enum ManagementAdmission {
+pub enum ManagementAdmission {
     #[default]
     FirstParty,
     FlowOnly,

@@ -1420,7 +1420,7 @@ enum FailureClass {
     /// The runner did not confirm ordered delivery, so a notice that must ride
     /// a tool result is not sent at all.
     NoOrderedDelivery,
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     TestEndpoint,
 }
 

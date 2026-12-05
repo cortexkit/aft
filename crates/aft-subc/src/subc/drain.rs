@@ -93,7 +93,7 @@ pub struct ModuleDrainWindow {
 }
 
 impl ModuleDrainWindow {
-    pub(super) fn begin(&self, until: Instant) {
+    pub fn begin(&self, until: Instant) {
         *self.lock() = Some(until);
     }
 
