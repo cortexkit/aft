@@ -5982,7 +5982,7 @@ fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
 #[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
 pub(crate) mod launcher_fixture;
 
-#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
 pub use launcher_fixture::install_sandbox_launcher_for_test;
 
 #[cfg(any(test, feature = "test-support"))]
