@@ -65,7 +65,7 @@ fn held_update_v1_packaged_vectors_match_the_published_bytes() {
 fn held_update_migration_preserves_schema_24_calls() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     let key = ledger::Key {
         carrier: "migration-test".into(),
         call_key: "kept".into(),
@@ -81,12 +81,12 @@ fn held_update_migration_preserves_schema_24_calls() {
     db.execute_batch("DROP TABLE call_ledger_updates; UPDATE schema_version SET version=24;")
         .unwrap();
     drop(db);
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     assert_eq!(
         db.query_row("SELECT version FROM schema_version", [], |row| row
             .get::<_, u32>(0))
             .unwrap(),
-        crate::db::CURRENT_SCHEMA_VERSION
+        aft_engine::db::CURRENT_SCHEMA_VERSION
     );
     let count: i64 = db
         .query_row("SELECT count(*) FROM call_ledger_updates", [], |row| {
@@ -103,7 +103,7 @@ fn held_update_migration_preserves_schema_24_calls() {
 #[test]
 fn held_updates_require_an_initial_held_reply() {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let db = aft_engine::db::open(&dir.path().join("aft.db")).unwrap();
     let key = ledger::Key {
         carrier: "example:runner".into(),
         call_key: "not-held".into(),
@@ -222,7 +222,7 @@ async fn approval_held_update_is_gated_durable_and_followed_by_one_terminal() {
         let typed: cortexkit_role_tool_provider::late_results::LateEntry =
             serde_json::from_value(update.clone()).unwrap();
         typed.validate().unwrap();
-        let reopened = crate::db::open(&f.dir.path().join("store/aft.db")).unwrap();
+        let reopened = aft_engine::db::open(&f.dir.path().join("store/aft.db")).unwrap();
         ledger::recover(&reopened).unwrap();
         assert!(!ledger::record_running_update(
             &reopened,
@@ -352,7 +352,7 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
             step.report
                 .recv_timeout(Duration::from_secs(10))
                 .expect("test releases the progress report");
-            crate::tool_progress::report();
+            aft_base::tool_progress::report();
             REPORTED_RERUNS.fetch_add(1, Ordering::SeqCst);
         }
         response
@@ -369,7 +369,7 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
             identity(&f.worker.project_root, f.worker.scope.clone())
         };
         Arc::get_mut(&mut caller.0).unwrap().call_keepalive = true;
-        let clock = crate::subc::keepalive::TestClock::new();
+        let clock = aft_subc::testing::keepalive::TestClock::new();
         let path = f.dir.path().join("elsewhere.txt");
         let mut replies = f.send_with(&caller, &path, clock.corr, progressing_read).await;
         if held_reply {

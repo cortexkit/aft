@@ -88,10 +88,10 @@ impl WireRestore {
                 app,
                 executor,
                 |request, ctx| match request.command.as_str() {
-                    "configure" => crate::commands::configure::handle_configure(&request, ctx),
-                    "read" => crate::commands::read::handle_read(&request, ctx),
-                    "write" => crate::commands::write::handle_write(&request, ctx),
-                    "bash" => crate::commands::bash::handle(&request, ctx),
+                    "configure" => aft_tools::commands::configure::handle_configure(&request, ctx),
+                    "read" => aft_tools::commands::read::handle_read(&request, ctx),
+                    "write" => aft_tools::commands::write::handle_write(&request, ctx),
+                    "bash" => aft_tools::commands::bash::handle(&request, ctx),
                     _ => Response::success(request.id, json!({"executed":true})),
                 },
                 Some(path.join("absent-config.json")),
@@ -100,8 +100,6 @@ impl WireRestore {
                 None,
                 &path.join("store"),
                 QuiescedLsp::ReapInBackground,
-                None,
-                None,
                 None,
             ))
         });
@@ -201,7 +199,7 @@ impl WireRestore {
             corr,
             json!({
                 "name":name, "preset":"worker", "arguments":arguments,
-                "deadline_ms":crate::bash_background::persistence::unix_millis() + deadline_ms,
+                "deadline_ms":aft_engine::bash_background::persistence::unix_millis() + deadline_ms,
             }),
         )
         .await;
@@ -249,7 +247,7 @@ impl WireRestore {
         let profile = self.revived.project_root.join("last-profile.json");
         // Capture the normally resolved profile, then execute a real command.
         // Native sandbox enforcement belongs to the platform sandbox tests.
-        crate::executable_cache::write_executable(&launcher, format!(
+        aft_base::executable_cache::write_executable(&launcher, format!(
             "#!/bin/sh\nshift\n[ \"$1\" = --profile-json ] || exit 91\nprintf '%s' \"$2\" > '{}'\nshift 2\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n", profile.display()
         ).as_bytes()).unwrap();
         Box::new(
@@ -304,7 +302,7 @@ async fn grants_restore_cannot_extend_caller_start_deadline() {
     let mut wire = WireRestore::new().await;
     let _launcher = wire.install_shell_launcher();
     let marker = wire.revived.project_root.join("must-not-start");
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call_tool(
         100,
         "bash",
@@ -444,7 +442,7 @@ async fn grants_stalled_restore_allows_checkout_read() {
         return;
     }
     let mut wire = WireRestore::new().await;
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     // Let restoration exhaust its own budget before the client stops waiting;
     // an already-expired queued read must be discarded rather than executed.
     wire.call_tool_with_deadline(100, "read", json!({"path":"probe.txt"}), 30_000)
@@ -481,7 +479,7 @@ async fn grants_stalled_restore_allows_independently_granted_read() {
         )
         .unwrap();
     }
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call_tool_with_deadline(
         100,
         "read",
@@ -526,7 +524,7 @@ async fn grants_stalled_restore_runs_bash_with_reduced_profile() {
         )
         .unwrap();
     }
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     // Restoration may use its full internal wait while this caller still has
     // enough absolute time to receive the shell's task handle.
     wire.call_tool_with_deadline(
@@ -544,7 +542,7 @@ async fn grants_stalled_restore_runs_bash_with_reduced_profile() {
     let target = wire.target.clone();
     let ran = marker.exists();
     let profile = ran.then(|| {
-        serde_json::from_slice::<crate::sandbox_profile::SandboxProfile>(
+        serde_json::from_slice::<aft_db::sandbox_profile::SandboxProfile>(
             &std::fs::read(wire.revived.project_root.join("last-profile.json")).unwrap(),
         )
         .unwrap()
@@ -670,8 +668,8 @@ fn grants_saved_target_with_non_directory_parent_is_terminal() {
     restore_launch(&revived, &ctx, "worker").unwrap();
     restore_launch(&revived, &ctx, "worker").unwrap();
     assert_eq!(ctx.launch_grant_state.probe_count(&target), 1);
-    let _scope = crate::access_policy::scope_guard(Some(scope_key(&revived)));
-    let _ask = crate::access_policy::ask_route_guard(Some(ask_route(&revived)));
+    let _scope = aft_engine::access_policy::scope_guard(Some(scope_key(&revived)));
+    let _ask = aft_engine::access_policy::ask_route_guard(Some(ask_route(&revived)));
     let unavailable = ctx.unrestored_launch_grants("enotdir").unwrap();
     assert_eq!(unavailable.len(), 1);
     assert_eq!(unavailable[0].path(), &target);
@@ -688,7 +686,7 @@ async fn grants_stalled_restore_keeps_other_routes_and_cancel_live() {
         return;
     }
     let mut wire = WireRestore::new().await;
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call(100).await;
     stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
     wire.send(
@@ -718,7 +716,7 @@ async fn grants_stalled_restore_keeps_drain_live() {
         return;
     }
     let mut wire = WireRestore::new().await;
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call(100).await;
     stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
     wire.send(
@@ -760,7 +758,7 @@ fn grants_stalled_restore_worker_exits_before_path_recovers() {
     .unwrap();
     let revived = at_epoch(&worker, 8);
     let ctx = Arc::new(ctx);
-    let stall = crate::bounded_io::stall_running_helper(&target);
+    let stall = aft_base::bounded_io::stall_running_helper(&target);
     let (tx, rx) = std::sync::mpsc::channel();
     let worker_ctx = ctx.clone();
     let worker_identity = revived.clone();
@@ -799,7 +797,7 @@ async fn grants_stalled_restore_refuses_within_deadline_without_partial_grants()
         return;
     }
     let mut wire = WireRestore::new().await;
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call_tool_with_deadline(
         100,
         "read",
@@ -827,7 +825,7 @@ async fn grants_stalled_restore_retries_after_path_recovers() {
         return;
     }
     let mut wire = WireRestore::new().await;
-    let stall = crate::bounded_io::stall_running_helper(&wire.target);
+    let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
     wire.call_tool_with_deadline(
         100,
         "read",

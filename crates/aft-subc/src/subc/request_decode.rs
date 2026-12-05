@@ -2,18 +2,18 @@
 
 use super::*;
 
-pub(super) struct DecodedFrame {
-    pub(super) frame: Frame,
-    pub(super) phase_trace: PhaseTrace,
-    pub(super) parsed_body: OnceLock<Result<Value, serde_json::Error>>,
+pub struct DecodedFrame {
+    pub frame: Frame,
+    pub phase_trace: PhaseTrace,
+    pub parsed_body: OnceLock<Result<Value, serde_json::Error>>,
     /// The route's confinement answer from memory or an off-loop database read
     /// by `persistence::DatabaseWaits::read_confinement`. `None` until checked.
-    pub(super) confinement: Option<remote_policy::CarriedConfinement>,
+    pub confinement: Option<remote_policy::CarriedConfinement>,
     /// Saved owner candidates and policies read off-loop for code-mode admission.
-    pub(super) codemode_policies: Option<codemode_owners::CallRead>,
+    pub codemode_policies: Option<codemode_owners::CallRead>,
     /// Result of restoring launch grants for this frame; retain it so later
     /// admission waits do not repeat restoration.
-    pub(super) launch_restore: Option<Result<(), subc_protocol::ErrorBody>>,
+    pub launch_restore: Option<Result<(), subc_protocol::ErrorBody>>,
 }
 
 impl DecodedFrame {

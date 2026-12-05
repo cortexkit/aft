@@ -2,7 +2,7 @@
 use super::*;
 use crate::exec_remote::persistence::{self as store, PolicyKey};
 
-pub(super) fn key(identity: &RouteIdentity, preset: Option<&str>) -> Option<PolicyKey> {
+pub fn key(identity: &RouteIdentity, preset: Option<&str>) -> Option<PolicyKey> {
     // A requested worker preset cannot turn a head scope into a worker or
     // make an old head-scoped row an enforceable routing policy. A codemode
     // call is judged by its owner route: an agent run's head never has one, a
@@ -93,7 +93,7 @@ pub(super) fn catalog_records_edit_mode(body: &Value, identity: &RouteIdentity) 
         && tool_provider::head_catalog_key(identity).is_some()
 }
 
-pub(super) fn catalog(
+pub fn catalog(
     body: Value,
     identity: &RouteIdentity,
     ctx: &AppContext,
@@ -671,7 +671,7 @@ pub(super) type ConfinementRead = Result<bool, subc_protocol::ErrorBody>;
 /// Saving confinement for the older epoch therefore invalidates carried
 /// unconfined answers for the later epoch too.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct CarriedConfinement {
+pub struct CarriedConfinement {
     pub(super) read: ConfinementRead,
     generation: u64,
 }
@@ -682,7 +682,7 @@ impl CarriedConfinement {
         confinement_from_memory(ctx, identity).map(|read| Self { read, generation })
     }
 
-    pub(super) fn read(ctx: &AppContext, identity: &RouteIdentity) -> Self {
+    pub fn read(ctx: &AppContext, identity: &RouteIdentity) -> Self {
         let generation = ctx.policy_confinement_generation();
         Self {
             read: confined(ctx, identity),
@@ -809,7 +809,7 @@ pub(super) fn with_call_policy<R>(
 
 /// Where a bash call's remote-run policy comes from.
 #[derive(Clone, Debug)]
-pub(crate) enum RemoteSource {
+pub enum RemoteSource {
     /// No remote runs: the call came through a path that never offers them.
     None,
     /// A head session: the user config's `remote_exec` decides.

@@ -15,24 +15,24 @@ static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
 static PENDING: LazyLock<Mutex<HashMap<ReverseCorrKey, Pending>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static BEFORE_RERUN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-#[cfg(test)]
-pub(super) fn before_rerun_for_test(hook: Option<Box<dyn FnOnce() + Send>>) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn before_rerun_for_test(hook: Option<Box<dyn FnOnce() + Send>>) {
     *BEFORE_RERUN.lock().unwrap() = hook;
 }
 
 /// Per-call (by correlation id) approval waits for tests.
-#[cfg(test)]
-pub(super) static APPROVAL_WAIT_FOR_TEST: LazyLock<Mutex<HashMap<u64, Duration>>> =
+#[cfg(any(test, feature = "test-hooks"))]
+pub static APPROVAL_WAIT_FOR_TEST: LazyLock<Mutex<HashMap<u64, Duration>>> =
     LazyLock::new(Default::default);
 
 /// I/O budget deadlines given to approved reruns, newest last, for tests.
-#[cfg(test)]
-pub(super) static RERUN_BUDGETS_FOR_TEST: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-hooks"))]
+pub static RERUN_BUDGETS_FOR_TEST: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn note_rerun_budget_for_test(deadline: Instant) {
     RERUN_BUDGETS_FOR_TEST
         .lock()
@@ -42,7 +42,7 @@ pub(super) fn note_rerun_budget_for_test(deadline: Instant) {
 
 /// How long a consumer may take to answer one outside-path request.
 fn approval_wait(corr: u64) -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(wait) = APPROVAL_WAIT_FOR_TEST
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -57,7 +57,7 @@ fn approval_wait(corr: u64) -> Duration {
 /// When waiting for an answer must stop: the consumer's answer window, but
 /// never so late that the approved run has less than
 /// [`consent::RERUN_MARGIN`] before the caller stops waiting for the reply.
-pub(super) fn approval_deadline(now: Instant, reply_deadline: Instant, wait: Duration) -> Instant {
+pub fn approval_deadline(now: Instant, reply_deadline: Instant, wait: Duration) -> Instant {
     (now + wait)
         .min(
             reply_deadline
@@ -96,7 +96,7 @@ impl Drop for Registration {
     }
 }
 
-pub(super) fn reply(writer: &WriterSender, frame: &Frame) -> bool {
+pub fn reply(writer: &WriterSender, frame: &Frame) -> bool {
     let key = ReverseCorrKey {
         route: route_key(frame.header.channel, frame.header.epoch),
         corr: frame.header.corr,
@@ -219,7 +219,7 @@ where
         if !allowed {
             break;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             let hook = BEFORE_RERUN.lock().unwrap().take();
             if let Some(hook) = hook {

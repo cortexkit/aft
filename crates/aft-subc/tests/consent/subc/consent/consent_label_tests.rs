@@ -77,7 +77,7 @@ pub(super) fn assert_read_tree_scope_label(reason: &str, path: &Path) {
         shown.ends_with(path.file_name().unwrap().to_str().unwrap()),
         "{reason}"
     );
-    let homes = crate::subc::permissions::home_folders();
+    let homes = aft_subc::testing::permissions::home_folders();
     let relative = homes.iter().find_map(|home| path.strip_prefix(home).ok());
     let full = if let Some(relative) = relative {
         assert!(shown.starts_with('~'), "{reason}");

@@ -114,7 +114,7 @@ pub(super) fn quiesce_after_bind_failure(
 
 /// Who stops a root's running language servers once the root is quiesced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum QuiescedLsp {
+pub enum QuiescedLsp {
     /// Detach the clients and shut them down on a background thread. Right for
     /// a route that closes while the module keeps running: nothing else would
     /// stop those servers.

@@ -85,7 +85,7 @@ pub struct RequesterRecord {
 
 /// Phone responses use camelCase around the nested request, whose fields stay
 /// snake_case. The contract tests decode both shapes.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhoneRecord {
     pub kind: CardKind,
@@ -95,7 +95,7 @@ pub struct PhoneRecord {
     pub metadata: serde_json::Map<String, Value>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum AnswerRecord {

@@ -33,14 +33,7 @@ pub(super) fn test_request_meta() -> RequestFrameMeta {
     }
 }
 
-pub(super) fn test_root(name: &str) -> (tempfile::TempDir, ProjectRootId) {
-    let dir = tempfile::Builder::new()
-        .prefix(name)
-        .tempdir()
-        .expect("temp root");
-    let root = ProjectRootId::from_path(dir.path()).expect("project root id");
-    (dir, root)
-}
+pub(super) use super::consent_fixtures::test_root;
 
 pub(super) fn test_git_family(
     name: &str,

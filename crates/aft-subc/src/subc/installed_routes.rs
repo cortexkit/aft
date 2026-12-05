@@ -18,8 +18,8 @@ pub(super) struct RouteBindCompletion {
 }
 
 #[derive(Debug)]
-pub(super) struct RouteIdentity(
-    pub(super) Arc<RouteIdentityData>,
+pub struct RouteIdentity(
+    pub Arc<RouteIdentityData>,
     Option<aft_engine::context::MeaningOpenerGuard>,
 );
 
@@ -57,7 +57,7 @@ impl RouteIdentity {
         self.into()
     }
 
-    pub(super) fn new(data: Arc<RouteIdentityData>) -> Self {
+    pub fn new(data: Arc<RouteIdentityData>) -> Self {
         Self(data, None)
     }
 
@@ -286,8 +286,8 @@ pub(super) fn insert_route_channel_with_actor(
     root_channels.entry(root).or_default().insert(channel);
 }
 
-#[cfg(test)]
-pub(super) fn insert_route_channel(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn insert_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,
     channel: RouteChannel,

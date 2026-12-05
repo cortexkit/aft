@@ -1,15 +1,26 @@
-use super::*;
-use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-use crate::config::Config;
-use crate::subc::permissions;
+use aft_base::config::Config;
+use aft_engine::access_policy::{AccessGrant, AccessOperation, GrantKind};
+use aft_engine::db::access_grants as store;
+use aft_subc::testing::permissions;
+use aft_subc::testing::{
+    access_grants::sweep::*,
+    scope_watch::{Coverage, Key},
+};
+use aft_subc::testing::{readiness, scope_describe, DispatchPathMetrics};
 use serde_json::Value;
 use std::path::Path;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use subc_protocol::scope::ScopeStatus;
+use subc_protocol::{scope::ScopeStamp, session::ModuleControlResponseToModule};
 
 fn fixture() -> (tempfile::TempDir, Db) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Mutex::new(
-        crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        aft_engine::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     (dir, db)
 }
@@ -119,8 +130,8 @@ async fn saved_grant_sweep_rechecks_coverage_before_each_describe() {
 
 #[tokio::test]
 async fn saved_grant_sweep_defers_end_after_watch_takes_over() {
-    use super::super::super::scope_watch::Coverage;
-    use crate::db::call_ledger as ledger;
+    use aft_engine::db::call_ledger as ledger;
+    use aft_subc::testing::scope_watch::Coverage;
 
     let (dir, db) = fixture();
     let key = save(&db, dir.path(), "handoff", 1);
@@ -179,7 +190,7 @@ async fn saved_grant_sweep_defers_end_after_watch_takes_over() {
 
 #[tokio::test]
 async fn saved_grant_sweep_older_epoch_is_covered_and_watch_loss_restores_polling() {
-    use super::super::super::scope_watch::Coverage;
+    use aft_subc::testing::scope_watch::Coverage;
     let (dir, db) = fixture();
     let key = save(&db, dir.path(), "retained", 1);
     let mut newer = stamp(&key).unwrap();
@@ -211,7 +222,7 @@ async fn saved_grant_sweep_older_epoch_is_covered_and_watch_loss_restores_pollin
 
 #[tokio::test]
 async fn saved_grant_sweep_live_table_shape_describe_counts() {
-    use super::super::super::scope_watch::Coverage;
+    use aft_subc::testing::scope_watch::Coverage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (dir, db) = fixture();
     let mut covered = Coverage::default();
@@ -299,7 +310,7 @@ async fn saved_grant_sweep_only_deletes_definite_ends() {
             // Grants are stored in policy form (on Windows the temp folder's
             // spelling differs), and the sweep must start from an empty table
             // each round so it describes exactly one scope.
-            let stored = crate::policy_path::policy_path(&dir.path().join(name));
+            let stored = aft_base::policy_path::policy_path(&dir.path().join(name));
             assert_eq!(store::revoke(&conn, &key, &stored).unwrap(), 1, "{name}");
         }
         match name {
@@ -518,11 +529,11 @@ fn sweep_ledger_owner_matches_the_live_principal_id() {
             scope_ref: "scope".into(),
             epoch: 9,
         };
-        let ledger = crate::db::call_ledger::ledger_scope(&key)
+        let ledger = aft_engine::db::call_ledger::ledger_scope(&key)
             .unwrap_or_else(|| panic!("no ledger scope for {principal:?}"));
         assert_eq!(
             Some(ledger.owner),
-            crate::subc::principal_id(&Some(principal.clone())),
+            aft_subc::testing::principal_id(&Some(principal.clone())),
             "{principal:?}"
         );
         assert_eq!(

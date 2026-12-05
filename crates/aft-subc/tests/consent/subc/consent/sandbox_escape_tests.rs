@@ -1,11 +1,11 @@
-use super::super::sandbox_escape as escape;
 use super::*;
 #[cfg(unix)]
-use crate::config::SandboxMode;
+use aft_base::config::SandboxMode;
 #[cfg(unix)]
-use crate::db::sandbox_escape_records as records;
+use aft_engine::db::sandbox_escape_records as records;
 #[cfg(unix)]
 use aft_engine::sandbox_spawn::sandbox_escape::EscapePlan;
+use aft_subc::testing::consent::sandbox_escape as escape;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 
@@ -228,8 +228,7 @@ async fn outcome_case(
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
-    use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
-    use crate::db::call_ledger;
+    use aft_engine::db::call_ledger;
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
@@ -238,7 +237,7 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
     let identity = head(&f);
     assert!(identity.run_owner.is_none());
     let call_key = "keyed-head-escape";
-    let ledger_key = super::super::tool_provider::LedgerEdge::key(&identity, call_key);
+    let ledger_key = aft_subc::testing::tool_provider::LedgerEdge::key(&identity, call_key);
     let db = f.ctx.db().unwrap();
     assert!(matches!(
         call_ledger::admit(
@@ -256,7 +255,7 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
     let (touch, _touched) = mpsc::channel(2);
     {
         let _identity =
-            super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+            aft_subc::testing::secret_consent::SecretIdentityGuard::install(identity.clone());
         bash::submit_deferred_bash(
             false,
             &f.executor,
@@ -570,8 +569,10 @@ where
 
 #[test]
 fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
-    let cases: Value =
-        serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/cases.json")).unwrap();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../src/subc/fixtures/sandbox-escape-v1/cases.json"
+    ))
+    .unwrap();
     let valid = [
         "file-worker",
         "replay",
@@ -626,8 +627,10 @@ fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
 
 #[test]
 fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
-    let cases: Value =
-        serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/development.json")).unwrap();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../src/subc/fixtures/sandbox-escape-v1/development.json"
+    ))
+    .unwrap();
     assert_eq!(cases.as_object().unwrap().len(), 2);
     for case in cases.as_object().unwrap().values() {
         let result = &case["reply"]["result"];
@@ -642,11 +645,14 @@ fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
 
 #[cfg(unix)]
 fn actual_bash(request: RawRequest, identity: &RouteIdentity, ctx: &AppContext) -> Response {
-    crate::sandbox_spawn::with_authenticated_principal(identity.spawn_principal.clone(), || {
-        crate::sandbox_spawn::with_worker_jail(false, || {
-            crate::commands::bash::handle(&request, ctx)
-        })
-    })
+    aft_engine::sandbox_spawn::with_authenticated_principal(
+        identity.spawn_principal.clone(),
+        || {
+            aft_engine::sandbox_spawn::with_worker_jail(false, || {
+                aft_tools::commands::bash::handle(&request, ctx)
+            })
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -665,7 +671,7 @@ async fn wait_task(
     f: &Fixture,
     identity: &RouteIdentity,
     response: &Response,
-) -> crate::bash_background::registry::BgTaskSnapshot {
+) -> aft_engine::bash_background::registry::BgTaskSnapshot {
     let task_id = response.data["task_id"].as_str().expect("task id");
     let project = f.ctx.config().project_root.clone();
     let storage = f.ctx.config().storage_dir.clone();
@@ -763,7 +769,7 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
         &f.ctx,
     );
     let denied = wait_task(&f, &identity, &denied).await;
-    assert_eq!(denied.info.status, crate::protocol::BgTaskStatus::Failed);
+    assert_eq!(denied.info.status, aft_base::protocol::BgTaskStatus::Failed);
     assert!(!denied_marker.exists());
 
     let command = format!(

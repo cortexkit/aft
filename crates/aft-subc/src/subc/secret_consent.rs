@@ -27,9 +27,9 @@
 use super::{carrier_read_only, flow_read, tool_provider, RouteIdentity};
 use crate::secret::consent::{CancellationReason, CardKey};
 use crate::secret::eligibility::{alfonso_of_kind, COMMAND_SCOPE_KINDS};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::secret::LabelOutcome;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::secret::{file_consent, withhold_consent};
 use crate::secret::{
     CallScopes, ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,
@@ -38,19 +38,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::ScopeKind;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use subc_protocol::scope::ScopeStamp;
 
 const SECRET_CONSENT_TIMEOUT: Duration = Duration::from_secs(10);
-const SECRET_AWAIT_CAP: Duration = Duration::from_secs(120);
-const SECRET_PENDING_BACKOFF: Duration = Duration::from_millis(50);
+pub const SECRET_AWAIT_CAP: Duration = Duration::from_secs(120);
+pub const SECRET_PENDING_BACKOFF: Duration = Duration::from_millis(50);
 
 pub(super) use crate::secret::call_context::FetchReplyDeadline;
 
 /// Use the daemon connection that files filesystem-access questions with
 /// Cingulate as its reserved AFT module principal. Retain each secret card's id
 /// so a held call waits for the existing card instead of filing another.
-pub(super) fn install_subc_transport(transport: Arc<dyn super::consent::ConsentTransport>) {
+pub fn install_subc_transport(transport: Arc<dyn super::consent::ConsentTransport>) {
     crate::secret::consent::install_transport(Some(Arc::new(SubcSecretConsent {
         transport,
         runtime: tokio::runtime::Handle::current(),
@@ -58,22 +58,23 @@ pub(super) fn install_subc_transport(transport: Arc<dyn super::consent::ConsentT
     })));
 }
 
-struct SubcSecretConsent {
-    transport: Arc<dyn super::consent::ConsentTransport>,
-    runtime: tokio::runtime::Handle,
-    cards: tokio::sync::Mutex<std::collections::HashMap<CardKey, Arc<tokio::sync::Mutex<Card>>>>,
+pub struct SubcSecretConsent {
+    pub transport: Arc<dyn super::consent::ConsentTransport>,
+    pub runtime: tokio::runtime::Handle,
+    pub cards:
+        tokio::sync::Mutex<std::collections::HashMap<CardKey, Arc<tokio::sync::Mutex<Card>>>>,
 }
 
-struct Card {
+pub struct Card {
     expiry: tokio::time::Instant,
     statement: String,
     elicitation: Option<String>,
-    answered: Option<ConsentOutcome>,
-    warned_unreadable: bool,
+    pub answered: Option<ConsentOutcome>,
+    pub warned_unreadable: bool,
     bus_watch: Option<crate::late_result_bus::readers::CardWatch>,
 }
 
-fn consent_unavailable(detail: &str) -> ConsentOutcome {
+pub fn consent_unavailable(detail: &str) -> ConsentOutcome {
     ConsentOutcome::Unavailable {
         detail: detail.into(),
     }
@@ -122,7 +123,7 @@ fn log_secret_card(request: &SecretConsentRequest, id: &str, reason: Option<Canc
 
 /// Generic secret cards have `el_` ids and their own states; filesystem
 /// permission cards use a different response contract.
-fn decode_secret_elicitation(result: &serde_json::Value) -> Option<&str> {
+pub fn decode_secret_elicitation(result: &serde_json::Value) -> Option<&str> {
     result
         .as_object()
         .filter(|object| object.len() == 1)?
@@ -131,7 +132,7 @@ fn decode_secret_elicitation(result: &serde_json::Value) -> Option<&str> {
         .filter(|id| id.starts_with("el_") && id.len() > 3)
 }
 
-fn decode_secret_record(record: &serde_json::Value, request_id: &str) -> ConsentOutcome {
+pub fn decode_secret_record(record: &serde_json::Value, request_id: &str) -> ConsentOutcome {
     if record.get("kind").and_then(serde_json::Value::as_str) != Some("secret_use") {
         return consent_unavailable("Cingulate did not return a secret-use card");
     }
@@ -234,7 +235,7 @@ impl SubcSecretConsent {
             })?
     }
 
-    async fn file(&self, request: &SecretConsentRequest, hold: Duration) -> ConsentOutcome {
+    pub async fn file(&self, request: &SecretConsentRequest, hold: Duration) -> ConsentOutcome {
         self.file_cancellable(request, hold, None).await
     }
 
@@ -275,7 +276,7 @@ impl SubcSecretConsent {
         ConsentOutcome::Cancelled
     }
 
-    async fn file_cancellable(
+    pub async fn file_cancellable(
         &self,
         request: &SecretConsentRequest,
         hold: Duration,
@@ -621,7 +622,7 @@ impl crate::secret::SecretConsentTransport for SubcSecretConsent {
 ///
 /// The caller must have run `codemode::admit` already: a bound codemode call is
 /// recognized by `run_owner`, which admission is what sets.
-pub(super) fn call_scopes(
+pub fn call_scopes(
     identity: &RouteIdentity,
 ) -> Result<(CallScopes, EligibilityForm), Ineligibility> {
     // A rich-UI route only reads, and a flow-read route answers a scheduled
@@ -733,18 +734,18 @@ fn bound_codemode(
 /// A launch outcome that may end the call with `access_pending`, carrying
 /// the ask it needs answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg(test)]
-pub(crate) struct PendingSecretConsent {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PendingSecretConsent {
     /// The ask filed under the authorization scope.
-    pub(super) request: SecretConsentRequest,
+    pub request: SecretConsentRequest,
     /// The label being waited on.
-    pub(super) label: String,
+    pub label: String,
     /// The exact message the held call returns.
-    pub(crate) message: &'static str,
+    pub message: &'static str,
 }
 
-#[cfg(test)]
-pub(super) enum SecretConsentFiling {
+#[cfg(any(test, feature = "test-hooks"))]
+pub enum SecretConsentFiling {
     Answered,
     Pending(PendingSecretConsent),
 }
@@ -755,8 +756,8 @@ pub(super) enum SecretConsentFiling {
 /// A filing failure or expired card ends the call with `access_unavailable`;
 /// a pending card holds it with `access_pending`. An answer only tells the
 /// launch to ask the vault again before starting any child, job or proxy.
-#[cfg(test)]
-pub(super) fn file_secret_consent(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn file_secret_consent(
     identity: &RouteIdentity,
     scopes: &CallScopes,
     label: &str,
@@ -794,28 +795,28 @@ pub(super) fn file_secret_consent(
 ///
 /// Test-only until a production launch path needs to withdraw a filed ask:
 /// nothing outside tests calls this yet.
-#[cfg(test)]
-pub(super) fn withdraw_secret_consent(pending: &PendingSecretConsent) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn withdraw_secret_consent(pending: &PendingSecretConsent) {
     let _ = withhold_consent(&pending.request);
 }
 
 /// Test-only result of the addressed vault call before sending upstream.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug)]
-pub(crate) enum LaunchDecision {
+pub enum LaunchDecision {
     Proceed(crate::secret::UseAnswer),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Pending(PendingSecretConsent),
     Refuse(LabelOutcome),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::secret::fetch::fetch_consent_refusal;
 
 /// Fetch tools already know the target. Check eligibility before asking once,
 /// then use the existing held-call consent path if approval is required.
-#[cfg(test)]
-pub(crate) fn use_label_for_fetch(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn use_label_for_fetch(
     identity: &RouteIdentity,
     vault: &dyn crate::secret::SecretVault,
     label: &str,
@@ -828,7 +829,7 @@ pub(crate) fn use_label_for_fetch(
         }
     };
     #[cfg(unix)]
-    if vault.can_release_material() && crate::secret_proxy::protect_secret_process().is_err() {
+    if vault.can_release_material() && aft_engine::secret_proxy::protect_secret_process().is_err() {
         return LaunchDecision::Refuse(LabelOutcome::Refuse {
             code: crate::secret::SECRETS_UNAVAILABLE,
             message: aft_engine::test_bridge::bash_remote::PROXY_UNAVAILABLE.to_owned(),
@@ -882,7 +883,7 @@ pub(super) fn current_identity() -> Option<RouteIdentity> {
 }
 
 #[cfg(test)]
-pub(super) struct SecretContextRestoreCheck {
+pub struct SecretContextRestoreCheck {
     scopes: Result<(CallScopes, EligibilityForm), Ineligibility>,
     had_identity: bool,
 }
@@ -913,13 +914,13 @@ impl Drop for SecretContextRestoreCheck {
     }
 }
 
-pub(super) struct SecretIdentityGuard {
+pub struct SecretIdentityGuard {
     previous: Option<RouteIdentity>,
     _context: crate::context::call_context::IdentityGuard,
 }
 
 impl SecretIdentityGuard {
-    pub(super) fn install(identity: RouteIdentity) -> Self {
+    pub fn install(identity: RouteIdentity) -> Self {
         Self::install_optional(Some(identity))
     }
 
@@ -943,8 +944,8 @@ impl Drop for SecretIdentityGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn with_secret_identity_for_test<R>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_secret_identity_for_test<R>(
     root: &std::path::Path,
     stamp: ScopeStamp,
     run: impl FnOnce() -> R,
@@ -955,7 +956,7 @@ pub(crate) fn with_secret_identity_for_test<R>(
     run()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn test_identity_data(root: &std::path::Path, stamp: ScopeStamp) -> super::RouteIdentityData {
     super::RouteIdentityData {
         output_scope: Default::default(),
@@ -1015,12 +1016,8 @@ pub(crate) fn with_secret_bound_identity_for_test<R>(
     run()
 }
 
-#[cfg(test)]
-#[path = "secret_consent_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-pub(crate) fn use_current_secret_label(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn use_current_secret_label(
     vault: &dyn crate::secret::SecretVault,
     label: &str,
     target: &crate::secret::ApiKeyTarget,
@@ -1033,7 +1030,3 @@ pub(crate) fn use_current_secret_label(
         )),
     })
 }
-
-#[cfg(all(test, unix))]
-#[path = "secret_proxy_vault_tests.rs"]
-mod vault_tests;

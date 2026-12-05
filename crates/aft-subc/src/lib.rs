@@ -33,6 +33,10 @@
 
 pub mod subc;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod testing;
+
 #[cfg(test)]
 #[global_allocator]
 static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
@@ -53,8 +57,6 @@ pub(crate) use aft_base::developer_tools;
 pub(crate) use aft_base::dir_identity;
 #[cfg(any(test, unix))]
 pub(crate) use aft_base::effective_path;
-#[cfg(all(test, unix))]
-pub(crate) use aft_base::environment;
 #[cfg(all(test, unix))]
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
@@ -85,8 +87,6 @@ pub(crate) use aft_base::protocol;
 pub(crate) use aft_base::pty_render;
 pub(crate) use aft_base::storage_path;
 pub(crate) use aft_base::subc_config;
-#[cfg(test)]
-pub(crate) use aft_base::system_temp;
 pub(crate) use aft_base::task_temp_reads;
 pub(crate) use aft_base::task_watch_lines;
 #[cfg(test)]
@@ -170,8 +170,7 @@ pub(crate) use aft_engine::scoped_key;
 #[cfg(test)]
 pub(crate) use aft_engine::search_index;
 pub(crate) use aft_engine::secret;
-#[cfg(test)]
-#[cfg(not(all(test, unix)))]
+#[cfg(all(test, unix))]
 pub(crate) use aft_engine::secret_proxy;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
@@ -200,19 +199,6 @@ use test_support as test_helpers;
 #[cfg(test)]
 #[path = "../../aft/tests/helpers/fake_lsp.rs"]
 pub(crate) mod fake_lsp_test_helper;
-
-#[cfg(all(test, unix))]
-mod secret_proxy {
-    pub(crate) use aft_engine::secret_proxy::*;
-
-    mod tests {
-        // The proxy client starts the current harness with this exact test name.
-        #[test]
-        fn client_child() {
-            aft_base::secret_proxy::tests::client_child();
-        }
-    }
-}
 
 #[cfg(test)]
 mod allocator_tests {

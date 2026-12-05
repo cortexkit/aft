@@ -6,20 +6,27 @@
 //! launch. Vaults are test doubles, including the real secret.use client over
 //! scripted wire replies.
 
-use super::*;
-use crate::secret::{
+use aft_engine::context::call_context::{current_call_scopes, SecretScopeGuard};
+use aft_engine::secret::consent::{CancellationReason, CardKey};
+use aft_engine::secret::fetch::fetch_consent_refusal;
+use aft_engine::secret::{
     first_failure, outcome_for, outcome_for_second_use, refuse_ineligible, ApiKeyTarget,
     ApprovalRequest, FakeReply, FakeVault, FakeVaultScript, LabelOutcome, SecretConsentTransport,
     SecretVault, UseAnswer, SECRETS_UNAVAILABLE, SECRET_REFUSED,
 };
+use aft_engine::secret::{
+    ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,
+};
+use aft_subc::testing::secret_consent::*;
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
 struct BusCardEndpoint {
     id: &'static str,
     answer: Arc<AtomicBool>,
     changed: Arc<tokio::sync::Notify>,
-    calls: StdMutex<Vec<super::super::consent::ConsentCall>>,
+    calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
 }
 impl BusCardEndpoint {
     fn new(id: &'static str) -> Arc<Self> {
@@ -30,7 +37,7 @@ impl BusCardEndpoint {
             calls: Default::default(),
         })
     }
-    fn awaits(&self) -> Vec<super::super::consent::ConsentCall> {
+    fn awaits(&self) -> Vec<aft_subc::testing::consent::ConsentCall> {
         self.calls
             .lock()
             .unwrap()
@@ -40,11 +47,11 @@ impl BusCardEndpoint {
             .collect()
     }
 }
-impl super::super::consent::ConsentTransport for BusCardEndpoint {
+impl aft_subc::testing::consent::ConsentTransport for BusCardEndpoint {
     fn call(
         &self,
-        call: super::super::consent::ConsentCall,
-    ) -> super::super::consent::ConsentFuture {
+        call: aft_subc::testing::consent::ConsentCall,
+    ) -> aft_subc::testing::consent::ConsentFuture {
         self.calls.lock().unwrap().push(call.clone());
         let answer = self.answer.clone();
         let changed = self.changed.clone();
@@ -83,7 +90,7 @@ async fn bus_secret_card_wake_applies_once_and_replay_ignores_message_id() {
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     });
-    let request = held_request(crate::secret::vault::now_ms() + 600_000);
+    let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
     let waiter = tokio::spawn(transport.clone().wait(request.clone(), Default::default()));
     tokio::task::yield_now().await;
     assert_eq!(endpoint.awaits().len(), 1);
@@ -133,7 +140,7 @@ async fn bus_secret_detach_mid_wait_restores_existing_long_poll_and_answer() {
         cards: Default::default(),
     });
     let waiter = tokio::spawn(transport.wait(
-        held_request(crate::secret::vault::now_ms() + 600_000),
+        held_request(aft_engine::secret::vault::now_ms() + 600_000),
         Default::default(),
     ));
     tokio::task::yield_now().await;
@@ -154,9 +161,11 @@ async fn bus_secret_detach_mid_wait_restores_existing_long_poll_and_answer() {
 
 // The route fields this file builds are the ones `subc` keeps for itself, so
 // name them once here rather than through the crate's re-exports.
-use crate::path_identity::ProjectRootId;
-use crate::subc::{codemode, tool_provider, AuthenticatedPrincipal, BindTrust, PrincipalTrust};
-use crate::subc::{RouteChannel, RouteIdentity, RouteIdentityData};
+use aft_engine::path_identity::ProjectRootId;
+use aft_subc::testing::{
+    codemode, tool_provider, AuthenticatedPrincipal, BindTrust, PrincipalTrust,
+};
+use aft_subc::testing::{RouteChannel, RouteIdentity, RouteIdentityData};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use subc_protocol::call_mode::CallMode;
@@ -195,7 +204,7 @@ fn parented_stamp(name: &str, kind: &str, parent: &str) -> ScopeStamp {
 fn root() -> ProjectRootId {
     static ROOT: std::sync::OnceLock<(tempfile::TempDir, ProjectRootId)> =
         std::sync::OnceLock::new();
-    ROOT.get_or_init(|| crate::subc::test_support::test_root("secret-v2"))
+    ROOT.get_or_init(|| aft_subc::testing::test_root("secret-v2"))
         .1
         .clone()
 }
@@ -518,7 +527,7 @@ fn every_ineligible_form_refuses_with_secret_refused_and_never_resolves() {
         // grant the label is installed, so a launch that reached it would
         // proceed: the counts below are only zero if the seam refused first.
         let vault = FakeVault::new();
-        vault.set_answer("repo", crate::secret::granted(rule()));
+        vault.set_answer("repo", aft_engine::secret::granted(rule()));
         vault.set_material("repo", vec![b"first-key-material-1".to_vec()]);
         let decision = use_label_for_fetch(&identity, &vault, "repo", &target());
         let LaunchDecision::Refuse(outcome) = decision else {
@@ -549,17 +558,17 @@ struct TransportGuard {
 
 impl TransportGuard {
     fn install(transport: Option<Arc<dyn SecretConsentTransport>>) -> Self {
-        let guard = crate::secret::consent::TEST_TRANSPORT_LOCK
+        let guard = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::secret::consent::install_transport(transport);
+        aft_engine::secret::consent::install_transport(transport);
         Self { _lock: guard }
     }
 }
 
 impl Drop for TransportGuard {
     fn drop(&mut self) {
-        crate::secret::consent::install_transport(None);
+        aft_engine::secret::consent::install_transport(None);
     }
 }
 
@@ -578,7 +587,7 @@ fn approval(request_id: &str) -> FakeReply {
     FakeReply::ApprovalRequired(ApprovalRequest {
         request_id: request_id.into(),
         statement_b64url: "c3RhdGVtZW50".into(),
-        expires_at_ms: crate::secret::now_ms() + 60_000,
+        expires_at_ms: aft_engine::secret::now_ms() + 60_000,
     })
 }
 
@@ -644,7 +653,7 @@ fn a_head_call_goes_pending_then_resolves_again_then_substitutes() {
         .code(),
         Some(SECRETS_UNAVAILABLE)
     );
-    vault.set_answer("repo", crate::secret::granted(rule()));
+    vault.set_answer("repo", aft_engine::secret::granted(rule()));
     let second = outcome_for_second_use(
         "repo",
         &vault.use_secret(&scopes.authorization, "repo", &target()),
@@ -680,7 +689,7 @@ fn a_bound_codemode_call_files_under_the_heads_scope() {
     };
     assert_eq!(
         pending.message,
-        crate::secret::SECRET_ACCESS_PENDING_MESSAGE
+        aft_engine::secret::SECRET_ACCESS_PENDING_MESSAGE
     );
     let filed = transport.filed.lock().unwrap();
     assert_eq!(filed.len(), 1);
@@ -698,12 +707,12 @@ fn a_consent_that_cannot_be_filed_ends_with_access_unavailable() {
     let code = file_secret_consent(&head(), &scopes, "repo", "req-3", "c3RhdGVtZW50")
         .err()
         .expect("no transport means no ask");
-    assert_eq!(code, crate::secret::SECRET_ACCESS_UNAVAILABLE);
+    assert_eq!(code, aft_engine::secret::SECRET_ACCESS_UNAVAILABLE);
 }
 
 fn phone_item() -> serde_json::Value {
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../aft/tests/fixtures/secret/single-phone-get.json"
+        "../../../../../aft/tests/fixtures/secret/single-phone-get.json"
     ))
     .unwrap();
     vector["result"]["secretUse"]["items"][0].clone()
@@ -725,56 +734,56 @@ const FILER_VECTORS: &[(&str, &str, &str)] = &[
     (
         "request",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-request.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-request.json"
         ),
         "be75724519b10547d1baacdee20095f753130251b1519c10342ab19ed42364c9",
     ),
     (
         "request-repeat",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-request-repeat.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-request-repeat.json"
         ),
         "be75724519b10547d1baacdee20095f753130251b1519c10342ab19ed42364c9",
     ),
     (
         "pending",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-pending.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-pending.json"
         ),
         "db39e1458276124efd66694d39f64e0ce34f0811c860b3ac4af2be6e6afbd0e6",
     ),
     (
         "allowed",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-allowed.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-allowed.json"
         ),
         "e5e665b918c4cb19750a8217457497c068eb4fb098df694da5f6dbd18511b286",
     ),
     (
         "partial",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-partial.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-partial.json"
         ),
         "8ebc4ce81712071e97c1a53b471722c1ac83020ed468723b83fcb674785a6b99",
     ),
     (
         "declined",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-declined.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-declined.json"
         ),
         "f49061b64579f5601883bd466aea4d0951915fc4e121c3e1390830003acc0c84",
     ),
     (
         "expired",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-expired.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-await-expired.json"
         ),
         "95eb5015d42f4e3d059729696f12ac0bfc2447a6f74b24c450bef36a39b0a6c4",
     ),
     (
         "refusals",
         include_str!(
-            "../../../../test-vectors/cingulate-secret-use-approval-v1/filer-refusals.json"
+            "../../../../../../test-vectors/cingulate-secret-use-approval-v1/filer-refusals.json"
         ),
         "66740bda26d96c0abd25e22244965209fcdee04e120bcd4d7214644e0580fa65",
     ),
@@ -790,19 +799,19 @@ fn filer_vector(name: &str) -> serde_json::Value {
 
 fn decode_filer_reply(
     reply: &serde_json::Value,
-) -> Result<serde_json::Value, super::super::consent::ConsentError> {
+) -> Result<serde_json::Value, aft_subc::testing::consent::ConsentError> {
     // These handler samples show refusals as error envelopes; the live SDK
     // delivers them as module errors, not successful result bytes.
     if let Some(error) = reply.get("error") {
-        return Err(super::super::consent::ConsentError::Refused {
+        return Err(aft_subc::testing::consent::ConsentError::Refused {
             code: error["code"].as_str().unwrap().into(),
             message: error["message"].as_str().unwrap().into(),
         });
     }
-    super::super::consent::decode_result(&serde_json::to_vec(reply).unwrap())
+    aft_subc::testing::consent::decode_result(&serde_json::to_vec(reply).unwrap())
 }
 
-fn filer_reply(name: &str) -> Result<serde_json::Value, super::super::consent::ConsentError> {
+fn filer_reply(name: &str) -> Result<serde_json::Value, aft_subc::testing::consent::ConsentError> {
     decode_filer_reply(&filer_vector(name)["reply"])
 }
 
@@ -869,17 +878,17 @@ fn secret_filer_vectors_are_pinned_and_decode_the_published_card_states() {
 
 #[derive(Default)]
 struct SecretCards {
-    calls: StdMutex<Vec<super::super::consent::ConsentCall>>,
+    calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
     cards: StdMutex<std::collections::HashMap<String, String>>,
     record: &'static str,
     refusal: Option<serde_json::Value>,
 }
 
-impl super::super::consent::ConsentTransport for SecretCards {
+impl aft_subc::testing::consent::ConsentTransport for SecretCards {
     fn call(
         &self,
-        call: super::super::consent::ConsentCall,
-    ) -> super::super::consent::ConsentFuture {
+        call: aft_subc::testing::consent::ConsentCall,
+    ) -> aft_subc::testing::consent::ConsentFuture {
         self.calls.lock().unwrap().push(call.clone());
         let reply = match call.method {
             "consent.request" => match &self.refusal {
@@ -913,7 +922,7 @@ struct ScriptedSecretUse {
     replies: StdMutex<std::collections::VecDeque<serde_json::Value>>,
 }
 
-impl crate::secret::SecretUseTransport for ScriptedSecretUse {
+impl aft_engine::secret::SecretUseTransport for ScriptedSecretUse {
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
         self.calls.lock().unwrap().push(params);
         Ok(zeroize::Zeroizing::new(
@@ -962,7 +971,7 @@ fn a_refiled_secret_launch_recovers_the_same_card_and_exact_statement() {
     });
     let _guard = install_cards(&runtime, cards.clone());
     let wire = secret_use_script(vec![approval_reply(), approval_reply()]);
-    let vault = crate::secret::SubcSecretVault::new(wire.clone());
+    let vault = aft_engine::secret::SubcSecretVault::new(wire.clone());
     let identity = head();
     for decision in [
         use_label_for_fetch(&identity, &vault, "key", &target()),
@@ -987,7 +996,7 @@ fn a_refiled_secret_launch_recovers_the_same_card_and_exact_statement() {
     for call in calls.iter().filter(|call| call.method == "consent.request") {
         assert_eq!(call.params, filer_vector("request")["params"]);
         assert_eq!(
-            super::super::consent::encode(call.method, &call.params).unwrap(),
+            aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
             expected.as_bytes()
         );
     }
@@ -1025,7 +1034,7 @@ fn secret_allow_and_allowed_partial_retry_but_decline_never_retries() {
             });
             let _guard = install_cards(&runtime, cards.clone());
             let wire = secret_use_script(vec![approval_reply(), reply]);
-            let vault = crate::secret::SubcSecretVault::new(wire.clone());
+            let vault = aft_engine::secret::SubcSecretVault::new(wire.clone());
             let identity = head();
             let decision = use_label_for_fetch(&identity, &vault, "key", &target());
             if state == "declined" {
@@ -1085,7 +1094,7 @@ fn expired_or_refused_secret_cards_end_the_launch_without_retrying_the_vault() {
         });
         let _guard = install_cards(&runtime, cards.clone());
         let wire = secret_use_script(vec![approval_reply()]);
-        let vault = crate::secret::SubcSecretVault::new(wire.clone());
+        let vault = aft_engine::secret::SubcSecretVault::new(wire.clone());
         let LaunchDecision::Refuse(outcome) =
             use_label_for_fetch(&head(), &vault, "key", &target())
         else {
@@ -1093,7 +1102,7 @@ fn expired_or_refused_secret_cards_end_the_launch_without_retrying_the_vault() {
         };
         assert_eq!(
             outcome.code(),
-            Some(crate::secret::SECRET_ACCESS_UNAVAILABLE)
+            Some(aft_engine::secret::SECRET_ACCESS_UNAVAILABLE)
         );
         assert_eq!(wire.calls.lock().unwrap().len(), 1);
         assert_eq!(
@@ -1136,13 +1145,13 @@ fn withholding_a_secret_card_withdraws_once_and_keeps_the_terminal_cancelled_out
     });
     let _guard = install_cards(&runtime, cards.clone());
     let wire = secret_use_script(vec![approval_reply()]);
-    let vault = crate::secret::SubcSecretVault::new(wire);
+    let vault = aft_engine::secret::SubcSecretVault::new(wire);
     let LaunchDecision::Pending(pending) = use_label_for_fetch(&head(), &vault, "key", &target())
     else {
         panic!("the card is pending")
     };
     assert!(matches!(
-        crate::secret::withhold_consent(&pending.request),
+        aft_engine::secret::withhold_consent(&pending.request),
         ConsentOutcome::Cancelled
     ));
     withdraw_secret_consent(&pending);
@@ -1163,7 +1172,10 @@ fn the_first_failing_label_keeps_the_launch_from_starting() {
         },
     ];
     let failure = first_failure(&outcomes).expect("a pending label stops the launch");
-    assert_eq!(failure.code(), Some(crate::secret::SECRET_ACCESS_PENDING));
+    assert_eq!(
+        failure.code(),
+        Some(aft_engine::secret::SECRET_ACCESS_PENDING)
+    );
 }
 
 #[test]
@@ -1184,7 +1196,7 @@ fn an_installed_answer_is_what_a_launch_reads_and_it_never_leaks_across_calls() 
 #[test]
 fn the_production_vault_ends_an_eligible_launch_with_secrets_unavailable() {
     let (scopes, _) = call_scopes(&head()).expect("a head call is eligible");
-    let vault = crate::secret::UnavailableVault;
+    let vault = aft_engine::secret::UnavailableVault;
     assert_eq!(
         matches!(
             vault.use_secret(&scopes.authorization, "repo", &target()),
@@ -1193,7 +1205,7 @@ fn the_production_vault_ends_an_eligible_launch_with_secrets_unavailable() {
         true
     );
     assert_eq!(
-        crate::secret::outcome_for("repo", &UseAnswer::Unavailable).code(),
+        aft_engine::secret::outcome_for("repo", &UseAnswer::Unavailable).code(),
         Some(SECRETS_UNAVAILABLE)
     );
 }
@@ -1203,13 +1215,16 @@ fn the_production_vault_never_hardens_the_process() {
     // Hardening is irreversible, and on Linux a non-dumpable daemon loses its
     // own /proc counters. A vault that can never release a key must not
     // trigger it, even when an eligible launch names a placeholder.
-    let LaunchDecision::Refuse(outcome) =
-        use_label_for_fetch(&head(), &crate::secret::UnavailableVault, "repo", &target())
-    else {
+    let LaunchDecision::Refuse(outcome) = use_label_for_fetch(
+        &head(),
+        &aft_engine::secret::UnavailableVault,
+        "repo",
+        &target(),
+    ) else {
         panic!("the production vault refuses every launch")
     };
     assert_eq!(outcome.code(), Some(SECRETS_UNAVAILABLE));
-    assert!(!crate::secret_proxy::test_hardening::hardened_on_this_thread());
+    assert!(!aft_engine::secret_proxy::test_hardening::hardened_on_this_thread());
 }
 
 #[test]
@@ -1226,7 +1241,10 @@ fn with_several_labels_no_part_starts_while_any_label_is_pending_or_refused() {
         LabelOutcome::Proceed,
     ];
     let failure = first_failure(&outcomes).expect("one pending label stops the whole launch");
-    assert_eq!(failure.code(), Some(crate::secret::SECRET_ACCESS_PENDING));
+    assert_eq!(
+        failure.code(),
+        Some(aft_engine::secret::SECRET_ACCESS_PENDING)
+    );
 
     let outcomes = [
         LabelOutcome::Proceed,
@@ -1336,7 +1354,7 @@ fn a_run_bound_to_an_unauthorized_head_stamp_is_ineligible() {
     assert_eq!(call_scopes(&run), Err(Ineligibility::HeadScopeNotAlfonso));
 
     let vault = FakeVault::new();
-    vault.set_answer("repo", crate::secret::granted(rule()));
+    vault.set_answer("repo", aft_engine::secret::granted(rule()));
     let decision = use_label_for_fetch(&run, &vault, "repo", &target());
     let LaunchDecision::Refuse(outcome) = decision else {
         panic!("an unauthorized head stamp must refuse, got {decision:?}");
@@ -1358,10 +1376,10 @@ fn target() -> ApiKeyTarget {
 #[test]
 fn every_vendored_secret_approval_sample_matches_its_source_checksum_and_decodes() {
     use sha2::{Digest, Sha256};
-    let root = crate::test_support::manifest_dir()
+    let root = aft_base::test_support::manifest_dir()
         .join("../../test-vectors/cingulate-secret-use-approval-v1");
     let manifest =
-        include_str!("../../../../test-vectors/cingulate-secret-use-approval-v1/SHA256SUMS");
+        include_str!("../../../../../../test-vectors/cingulate-secret-use-approval-v1/SHA256SUMS");
     let mut count = 0;
     for line in manifest.lines() {
         let (hash, name) = line.split_once("  ").unwrap();
@@ -1396,7 +1414,7 @@ fn every_vendored_secret_approval_sample_matches_its_source_checksum_and_decodes
 
 #[derive(Default)]
 struct HeldCardEndpoint {
-    calls: StdMutex<Vec<super::super::consent::ConsentCall>>,
+    calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
     awaits: std::sync::atomic::AtomicUsize,
     awaited: tokio::sync::Notify,
     allow_after: usize,
@@ -1406,11 +1424,11 @@ struct HeldCardEndpoint {
     fail_await: bool,
     pending_early: bool,
 }
-impl super::super::consent::ConsentTransport for HeldCardEndpoint {
+impl aft_subc::testing::consent::ConsentTransport for HeldCardEndpoint {
     fn call(
         &self,
-        call: super::super::consent::ConsentCall,
-    ) -> super::super::consent::ConsentFuture {
+        call: aft_subc::testing::consent::ConsentCall,
+    ) -> aft_subc::testing::consent::ConsentFuture {
         self.calls.lock().unwrap().push(call.clone());
         let attempt = self.awaits.fetch_add(
             usize::from(call.method == "consent.await"),
@@ -1429,7 +1447,7 @@ impl super::super::consent::ConsentTransport for HeldCardEndpoint {
                 "consent.request" => Ok(serde_json::json!({"elicitation_id":"el_held"})),
                 "consent.await" => {
                     if fail_await {
-                        return Err(super::super::consent::ConsentError::Unavailable(
+                        return Err(aft_subc::testing::consent::ConsentError::Unavailable(
                             "offline".into(),
                         ));
                     }
@@ -1446,10 +1464,10 @@ impl super::super::consent::ConsentTransport for HeldCardEndpoint {
                     }
                 }
                 "consent.withdraw" if fail_withdraw => Err(
-                    super::super::consent::ConsentError::Unavailable("offline".into()),
+                    aft_subc::testing::consent::ConsentError::Unavailable("offline".into()),
                 ),
                 "consent.withdraw" if scope_gone_on_withdraw => Err(
-                    super::super::consent::ConsentError::ScopeGone("confirmed end".into()),
+                    aft_subc::testing::consent::ConsentError::ScopeGone("confirmed end".into()),
                 ),
                 "consent.withdraw" => Ok(serde_json::json!({})),
                 method => panic!("unexpected secret consent operation {method}"),
@@ -1457,7 +1475,7 @@ impl super::super::consent::ConsentTransport for HeldCardEndpoint {
         })
     }
 
-    fn withdraw_idle(&self, id: String, _: Duration) -> super::super::consent::ConsentFuture {
+    fn withdraw_idle(&self, id: String, _: Duration) -> aft_subc::testing::consent::ConsentFuture {
         self.idle_withdrawals.lock().unwrap().push(id);
         Box::pin(async { Ok(serde_json::json!({})) })
     }
@@ -1476,7 +1494,7 @@ fn held_request(expires_at_ms: u64) -> SecretConsentRequest {
 
 #[tokio::test(start_paused = true)]
 async fn a_confirmed_scope_end_withdraws_the_clientless_secret_card_even_after_its_route_is_gone() {
-    use crate::secret::consent::{pending_scope_stamps, wait_consent};
+    use aft_engine::secret::consent::{pending_scope_stamps, wait_consent};
     let endpoint = Arc::new(HeldCardEndpoint {
         scope_gone_on_withdraw: true,
         ..Default::default()
@@ -1486,7 +1504,7 @@ async fn a_confirmed_scope_end_withdraws_the_clientless_secret_card_even_after_i
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     })));
-    let request = held_request(crate::secret::vault::now_ms() + 600_000);
+    let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
     let caller = tokio::spawn(wait_consent(request.clone()));
     endpoint.awaited.notified().await;
     caller.abort();
@@ -1496,15 +1514,20 @@ async fn a_confirmed_scope_end_withdraws_the_clientless_secret_card_even_after_i
         &[request.scope.stamp().clone()]
     );
 
-    let executor = crate::executor::Executor::new();
-    let metrics = super::super::DispatchPathMetrics::new();
+    let executor = aft_engine::executor::Executor::new();
+    let metrics = aft_subc::testing::DispatchPathMetrics::new();
     let mut wrong_epoch = request.scope.stamp().clone();
     wrong_epoch.scope_epoch += 1;
-    super::super::scope_describe::accept_confirmed_end(&executor, None, &metrics, &wrong_epoch);
+    aft_subc::testing::scope_describe::accept_confirmed_end(
+        &executor,
+        None,
+        &metrics,
+        &wrong_epoch,
+    );
     tokio::task::yield_now().await;
     assert!(endpoint.idle_withdrawals.lock().unwrap().is_empty());
 
-    super::super::scope_describe::accept_confirmed_end(
+    aft_subc::testing::scope_describe::accept_confirmed_end(
         &executor,
         None,
         &metrics,
@@ -1524,7 +1547,7 @@ fn assert_secret_card_lifecycle_logs(reason: CancellationReason) {
         runtime: runtime.handle().clone(),
         cards: Default::default(),
     });
-    let mut request = held_request(crate::secret::vault::now_ms() + 600_000);
+    let mut request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
     let statement = json!({
         "use":{"host":"api.hetzner.cloud", "path_prefix":"/private-path"},
         "request_expires_at_ms": 1_900_000_000_000_u64,
@@ -1532,7 +1555,7 @@ fn assert_secret_card_lifecycle_logs(reason: CancellationReason) {
     });
     request.statement_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(serde_json::to_vec(&statement).unwrap());
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_engine::logging::capture_log_lines(|| {
         runtime.block_on(async {
             assert_eq!(
                 transport.file(&request, Duration::ZERO).await,
@@ -1542,7 +1565,7 @@ fn assert_secret_card_lifecycle_logs(reason: CancellationReason) {
                 transport.file(&request, Duration::ZERO).await,
                 ConsentOutcome::Pending
             );
-            let cancel = crate::secret::consent::Cancellation::default();
+            let cancel = aft_engine::secret::consent::Cancellation::default();
             match reason {
                 CancellationReason::Expired => request.expires_at_ms = Some(0),
                 CancellationReason::Cancelled => cancel.cancel(),
@@ -1616,8 +1639,8 @@ async fn production_secret_cards_reawait_the_same_id_at_the_service_cap_and_keep
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     });
-    let end = crate::secret::vault::now_ms() + 600_000;
-    let cancel = crate::secret::consent::Cancellation::default();
+    let end = aft_engine::secret::vault::now_ms() + 600_000;
+    let cancel = aft_engine::secret::consent::Cancellation::default();
     let waiter = tokio::spawn(transport.wait(held_request(end), cancel));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(20)).await;
@@ -1669,9 +1692,9 @@ async fn production_secret_card_cancellation_withdraws_once_on_its_original_scop
             runtime: tokio::runtime::Handle::current(),
             cards: Default::default(),
         });
-        let cancel = crate::secret::consent::Cancellation::default();
+        let cancel = aft_engine::secret::consent::Cancellation::default();
         let waiter = tokio::spawn(transport.clone().wait(
-            held_request(crate::secret::vault::now_ms() + 600_000),
+            held_request(aft_engine::secret::vault::now_ms() + 600_000),
             cancel.clone(),
         ));
         tokio::task::yield_now().await;
@@ -1690,7 +1713,7 @@ async fn production_secret_card_cancellation_withdraws_once_on_its_original_scop
         );
         let cached = transport
             .file_cancellable(
-                &held_request(crate::secret::vault::now_ms() + 600_000),
+                &held_request(aft_engine::secret::vault::now_ms() + 600_000),
                 Duration::ZERO,
                 None,
             )
@@ -1732,7 +1755,7 @@ async fn a_failed_secret_card_await_withdraws_before_returning_cancelled_and_can
     });
     let answer = transport
         .wait(
-            held_request(crate::secret::vault::now_ms() + 600_000),
+            held_request(aft_engine::secret::vault::now_ms() + 600_000),
             Default::default(),
         )
         .await;
@@ -1750,12 +1773,12 @@ async fn a_failed_secret_card_await_withdraws_before_returning_cancelled_and_can
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     });
-    let cancel = crate::secret::consent::Cancellation::default();
+    let cancel = aft_engine::secret::consent::Cancellation::default();
     cancel.cancel();
     assert_eq!(
         transport
             .wait(
-                held_request(crate::secret::vault::now_ms() + 600_000),
+                held_request(aft_engine::secret::vault::now_ms() + 600_000),
                 cancel
             )
             .await,
@@ -1778,9 +1801,9 @@ async fn early_pending_secret_answers_back_off_before_reawaiting_the_same_card()
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     });
-    let cancel = crate::secret::consent::Cancellation::default();
+    let cancel = aft_engine::secret::consent::Cancellation::default();
     let waiter = tokio::spawn(transport.wait(
-        held_request(crate::secret::vault::now_ms() + 600_000),
+        held_request(aft_engine::secret::vault::now_ms() + 600_000),
         cancel.clone(),
     ));
     tokio::task::yield_now().await;
@@ -1818,34 +1841,38 @@ mod fetch_outcome_lines;
 mod audit_followups;
 
 struct LostFilingEndpoint {
-    calls: StdMutex<Vec<super::super::consent::ConsentCall>>,
+    calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
     files: std::sync::atomic::AtomicUsize,
     garbled_first: bool,
     fail_recovery: bool,
     fail_withdraw: bool,
 }
-impl super::super::consent::ConsentTransport for LostFilingEndpoint {
+impl aft_subc::testing::consent::ConsentTransport for LostFilingEndpoint {
     fn call(
         &self,
-        call: super::super::consent::ConsentCall,
-    ) -> super::super::consent::ConsentFuture {
+        call: aft_subc::testing::consent::ConsentCall,
+    ) -> aft_subc::testing::consent::ConsentFuture {
         self.calls.lock().unwrap().push(call.clone());
         let reply = match call.method {
             "consent.request" => match self.files.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             {
                 0 if self.garbled_first => Ok(json!({"accepted":true})),
-                0 => Err(super::super::consent::ConsentError::Unavailable(
+                0 => Err(aft_subc::testing::consent::ConsentError::Unavailable(
                     "lost reply".into(),
                 )),
-                1 if self.fail_recovery => Err(super::super::consent::ConsentError::Unavailable(
-                    "recovery unavailable".into(),
-                )),
+                1 if self.fail_recovery => {
+                    Err(aft_subc::testing::consent::ConsentError::Unavailable(
+                        "recovery unavailable".into(),
+                    ))
+                }
                 1 => Ok(json!({"elicitation_id":"el_recovered"})),
                 _ => panic!("filing recovery must be bounded to one identical retry"),
             },
-            "consent.withdraw" if self.fail_withdraw => Err(
-                super::super::consent::ConsentError::Unavailable("withdraw unavailable".into()),
-            ),
+            "consent.withdraw" if self.fail_withdraw => {
+                Err(aft_subc::testing::consent::ConsentError::Unavailable(
+                    "withdraw unavailable".into(),
+                ))
+            }
             "consent.withdraw" => Ok(json!({"state":"withdrawn"})),
             other => panic!("a lost filing must be withdrawn, never awaited: {other}"),
         };
@@ -1871,7 +1898,7 @@ async fn lost_or_garbled_secret_filing_is_refiled_identically_once_then_withdraw
                     runtime: tokio::runtime::Handle::current(),
                     cards: Default::default(),
                 };
-                let request = held_request(crate::secret::vault::now_ms() + 600_000);
+                let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
                 let answer = transport
                     .file_cancellable(&request, SECRET_AWAIT_CAP, Some(&Default::default()))
                     .await;
@@ -1921,7 +1948,7 @@ async fn a_named_filing_refusal_is_not_cached_so_the_next_request_files_again() 
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     };
-    let request = held_request(crate::secret::vault::now_ms() + 600_000);
+    let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
     for attempt in 1..=2 {
         let answer = transport
             .file_cancellable(&request, SECRET_AWAIT_CAP, None)
@@ -1960,7 +1987,7 @@ fn handler_refusal_samples_are_named_module_errors_not_lost_filing_replies() {
     ];
     assert_eq!(cases.len(), expected.len());
     for (case, code) in cases.iter().zip(expected) {
-        let Err(super::super::consent::ConsentError::Refused { code: actual, .. }) =
+        let Err(aft_subc::testing::consent::ConsentError::Refused { code: actual, .. }) =
             decode_filer_reply(&case["reply"])
         else {
             panic!("a published named refusal is a module error, not Unavailable")

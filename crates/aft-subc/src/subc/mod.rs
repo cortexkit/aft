@@ -98,6 +98,8 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(any(test, feature = "test-hooks"))]
+mod consent_fixtures;
 mod deferred_reply;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
@@ -316,6 +318,8 @@ mod standing_loop_tests;
 mod terminal_lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod testing;
 mod tool_dispatch;
 mod writer;
 #[cfg(test)]
@@ -351,7 +355,5 @@ pub use shutdown::exit_log_flush_wait;
 pub use shutdown::exit_tail_remaining;
 pub use shutdown::EXIT_TAIL_BUDGET;
 use shutdown::*;
-#[cfg(test)]
-pub(super) use tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 use tool_dispatch::*;
 use writer::*;

@@ -1,7 +1,7 @@
 use super::*;
 
 struct Answer(ConsentOutcome);
-impl crate::secret::SecretConsentTransport for Answer {
+impl aft_engine::secret::SecretConsentTransport for Answer {
     fn file(&self, _: &SecretConsentRequest) -> ConsentOutcome {
         self.0.clone()
     }
@@ -12,17 +12,17 @@ impl crate::secret::SecretConsentTransport for Answer {
 
 async fn exact_line(scope_ref: &str, outcome: ConsentOutcome, expected: &str) {
     let _transport = TransportGuard::install(Some(Arc::new(Answer(outcome))));
-    let coordinator = crate::secret::requests::RequestSecrets::new(
-        Arc::new(crate::secret::UnavailableVault),
+    let coordinator = aft_engine::secret::requests::RequestSecrets::new(
+        Arc::new(aft_engine::secret::UnavailableVault),
         SecretScope::from_stamp(&stamp(scope_ref, "head")),
         Some((head().project_root.clone(), "fetch".into())),
     );
-    let end = crate::secret::vault::now_ms() + 600_000;
+    let end = aft_engine::secret::vault::now_ms() + 600_000;
     let reason = coordinator
         .approve(
             "repo",
             &target(),
-            crate::secret::ApprovalRequest {
+            aft_engine::secret::ApprovalRequest {
                 request_id: "01HF7YAT000000000000000001".into(),
                 statement_b64url: "c3RhdGVtZW50".into(),
                 expires_at_ms: end,
@@ -35,7 +35,7 @@ async fn exact_line(scope_ref: &str, outcome: ConsentOutcome, expected: &str) {
     else {
         panic!("a refused fetch")
     };
-    assert_eq!(code, crate::secret::SECRET_ACCESS_UNAVAILABLE);
+    assert_eq!(code, aft_engine::secret::SECRET_ACCESS_UNAVAILABLE);
     assert_eq!(message, expected);
     #[cfg(unix)]
     assert!(
@@ -92,13 +92,13 @@ async fn a_cancelled_fetch_uses_the_exact_approved_line() {
 #[test]
 fn each_approved_fetch_line_scrubs_both_name_and_host_against_an_earlier_release() {
     const KEY: &str = "already-released-key-0123456789";
-    let mut held = crate::url_fetch::HeldKeys::default();
+    let mut held = aft_engine::url_fetch::HeldKeys::default();
     held.hold("first", KEY.as_bytes()).unwrap();
     for reason in [
-        crate::secret::requests::UseError::Declined,
-        crate::secret::requests::UseError::Expired,
-        crate::secret::requests::UseError::Cancelled,
-        crate::secret::requests::UseError::Unavailable,
+        aft_engine::secret::requests::UseError::Declined,
+        aft_engine::secret::requests::UseError::Expired,
+        aft_engine::secret::requests::UseError::Cancelled,
+        aft_engine::secret::requests::UseError::Unavailable,
     ] {
         let LabelOutcome::Refuse { message, .. } =
             fetch_consent_refusal(KEY, &format!("{KEY}.test"), reason, &held)

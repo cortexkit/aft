@@ -152,8 +152,8 @@ async fn block_actor_lanes(f: &Fixture) -> Vec<ActorLaneBlock> {
 }
 
 struct SpeechEndWriteFault {
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
-    service: Arc<crate::gh_shim_speech::service::Service>,
+    db: Arc<StdMutex<aft_engine::db::TrackedConnection>>,
+    service: Arc<aft_engine::gh_shim_speech::service::Service>,
     stamp: subc_protocol::scope::ScopeStamp,
 }
 
@@ -184,15 +184,15 @@ impl Drop for SpeechEndWriteFault {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_failed_speech_end_write_fences_received_approval_before_actor_admission() {
-    use crate::gh_shim_speech::{model::LaunchAuthority, Code};
+    use aft_engine::gh_shim_speech::{model::LaunchAuthority, Code};
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let consent = Controlled::install(f.fake.clone());
     let mut run = program(&f, false, "run:audit-speech-write-failure");
     let mut end_control = ScopeEndControl::bind_live(&mut run).await;
     let stamp = run.scope.as_ref().unwrap().clone();
-    let relay = crate::gh_shim_relay::GhRelay::new(f.dir.path().join("unused-connection.json"));
-    let service = crate::gh_shim_speech::service::start(
+    let relay = aft_engine::gh_shim_relay::GhRelay::new(f.dir.path().join("unused-connection.json"));
+    let service = aft_engine::gh_shim_speech::service::start(
         &f.ctx.storage_dir(),
         &relay,
         Arc::new(|_| Box::pin(async { Err("describe_unavailable".into()) })),
@@ -241,7 +241,7 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
         end_control.control.clone(),
         f.executor.clone(),
         end_control.runs.clone(),
-        crate::subc::speech_startup::Readiness::from_started_service_for_test(service.clone()),
+        aft_subc::testing::speech_startup::Readiness::from_started_service_for_test(service.clone()),
     );
     describes.goodbye(stamp.clone());
     let request = end_control.next().await;
@@ -285,7 +285,7 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
     gate.release();
     wait_for(|| gate.0.completed.load(Ordering::SeqCst)).await;
     let grants_while_failing =
-        crate::db::access_grants::list(&db.lock().unwrap(), &access_grants::policy_scope_key(&run))
+        aft_engine::db::access_grants::list(&db.lock().unwrap(), &access_grants::policy_scope_key(&run))
             .unwrap();
     let entries_while_blocked = END_FENCE_READ_DISPATCHES.load(Ordering::SeqCst);
     // The background cleanup retries the failing scope-end write on its own
@@ -357,7 +357,7 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
     })
     .await;
     assert_eq!(END_FENCE_READ_DISPATCHES.load(Ordering::SeqCst), 1);
-    assert!(crate::db::access_grants::list(
+    assert!(aft_engine::db::access_grants::list(
         &db.lock().unwrap(),
         &access_grants::policy_scope_key(&run)
     )
@@ -370,7 +370,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let mut run = program(&f, false, "run:audit-started-shell-end");
     let mut end_control = ScopeEndControl::bind_live(&mut run).await;
     let (published, registration_gate) = f
@@ -447,7 +447,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
         .unwrap();
     assert_eq!(
         snapshot.info.status,
-        crate::protocol::BgTaskStatus::Killed
+        aft_base::protocol::BgTaskStatus::Killed
     );
     assert_eq!(
         snapshot.info.status_reason.as_deref(),

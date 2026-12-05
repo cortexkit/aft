@@ -1,10 +1,10 @@
 //! Real proxy requests using routes authenticated as AFT's module identity.
 //! A consent transport double records phone cards and supplies allow or decline.
 
-use crate::secret::transport::fake::FakeClaustrum;
-use crate::secret::ConsentOutcome;
-use crate::secret_proxy::SecretProxy;
 use aft_base::secret_proxy::tests::{Client, Server, K1, MARKER};
+use aft_engine::secret::transport::fake::FakeClaustrum;
+use aft_engine::secret::ConsentOutcome;
+use aft_engine::secret_proxy::SecretProxy;
 use serde_json::json;
 
 use aft_base::secret_proxy::tests::vault_tests::{
@@ -20,7 +20,7 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
     let cfg = live_config(&daemon, server.address.port(), Clock::new());
     let root = tempfile::tempdir().unwrap();
     let project = root.path().to_owned();
-    let options = crate::url_fetch::UrlFetchOptions {
+    let options = aft_engine::url_fetch::UrlFetchOptions {
         allow_private: true,
         tls_config: Some(server.client_tls.clone()),
         ..Default::default()
@@ -31,11 +31,11 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
     );
     let port = server.address.port();
     let worker = std::thread::spawn(move || {
-        crate::subc::with_secret_identity_for_test(
+        aft_subc::testing::with_secret_identity_for_test(
             &project,
             cfg.authorization_scope.stamp().clone(),
             || {
-                let secrets = crate::url_fetch::SecretFetch {
+                let secrets = aft_engine::url_fetch::SecretFetch {
                     vault: cfg.vault.clone(),
                     authorization: Some(cfg.authorization_scope.clone()),
                     labels: vec!["test".into()],
@@ -43,8 +43,9 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
                     call_id: "fetch-live-vault".into(),
                     cancellation: Default::default(),
                 };
-                let result =
-                    crate::url_fetch::fetch_url_with_secrets(&url, &project, options, &secrets);
+                let result = aft_engine::url_fetch::fetch_url_with_secrets(
+                    &url, &project, options, &secrets,
+                );
                 result.map(|path| std::fs::read_to_string(path).unwrap())
             },
         )
@@ -101,28 +102,32 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
     let root = tempfile::tempdir().unwrap();
     let project = root.path().to_owned();
     let port = server.address.port();
-    let options = crate::url_fetch::UrlFetchOptions {
+    let options = aft_engine::url_fetch::UrlFetchOptions {
         allow_private: true,
         tls_config: Some(server.client_tls.clone()),
         ..Default::default()
     };
     let fetch_worker = std::thread::spawn(move || {
-        crate::subc::with_secret_identity_for_test(&project, fetch_scope.stamp().clone(), || {
-            let secrets = crate::url_fetch::SecretFetch {
-                vault: fetch_vault,
-                authorization: Some(fetch_scope),
-                labels: vec!["test".into()],
-                test_https_port: Some(port),
-                call_id: "concurrent-fetch".into(),
-                cancellation: Default::default(),
-            };
-            crate::url_fetch::fetch_url_with_secrets(
-                &format!("https://localhost:{port}/approved/doc.md?key={MARKER}"),
-                &project,
-                options,
-                &secrets,
-            )
-        })
+        aft_subc::testing::with_secret_identity_for_test(
+            &project,
+            fetch_scope.stamp().clone(),
+            || {
+                let secrets = aft_engine::url_fetch::SecretFetch {
+                    vault: fetch_vault,
+                    authorization: Some(fetch_scope),
+                    labels: vec!["test".into()],
+                    test_https_port: Some(port),
+                    call_id: "concurrent-fetch".into(),
+                    cancellation: Default::default(),
+                };
+                aft_engine::url_fetch::fetch_url_with_secrets(
+                    &format!("https://localhost:{port}/approved/doc.md?key={MARKER}"),
+                    &project,
+                    options,
+                    &secrets,
+                )
+            },
+        )
     });
     condition(|| daemon.state.lock().unwrap().calls >= 2).await;
     assert_eq!(phone.phone.state.lock().unwrap().requests.len(), 1);

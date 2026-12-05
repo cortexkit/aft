@@ -49,7 +49,7 @@ thread_local! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RouteRole {
+pub enum RouteRole {
     Legacy,
     ToolProviderV1,
 }
@@ -149,7 +149,7 @@ pub(super) fn begin_approved_call(
     }
 }
 
-pub(super) fn check_program_scope(
+pub fn check_program_scope(
     ctx: &crate::context::AppContext,
     request_id: &str,
     identity: &super::RouteIdentity,
@@ -1914,7 +1914,7 @@ pub(super) fn shell_capability_refusal(name: &str, trusted: bool) -> Option<Erro
     })
 }
 
-pub(super) fn ledger_scope(
+pub fn ledger_scope(
     scope: &subc_protocol::scope::ScopeStamp,
 ) -> crate::db::call_ledger::ScopeIdentity {
     crate::db::call_ledger::ScopeIdentity {
@@ -1958,7 +1958,7 @@ pub(super) fn note_native_outcome(
 /// waits up to this long for the call to become live before it is answered.
 const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
-pub(super) struct LedgerEdge {
+pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
     received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
@@ -2608,7 +2608,7 @@ impl LedgerEdge {
             },
         );
     }
-    pub(super) fn new() -> (
+    pub fn new() -> (
         std::sync::Arc<Self>,
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
@@ -2667,10 +2667,7 @@ impl LedgerEdge {
         true
     }
 
-    pub(super) fn key(
-        identity: &super::RouteIdentity,
-        call_key: &str,
-    ) -> crate::db::call_ledger::Key {
+    pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
         // A codemode call runs with its head agent's principal, but its
         // ledger rows belong to the run route that sent it.
         let principal = identity
@@ -2771,8 +2768,8 @@ impl LedgerEdge {
 
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
-    #[cfg(test)]
-    pub(super) fn defer(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn defer(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
@@ -4144,7 +4141,7 @@ impl LedgerEdge {
         Ok(())
     }
 
-    pub(super) fn proxy(
+    pub fn proxy(
         self: &std::sync::Arc<Self>,
         actual: super::WriterSender,
         executor: std::sync::Arc<crate::context::Executor>,

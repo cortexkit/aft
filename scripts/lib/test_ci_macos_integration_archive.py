@@ -14,7 +14,7 @@ SPEC.loader.exec_module(plan)
 
 def metadata():
     return {
-        "workspace_members": ["aft", "future"],
+        "workspace_members": ["aft", "aft-subc", "future"],
         "packages": [
             {"id": "aft", "targets": [
                 {"name": "aft", "kind": ["lib"]},
@@ -24,6 +24,10 @@ def metadata():
                 {"name": "watcher_integration", "kind": ["test"]},
                 {"name": "disabled", "kind": ["test"], "test": False},
             ]},
+            {"id": "aft-subc", "features": {"test-hooks": []}, "targets": [
+                {"name": "aft_subc", "kind": ["lib"]},
+                {"name": "consent", "kind": ["test"], "required-features": ["test-hooks"]},
+            ]},
             {"id": "future", "targets": [{"name": "future_tests", "kind": ["test"]}]},
             {"id": "dependency", "targets": [{"name": "external_tests", "kind": ["test"]}]},
         ],
@@ -32,13 +36,13 @@ def metadata():
 
 class MacOSIntegrationArchiveTests(unittest.TestCase):
     def test_all_enabled_workspace_integration_binaries_are_selected(self):
-        self.assertEqual(plan.integration_targets(metadata()), ["engine", "future_tests", "integration"])
+        self.assertEqual(plan.integration_targets(metadata()), ["consent", "engine", "future_tests", "integration"])
 
     def test_archive_and_source_inventory_use_explicit_cargo_test_targets(self):
         for mode in ("archive", "list"):
             args = plan.command(metadata(), mode, "/tmp/archive.tar.zst")
             selected = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--test"]
-            self.assertEqual(selected, ["engine", "future_tests", "integration"])
+            self.assertEqual(selected, ["consent", "engine", "future_tests", "integration"])
             self.assertNotIn("--tests", args)
             self.assertNotIn("--all-targets", args)
             self.assertIn("--workspace", args)

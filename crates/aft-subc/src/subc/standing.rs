@@ -219,7 +219,7 @@ fn cache_state_matches(running: &Config, probed: &Config) -> bool {
         && running.semantic.local_cache_dir == probed.semantic.local_cache_dir
         && root_cache::cache_unavailable(running) == root_cache::cache_unavailable(probed)
 }
-pub(super) struct StandingActor {
+pub struct StandingActor {
     app: Arc<App>,
     executor: Arc<Executor>,
     roots: StandingRoots,

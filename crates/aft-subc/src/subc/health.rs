@@ -585,7 +585,7 @@ struct FrameOperation {
     holder: Option<Arc<crate::lock_diagnostics::LockDiagnostics>>,
 }
 
-pub(super) struct DispatchPathMetrics {
+pub struct DispatchPathMetrics {
     pub(super) watch_delivery: Arc<super::watch_delivery::WatchDelivery>,
     pub(super) completion_delivery: super::push::CompletionDelivery,
     unanswered_tools: StdMutex<HashMap<(super::RouteChannel, u64), UnansweredTool>>,
@@ -621,7 +621,7 @@ pub(super) struct DispatchPathMetrics {
     pub(super) bash_poll_touch_queued: AtomicUsize,
     pub(super) deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
-    pub(super) held_bash_calls: super::drain::HeldBashCalls,
+    pub held_bash_calls: super::drain::HeldBashCalls,
     pub(super) step_order: Arc<super::step_order::StepOrder>,
     /// `bash_watch` calls a `tool.yield` can end early.
     pub(super) watch_yields: super::call_yield::WatchYields,
@@ -650,12 +650,12 @@ pub(super) struct DispatchPathMetrics {
     /// Routes bound with a daemon scope stamp that made at least one tool
     /// call, each counted once.
     scoped_routes_with_tool_calls: AtomicU64,
-    pub(super) scope_descriptions: StdMutex<super::route_census::ScopeDescriptions>,
+    pub scope_descriptions: StdMutex<super::route_census::ScopeDescriptions>,
     pub(super) scope_background_tasks: super::scope_background_tasks::Metrics,
 }
 
 impl DispatchPathMetrics {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             watch_delivery: Arc::default(),
             completion_delivery: Default::default(),

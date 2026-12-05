@@ -7,7 +7,7 @@ use super::wire::{
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct BgWakeState {
+pub struct BgWakeState {
     pub(super) next_nudge_at: Instant,
     pub(super) nudges_sent: u32,
 }
@@ -21,10 +21,10 @@ impl BgWakeState {
     }
 }
 
-pub(super) type BgWakePending = HashMap<RouteChannel, BgWakeState>;
+pub type BgWakePending = HashMap<RouteChannel, BgWakeState>;
 
 // Retain all observing routes so each wake uses its own subscription correlation.
-pub(super) type BgSubsBySession =
+pub type BgSubsBySession =
     HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), HashSet<RouteChannel>>;
 
 #[derive(Default)]

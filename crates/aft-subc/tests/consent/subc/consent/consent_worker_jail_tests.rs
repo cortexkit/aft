@@ -1,20 +1,20 @@
-use crate::sandbox_spawn::{
+use aft_engine::sandbox_spawn::{
     resolve_sandbox_spawn, with_worker_jail, RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
 };
 #[cfg(test)]
 use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;
 
 fn jail_context(root: &Path, sandbox: bool) -> AppContext {
-    let mut config = crate::config::Config::default();
+    let mut config = aft_base::config::Config::default();
     config.project_root = Some(root.to_path_buf());
     config.storage_dir = Some(root.join(".store"));
-    config.sandbox.profile.worker = crate::config::SandboxMode::Strict;
+    config.sandbox.profile.worker = aft_base::config::SandboxMode::Strict;
     config.sandbox.profile.head = if sandbox {
-        crate::config::SandboxMode::Strict
+        aft_base::config::SandboxMode::Strict
     } else {
-        crate::config::SandboxMode::Off
+        aft_base::config::SandboxMode::Off
     };
-    crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config)
+    aft_tools::tools_test_support::test_context(Box::new(aft_engine::parser::TreeSitterProvider::new()), config)
 }
 
 #[test]
@@ -50,9 +50,9 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
         SpawnPlan::Unsandboxed
     ));
     for mode in [
-        crate::config::SandboxMode::Credentials,
-        crate::config::SandboxMode::Standard,
-        crate::config::SandboxMode::Strict,
+        aft_base::config::SandboxMode::Credentials,
+        aft_base::config::SandboxMode::Standard,
+        aft_base::config::SandboxMode::Strict,
     ] {
         ctx.update_config(|config| config.sandbox.profile.worker = mode);
         with_worker_jail(true, || {
@@ -63,8 +63,8 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
             {
                 assert!(!native.is_native_launcher(), "{native:?}");
                 match mode {
-                    crate::config::SandboxMode::Standard
-                    | crate::config::SandboxMode::Credentials => {
+                    aft_base::config::SandboxMode::Standard
+                    | aft_base::config::SandboxMode::Credentials => {
                         assert_eq!(
                             native,
                             SpawnPlan::Unenforced {
@@ -73,10 +73,10 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
                             }
                         );
                     }
-                    crate::config::SandboxMode::Strict => {
+                    aft_base::config::SandboxMode::Strict => {
                         assert_eq!(native.refusal_code(), Some("sandbox_unavailable"));
                     }
-                    crate::config::SandboxMode::Off => unreachable!(),
+                    aft_base::config::SandboxMode::Off => unreachable!(),
                 }
             }
             // macOS/Linux workers must use confinement or refuse the shell.
@@ -87,7 +87,7 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
             );
             if let SpawnPlan::Launcher { profile, .. } = &native {
                 assert_eq!(profile.mode, mode);
-                if mode == crate::config::SandboxMode::Strict {
+                if mode == aft_base::config::SandboxMode::Strict {
                     // Writes are confined to the worktree: the directory holding it
                     // (and the sibling worktrees in it) is not writable.
                     let worktree = root.canonicalize().unwrap();
@@ -127,11 +127,11 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
             );
             match untrusted_plan {
                 SpawnPlan::Launcher { profile, .. } => {
-                    assert_eq!(profile.mode, crate::config::SandboxMode::Strict);
+                    assert_eq!(profile.mode, aft_base::config::SandboxMode::Strict);
                 }
                 plan => assert_eq!(plan.refusal_code(), Some("sandbox_unavailable")),
             }
         });
     }
-    assert!(!crate::sandbox_spawn::worker_jail_active());
+    assert!(!aft_engine::sandbox_spawn::worker_jail_active());
 }

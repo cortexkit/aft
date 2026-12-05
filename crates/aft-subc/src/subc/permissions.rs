@@ -207,7 +207,7 @@ pub(super) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
 /// The person's home folder as written and as grants store it (grants keep
 /// the canonical path, so on macOS a home under /var or a symlinked home
 /// appears in its resolved form).
-pub(super) fn home_folders() -> Vec<PathBuf> {
+pub fn home_folders() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -302,7 +302,7 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
 }
 
 /// `permissions.list`: every live saved grant, or one agent's.
-pub(super) fn list(
+pub fn list(
     conn: &rusqlite::Connection,
     agent_id: Option<&str>,
     homes: &[PathBuf],
@@ -365,7 +365,7 @@ pub(super) fn stop_folder_tasks(executor: &Executor, scope: &ScopeKey, path: &Pa
     stop_folder_tasks_in(&registries, scope, path)
 }
 
-pub(super) fn stop_folder_tasks_in(
+pub fn stop_folder_tasks_in(
     registries: &[crate::bash_background::registry::BgTaskRegistry],
     scope: &ScopeKey,
     path: &Path,

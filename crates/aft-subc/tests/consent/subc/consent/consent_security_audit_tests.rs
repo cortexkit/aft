@@ -78,7 +78,7 @@ async fn audit_scope_end_ledger_failure_must_still_prevent_late_approval() {
         .unwrap();
     gate.release();
     let result = late(&f, &run, 9401).await;
-    let grants = crate::db::access_grants::list(
+    let grants = aft_engine::db::access_grants::list(
         &f.ctx.db().unwrap().lock().unwrap(),
         &access_grants::policy_scope_key(&run),
     )
@@ -199,7 +199,7 @@ async fn audit_durable_scope_end_before_application_prevents_execution_and_grant
     let row = ledger::get(&conn, &key).unwrap().unwrap();
     assert_eq!(row.outcome.as_deref(), Some("not_started"));
     assert!(
-        crate::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
+        aft_engine::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
             .unwrap()
             .is_empty()
     );
@@ -229,7 +229,7 @@ fn committed_read_with_later_end(request: RawRequest, ctx: &AppContext) -> Respo
             let conn = db.lock().unwrap();
             let row = ledger::get(&conn, &end.key).unwrap().unwrap();
             assert_eq!(row.state, ledger::State::DispatchStarted);
-            crate::db::access_grants::end_scope_grants(
+            aft_engine::db::access_grants::end_scope_grants(
                 &conn,
                 &access_grants::scope_key(&end.identity),
             )
@@ -278,7 +278,7 @@ async fn audit_end_before_dispatch_commit_refuses_without_native_entry() {
             ledger::get(&conn, &key).unwrap().unwrap().state,
             ledger::State::Prepared
         );
-        crate::db::access_grants::end_scope_grants(&conn, &access_grants::scope_key(&run)).unwrap();
+        aft_engine::db::access_grants::end_scope_grants(&conn, &access_grants::scope_key(&run)).unwrap();
         assert!(!ledger::begin_approved(&conn, &key).unwrap());
         assert_eq!(
             ledger::get(&conn, &key).unwrap().unwrap().state,
@@ -348,7 +348,7 @@ async fn audit_scope_fence_also_blocks_initial_program_dispatch_without_an_ask()
         );
         END_FENCE_READ_DISPATCHES.store(0, Ordering::SeqCst);
         if durable {
-            crate::db::access_grants::end_scope_grants(
+            aft_engine::db::access_grants::end_scope_grants(
                 &f.ctx.db().unwrap().lock().unwrap(),
                 &access_grants::scope_key(&run),
             )
@@ -405,7 +405,7 @@ async fn audit_scope_tombstone_or_live_fence_blocks_claim_without_atomic_notice(
         control.answer(&control.request(0).await, "allow_scope");
         wait_for(|| gate.0.entered.load(Ordering::SeqCst)).await;
         if durable {
-            crate::db::access_grants::end_scope_grants(
+            aft_engine::db::access_grants::end_scope_grants(
                 &f.ctx.db().unwrap().lock().unwrap(),
                 &access_grants::scope_key(&run),
             )
@@ -431,7 +431,7 @@ async fn audit_scope_tombstone_or_live_fence_blocks_claim_without_atomic_notice(
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(result["errorCode"], "access_withdrawn");
         assert_eq!(END_FENCE_READ_DISPATCHES.load(Ordering::SeqCst), 1);
-        assert!(crate::db::access_grants::list(
+        assert!(aft_engine::db::access_grants::list(
             &f.ctx.db().unwrap().lock().unwrap(),
             &access_grants::policy_scope_key(&run)
         )
@@ -457,7 +457,7 @@ async fn audit_scope_end_between_claim_and_dispatch_cannot_start_the_read() {
         control.answer(&control.request(0).await, "allow_once");
         wait_for(|| gate.0.entered.load(Ordering::SeqCst)).await;
         match fence {
-            "durable" => crate::db::access_grants::end_scope_grants(
+            "durable" => aft_engine::db::access_grants::end_scope_grants(
                 &f.ctx.db().unwrap().lock().unwrap(),
                 &access_grants::scope_key(&run),
             )
@@ -510,7 +510,7 @@ async fn audit_shell_always_does_not_approve_the_next_command() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|c| c.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|c| c.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let control = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:audit-shell-always");
     let marker = run.project_root.join("executions");
@@ -604,7 +604,7 @@ async fn audit_carrier_feed_contains_tagged_result_and_excludes_other_principals
 fn audit_restart_wait_is_not_started_and_changed_scope_or_digest_conflicts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.db");
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     let key = ledger::Key {
         carrier: "reserved:basal".into(),
         call_key: "audit-restart".into(),
@@ -631,7 +631,7 @@ fn audit_restart_wait_is_not_started_and_changed_scope_or_digest_conflicts() {
     .unwrap();
     assert!(ledger::hold_permission(&db, &key, &hold, true).unwrap());
     drop(db);
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     ledger::recover(&db).unwrap();
     let row = ledger::get(&db, &key).unwrap().unwrap();
     assert_eq!(row.state, ledger::State::Settled);
@@ -693,7 +693,7 @@ async fn audit_keyed_reply(
         1,
         9499,
         serde_json::to_vec(
-            &json!({"name":name,"preset":"head","arguments":crate::subc::bash_selector_tests::shell_fixture_arguments(name, arguments),"call_key":call_key}),
+            &json!({"name":name,"preset":"head","arguments":aft_subc::testing::shell_fixture_arguments(name, arguments),"call_key":call_key}),
         )
         .unwrap(),
     )
@@ -737,7 +737,7 @@ async fn audit_shell_same_key_replay_is_once_and_changed_command_conflicts() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|c| c.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|c| c.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let control = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:audit-replay");
     let marker = run.project_root.join("executions");
@@ -757,7 +757,7 @@ async fn audit_shell_same_key_replay_is_once_and_changed_command_conflicts() {
         .as_str()
         .unwrap()
         .contains("audit-replay-output"));
-    let reopened = crate::db::open(&f.dir.path().join("store/aft.db")).unwrap();
+    let reopened = aft_engine::db::open(&f.dir.path().join("store/aft.db")).unwrap();
     ledger::recover(&reopened).unwrap();
     control.answer(&request, "allow_once");
     let replay = audit_keyed_reply(&f, &run, "bash", args, "program-9409").await;
@@ -839,7 +839,7 @@ async fn audit_shell_approval_cannot_release_a_different_waiting_command() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|c| c.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|c| c.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let control = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:audit-shell-binding");
     let approved = run.project_root.join("approved");
@@ -909,7 +909,7 @@ async fn audit_shell_transport_errors_have_no_side_effects_or_grants() {
     for case in ["unreachable", "malformed", "refused"] {
         let f = fixture(FakeCingulate::up());
         f.ctx
-            .update_config(|c| c.sandbox.profile.head = crate::config::SandboxMode::Off);
+            .update_config(|c| c.sandbox.profile.head = aft_base::config::SandboxMode::Off);
         let control = Controlled::install(f.fake.clone());
         let run = program(&f, false, &format!("run:audit-shell-{case}"));
         let marker = run.project_root.join("must-not-run");
@@ -948,7 +948,7 @@ async fn audit_shell_transport_errors_have_no_side_effects_or_grants() {
             "{case}: {result}"
         );
         assert!(!marker.exists(), "{case} dispatched a command");
-        assert!(crate::db::access_grants::list(
+        assert!(aft_engine::db::access_grants::list(
             &f.ctx.db().unwrap().lock().unwrap(),
             &access_grants::policy_scope_key(&run)
         )
@@ -962,7 +962,7 @@ async fn audit_recovery_of_waiting_shell_rejects_late_allow() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|c| c.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|c| c.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let control = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:audit-restart-shell");
     let marker = run.project_root.join("must-not-run");
@@ -977,7 +977,7 @@ async fn audit_recovery_of_waiting_shell_rejects_late_allow() {
         .await;
     held(&mut replies).await;
     let request = control.request(0).await;
-    let reopened = crate::db::open(&f.dir.path().join("store/aft.db")).unwrap();
+    let reopened = aft_engine::db::open(&f.dir.path().join("store/aft.db")).unwrap();
     ledger::recover(&reopened).unwrap();
     let key = tool_provider::LedgerEdge::key(&run, "program-9414");
     let before = ledger::get(&reopened, &key).unwrap().unwrap();
@@ -1025,7 +1025,7 @@ async fn audit_existing_acknowledged_key_reuse_is_a_new_call() {
         .contains("unheld contents"));
     assert_eq!(READS.load(Ordering::SeqCst), 1);
     let key = tool_provider::LedgerEdge::key(&run, "program-9415");
-    let reopened = crate::db::open(&f.dir.path().join("store/aft.db")).unwrap();
+    let reopened = aft_engine::db::open(&f.dir.path().join("store/aft.db")).unwrap();
     ledger::recover(&reopened).unwrap();
     let row = ledger::get(&reopened, &key).unwrap().unwrap();
     let cursor = cortexkit_role_tool_provider::late_results::Cursor {
@@ -1088,13 +1088,13 @@ async fn audit_folder_grant_does_not_authorize_another_head_session() {
     let db = f.ctx.db().unwrap();
     let conn = db.lock().unwrap();
     assert!(
-        !crate::db::access_grants::list(&conn, &access_grants::scope_key(&original_head))
+        !aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&original_head))
             .unwrap()
             .is_empty()
     );
     for scope in [&f.head, &f.worker, &run, &other] {
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::scope_key(scope))
+            aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(scope))
                 .unwrap()
                 .is_empty()
         );
@@ -1137,7 +1137,7 @@ async fn audit_worker_program_shell_and_file_never_ask_or_save_grants() {
     let conn = db.lock().unwrap();
     for scope in [&f.head, &f.worker, &run] {
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::scope_key(scope))
+            aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(scope))
                 .unwrap()
                 .is_empty()
         );
@@ -1212,7 +1212,7 @@ fn audit_schema25_additive_migration_preserves_all_ledger_columns_and_refuses_fu
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     let key = ledger::Key {
         carrier: "audit".into(),
         call_key: "migration".into(),
@@ -1280,23 +1280,23 @@ fn audit_schema25_additive_migration_preserves_all_ledger_columns_and_refuses_fu
     db.execute_batch("DROP TABLE call_ledger_updates; UPDATE schema_version SET version=24;")
         .unwrap();
     drop(db);
-    let db = crate::db::open(&path).unwrap();
+    let db = aft_engine::db::open(&path).unwrap();
     let after = snapshot(&db);
     assert_eq!(before, after);
     assert_eq!(
         db.query_row("SELECT version FROM schema_version", [], |r| r
             .get::<_, u32>(0))
             .unwrap(),
-        crate::db::CURRENT_SCHEMA_VERSION
+        aft_engine::db::CURRENT_SCHEMA_VERSION
     );
     db.execute_batch(&format!(
         "UPDATE schema_version SET version={};",
-        crate::db::CURRENT_SCHEMA_VERSION + 1
+        aft_engine::db::CURRENT_SCHEMA_VERSION + 1
     ))
     .unwrap();
     drop(db);
     assert!(
-        crate::db::open(&path).is_err(),
+        aft_engine::db::open(&path).is_err(),
         "a future schema must not be downgraded"
     );
     let raw = rusqlite::Connection::open(&path).unwrap();
@@ -1304,7 +1304,7 @@ fn audit_schema25_additive_migration_preserves_all_ledger_columns_and_refuses_fu
         raw.query_row("SELECT version FROM schema_version", [], |r| r
             .get::<_, u32>(0))
             .unwrap(),
-        crate::db::CURRENT_SCHEMA_VERSION + 1
+        aft_engine::db::CURRENT_SCHEMA_VERSION + 1
     );
     assert_eq!(
         raw.query_row(

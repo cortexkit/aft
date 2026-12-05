@@ -139,7 +139,7 @@ async fn worker_toolchain_grep_no_ask() {
                 "path": rustup_root().join("toolchains"), "pattern": "rust_library_marker",
             }),
             1,
-            |request, ctx| crate::commands::grep::handle_grep(&request, ctx),
+            |request, ctx| aft_tools::commands::grep::handle_grep(&request, ctx),
         )
         .await,
     )
@@ -272,7 +272,7 @@ async fn worker_registry_write_still_ask() {
                 "filePath": path, "content": "changed\n",
             }),
             1,
-            |request, ctx| crate::commands::write::handle_write(&request, ctx),
+            |request, ctx| aft_tools::commands::write::handle_write(&request, ctx),
         )
         .await,
     )
@@ -390,10 +390,11 @@ async fn worker_scope_policy_holds_rust_read_grants() {
     if !in_rust_home("worker_scope_policy_holds_rust_read_grants", false) {
         return;
     }
-    use crate::access_policy::{AccessDecision, AccessOperation};
+    use aft_engine::access_policy::{AccessDecision, AccessOperation};
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = rust_fixture();
-    let path = crate::policy_path::policy_path(&cargo_root().join("registry/src/example/lib.rs"));
+    let path =
+        aft_base::policy_path::policy_path(&cargo_root().join("registry/src/example/lib.rs"));
     let db = f.ctx.db().unwrap();
     let conn = db.lock().unwrap();
     for (identity, expected) in [

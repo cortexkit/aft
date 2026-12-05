@@ -1,5 +1,7 @@
-use super::*;
-use crate::access_policy::{AccessDecision, AccessDenial};
+use crate::prelude::*;
+use aft_engine::access_policy::{AccessDecision, AccessDenial};
+use aft_engine::db::access_grants::ScopeKey;
+use aft_subc::testing::access_grants::*;
 
 fn operation(
     body: Value,
@@ -7,7 +9,7 @@ fn operation(
     identity: &RouteIdentity,
     ctx: &AppContext,
 ) -> Result<Value, subc_protocol::ErrorBody> {
-    super::operation(body, op, identity, ctx, |scope, path| {
+    access_grants::operation(body, op, identity, ctx, |scope, path| {
         let db = ctx.db().unwrap();
         assert!(
             db.try_lock().is_ok(),
@@ -32,7 +34,7 @@ fn identity(root: &Path, name: &str, kind: &str, parent: Option<&str>) -> RouteI
         role: tool_provider::RouteRole::ToolProviderV1,
         trust: BindTrust::FirstParty,
         spawn_principal: AuthenticatedPrincipal::RouteBind {
-            trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
+            trust: aft_engine::sandbox_spawn::PrincipalTrust::FirstParty,
             route_channel: 41,
             route_epoch: 1,
             project_root: root.into(),
@@ -56,12 +58,15 @@ fn identity(root: &Path, name: &str, kind: &str, parent: Option<&str>) -> RouteI
     }))
 }
 fn context(root: &Path, storage: &Path) -> AppContext {
-    let mut config = crate::config::Config::default();
+    let mut config = aft_base::config::Config::default();
     config.project_root = Some(root.into());
     config.storage_dir = Some(storage.into());
-    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let ctx = aft_tools::tools_test_support::test_context(
+        Box::new(aft_engine::parser::TreeSitterProvider::new()),
+        config,
+    );
     ctx.set_db(Arc::new(StdMutex::new(
-        crate::db::open(&storage.join("aft.db")).unwrap(),
+        aft_engine::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx
 }
@@ -88,7 +93,7 @@ fn prefrontal_parent_grant_keys_use_the_exact_wire_owner() {
     let stamp = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
     let wire = serde_json::to_string(stamp).unwrap();
     assert_eq!(
-        super::super::tool_provider::ledger_scope(stamp).owner,
+        aft_subc::testing::tool_provider::ledger_scope(stamp).owner,
         "reserved:prefrontal"
     );
     assert_eq!(
@@ -181,7 +186,7 @@ fn grants_revoke_by_listed_path_does_not_follow_a_changed_identity() {
 #[cfg(unix)]
 #[test]
 fn grants_revoke_resolves_an_alias_with_database_unlocked() {
-    use crate::policy_path::path_probe;
+    use aft_base::policy_path::path_probe;
     let (dir, ctx, head, _) = fixture();
     let target = policy_path(&dir.path().join("target"));
     let alias = dir.path().join("alias");
@@ -218,15 +223,15 @@ fn grants_revoke_resolves_an_alias_with_database_unlocked() {
 #[cfg(unix)]
 #[test]
 fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
-    use crate::bash_background::{
+    use aft_engine::bash_background::{
         registry::folder_grants::FOLDER_ACCESS_REVOKED_REASON, BgTaskStatus,
     };
-    use crate::sandbox_spawn::SpawnPlan;
+    use aft_engine::sandbox_spawn::SpawnPlan;
     use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;
     let (dir, ctx, head, _) = fixture();
     ctx.update_config(|config| {
         config.experimental_bash_background = true;
-        config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        config.sandbox.profile.head = aft_base::config::SandboxMode::Off;
     });
     let key = scope_key(&head);
     let granted = policy_path(&dir.path().join("shared"));
@@ -245,12 +250,12 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
 
     // Use a stand-in launcher so this test checks the production grant capture
     // and process stop without requiring a host sandbox backend.
-    crate::executable_cache::write_executable_with_mode(
+    aft_base::executable_cache::write_executable_with_mode(
         &head.project_root.join("sandbox-launch"),
         b"while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -- ]; then\n    shift\n    exec \"$@\"\n  fi\n  shift\ndone\nexit 78\n",
         0o700,
     ).unwrap();
-    let mut profile = crate::sandbox_profile::SandboxProfile::build(
+    let mut profile = aft_db::sandbox_profile::SandboxProfile::build(
         vec![head.project_root.clone()],
         Vec::new(),
         Vec::new(),
@@ -263,17 +268,17 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
     .unwrap();
     let spawn = |profile| {
         let plan = SpawnPlan::launcher_for_test(profile, "/bin/sh".into());
-        let _scope = crate::access_policy::scope_guard(Some(key.clone()));
+        let _scope = aft_engine::access_policy::scope_guard(Some(key.clone()));
         let response = aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test(plan, || {
             aft_engine::test_bridge::bash_remote::bash_background::spawn(
                 "path-revoke",
                 &head.session,
                 "sleep 30",
-                crate::bash_background::BashShell::Bash,
+                aft_engine::bash_background::BashShell::Bash,
                 aft_engine::test_bridge::bash_remote::resolve_posix_shell(),
                 Some(head.project_root.clone()),
                 None,
-                crate::bash_background::HardKill::After(Duration::from_secs(60)),
+                aft_engine::bash_background::HardKill::After(Duration::from_secs(60)),
                 &ctx,
                 true,
                 false,
@@ -340,8 +345,8 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
 
 #[test]
 fn grants_answer_source_does_not_change_head_authority() {
-    use crate::access_policy::HeadPolicy;
-    use crate::db::access_grant_rows::GrantSource;
+    use aft_engine::access_policy::HeadPolicy;
+    use aft_engine::db::access_grant_rows::GrantSource;
     let (dir, ctx, head, worker) = fixture();
     let db = ctx.db().unwrap();
     let conn = db.lock().unwrap();
@@ -404,7 +409,7 @@ fn grants_answer_source_does_not_change_head_authority() {
     );
 }
 fn assert_launch_sources_in_permissions(restore: bool) {
-    use crate::db::access_grant_rows::GrantSource;
+    use aft_engine::db::access_grant_rows::GrantSource;
     let (dir, ctx, head, worker) = fixture();
     let cases = [
         (head.project_root.join("shared"), "head_policy"),
@@ -453,7 +458,7 @@ fn assert_launch_sources_in_permissions(restore: bool) {
     let conn = db.lock().unwrap();
     let key = scope_key(&holder);
     assert_eq!(store::list(&conn, &key).unwrap().len(), cases.len());
-    let reply = crate::subc::permissions::list(&conn, None, &[]).unwrap();
+    let reply = aft_subc::testing::permissions::list(&conn, None, &[]).unwrap();
     let rows = reply["grants"].as_array().unwrap();
     for (parent, expected_source) in cases {
         let (id, card): (String, Option<String>) = conn
@@ -503,9 +508,9 @@ fn assert_saved_scope_grants(
     ctx: &AppContext,
     route: &RouteIdentity,
     outside: &Path,
-    denial: Option<crate::access_policy::ScopeGrantsDenial>,
+    denial: Option<aft_engine::access_policy::ScopeGrantsDenial>,
 ) {
-    let _storage = crate::test_env::without_storage_override();
+    let _storage = aft_engine::test_bridge::test_env::without_storage_override();
     let raw_outside = outside.to_owned();
     let outside = policy_path(outside);
     ctx.update_config(|config| {
@@ -525,7 +530,7 @@ fn assert_saved_scope_grants(
         .unwrap();
     }
     assert_eq!(scope_grants_denial(route), denial);
-    let _io = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
+    let _io = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(
         Duration::from_secs(5),
     )));
     call_policy::with_tool_call_policy(
@@ -547,8 +552,8 @@ fn assert_saved_scope_grants(
                 let policy = ctx.access_policy("saved-grant-carrier").unwrap();
                 assert_eq!(policy.scope_grants_denial, denial);
                 {
-                    let _nested = crate::access_policy::scope_grants_guard(Some(
-                        crate::access_policy::ScopeGrantsDenial::NotSessionHost,
+                    let _nested = aft_engine::access_policy::scope_grants_guard(Some(
+                        aft_engine::access_policy::ScopeGrantsDenial::NotSessionHost,
                     ));
                     let captured = ctx.access_policy("saved-grant-carrier").unwrap();
                     assert!(
@@ -642,10 +647,10 @@ fn basal_session_run(parent: &RouteIdentity, worker: bool) -> RouteIdentity {
 
 #[test]
 fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
-    use crate::access_policy::ApprovalMode;
+    use aft_engine::access_policy::ApprovalMode;
     use std::{fs, process::Command};
 
-    let _storage = crate::test_env::without_storage_override();
+    let _storage = aft_engine::test_bridge::test_env::without_storage_override();
     let dir = tempfile::tempdir().unwrap();
     let base = policy_path(dir.path());
     let main = base.join("main");
@@ -765,7 +770,7 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
             expected,
         )
     };
-    let ask = Some(crate::access_policy::ACCESS_ASK_REQUIRED);
+    let ask = Some(aft_engine::access_policy::ACCESS_ASK_REQUIRED);
     let linked_file = linked.join("file.txt");
     read(&head, &linked_file, None);
     read(&basal_session_run(&head, false), &linked_file, None);
@@ -773,7 +778,7 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
     read(
         &basal_session_run(&worker, true),
         &linked_file,
-        Some(crate::access_policy::PERMISSION_ASK_UNAVAILABLE),
+        Some(aft_engine::access_policy::PERMISSION_ASK_UNAVAILABLE),
     );
     let mut flow = copied_identity(&head);
     flow.scope.as_mut().unwrap().attributes.flow_id = Some("flow".into());
@@ -839,7 +844,7 @@ fn saved_scope_grants_basal_codemode_keeps_grants_but_flow_id_loses_them() {
         &ctx,
         &RouteIdentity::new(Arc::new(flow)),
         &outside,
-        Some(crate::access_policy::ScopeGrantsDenial::Flow),
+        Some(aft_engine::access_policy::ScopeGrantsDenial::Flow),
     );
 }
 
@@ -859,7 +864,7 @@ fn saved_scope_grants_rich_ui_and_unknown_carriers_lose_grants() {
                 &ctx,
                 &with_carrier(route, principal),
                 &outside,
-                Some(crate::access_policy::ScopeGrantsDenial::NotSessionHost),
+                Some(aft_engine::access_policy::ScopeGrantsDenial::NotSessionHost),
             );
         }
     }
@@ -877,7 +882,7 @@ fn saved_scope_grants_unknown_scope_kind_fails_closed_with_typed_reason() {
         &ctx,
         &unknown,
         &outside,
-        Some(crate::access_policy::ScopeGrantsDenial::UnknownScopeKind),
+        Some(aft_engine::access_policy::ScopeGrantsDenial::UnknownScopeKind),
     );
     let mut parentless = copied_identity(&unknown);
     parentless.scope.as_mut().unwrap().parent = None;
@@ -885,7 +890,7 @@ fn saved_scope_grants_unknown_scope_kind_fails_closed_with_typed_reason() {
         &ctx,
         &RouteIdentity::new(Arc::new(parentless)),
         &outside,
-        Some(crate::access_policy::ScopeGrantsDenial::UnknownScopeKind),
+        Some(aft_engine::access_policy::ScopeGrantsDenial::UnknownScopeKind),
     );
     let mut missing = copied_identity(&worker);
     missing.scope = None;
@@ -895,7 +900,7 @@ fn saved_scope_grants_unknown_scope_kind_fails_closed_with_typed_reason() {
         &ctx,
         &missing,
         &outside,
-        Some(crate::access_policy::ScopeGrantsDenial::UnknownScopeKind),
+        Some(aft_engine::access_policy::ScopeGrantsDenial::UnknownScopeKind),
     );
 }
 
@@ -913,7 +918,7 @@ fn federated_scope_cannot_use_saved_grants_or_act_as_a_worker() {
         &ctx,
         &federated,
         &outside,
-        Some(crate::access_policy::ScopeGrantsDenial::UnknownScopeKind),
+        Some(aft_engine::access_policy::ScopeGrantsDenial::UnknownScopeKind),
     );
 }
 
@@ -996,7 +1001,7 @@ fn grants_head_policy_tombstone_returns_no_scope_and_refuses_surviving_authority
         store::set_mode(
             &conn,
             &scope_key(&latest),
-            crate::access_policy::ApprovalMode::Ask,
+            aft_engine::access_policy::ApprovalMode::Ask,
         )
         .unwrap();
         for (identity, path) in [(&head, &older_target), (&latest, &ended_target)] {
@@ -1036,7 +1041,7 @@ fn grants_head_policy_tombstone_returns_no_scope_and_refuses_surviving_authority
                 |row| row.get(0),
             )
             .unwrap();
-        let retained_config: crate::config::Config =
+        let retained_config: aft_base::config::Config =
             serde_json::from_str(&retained_config).unwrap();
         assert_eq!(
             retained_config.project_root,
@@ -1132,7 +1137,7 @@ fn grants_head_policy_uses_latest_observed_restrictions() {
     store::set_mode(
         &db.lock().unwrap(),
         &scope_key(&newer),
-        crate::access_policy::ApprovalMode::Ask,
+        aft_engine::access_policy::ApprovalMode::Ask,
     )
     .unwrap();
     let caller = worker_at_parent_epoch(&worker, "head", 12);
@@ -1294,10 +1299,10 @@ async fn first_read_path_response(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut HashMap::new(),
-        |request, ctx| crate::commands::read::handle_read(&request, ctx),
+        |request, ctx| aft_tools::commands::read::handle_read(&request, ctx),
         &DeferredResponseSender {
             entries,
-            wake: crate::pending_response::DeferredResponseWake::default(),
+            wake: aft_base::pending_response::DeferredResponseWake::default(),
         },
         false,
         1024 * 1024,
@@ -1396,7 +1401,7 @@ fn grants_revived_launch_failed_restore_refuses_and_retries() {
         .enable_all()
         .build()
         .unwrap();
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_engine::logging::capture_log_lines(|| {
         let body = runtime.block_on(first_read_path_response(
             ctx.clone(),
             revived.clone(),
@@ -1421,7 +1426,7 @@ fn grants_revived_launch_failed_restore_refuses_and_retries() {
     assert!(store::list(&db.lock().unwrap(), &scope_key(&revived))
         .unwrap()
         .is_empty());
-    crate::access_policy::with_scope(Some(scope_key(&revived)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&revived)), || {
         assert_ne!(
             ctx.access_policy("read")
                 .unwrap()
@@ -1569,7 +1574,7 @@ fn grants_revived_launch_drops_and_logs_revoked_head_and_floor() {
     register(&head, &ctx).unwrap();
     let revived = at_epoch(&worker, 2);
     let (result, lines) =
-        crate::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
+        aft_engine::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
     result.unwrap();
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (path, reason) in [(&revoked, "head_not_held"), (&denied, "denied_floor")] {
@@ -1605,7 +1610,7 @@ fn grants_revived_launch_drops_and_logs_revoked_head_and_floor() {
         store::revoke(&conn, &scope_key(&revived), &policy_path(&held)).unwrap();
     }
     let (result, lines) =
-        crate::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
+        aft_engine::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
     result.unwrap();
     assert!(
         lines.is_empty(),
@@ -1677,7 +1682,7 @@ fn grants_allow_paths_denied_floor_names_module_and_credential_rules() {
     let dir = tempfile::tempdir().unwrap();
     let home = policy_path(dir.path());
     let policy = AccessPolicy::from_config(
-        &crate::config::Config::default(),
+        &aft_base::config::Config::default(),
         &home.join("aft-store"),
         vec![home.join("project")],
         &home,
@@ -1727,7 +1732,7 @@ fn grants_allow_paths_denied_floor_names_module_and_credential_rules() {
 
 #[test]
 fn grants_allow_paths_cortexkit_data_home_and_xdg_preserve_private_floors() {
-    let _lock = crate::test_env::process_env_lock();
+    let _lock = aft_engine::test_bridge::test_env::process_env_lock();
     struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for RestoreEnv {
         fn drop(&mut self) {
@@ -1754,7 +1759,7 @@ fn grants_allow_paths_cortexkit_data_home_and_xdg_preserve_private_floors() {
     let data_roots = [home.join(".local/share/cortexkit"), xdg.join("cortexkit")];
     let storage = data_roots[0].join("staging/aft-store");
     let connection = data_roots[0].join("staging/connection.json");
-    let mut config = crate::config::Config::default();
+    let mut config = aft_base::config::Config::default();
     config.semantic.subc_connection_file = Some(connection.clone());
     for data in &data_roots {
         std::fs::create_dir_all(data.join("staging/nested")).unwrap();
@@ -1764,14 +1769,14 @@ fn grants_allow_paths_cortexkit_data_home_and_xdg_preserve_private_floors() {
     }
     let mut policy =
         AccessPolicy::from_config(&config, &storage, vec![home.join("project")], &home);
-    policy.mode = crate::access_policy::ApprovalMode::FullAccess;
+    policy.mode = aft_engine::access_policy::ApprovalMode::FullAccess;
 
     fn assert_floor(policy: &AccessPolicy, target: &Path, rule: &str) {
         let target = policy_path(target);
         for operation in [AccessOperation::Read, AccessOperation::Write] {
             assert_eq!(
                 policy.decide(operation, &target, false),
-                AccessDecision::Deny(crate::access_policy::AccessDenial::Floor),
+                AccessDecision::Deny(aft_engine::access_policy::AccessDenial::Floor),
                 "{}",
                 target.display()
             );
@@ -2011,7 +2016,7 @@ fn grants_catalog_refetch_rechecks_head_grant_and_floor() {
     let (_dir, ctx, head, worker) = fixture();
     let target = worker.project_root.join("allowed");
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(&target),
+        path: aft_base::policy_path::policy_path(&target),
         kind: GrantKind::Subtree,
         operation: AccessOperation::Read,
     };
@@ -2096,11 +2101,11 @@ fn grants_policy_reads_revocation_on_the_next_check() {
     )
     .unwrap();
     ctx.update_config(|config| config.project_root = Some(worker.project_root.clone()));
-    crate::access_policy::with_scope(Some(scope_key(&worker)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert_eq!(
             ctx.access_policy("check").unwrap().decide(
                 AccessOperation::Read,
-                &crate::policy_path::policy_path(&path),
+                &aft_base::policy_path::policy_path(&path),
                 false
             ),
             AccessDecision::Allow
@@ -2110,7 +2115,7 @@ fn grants_policy_reads_revocation_on_the_next_check() {
         assert_eq!(
             ctx.access_policy("check").unwrap().decide(
                 AccessOperation::Read,
-                &crate::policy_path::policy_path(&path),
+                &aft_base::policy_path::policy_path(&path),
                 false
             ),
             AccessDecision::Deny(AccessDenial::OutsideRoots)
@@ -2152,7 +2157,7 @@ fn read_policy_boundary_fixture() -> (
 }
 
 fn assert_boundary_grants(
-    policy: &crate::access_policy::AccessPolicy,
+    policy: &aft_engine::access_policy::AccessPolicy,
     allowed: &Path,
     denied: &Path,
     label: &str,
@@ -2173,16 +2178,16 @@ fn assert_boundary_grants(
 
 #[test]
 fn read_policy_snapshot_scope_boundary_uses_current_scope_grants() {
-    let _storage_override = crate::test_env::without_storage_override();
+    let _storage_override = aft_engine::test_bridge::test_env::without_storage_override();
     let (_dir, ctx, scope_a, scope_b, path_a, path_b) = read_policy_boundary_fixture();
     let id = "same-request-scope-boundary";
     let probe = aft_engine::test_bridge::display_data::context::policy_load_probe::Probe::new(id);
-    crate::access_policy::with_scope(Some(scope_key(&scope_a)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&scope_a)), || {
         ctx.with_read_policy_snapshot(id, || {
             let policy_a = ctx.access_policy(id).unwrap();
             assert_boundary_grants(&policy_a, &path_a, &path_b, "scope A");
             let initial = probe.counts();
-            crate::access_policy::with_scope(Some(scope_key(&scope_b)), || {
+            aft_engine::access_policy::with_scope(Some(scope_key(&scope_b)), || {
                 let policy_b = ctx.access_policy(id).unwrap();
                 assert_boundary_grants(
                     &policy_b,
@@ -2207,7 +2212,7 @@ fn read_policy_snapshot_scope_boundary_uses_current_scope_grants() {
         });
     });
     // Reusing both identifiers on this thread after the call must start fresh.
-    crate::access_policy::with_scope(Some(scope_key(&scope_b)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&scope_b)), || {
         let after_call = ctx.access_policy(id).unwrap();
         assert_boundary_grants(&after_call, &path_b, &path_a, "scope B after call return");
     });
@@ -2215,10 +2220,10 @@ fn read_policy_snapshot_scope_boundary_uses_current_scope_grants() {
 
 #[test]
 fn read_policy_snapshot_route_generation_rebuilds_changed_grants() {
-    let _storage_override = crate::test_env::without_storage_override();
+    let _storage_override = aft_engine::test_bridge::test_env::without_storage_override();
     let (_dir, ctx, scope_a, _scope_b, path_a, path_b) = read_policy_boundary_fixture();
     let id = "same-request-route-boundary";
-    crate::access_policy::with_scope(Some(scope_key(&scope_a)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&scope_a)), || {
         ctx.with_read_policy_snapshot(id, || {
             assert_boundary_grants(
                 &ctx.access_policy(id).unwrap(),
@@ -2226,12 +2231,12 @@ fn read_policy_snapshot_route_generation_rebuilds_changed_grants() {
                 &path_b,
                 "initial route",
             );
-            let generation = crate::access_policy::ask_route_generation();
+            let generation = aft_engine::access_policy::ask_route_generation();
             {
                 let db = ctx.db().unwrap();
                 let conn = db.lock().unwrap();
                 assert_eq!(
-                    crate::db::access_grants::revoke(
+                    aft_engine::db::access_grants::revoke(
                         &conn,
                         &scope_key(&scope_a),
                         &policy_path(&path_a)
@@ -2239,28 +2244,34 @@ fn read_policy_snapshot_route_generation_rebuilds_changed_grants() {
                     .unwrap(),
                     1
                 );
-                crate::db::access_grants::insert(
+                aft_engine::db::access_grants::insert(
                     &conn,
                     &scope_key(&scope_a),
-                    &crate::access_policy::AccessGrant {
+                    &aft_engine::access_policy::AccessGrant {
                         path: policy_path(&path_b),
-                        kind: crate::access_policy::GrantKind::File,
+                        kind: aft_engine::access_policy::GrantKind::File,
                         operation: AccessOperation::Read,
                     },
                 )
                 .unwrap();
             }
-            assert_eq!(crate::access_policy::ask_route_generation(), generation);
+            assert_eq!(
+                aft_engine::access_policy::ask_route_generation(),
+                generation
+            );
             assert_boundary_grants(
                 &ctx.access_policy(id).unwrap(),
                 &path_a,
                 &path_b,
                 "same-route snapshot",
             );
-            let _route = crate::access_policy::ask_route_guard(Some(
-                crate::access_policy::AskRoute::Lowered,
+            let _route = aft_engine::access_policy::ask_route_guard(Some(
+                aft_engine::access_policy::AskRoute::Lowered,
             ));
-            assert_ne!(crate::access_policy::ask_route_generation(), generation);
+            assert_ne!(
+                aft_engine::access_policy::ask_route_generation(),
+                generation
+            );
             assert_boundary_grants(
                 &ctx.access_policy(id).unwrap(),
                 &path_b,
@@ -2273,10 +2284,10 @@ fn read_policy_snapshot_route_generation_rebuilds_changed_grants() {
 
 #[test]
 fn read_policy_snapshot_nested_scope_does_not_resurrect_revoked_grants() {
-    let _storage_override = crate::test_env::without_storage_override();
+    let _storage_override = aft_engine::test_bridge::test_env::without_storage_override();
     let (_dir, ctx, scope_a, scope_b, path_a, path_b) = read_policy_boundary_fixture();
     let id = "same-request-nested-scope-boundary";
-    crate::access_policy::with_scope(Some(scope_key(&scope_a)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&scope_a)), || {
         ctx.with_read_policy_snapshot(id, || {
             assert_boundary_grants(
                 &ctx.access_policy(id).unwrap(),
@@ -2284,7 +2295,7 @@ fn read_policy_snapshot_nested_scope_does_not_resurrect_revoked_grants() {
                 &path_b,
                 "outer scope A",
             );
-            crate::access_policy::with_scope(Some(scope_key(&scope_b)), || {
+            aft_engine::access_policy::with_scope(Some(scope_key(&scope_b)), || {
                 ctx.with_read_policy_snapshot(id, || {
                     assert_boundary_grants(
                         &ctx.access_policy(id).unwrap(),
@@ -2295,7 +2306,7 @@ fn read_policy_snapshot_nested_scope_does_not_resurrect_revoked_grants() {
                     let db = ctx.db().unwrap();
                     let conn = db.lock().unwrap();
                     assert_eq!(
-                        crate::db::access_grants::revoke(
+                        aft_engine::db::access_grants::revoke(
                             &conn,
                             &scope_key(&scope_a),
                             &policy_path(&path_a)
@@ -2324,7 +2335,7 @@ fn read_policy_snapshot_nested_scope_does_not_resurrect_revoked_grants() {
 fn grants_ordinary_detach_and_reclamation_keep_standing_capabilities() {
     let (dir, ctx, _head, worker) = fixture();
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(&dir.path().join("shared")),
+        path: aft_base::policy_path::policy_path(&dir.path().join("shared")),
         kind: GrantKind::Subtree,
         operation: AccessOperation::Read,
     };
@@ -2367,10 +2378,12 @@ fn grants_empty_launch_is_materialized_and_cannot_be_widened_on_refetch() {
 #[test]
 fn grants_deferred_delete_carries_scope() {
     let (_dir, ctx, head, worker) = fixture();
-    ctx.backup().lock().set_policy(crate::backup::BackupPolicy {
-        enabled: false,
-        ..Default::default()
-    });
+    ctx.backup()
+        .lock()
+        .set_policy(aft_engine::backup::BackupPolicy {
+            enabled: false,
+            ..Default::default()
+        });
     let target = head.project_root.join("shared");
     std::fs::write(&target, "protected").unwrap();
     remote_policy::catalog(
@@ -2388,14 +2401,14 @@ fn grants_deferred_delete_carries_scope() {
         json!({"id":"deferred-grant","command":"delete_file","session_id":"worker","file":target}),
     )
     .unwrap();
-    let outcome = crate::access_policy::with_scope(Some(scope_key(&worker)), || {
-        crate::commands::delete_file::handle_delete_deferred_with_restriction(
+    let outcome = aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
+        aft_tools::commands::delete_file::handle_delete_deferred_with_restriction(
             &request,
             Arc::clone(&ctx),
             false,
         )
     });
-    let crate::response_finalize::DispatchOutcome::Deferred(mut pending) = outcome else {
+    let aft_tools::response_finalize::DispatchOutcome::Deferred(mut pending) = outcome else {
         panic!("external temp-file delete must defer");
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2419,7 +2432,7 @@ fn grants_exact_file_authority_reaches_preserved_final_write_checks() {
     let path = head.project_root.join("file");
     std::fs::write(&path, "protected").unwrap();
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(&path),
+        path: aft_base::policy_path::policy_path(&path),
         kind: GrantKind::File,
         operation: AccessOperation::Write,
     };
@@ -2431,7 +2444,7 @@ fn grants_exact_file_authority_reaches_preserved_final_write_checks() {
         config.project_root = Some(worker.project_root.clone());
         config.restrict_to_project_root = true;
     });
-    crate::access_policy::with_scope(Some(scope_key(&worker)), || {
+    aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert!(ctx.validate_write_location("file-check", &path).is_ok());
         assert!(ctx
             .validate_write_location("file-check", &path.with_file_name("sibling"))
@@ -2447,7 +2460,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
     let path = head.project_root.join("shared");
     std::fs::write(&path, "protected").unwrap();
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(&path),
+        path: aft_base::policy_path::policy_path(&path),
         kind: GrantKind::File,
         operation: AccessOperation::Write,
     };
@@ -2463,7 +2476,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
     assert_ne!(run_key, worker_key);
     let db = ctx.db().unwrap();
     store::insert(&db.lock().unwrap(), &worker_key, &grant).unwrap();
-    crate::access_policy::with_scope(Some(policy_scope_key(&run)), || {
+    aft_engine::access_policy::with_scope(Some(policy_scope_key(&run)), || {
         assert!(ctx.validate_read_path("run-check", "worker", &path).is_ok());
         operation(json!({"path":path}), "grants.revoke", &worker, &ctx).unwrap();
         assert!(ctx
@@ -2479,7 +2492,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
 
 #[test]
 fn modes_unstored_head_defaults_to_full_access_but_worker_still_asks() {
-    use crate::access_policy::ApprovalMode;
+    use aft_engine::access_policy::ApprovalMode;
     let (dir, ctx, head, worker) = default_fixture();
     let outside = policy_path(&dir.path().join("outside"));
     let db = ctx.db().unwrap();
@@ -2508,13 +2521,13 @@ fn modes_unstored_head_defaults_to_full_access_but_worker_still_asks() {
     );
     assert!(matches!(
         ask_route(&head),
-        crate::access_policy::AskRoute::Consent { .. }
+        aft_engine::access_policy::AskRoute::Consent { .. }
     ));
 }
 
 #[test]
 fn modes_policy_mapping_keeps_floor_and_read_only_outside_write_limit() {
-    use crate::access_policy::ApprovalMode;
+    use aft_engine::access_policy::ApprovalMode;
     let (dir, ctx, head, worker) = fixture();
     let outside = dir.path().join("outside");
     let secret = worker.project_root.join("secret");
@@ -2567,7 +2580,7 @@ fn modes_policy_mapping_keeps_floor_and_read_only_outside_write_limit() {
 
 #[test]
 fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
-    use crate::access_policy::ApprovalMode;
+    use aft_engine::access_policy::ApprovalMode;
     let (_dir, ctx, head, worker) = fixture();
     remote_policy::catalog(
         json!({"preset":"head","params":{"mode":"full-access"}}),
@@ -2646,7 +2659,7 @@ fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
 
 #[test]
 fn modes_full_access_head_holds_outside_allow_paths_except_denied_floor() {
-    use crate::access_policy::ApprovalMode;
+    use aft_engine::access_policy::ApprovalMode;
     let (dir, ctx, head, worker) = default_fixture();
     let outside = dir.path().join("scratch-checkout");
     std::fs::create_dir(&outside).unwrap();

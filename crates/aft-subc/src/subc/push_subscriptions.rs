@@ -27,7 +27,7 @@ pub(super) struct PushSenders {
 }
 
 #[derive(Clone)]
-pub(super) struct BgSub {
+pub struct BgSub {
     pub(super) corr: u64,
     pub(super) ver: u8,
     pub(super) flags: Flags,

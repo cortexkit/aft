@@ -4,7 +4,7 @@ use super::*;
 
 /// The I/O budget one plain tool-call run gets.
 pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(budget) = PLAIN_RUN_IO_BUDGET_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -18,8 +18,8 @@ pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
 
 /// Per-call (by correlation id) I/O budgets for tests that need a run's
 /// budget to run out quickly.
-#[cfg(test)]
-pub(crate) static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-hooks"))]
+pub static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<HashMap<u64, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -119,7 +119,7 @@ impl PlainToolRun {
             };
             let io_budget = if let Some(window) = approved_io_window {
                 let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 standalone::note_rerun_budget_for_test(budget.deadline);
                 budget
             } else {
@@ -465,9 +465,9 @@ async fn hold_for_consent(
 
 // Direct decoder fixtures use the build's default HELLO capabilities. The live
 // loop passes the snapshot of the actual HELLO sent on that connection instead.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_tool_call(
+pub async fn handle_tool_call(
     tx: &WriterSender,
     frame: &Frame,
     parsed_body: Option<Result<Value, serde_json::Error>>,

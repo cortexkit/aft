@@ -69,7 +69,7 @@ fn secret_authorization_rebound(stamp: &ScopeStamp, reply: &ModuleControlRespons
     matches!(reply, ModuleControlResponseToModule::ScopeDescribe { status: subc_protocol::scope::ScopeStatus::Live, scope_epoch: Some(epoch), .. } if *epoch != stamp.scope_epoch)
 }
 
-pub(super) fn stamp_key(stamp: &ScopeStamp) -> (String, String, u64) {
+pub fn stamp_key(stamp: &ScopeStamp) -> (String, String, u64) {
     (
         principal_id(&Some(stamp.owner.clone())).expect("scope owner is verified"),
         stamp.scope_ref.clone(),
@@ -112,7 +112,7 @@ impl CompletedEnds {
 }
 
 #[derive(Clone)]
-pub(super) struct ScopeDescribes {
+pub struct ScopeDescribes {
     goodbye: mpsc::UnboundedSender<ScopeStamp>,
     routed: Arc<StdMutex<RoutedScopes>>,
     observed: mpsc::UnboundedSender<ScopeStamp>,
@@ -124,7 +124,7 @@ pub(super) struct ScopeDescribes {
     completed: Arc<StdMutex<CompletedEnds>>,
 }
 
-pub(super) fn start_for_speech(
+pub fn start_for_speech(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
@@ -162,13 +162,13 @@ impl ScopeDescribes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .update(routes);
     }
-    pub(super) fn goodbye(&self, stamp: ScopeStamp) {
+    pub fn goodbye(&self, stamp: ScopeStamp) {
         let _ = self.goodbye.send(stamp);
     }
 }
 
-pub(super) struct EndedScope {
-    pub(super) stamp: ScopeStamp,
+pub struct EndedScope {
+    pub stamp: ScopeStamp,
     pub(super) keys: Vec<crate::db::call_ledger::Key>,
 }
 
@@ -194,12 +194,8 @@ struct TestGrantSweep {
     start: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "the binary's consent fixtures use this helper; library fixtures do not"
-)]
-pub(super) fn start(
+#[cfg(feature = "test-hooks")]
+pub fn start(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
@@ -216,7 +212,9 @@ pub(super) fn start(
         move || work_scopes(executor.clone(), watched_runs.clone()),
         None,
         Some(run_scopes),
+        #[cfg(test)]
         None,
+        #[cfg(test)]
         None,
     )
 }
@@ -1022,7 +1020,7 @@ fn fence_confirmed_end(executor: &Executor, stamp: &ScopeStamp) {
     }
 }
 
-pub(super) fn accept_confirmed_end(
+pub fn accept_confirmed_end(
     executor: &Executor,
     runs: Option<&super::run_scope::RunScopes>,
     metrics: &DispatchPathMetrics,

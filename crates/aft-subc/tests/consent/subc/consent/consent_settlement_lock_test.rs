@@ -3,7 +3,7 @@
 /// a slow filesystem cannot keep other routes from the database.
 #[tokio::test]
 async fn consent_head_policy_resolves_with_database_unlocked() {
-    use crate::policy_path::path_probe;
+    use aft_base::policy_path::path_probe;
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let db = f.ctx.db().unwrap();
@@ -60,7 +60,7 @@ async fn consent_head_policy_resolves_with_database_unlocked() {
             }
         },
         || {
-            crate::logging::capture_log_lines(|| {
+            aft_engine::logging::capture_log_lines(|| {
                 apply_allow(
                     &db,
                     &f.ctx,

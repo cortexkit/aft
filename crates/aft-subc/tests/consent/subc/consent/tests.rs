@@ -1,5 +1,7 @@
-use super::*;
+use crate::prelude::*;
+use aft_engine::access_policy::directory_scope::*;
 use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as _};
+use aft_subc::testing::consent::*;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
@@ -11,8 +13,8 @@ use labels::assert_read_tree_scope_label;
 #[cfg(unix)]
 mod program_approvals {
     use super::*;
-    use crate::db::call_ledger as ledger;
-    use crate::subc::codemode::{self, Admission};
+    use aft_engine::db::call_ledger as ledger;
+    use aft_subc::testing::codemode::{self, Admission};
     include!("consent_running_tests.rs");
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
@@ -230,7 +232,7 @@ mod program_approvals {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
+            aft_engine::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
                 .unwrap()
                 .is_empty()
         );
@@ -341,7 +343,7 @@ mod program_approvals {
             .unwrap()
             .is_empty());
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
+            aft_engine::db::access_grants::list(&conn, &access_grants::policy_scope_key(&run))
                 .unwrap()
                 .is_empty()
         );
@@ -355,11 +357,11 @@ mod program_approvals {
             // Only the host escalation boundary is simulated. The approved
             // retry uses the real shell handler and captures actual output.
             request.params.as_object_mut().unwrap().remove("sandbox");
-            crate::commands::bash::handle(&request, ctx)
+            aft_tools::commands::bash::handle(&request, ctx)
         } else {
             Response::error_with_data(
                 &request.id,
-                crate::protocol::ERROR_PERMISSION_REQUIRED,
+                aft_base::protocol::ERROR_PERMISSION_REQUIRED,
                 "bash command requires host escalation approval",
                 json!({"asks":[{
                     "kind":"escalation", "command":"printf codemode-approved", "grant_id":"esc_test"
@@ -372,8 +374,9 @@ mod program_approvals {
     async fn program_bash_escalation_is_held_until_allowed_and_direct_head_keeps_prompt() {
         let _lock = CONSENT_TEST_LOCK.lock().await;
         let f = fixture(FakeCingulate::up());
-        f.ctx
-            .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        f.ctx.update_config(|config| {
+            config.sandbox.profile.head = aft_base::config::SandboxMode::Off
+        });
         let controlled = Controlled::install(f.fake.clone());
         let run = program(&f, false, "run:shell");
         let arguments = json!({"command":"printf codemode-approved", "sandbox":"host"});
@@ -405,7 +408,7 @@ mod program_approvals {
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(
             body["structuredContent"]["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            aft_base::protocol::ERROR_PERMISSION_REQUIRED,
             "{body}"
         );
         assert_eq!(f.fake.calls("consent.request").len(), 1);
@@ -490,12 +493,12 @@ mod program_approvals {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::scope_key(&run))
+            aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&run))
                 .unwrap()
                 .is_empty()
         );
         let grants =
-            crate::db::access_grants::list(&conn, &access_grants::scope_key(&f.head)).unwrap();
+            aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&f.head)).unwrap();
         assert!(grants
             .iter()
             .any(|grant| grant.covers(AccessOperation::Read, &path)));
@@ -579,7 +582,7 @@ impl FakeState {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum FakeAccessRequest {
     SandboxEscape {
-        sandbox_escape: super::sandbox_escape::CardFields,
+        sandbox_escape: sandbox_escape::CardFields,
     },
     ToolPermission {
         call_key: String,
@@ -995,21 +998,21 @@ fn fixture_with_worker_directory(
     executor: Arc<Executor>,
     worker_directory: &str,
 ) -> Fixture {
-    let head_root = crate::policy_path::policy_path(&dir.path().join("head"));
-    let worker_root = crate::policy_path::policy_path(&dir.path().join(worker_directory));
+    let head_root = aft_base::policy_path::policy_path(&dir.path().join("head"));
+    let worker_root = aft_base::policy_path::policy_path(&dir.path().join(worker_directory));
     std::fs::create_dir_all(&head_root).unwrap();
     std::fs::create_dir_all(&worker_root).unwrap();
     std::fs::write(head_root.join("shared.txt"), "head-owned contents\n").unwrap();
     std::fs::write(dir.path().join("elsewhere.txt"), "unheld contents\n").unwrap();
-    let mut config = crate::config::Config::default();
+    let mut config = aft_base::config::Config::default();
     config.project_root = Some(worker_root.clone());
     config.storage_dir = Some(dir.path().join("store"));
-    let ctx = Arc::new(crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
+    let ctx = Arc::new(aft_tools::tools_test_support::test_context(
+        Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     ));
     ctx.set_db(Arc::new(StdMutex::new(
-        crate::db::open(&dir.path().join("store").join("aft.db")).unwrap(),
+        aft_engine::db::open(&dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let head = identity(&head_root, Some(stamp("head", "head", None)));
     let worker = identity(&worker_root, Some(stamp("worker", "worker", Some("head"))));
@@ -1049,31 +1052,31 @@ impl Drop for Fixture {
 }
 
 fn read_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::read::handle_read(&request, ctx)
+    aft_tools::commands::read::handle_read(&request, ctx)
 }
 
 #[cfg(unix)]
 fn scope_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     match request.command.as_str() {
         "read" => read_dispatch(request, ctx),
-        "grep" => crate::commands::grep::handle_grep(&request, ctx),
-        "glob" => crate::commands::glob::handle_glob(&request, ctx),
-        "outline" => crate::commands::outline::handle_outline(&request, ctx),
-        "zoom" => crate::commands::zoom::handle_zoom(&request, ctx),
-        "write" => crate::commands::write::handle_write(&request, ctx),
+        "grep" => aft_tools::commands::grep::handle_grep(&request, ctx),
+        "glob" => aft_tools::commands::glob::handle_glob(&request, ctx),
+        "outline" => aft_tools::commands::outline::handle_outline(&request, ctx),
+        "zoom" => aft_tools::commands::zoom::handle_zoom(&request, ctx),
+        "write" => aft_tools::commands::write::handle_write(&request, ctx),
         other => panic!("unexpected scope test command: {other}"),
     }
 }
 fn glob_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::glob::handle_glob(&request, ctx)
+    aft_tools::commands::glob::handle_glob(&request, ctx)
 }
 
 fn grep_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::grep::handle_grep(&request, ctx)
+    aft_tools::commands::grep::handle_grep(&request, ctx)
 }
 
 fn aft_search_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::semantic_search::handle_semantic_search(&request, ctx)
+    aft_tools::commands::semantic_search::handle_semantic_search(&request, ctx)
 }
 
 fn head_root_search_preflight(request: RawRequest, ctx: &AppContext) -> Response {
@@ -1082,7 +1085,7 @@ fn head_root_search_preflight(request: RawRequest, ctx: &AppContext) -> Response
         &request.id,
         "head",
         Path::new("/"),
-        crate::context::WorkerSearchTool::AftSearch,
+        aft_engine::context::WorkerSearchTool::AftSearch,
     ) {
         Ok(_) => Response::success(&request.id, json!({})),
         Err(response) => response,
@@ -1090,7 +1093,7 @@ fn head_root_search_preflight(request: RawRequest, ctx: &AppContext) -> Response
 }
 
 fn ast_search_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::ast_search::handle_ast_search(&request, ctx)
+    aft_tools::commands::ast_search::handle_ast_search(&request, ctx)
 }
 
 impl Fixture {
@@ -1212,8 +1215,8 @@ impl Fixture {
         let routes = HashMap::from([(route_key(41, 1), identity.clone())]);
         let mut body = json!({
             "name": name,
-            "preset": if identity.run_owner.as_ref().is_some_and(|owner| matches!(owner.kind, super::super::codemode::RunKind::Agent { .. })) || identity.scope.as_ref().is_some_and(|s| s.kind == subc_protocol::scope::ScopeKind::Head) { "head" } else { "worker" },
-            "arguments": crate::subc::bash_selector_tests::shell_fixture_arguments(name, arguments),
+            "preset": if identity.run_owner.as_ref().is_some_and(|owner| matches!(owner.kind, aft_subc::testing::codemode::RunKind::Agent { .. })) || identity.scope.as_ref().is_some_and(|s| s.kind == subc_protocol::scope::ScopeKind::Head) { "head" } else { "worker" },
+            "arguments": aft_subc::testing::shell_fixture_arguments(name, arguments),
         });
         if let Some(preset) = preset {
             body["preset"] = json!(preset);
@@ -1244,7 +1247,7 @@ impl Fixture {
         let (entries, _deferred_rx) = mpsc::unbounded_channel();
         let deferred_tx = DeferredResponseSender {
             entries,
-            wake: crate::pending_response::DeferredResponseWake::default(),
+            wake: aft_base::pending_response::DeferredResponseWake::default(),
         };
         // As on the frame loop, a scoped worker's saved confinement is read
         // off the loop first when memory cannot answer for it.
@@ -1256,7 +1259,7 @@ impl Fixture {
             frame,
             phase_trace: PhaseTrace::new(Instant::now()),
         };
-        let mut waits = crate::subc::persistence::DatabaseWaits::default();
+        let mut waits = aft_subc::testing::persistence::DatabaseWaits::default();
         let decoded = match waits.read_confinement(decoded, &routes, &self.executor) {
             Ok(()) => waits.next().await,
             Err(decoded) => decoded,
@@ -1348,7 +1351,7 @@ impl Fixture {
     fn worker_grants(&self) -> Vec<AccessGrant> {
         let db = self.ctx.db().unwrap();
         let conn = db.lock().unwrap();
-        crate::db::access_grants::list(&conn, &access_grants::scope_key(&self.worker)).unwrap()
+        aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&self.worker)).unwrap()
     }
 
     #[cfg(unix)]
@@ -1449,8 +1452,8 @@ async fn occipital_outside_read_refuses_without_any_permission_ask() {
     // and in-root success independently of operation admission.
     let carrier = carrier(tool_provider::RouteRole::Legacy);
     assert!(matches!(
-        crate::subc::access_grants::ask_route(&carrier),
-        crate::access_policy::AskRoute::Deny
+        aft_subc::testing::access_grants::ask_route(&carrier),
+        aft_engine::access_policy::AskRoute::Deny
     ));
     let denied = f.read(&carrier, &target, 801).await;
     assert_eq!(denied["isError"], true, "{denied}");
@@ -1479,7 +1482,7 @@ async fn consent_nonhost_carrier_cannot_save_agent_scope_grants() {
         operation: AccessOperation::Read,
     };
     let db = f.ctx.db().unwrap();
-    crate::db::access_grants::insert(
+    aft_engine::db::access_grants::insert(
         &db.lock().unwrap(),
         &access_grants::scope_key(&f.worker),
         &grant,
@@ -1521,7 +1524,7 @@ async fn consent_nonhost_carrier_cannot_save_agent_scope_grants() {
         };
         let mut first = Response::error(
             "nonhost-consent",
-            crate::access_policy::ACCESS_ASK_REQUIRED,
+            aft_engine::access_policy::ACCESS_ASK_REQUIRED,
             "approval required",
         );
         first.data["ask"] = serde_json::to_value(&grant).unwrap();
@@ -1624,7 +1627,7 @@ async fn consent_qualifying_hosts_and_codemode_runs_can_save_scope_grants() {
         let outside = f.dir.path().join(format!("consent-outside-{index}.txt"));
         std::fs::write(&outside, "consent scope grant").unwrap();
         let grant = AccessGrant {
-            path: crate::policy_path::policy_path(&outside),
+            path: aft_base::policy_path::policy_path(&outside),
             kind: GrantKind::File,
             operation: AccessOperation::Read,
         };
@@ -1655,7 +1658,7 @@ async fn consent_qualifying_hosts_and_codemode_runs_can_save_scope_grants() {
         )
         .unwrap();
         assert!(matches!(applied, Applied::Run(_)));
-        assert!(crate::db::access_grants::list(
+        assert!(aft_engine::db::access_grants::list(
             &db.lock().unwrap(),
             &access_grants::policy_scope_key(route)
         )
@@ -1705,8 +1708,8 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     let stamp = f.worker.scope.clone().unwrap();
     let target = f.head_root.join("shared.txt");
     let (writer, mut controls) = mpsc::channel(8);
-    let pending = super::super::readiness::PendingControlReplies::default();
-    let control = Arc::new(super::super::readiness::DaemonControl::new(
+    let pending = aft_subc::testing::readiness::PendingControlReplies::default();
+    let control = Arc::new(aft_subc::testing::readiness::DaemonControl::new(
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
@@ -1715,7 +1718,9 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
         pending.clone(),
         HELLO_CORR + 1,
     ));
-    let scopes = Arc::new(super::super::run_scope::RunScopes::new(control.clone()));
+    let scopes = Arc::new(aft_subc::testing::run_scope::RunScopes::new(
+        control.clone(),
+    ));
     scopes.bind(&f.worker).unwrap();
     let request = |corr| DecodedFrame {
         frame: Frame::build(
@@ -1758,19 +1763,19 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     };
     let (ready, mut ready_rx) = mpsc::unbounded_channel();
     let before_park =
-        super::super::scope_watch::revision(super::super::scope_watch::Source::Parked);
+        aft_subc::testing::scope_watch::revision(aft_subc::testing::scope_watch::Source::Parked);
     let held = f.read(&f.worker, &target, 7).await;
     assert_eq!(code(&held), "access_pending", "{held}");
     assert_eq!(f.asks().len(), 1);
     assert_eq!(scopes.parked_scopes().len(), 1);
     assert!(
-        super::super::scope_watch::revision(super::super::scope_watch::Source::Parked)
+        aft_subc::testing::scope_watch::revision(aft_subc::testing::scope_watch::Source::Parked)
             > before_park
     );
     assert!(f.ctx.bash_background().live_scope_stamps().is_empty());
 
     let (describes, mut ended, worker) =
-        super::super::scope_describe::start(control, f.executor.clone(), scopes.clone());
+        aft_subc::testing::scope_describe::start(control, f.executor.clone(), scopes.clone());
     // Goodbye closes the consumer route, but its already-parked ask needs a
     // daemon determination before the run can discard the remaining consent.
     note_route_closed(route_key(41, 1));
@@ -1787,7 +1792,7 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
         subc_protocol::scope::ScopeStatus::Ended
     )));
     let before_withdraw =
-        super::super::scope_watch::revision(super::super::scope_watch::Source::Parked);
+        aft_subc::testing::scope_watch::revision(aft_subc::testing::scope_watch::Source::Parked);
     let confirmed = tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
@@ -1797,7 +1802,7 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     assert!(f.worker.run_scope.get().unwrap().revoked());
     assert!(scopes.parked_scopes().is_empty());
     assert!(
-        super::super::scope_watch::revision(super::super::scope_watch::Source::Parked)
+        aft_subc::testing::scope_watch::revision(aft_subc::testing::scope_watch::Source::Parked)
             > before_withdraw
     );
 
@@ -1954,7 +1959,7 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
         assert!(
-            crate::db::access_grants::list(&conn, &access_grants::scope_key(&other))
+            aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&other))
                 .unwrap()
                 .is_empty()
         );
@@ -1970,7 +1975,7 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
 #[cfg(unix)]
 fn reopen_consent_database(f: &Fixture) {
     f.ctx.set_db(Arc::new(StdMutex::new(
-        crate::db::open(&f.dir.path().join("store").join("aft.db")).unwrap(),
+        aft_engine::db::open(&f.dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let scope = access_grants::scope_key(&f.worker);
     REATTACHED
@@ -2022,8 +2027,11 @@ async fn consent_late_folder_approval_never_grants_an_ended_scope_on_restart() {
     {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
-        crate::db::access_grants::end_scope_grants(&conn, &access_grants::scope_key(&f.worker))
-            .unwrap();
+        aft_engine::db::access_grants::end_scope_grants(
+            &conn,
+            &access_grants::scope_key(&f.worker),
+        )
+        .unwrap();
     }
     f.fake.answer(
         request["call_key"].as_str().unwrap(),
@@ -2068,12 +2076,12 @@ async fn consent_answer_within_the_budget_runs_the_held_call() {
 #[test]
 fn consent_covering_withdraw_log_names_grant_without_raw_path() {
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(Path::new("/tmp/scope")),
+        path: aft_base::policy_path::policy_path(Path::new("/tmp/scope")),
         kind: GrantKind::Subtree,
         operation: AccessOperation::Read,
     };
-    let ((), lines) = crate::logging::capture_log_lines(|| {
-        crate::log_ctx::with_session(Some("worker".to_string()), || {
+    let ((), lines) = aft_engine::logging::capture_log_lines(|| {
+        aft_base::log_ctx::with_session(Some("worker".to_string()), || {
             log_covered_withdrawn("worker", "acc_718", "acc_717", &grant);
         });
     });
@@ -2103,11 +2111,11 @@ async fn consent_folder_grant_settles_and_withdraws_covered_sibling() {
 #[test]
 fn consent_folder_grant_logs_card_withdrawal_separately_from_call_resumption() {
     let grant = Permission::File(AccessGrant {
-        path: crate::policy_path::policy_path(Path::new("/tmp/scope/a.txt")),
+        path: aft_base::policy_path::policy_path(Path::new("/tmp/scope/a.txt")),
         kind: GrantKind::File,
         operation: AccessOperation::Read,
     });
-    let ((), lines) = crate::logging::capture_log_lines(|| {
+    let ((), lines) = aft_engine::logging::capture_log_lines(|| {
         log_consent(
             "worker",
             ConsentEvent::Settled(&Settlement::Refused("access_withdrawn".into())),
@@ -2715,71 +2723,6 @@ async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
     );
 }
 
-struct FinishGate {
-    request: String,
-    after_claim: bool,
-    entered: AtomicBool,
-    completed: AtomicBool,
-    released: StdMutex<bool>,
-    wake: std::sync::Condvar,
-}
-
-static FINISH_GATE: StdMutex<Option<Arc<FinishGate>>> = StdMutex::new(None);
-
-#[cfg(unix)]
-struct FinishGateOverride(Arc<FinishGate>);
-
-#[cfg(unix)]
-impl FinishGateOverride {
-    fn install(request: &str, after_claim: bool) -> Self {
-        let gate = Arc::new(FinishGate {
-            request: request.into(),
-            after_claim,
-            entered: AtomicBool::new(false),
-            completed: AtomicBool::new(false),
-            released: StdMutex::new(false),
-            wake: std::sync::Condvar::new(),
-        });
-        assert!(FINISH_GATE
-            .lock()
-            .unwrap()
-            .replace(Arc::clone(&gate))
-            .is_none());
-        Self(gate)
-    }
-
-    fn release(&self) {
-        *self.0.released.lock().unwrap() = true;
-        self.0.wake.notify_all();
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FinishGateOverride {
-    fn drop(&mut self) {
-        self.release();
-        FINISH_GATE.lock().unwrap().take();
-    }
-}
-
-pub(super) fn wait_at_finish(request: &str, after_claim: bool) {
-    let gate = FINISH_GATE.lock().unwrap().clone();
-    if let Some(gate) = gate.filter(|gate| gate.request == request) {
-        if gate.after_claim == after_claim {
-            gate.entered.store(true, Ordering::SeqCst);
-            let released = gate.released.lock().unwrap();
-            let (_released, timeout) = gate
-                .wake
-                .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
-                .unwrap();
-            assert!(!timeout.timed_out(), "finish gate must be released");
-        }
-        if after_claim {
-            gate.completed.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn consent_deadline_during_settled_application_waits_for_the_real_answer() {
@@ -2848,23 +2791,6 @@ async fn consent_deadline_during_settled_application_waits_for_the_real_answer()
         let refused: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(code(&refused), "access_declined", "{refused}");
     }
-}
-
-static SETTLED_DEADLINE_WAITING: AtomicBool = AtomicBool::new(false);
-static SETTLED_WAITER_JOINED: AtomicBool = AtomicBool::new(false);
-// Regression checks can disable either synchronization path without rebuilding
-// the non-test library.
-pub(super) static SETTLED_DEADLINE_ENABLED: AtomicBool = AtomicBool::new(true);
-pub(super) static SETTLED_JOIN_ENABLED: AtomicBool = AtomicBool::new(true);
-pub(super) static SETTLED_GROUP_RETENTION_ENABLED: AtomicBool = AtomicBool::new(true);
-pub(super) static SETTLED_WAIT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn settled_deadline_waiting() {
-    SETTLED_DEADLINE_WAITING.store(true, Ordering::SeqCst);
-}
-
-pub(super) fn settled_waiter_joined() {
-    SETTLED_WAITER_JOINED.store(true, Ordering::SeqCst);
 }
 
 #[cfg(unix)]
@@ -3650,7 +3576,7 @@ fn worker_read_repository_scope_home_repository_falls_back_to_folder() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
-    let outer = crate::policy_path::policy_path(dir.path());
+    let outer = aft_base::policy_path::policy_path(dir.path());
     let home = outer.join("home");
     let parent = home.join("project/src");
     std::fs::create_dir_all(&parent).unwrap();
@@ -3678,7 +3604,7 @@ fn worker_read_repository_scope_without_repository_keeps_folder() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("plain/src"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("plain/src"));
     std::fs::create_dir_all(&parent).unwrap();
     assert_eq!(repository_scope_with(&parent, |_| true), None);
     let grant = AccessGrant {
@@ -3697,7 +3623,7 @@ fn worker_read_repository_scope_nested_submodule_uses_its_git_file() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
-    let repo = crate::policy_path::policy_path(&dir.path().join("repo"));
+    let repo = aft_base::policy_path::policy_path(&dir.path().join("repo"));
     let submodule = repo.join("modules/inner");
     std::fs::create_dir_all(submodule.join("src")).unwrap();
     std::fs::create_dir(repo.join(".git")).unwrap();
@@ -3715,12 +3641,12 @@ fn worker_read_repository_scope_nested_submodule_uses_its_git_file() {
 #[cfg(unix)]
 #[test]
 fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
-    use crate::access_policy::AccessDecision;
+    use aft_engine::access_policy::AccessDecision;
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
-    let repo = crate::policy_path::policy_path(&dir.path().join("repo"));
+    let repo = aft_base::policy_path::policy_path(&dir.path().join("repo"));
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir(repo.join(".git")).unwrap();
     let scope = worker_read_scope(&AccessGrant {
@@ -3729,7 +3655,7 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
         operation: AccessOperation::Read,
     });
     assert_eq!(scope.path, repo);
-    let mut config = crate::config::Config::default();
+    let mut config = aft_base::config::Config::default();
     config.sandbox.read_deny = vec![repo.join("private")];
     let mut policy = AccessPolicy::from_config(&config, &dir.path().join("store"), vec![], &repo);
     policy.install_scope_grants(vec![scope], true);
@@ -3740,7 +3666,7 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
     for path in [repo.join(".ssh/id_ed25519"), repo.join("private/secret")] {
         assert_eq!(
             policy.decide(AccessOperation::Read, &path, false),
-            AccessDecision::Deny(crate::access_policy::AccessDenial::Floor)
+            AccessDecision::Deny(aft_engine::access_policy::AccessDenial::Floor)
         );
     }
     assert_ne!(
@@ -3822,7 +3748,7 @@ async fn consent_scope_old_pending_file_is_not_widened() {
             &record.selector,
             &old_request,
             &old_grant,
-            crate::db::call_ledger::now_ms(),
+            aft_engine::db::call_ledger::now_ms(),
         )
         .unwrap();
     }
@@ -3871,7 +3797,7 @@ async fn consent_scope_persisted_non_parent_pattern_is_refused() {
                 &record.selector,
                 &request,
                 record.pending.as_ref().unwrap().file().unwrap(),
-                crate::db::call_ledger::now_ms(),
+                aft_engine::db::call_ledger::now_ms(),
             )
             .unwrap();
         }
@@ -3895,10 +3821,10 @@ async fn consent_scope_head_file_grant_allows_once_without_delegating_directory(
     set_hold_budget_for_test(Some(Duration::from_millis(100)));
     // Cards and stored grants carry canonical policy paths. Temp directories can
     // sit behind a symlink (macOS /var -> /private/var), so compare canonically.
-    let target = crate::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
+    let target = aft_base::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     {
         let db = f.ctx.db().unwrap();
-        crate::db::access_grants::insert(
+        aft_engine::db::access_grants::insert(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.head),
             &AccessGrant {
@@ -3936,7 +3862,7 @@ async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     set_hold_budget_for_test(Some(Duration::from_millis(100)));
     // Cards and stored grants carry canonical policy paths. Temp directories can
     // sit behind a symlink (macOS /var -> /private/var), so compare canonically.
-    let target = crate::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
+    let target = aft_base::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     let grant = AccessGrant {
         path: target.clone(),
         kind: GrantKind::File,
@@ -3944,7 +3870,7 @@ async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     };
     {
         let db = f.ctx.db().unwrap();
-        crate::db::access_grants::insert_with_source(
+        aft_engine::db::access_grants::insert_with_source(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.head),
             &grant,
@@ -3984,7 +3910,8 @@ async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     assert_eq!(source.as_deref(), Some("unknown"),
         "a legacy head grant cannot establish person-given authority, but the new answer has a recorded source");
     let listed =
-        crate::subc::permissions::list(&f.ctx.db().unwrap().lock().unwrap(), None, &[]).unwrap();
+        aft_subc::testing::permissions::list(&f.ctx.db().unwrap().lock().unwrap(), None, &[])
+            .unwrap();
     let row = listed["grants"]
         .as_array()
         .unwrap()
@@ -4113,7 +4040,7 @@ async fn consent_scope_stalled_prepare_probe_is_bounded_and_releases_database() 
         operation: AccessOperation::Read,
     };
     let call = Arc::new(scope_probe_call(&f, &target));
-    let gate = crate::bounded_io::stall_helper(&f.head_root);
+    let gate = aft_base::bounded_io::stall_helper(&f.head_root);
     let running_call = Arc::clone(&call);
     let started = Instant::now();
     let task = tokio::spawn(async move {
@@ -4159,12 +4086,12 @@ async fn consent_stalled_home_scope_probe_is_single_flight_and_file_only() {
     let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     const HANG_GUARD: Duration = Duration::from_secs(60);
     let f = fixture(FakeCingulate::up());
-    let home = crate::environment::non_empty_os_var("HOME")
-        .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+    let home = aft_base::environment::non_empty_os_var("HOME")
+        .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .expect("an absolute home path for the scope probe");
-    let gate = crate::bounded_io::stall_helper(&home);
+    let gate = aft_base::bounded_io::stall_helper(&home);
     let mut tasks = tokio::task::JoinSet::new();
     let started = Instant::now();
     // More requests than the shared filesystem pool can hold must still leave
@@ -4220,7 +4147,7 @@ async fn consent_stalled_home_scope_probe_is_single_flight_and_file_only() {
     );
     let unrelated = f.head_root.join("unrelated.txt");
     std::fs::write(&unrelated, "unrelated read").unwrap();
-    let content = crate::bounded_io::run(
+    let content = aft_base::bounded_io::run(
         &unrelated,
         Some(Instant::now() + HANG_GUARD),
         std::fs::read_to_string,
@@ -4325,11 +4252,11 @@ fn consent_scope_home_file_stays_file_only() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let home = crate::environment::non_empty_os_var("HOME")
-        .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+    let home = aft_base::environment::non_empty_os_var("HOME")
+        .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
         .map(PathBuf::from)
         .expect("the test runner supplies a home directory");
-    assert_file_only_read_scope(crate::policy_path::policy_path(&home).join("x"));
+    assert_file_only_read_scope(aft_base::policy_path::policy_path(&home).join("x"));
 }
 
 #[cfg(unix)]
@@ -4338,7 +4265,7 @@ fn consent_scope_etc_hosts_stays_file_only() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    assert_file_only_read_scope(crate::policy_path::policy_path(Path::new("/etc/hosts")));
+    assert_file_only_read_scope(aft_base::policy_path::policy_path(Path::new("/etc/hosts")));
 }
 
 #[cfg(unix)]
@@ -4370,7 +4297,7 @@ fn assert_file_only_read_scope(path: PathBuf) {
 #[cfg(unix)]
 fn assert_file_only_write_scope(path: PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let nested = crate::policy_path::policy_path(&dir.path().join("nested/src"));
+    let nested = aft_base::policy_path::policy_path(&dir.path().join("nested/src"));
     std::fs::create_dir_all(&nested).unwrap();
     let control = directory_scope(&AccessGrant {
         path: nested.join("lib.rs"),
@@ -4398,11 +4325,11 @@ fn assert_file_only_write_scope(path: PathBuf) {
 
 #[cfg(unix)]
 fn test_home() -> PathBuf {
-    let home = crate::environment::non_empty_os_var("HOME")
-        .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+    let home = aft_base::environment::non_empty_os_var("HOME")
+        .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
         .map(PathBuf::from)
         .expect("the test runner supplies a home directory");
-    crate::policy_path::policy_path(&home)
+    aft_base::policy_path::policy_path(&home)
 }
 
 #[cfg(unix)]
@@ -4432,14 +4359,14 @@ fn consent_scope_write_root_file_stays_file_only() {
 #[test]
 fn consent_scope_write_root_level_folder_stays_file_only() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    assert_file_only_write_scope(crate::policy_path::policy_path(Path::new("/usr")).join("x"));
+    assert_file_only_write_scope(aft_base::policy_path::policy_path(Path::new("/usr")).join("x"));
 }
 
 #[cfg(unix)]
 #[test]
 fn consent_scope_write_system_folder_stays_file_only() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    assert_file_only_write_scope(crate::policy_path::policy_path(Path::new("/etc/hosts")));
+    assert_file_only_write_scope(aft_base::policy_path::policy_path(Path::new("/etc/hosts")));
 }
 
 #[test]
@@ -4450,7 +4377,7 @@ fn consent_scope_nested_file_still_offers_directory() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("nested/src");
     std::fs::create_dir_all(&parent).unwrap();
-    let parent = crate::policy_path::policy_path(&parent);
+    let parent = aft_base::policy_path::policy_path(&parent);
     let scope = directory_scope(&AccessGrant {
         path: parent.join("lib.rs"),
         kind: GrantKind::File,
@@ -4680,7 +4607,7 @@ fn consent_scope_sibling_card_reuses_memoized_probe() {
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let probes = Arc::new(AtomicUsize::new(0));
     let mut previous_count = 0;
@@ -4718,10 +4645,10 @@ fn consent_scope_unknown_alias_answer_is_not_memoized() {
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let probes = Arc::new(AtomicUsize::new(0));
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_engine::logging::capture_log_lines(|| {
         for name in ["first.txt", "sibling.txt"] {
             let grant = AccessGrant {
                 path: parent.join(name),
@@ -4769,7 +4696,7 @@ fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
     // Check the real missing-directory result without racing the probe deadline.
     let answer = probe_directory_scope_at_home(&parent, dir.path(), |_, _| unreachable!());
     let missing_probe = |_: &Path, _| answer;
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_engine::logging::capture_log_lines(|| {
         assert_eq!(directory_scope_with_probe(&grant, missing_probe), grant);
         let mut state = DIRECTORY_SCOPE_PROBES.lock().unwrap();
         state.last_pruned = Some(Instant::now() - DIRECTORY_SCOPE_MEMO_TTL);
@@ -4786,7 +4713,7 @@ fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
     );
     assert!(lines[0].contains("removed-scratch:"), "{lines:?}");
     assert!(lines[1].contains("another-removed-scratch:"), "{lines:?}");
-    let (_, lines) = crate::logging::capture_log_lines(|| {
+    let (_, lines) = aft_engine::logging::capture_log_lines(|| {
         log_directory_scope_fallback(&parent, "home identity unknown");
         log_directory_scope_fallback(&parent, "directory probe timed out");
     });
@@ -4829,7 +4756,7 @@ fn consent_scope_vanished_directory_is_info_once_even_after_memo_pruning() {
 fn consent_scope_memo_expires_and_unsafe_answers_keep_each_file() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
         path: parent.join("first.txt"),
@@ -4868,7 +4795,7 @@ fn consent_scope_waits_for_other_directory_probe_permit() {
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
     let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let permit = DIRECTORY_SCOPE_PROBE_LIMITER.try_acquire().unwrap();
     let release = std::thread::spawn(move || {
@@ -4896,7 +4823,7 @@ async fn consent_scope_timed_out_probe_is_not_memoized() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     assert_eq!(directory_scope_probe_budget(), Duration::from_millis(250));
     let dir = tempfile::tempdir().unwrap();
-    let parent = crate::policy_path::policy_path(&dir.path().join("nested"));
+    let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
     let grant = AccessGrant {
         path: parent.join("first.txt"),
@@ -5012,7 +4939,7 @@ fn consent_stalled_root_alias_scan_is_single_flight_and_fails_closed() {
     }
     assert!(fanout_started.elapsed() < Duration::from_secs(1));
 
-    let unrelated = crate::bounded_io::run(
+    let unrelated = aft_base::bounded_io::run(
         &parent,
         Some(Instant::now() + Duration::from_secs(1)),
         |_| Ok(17),
@@ -5061,7 +4988,7 @@ fn consent_scope_rejects_canonical_root_alias() {
     std::fs::create_dir_all(&target).unwrap();
     std::os::unix::fs::symlink(&target, root.join("etc")).unwrap();
     std::os::unix::fs::symlink(root.join("missing"), root.join("unavailable")).unwrap();
-    let target = crate::policy_path::policy_path(&target);
+    let target = aft_base::policy_path::policy_path(&target);
     assert_eq!(directory_is_root_alias(&target, &root), Some(true));
     assert_eq!(
         directory_is_root_alias(&root.join("private/other"), &root),
@@ -5203,7 +5130,7 @@ async fn consent_floor_path_is_denied_without_asking() {
     // floor: the path stays denied even when a grant covers it.
     {
         let db = f.ctx.db().unwrap();
-        crate::db::access_grants::insert(
+        aft_engine::db::access_grants::insert(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.worker),
             &AccessGrant {
@@ -5225,7 +5152,7 @@ async fn standalone_plugins_receive_in_process_two_phase_ask_without_cingulate()
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     for (harness, role) in [
@@ -5266,12 +5193,12 @@ async fn standalone_plugins_receive_in_process_two_phase_ask_without_cingulate()
 
 #[tokio::test]
 async fn standalone_plugin_exemptions_skip_outside_asks_for_both_protocol_versions() {
-    use crate::bash_background::persistence::{task_paths, write_task, PersistedTask};
-    use crate::protocol::BgTaskStatus;
+    use aft_base::protocol::BgTaskStatus;
+    use aft_engine::bash_background::persistence::{task_paths, write_task, PersistedTask};
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let scratch = tempfile::tempdir().unwrap();
     let scratch_file = scratch.path().join("scratch.txt");
@@ -5297,7 +5224,7 @@ async fn standalone_plugin_exemptions_skip_outside_asks_for_both_protocol_versio
         .bash_background()
         .replay_session(&storage, "standalone")
         .unwrap();
-    assert!(!crate::system_temp::is_system_temp_path(&paths.stdout));
+    assert!(!aft_base::system_temp::is_system_temp_path(&paths.stdout));
     for role in [
         tool_provider::RouteRole::Legacy,
         tool_provider::RouteRole::ToolProviderV1,
@@ -5332,7 +5259,7 @@ async fn standalone_plugin_tokens_reject_forgery_replay_and_different_capabiliti
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     let other = f.head_root.join("other.txt");
@@ -5450,7 +5377,7 @@ async fn standalone_deferred_bash_carries_claimed_plugin_route() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     let mut route = identity(&f.worker.project_root, None);
@@ -5496,7 +5423,7 @@ async fn standalone_untrusted_arguments_cannot_replace_a_consumer_approval() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     let mut plugin = identity(&f.worker.project_root, None);
@@ -5550,7 +5477,7 @@ async fn standalone_plugin_preview_renews_approval_once_for_apply() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     let mut route = identity(&f.worker.project_root, None);
@@ -5689,7 +5616,7 @@ async fn audit2_plugin_token_cannot_cross_routes_or_sessions() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_in(
         FakeCingulate::up(),
-        tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap(),
+        tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
     );
     let target = f.head_root.join("shared.txt");
     let mut a = identity(&f.worker.project_root, None);
@@ -5804,7 +5731,7 @@ async fn standalone_untrusted_reverse_asks_then_reads_once_without_cingulate() {
 }
 
 fn write_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    crate::commands::write::handle_write(&request, ctx)
+    aft_tools::commands::write::handle_write(&request, ctx)
 }
 
 /// An MCP app's own approval dialog may approve one outside-project write.
@@ -5956,13 +5883,13 @@ async fn consent_head_answer_is_rechecked_against_the_current_head_policy() {
     let target = directory.join("elsewhere.txt");
     std::fs::write(&target, "unheld contents").unwrap();
     let head_grant = AccessGrant {
-        path: crate::policy_path::policy_path(&directory),
+        path: aft_base::policy_path::policy_path(&directory),
         kind: GrantKind::Subtree,
         operation: AccessOperation::Read,
     };
     {
         let db = f.ctx.db().unwrap();
-        crate::db::access_grants::insert(
+        aft_engine::db::access_grants::insert(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.head),
             &head_grant,
@@ -5977,18 +5904,18 @@ async fn consent_head_answer_is_rechecked_against_the_current_head_policy() {
     // The head's only covering grant is revoked while the ask is pending.
     {
         let db = f.ctx.db().unwrap();
-        crate::db::access_grants::revoke(
+        aft_engine::db::access_grants::revoke(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.head),
             &head_grant.path,
         )
         .unwrap();
         // The head still holds the file, but cannot delegate its former tree.
-        crate::db::access_grants::insert(
+        aft_engine::db::access_grants::insert(
             &db.lock().unwrap(),
             &access_grants::scope_key(&f.head),
             &AccessGrant {
-                path: crate::policy_path::policy_path(&target),
+                path: aft_base::policy_path::policy_path(&target),
                 kind: GrantKind::File,
                 operation: AccessOperation::Read,
             },
@@ -6104,11 +6031,11 @@ async fn consent_same_key_retry_replays_the_recorded_access_pending() {
     // retry under the same transport call key; it never re-dispatches.
     let db = f.ctx.db().unwrap();
     let conn = db.lock().unwrap();
-    let key = crate::db::call_ledger::Key {
+    let key = aft_engine::db::call_ledger::Key {
         carrier: "reserved:broca".into(),
         call_key: "transport-key".into(),
     };
-    use crate::db::call_ledger::{admit, settle, Admission, RecordedFrame, State};
+    use aft_engine::db::call_ledger::{admit, settle, Admission, RecordedFrame, State};
     assert!(matches!(
         admit(&conn, &key, "digest", None, State::DispatchStarted).unwrap(),
         Admission::New
@@ -6187,7 +6114,7 @@ async fn access_pending_wire_matches_golden_vector() {
     let wire = normalize_access_pending_wire(&wire, request_id, target_path);
     assert_eq!(
         wire.as_bytes(),
-        include_bytes!("../../../../test-vectors/access-pending-v1/worker-read-outside.json")
+        include_bytes!("../../../../../../test-vectors/access-pending-v1/worker-read-outside.json")
     );
 }
 
@@ -6224,13 +6151,13 @@ async fn access_pending_renderer_wire_matches_golden_vector_without_consent() {
     };
     let result = finish_tool_call_response(
         "read",
-        &crate::subc_format::FormatContext::default(),
+        &aft_tools::subc_format::FormatContext::default(),
         pending_answer(&call, &Permission::File(grant.clone())),
         false,
         None,
         None,
     );
-    let frame = super::super::wire::build_tool_response_frame(
+    let frame = aft_subc::testing::wire::build_tool_response_frame(
         PROTOCOL_VERSION,
         call.route,
         call.corr,
@@ -6255,7 +6182,7 @@ async fn access_pending_renderer_wire_matches_golden_vector_without_consent() {
     let wire = normalize_access_pending_wire(&wire, request_id, target_path);
     assert_eq!(
         wire.as_bytes(),
-        include_bytes!("../../../../test-vectors/access-pending-v1/worker-read-outside.json")
+        include_bytes!("../../../../../../test-vectors/access-pending-v1/worker-read-outside.json")
     );
     assert!(f.fake.calls("consent.request").is_empty());
 }
@@ -6297,7 +6224,7 @@ fn consent_hold_budget_is_capped_at_100_seconds() {
 
 #[cfg(unix)]
 fn vector(name: &str) -> Vec<u8> {
-    let dir = Path::new(crate::test_support::manifest_dir())
+    let dir = Path::new(aft_base::test_support::manifest_dir())
         .join("src/subc/fixtures/cingulate-tool-permission-v1/vectors");
     let bytes = std::fs::read(dir.join(name)).unwrap();
     // Each vector must be listed in Cingulate's SHA256SUMS with this hash.
@@ -6450,14 +6377,17 @@ static RERUN_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// approvals) waits until its job is cancelled, and records whether it was.
 #[cfg(unix)]
 fn blocking_rerun_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-    if let AskRoute::Consent { once, .. } = crate::access_policy::current_ask_route() {
+    if let AskRoute::Consent { once, .. } = aft_engine::access_policy::current_ask_route() {
         if !once.is_empty() {
             RERUN_STARTED.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !crate::executor::current_job_cancelled() && Instant::now() < deadline {
+            while !aft_engine::executor::current_job_cancelled() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            RERUN_CANCELLED.store(crate::executor::current_job_cancelled(), Ordering::SeqCst);
+            RERUN_CANCELLED.store(
+                aft_engine::executor::current_job_cancelled(),
+                Ordering::SeqCst,
+            );
             return Response::error(&request.id, "request_cancelled", "rerun stopped");
         }
     }
@@ -6525,25 +6455,25 @@ static ELICITED_RERUN_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// be cancelled. It records whether it was, and writes only if it was not.
 #[cfg(unix)]
 fn blocking_elicited_write(request: RawRequest, ctx: &AppContext) -> Response {
-    if let AskRoute::Elicitation { once } = crate::access_policy::current_ask_route() {
+    if let AskRoute::Elicitation { once } = aft_engine::access_policy::current_ask_route() {
         if !once.is_empty() {
             ELICITED_RERUN_STARTED.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !crate::executor::current_job_cancelled() && Instant::now() < deadline {
+            while !aft_engine::executor::current_job_cancelled() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let cancelled = crate::executor::current_job_cancelled();
+            let cancelled = aft_engine::executor::current_job_cancelled();
             ELICITED_RERUN_CANCELLED.store(cancelled, Ordering::SeqCst);
             let response = if cancelled {
                 Response::error(&request.id, "request_cancelled", "rerun stopped")
             } else {
-                crate::commands::write::handle_write(&request, ctx)
+                aft_tools::commands::write::handle_write(&request, ctx)
             };
             ELICITED_RERUN_DONE.store(true, Ordering::SeqCst);
             return response;
         }
     }
-    crate::commands::write::handle_write(&request, ctx)
+    aft_tools::commands::write::handle_write(&request, ctx)
 }
 
 /// An untrusted consumer that approves an outside write by reverse
@@ -6602,7 +6532,7 @@ async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let folder = f.dir.path().join("protected");
-    let observation = |readable| crate::bounded_io::PermissionObservation {
+    let observation = |readable| aft_base::bounded_io::PermissionObservation {
         folder: folder.clone(),
         readable,
     };
@@ -6705,7 +6635,7 @@ async fn macos_permissions_db_contention_does_not_block_runtime_polling() {
             macos_permissions(
                 Arc::clone(&db),
                 f.head.clone(),
-                vec![crate::bounded_io::PermissionObservation {
+                vec![aft_base::bounded_io::PermissionObservation {
                     folder: folder.clone(),
                     readable: false,
                 }],
@@ -6743,7 +6673,7 @@ async fn macos_permissions_db_contention_does_not_block_runtime_polling() {
         let mut permission = tokio::spawn(macos_permissions(
             Arc::clone(&db),
             f.head.clone(),
-            vec![crate::bounded_io::PermissionObservation {
+            vec![aft_base::bounded_io::PermissionObservation {
                 folder,
                 readable: matches!(stage, Stage::WithdrawalDelete),
             }],
@@ -6919,7 +6849,7 @@ async fn macos_permission_startup_withdraws_ids_deletes_unpublished_and_keeps_fa
     let failed = f.dir.path().join("failed");
     let observations = [f.dir.path().join("withdrawn"), failed.clone()]
         .into_iter()
-        .map(|folder| crate::bounded_io::PermissionObservation {
+        .map(|folder| aft_base::bounded_io::PermissionObservation {
             folder,
             readable: false,
         })
@@ -6987,7 +6917,7 @@ async fn macos_permission_startup_drops_cards_whose_scope_ended() {
     let failed = f.dir.path().join("failed");
     let observations = [gone.clone(), failed.clone()]
         .into_iter()
-        .map(|folder| crate::bounded_io::PermissionObservation {
+        .map(|folder| aft_base::bounded_io::PermissionObservation {
             folder,
             readable: false,
         })
@@ -7048,11 +6978,11 @@ async fn macos_allowed_read_eperm_returns_named_denial_and_updates_one_card() {
         &f.ctx,
     )
     .unwrap();
-    let folder = crate::policy_path::policy_path(&f.dir.path().join("protected"));
+    let folder = aft_base::policy_path::policy_path(&f.dir.path().join("protected"));
     std::fs::create_dir(&folder).unwrap();
     let target = folder.join("file.txt");
     std::fs::write(&target, "protected bytes").unwrap();
-    let probe = crate::bounded_io::tests::deny_macos_directory(&folder);
+    let probe = aft_base::bounded_io::tests::deny_macos_directory(&folder);
     for corr in [7, 8] {
         let reply = f.read(&f.worker, &target, corr).await;
         assert_eq!(code(&reply), "macos_permission_denied", "{reply}");
@@ -7086,7 +7016,7 @@ async fn macos_walk_skips_protected_descendants_with_named_gap_and_no_card() {
     std::fs::create_dir(&protected).unwrap();
     std::fs::write(root.join("readable.rs"), "fn needle() {}\n").unwrap();
     std::fs::write(protected.join("hidden.rs"), "fn needle() {}\n").unwrap();
-    let _probe = crate::bounded_io::tests::deny_macos_directory(&protected);
+    let _probe = aft_base::bounded_io::tests::deny_macos_directory(&protected);
     let expected = format!(
         "macOS did not let AFT read 1 folder under {}, so the result skips it: protected.",
         root.display()
@@ -7271,7 +7201,7 @@ async fn macos_platform_refusal_is_named_and_drops_unpublished_card() {
     let error = macos_permissions(
         Arc::clone(&db),
         f.head.clone(),
-        vec![crate::bounded_io::PermissionObservation {
+        vec![aft_base::bounded_io::PermissionObservation {
             folder: f.dir.path().join("protected"),
             readable: false,
         }],
@@ -7331,11 +7261,11 @@ async fn macos_blocked_or_refused_card_does_not_block_or_replace_tool_denial() {
         &f.ctx,
     )
     .unwrap();
-    let folder = crate::policy_path::policy_path(&f.dir.path().join("protected"));
+    let folder = aft_base::policy_path::policy_path(&f.dir.path().join("protected"));
     std::fs::create_dir(&folder).unwrap();
     let target = folder.join("file.txt");
     std::fs::write(&target, "protected bytes").unwrap();
-    let _probe = crate::bounded_io::tests::deny_macos_directory(&folder);
+    let _probe = aft_base::bounded_io::tests::deny_macos_directory(&folder);
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     install_test_transport(Some(Arc::new(BlockedMacosCard {
@@ -7373,7 +7303,7 @@ async fn consent_pending_messages_pin_worker_and_head_recipients() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
-    let target = crate::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
+    let target = aft_base::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     let worker = f.read(&f.worker, &target, 71).await;
     assert_eq!(code(&worker), "access_pending", "{worker}");
     assert_eq!(worker["structuredContent"]["message"], format!(
@@ -7395,23 +7325,26 @@ async fn assert_unrepresentable_paths_send_nothing(paths: Vec<PathBuf>) {
     {
         assert!(f
             .head_root
-            .starts_with(crate::policy_path::policy_path(f.dir.path())));
+            .starts_with(aft_base::policy_path::policy_path(f.dir.path())));
         let db = f.ctx.db().unwrap();
         assert_eq!(
-            crate::db::access_grants::mode(&db.lock().unwrap(), &access_grants::scope_key(&f.head))
-                .unwrap(),
-            crate::access_policy::ApprovalMode::Ask
+            aft_engine::db::access_grants::mode(
+                &db.lock().unwrap(),
+                &access_grants::scope_key(&f.head)
+            )
+            .unwrap(),
+            aft_engine::access_policy::ApprovalMode::Ask
         );
     }
     for (index, path) in paths.into_iter().enumerate() {
         let grant = AccessGrant {
             path: path.clone(),
-            kind: crate::access_policy::GrantKind::File,
+            kind: aft_engine::access_policy::GrantKind::File,
             operation: AccessOperation::Read,
         };
         let first = Response::error_with_data(
             "unrepresentable",
-            crate::access_policy::ACCESS_ASK_REQUIRED,
+            aft_engine::access_policy::ACCESS_ASK_REQUIRED,
             "test access check asks",
             json!({"ask":grant}),
         );
@@ -7505,19 +7438,19 @@ async fn consent_head_revocation_during_resolution_is_judged_by_the_new_policy()
     let target = directory.join("elsewhere.txt");
     std::fs::write(&target, "unheld contents").unwrap();
     let head_grant = AccessGrant {
-        path: crate::policy_path::policy_path(&directory),
+        path: aft_base::policy_path::policy_path(&directory),
         kind: GrantKind::Subtree,
         operation: AccessOperation::Read,
     };
     let db = f.ctx.db().unwrap();
-    crate::db::access_grants::insert(
+    aft_engine::db::access_grants::insert(
         &db.lock().unwrap(),
         &access_grants::scope_key(&f.head),
         &head_grant,
     )
     .unwrap();
     let grant = AccessGrant {
-        path: crate::policy_path::policy_path(&target),
+        path: aft_base::policy_path::policy_path(&target),
         kind: GrantKind::File,
         operation: AccessOperation::Read,
     };
@@ -7548,7 +7481,8 @@ async fn consent_head_revocation_during_resolution_is_judged_by_the_new_policy()
             resolves.set(resolves.get() + 1);
             if resolves.get() == 1 {
                 let revoked =
-                    crate::db::access_grants::revoke(&db.lock().unwrap(), &key, &path).unwrap();
+                    aft_engine::db::access_grants::revoke(&db.lock().unwrap(), &key, &path)
+                        .unwrap();
                 assert_eq!(revoked, 1);
             }
         })
@@ -7837,8 +7771,10 @@ async fn consent_answered_call_returns_while_another_scope_open_is_held() {
 #[cfg(unix)]
 #[tokio::test]
 async fn scratch_read_worker_route_skips_cingulate_only_for_own_task() {
-    use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
-    use crate::protocol::BgTaskStatus;
+    use aft_base::protocol::BgTaskStatus;
+    use aft_engine::bash_background::persistence::{
+        create_task_layout, write_task_at, PersistedTask,
+    };
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
@@ -7994,7 +7930,7 @@ async fn consent_worker_glob_suggests_existing_checkout_path_without_asking() {
         format!(
             "path not found: {}; did you mean {}?",
             requested.display(),
-            crate::path_identity::canonicalize_normalized(&counterpart).display()
+            aft_engine::path_identity::canonicalize_normalized(&counterpart).display()
         )
     );
     assert!(f.fake.calls("consent.request").is_empty());
@@ -8168,7 +8104,7 @@ async fn consent_stamped_head_search_of_filesystem_root_keeps_todays_behavior() 
 struct CallOverrides(u64);
 impl Drop for CallOverrides {
     fn drop(&mut self) {
-        crate::subc::PLAIN_RUN_IO_BUDGET_FOR_TEST
+        aft_subc::testing::PLAIN_RUN_IO_BUDGET_FOR_TEST
             .lock()
             .unwrap()
             .remove(&self.0);
@@ -8201,16 +8137,18 @@ async fn standalone_late_approval_reruns_with_a_renewed_io_budget() {
     let f = fixture_with_executor(
         FakeCingulate::up(),
         tempfile::tempdir().unwrap(),
-        Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
-            pool_size: 2,
-            read_cap: 1,
-            actor_cap: 1,
-            ..crate::executor::ExecutorConfig::default()
-        })),
+        Arc::new(Executor::with_config(
+            aft_engine::executor::ExecutorConfig {
+                pool_size: 2,
+                read_cap: 1,
+                actor_cap: 1,
+                ..aft_engine::executor::ExecutorConfig::default()
+            },
+        )),
     );
     let corr = 9_100_001;
     let _overrides = CallOverrides(corr);
-    crate::subc::PLAIN_RUN_IO_BUDGET_FOR_TEST
+    aft_subc::testing::PLAIN_RUN_IO_BUDGET_FOR_TEST
         .lock()
         .unwrap()
         .insert(corr, Duration::from_millis(1_500));

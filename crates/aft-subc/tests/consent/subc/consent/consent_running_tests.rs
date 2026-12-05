@@ -1,10 +1,10 @@
 #[tokio::test]
 async fn stop_session_withdraws_only_the_owner_program_shell_approval() {
-    use crate::subc::stop_session;
+    use aft_subc::testing::stop_session;
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let controlled = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:stop-shell-approval");
     let marker = f.head_root.join("late-approval-ran");
@@ -51,7 +51,7 @@ fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     // The lib-test executable cannot act as the external sandbox launcher.
     // Exercise real process output delivered to scripted calls as late results,
     // not OS confinement.
-    crate::sandbox_spawn::with_worker_jail(false, || crate::commands::bash::handle(&request, ctx))
+    aft_engine::sandbox_spawn::with_worker_jail(false, || aft_tools::commands::bash::handle(&request, ctx))
 }
 
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
@@ -91,7 +91,7 @@ async fn drain_running(f: &Fixture, run: &RouteIdentity, corr: u64, writer: &Wri
     .expect("the run's held shell reaches the drain boundary");
 }
 
-struct KillTask(crate::bash_background::BgTaskRegistry, String, String);
+struct KillTask(aft_engine::bash_background::BgTaskRegistry, String, String);
 impl Drop for KillTask {
     fn drop(&mut self) {
         let _ = self.0.kill(&self.1, &self.2);
@@ -103,7 +103,7 @@ fn gated_command(root: &Path) -> (String, PathBuf) {
     (
         format!(
             "{}; printf running-result",
-            crate::test_gate::gate_exists(&format!("'{}'", release.display()), "sleep 0.01")
+            aft_base::test_gate::gate_exists(&format!("'{}'", release.display()), "sleep 0.01")
         ),
         release,
     )
@@ -114,7 +114,7 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let run = program(&f, false, "run:reply-window");
     let window = bash::ProgramReplyWindowForTest::new();
     let (command, release) = gated_command(&run.project_root);
@@ -166,8 +166,8 @@ async fn program_running_hold_survives_drain_and_finishes_once_for_head_and_work
     for worker in [false, true] {
         let f = fixture(FakeCingulate::up());
         f.ctx.update_config(|config| {
-            config.sandbox.profile.head = crate::config::SandboxMode::Off;
-            config.sandbox.profile.worker = crate::config::SandboxMode::Off;
+            config.sandbox.profile.head = aft_base::config::SandboxMode::Off;
+            config.sandbox.profile.worker = aft_base::config::SandboxMode::Off;
         });
         let run = program(
             &f,
@@ -257,7 +257,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let run = program(&f, false, "run:withdraw-running");
     let (command, _) = gated_command(&run.project_root);
     let (writer, mut replies) = f
@@ -288,7 +288,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
         .unwrap();
     // Keep the admitted call but omit its task record, as when a restart has
     // lost the evidence needed to determine the command's fate. Never re-run it.
-    let restart = crate::db::open(&f.dir.path().join("restart.db")).unwrap();
+    let restart = aft_engine::db::open(&f.dir.path().join("restart.db")).unwrap();
     ledger::admit(
         &restart,
         &key,
@@ -335,7 +335,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
 /// running task's ID with the `detached` error body the call received.
 async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Value) {
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let mut head = identity(&f.head_root, f.head.scope.clone());
     let data = Arc::get_mut(&mut head.0).unwrap();
     data.held_reply = true;
@@ -441,7 +441,7 @@ async fn approved_running_command_does_not_spend_the_permission_allowance() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let controlled = Controlled::install(f.fake.clone());
     let mut run = program(&f, false, "run:approved-long");
     Arc::get_mut(&mut run.0).unwrap().held_update = true;
@@ -484,10 +484,10 @@ async fn approved_running_command_does_not_spend_the_permission_allowance() {
 }
 #[tokio::test]
 async fn stop_session_owns_the_terminal_when_program_denial_is_ready_to_send() {
-    use crate::subc::bash::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
+    use aft_subc::testing::bash::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
-    f.ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    f.ctx.update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
     let controlled = Controlled::install(f.fake.clone());
     let run = program(&f, false, "run:denial-stop");
     let gate = Arc::new(DenialHandoffGate::default());
@@ -499,7 +499,7 @@ async fn stop_session_owns_the_terminal_when_program_denial_is_ready_to_send() {
     controlled.answer(&ask, "deny");
     tokio::time::timeout(Duration::from_secs(5), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
     let metrics = f.metrics.lock().unwrap()[&9072].clone();
-    let owner = crate::subc::stop_session::key_for_route(&run).unwrap();
+    let owner = aft_subc::testing::stop_session::key_for_route(&run).unwrap();
     let terminals = metrics.held_bash_calls.stop_approvals(&owner);
     assert_eq!(terminals.len(), 1, "stop owns exactly one terminal");
     gate.release.notify_one();

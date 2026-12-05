@@ -13,16 +13,16 @@ pub(super) fn worker_suffix_file(f: &Fixture, relative: &str) -> PathBuf {
     let path: PathBuf = f.worker.project_root.join(relative).components().collect();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "pub fn suffix_marker() {}\n").unwrap();
-    crate::path_identity::canonicalize_normalized(&path)
+    aft_engine::path_identity::canonicalize_normalized(&path)
 }
 
 pub(super) fn build_suffix_inventory(f: &Fixture) {
-    let root = crate::path_identity::canonicalize_normalized(&f.worker.project_root);
+    let root = aft_engine::path_identity::canonicalize_normalized(&f.worker.project_root);
     let checkout = aft_engine::data_layer::runtime::DataCheckout::open_planes(
         &root,
         &f.dir.path().join("suffix-index"),
         None,
-        crate::data_layer::checkout::Planes::ALL,
+        aft_tools::data_layer::checkout::Planes::ALL,
     )
     .unwrap();
     assert!(matches!(
@@ -32,7 +32,7 @@ pub(super) fn build_suffix_inventory(f: &Fixture) {
     f.ctx.pin_data_checkout(checkout);
     assert!(matches!(
         f.ctx.text_view(),
-        crate::data_layer::host::TextView::Ready(_)
+        aft_tools::data_layer::host::TextView::Ready(_)
     ));
 }
 
