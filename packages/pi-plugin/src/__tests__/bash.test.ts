@@ -22,6 +22,7 @@ import {
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   watchClock,
 } from "@cortexkit/aft-bridge";
+import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { SHELL_REFUSAL_UNKNOWN } from "../../../aft-bridge/src/__tests__/fixtures/bash-permission-refusals.js";
@@ -271,7 +272,11 @@ describe("bash tool adapter", () => {
       description:
         "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
     });
-    expect(properties?.sandbox).toMatchObject({ const: "host" });
+    if (process.platform === "win32") {
+      expect(properties?.sandbox).toBeUndefined();
+    } else {
+      expect(properties?.sandbox).toMatchObject({ const: "host" });
+    }
   });
 
   test("pty param mentions the worker refusal only when subagent_background is off", () => {
@@ -751,6 +756,85 @@ describe("bash tool adapter", () => {
     expect(call[0]).toBe("powershell");
     expect(call[1]).toMatchObject({ command: "Get-ChildItem", shell: "powershell" });
   });
+
+  test("forwards escape requests to the daemon only for Bash with a native sandbox", async () => {
+    const tools = new Map<string, MockToolDef>();
+    const api = makeMockApi(tools);
+    const { bridge, calls } = makeTrackableMockBridge({ output: "ok", exit_code: 0 });
+    const ctx = makeMockContext(bridge, {
+      sandbox: { profile: { head: "strict" } },
+      subc: { connection_file: "/run/subc-connection.json" },
+    });
+    registerBashTool(api, ctx);
+    registerBashTool(api, ctx, false, "powershell", false, "powershell");
+    const bash = tools.get("bash")!;
+    const powershell = tools.get("powershell")!;
+    const properties = (tool: MockToolDef) =>
+      (tool.parameters as { properties: Record<string, unknown> }).properties;
+    const escapeArgs = { command: "pwd", escape_sandbox: "Use the saved login once" };
+    const extCtx = { cwd: projectRoot, hasUI: false };
+
+    if (process.platform === "win32") {
+      expect(properties(bash).escape_sandbox).toBeUndefined();
+      await expect(
+        bash.execute("windows", escapeArgs, undefined, undefined, extCtx),
+      ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+    } else {
+      expect(properties(bash).escape_sandbox).toMatchObject({ type: "string" });
+      await bash.execute("enabled", escapeArgs, undefined, undefined, extCtx);
+      const [command, params] = calls[0] as [string, Record<string, unknown>];
+      expect(command).toBe("bash");
+      expect(params).toMatchObject(escapeArgs);
+    }
+
+    expect(properties(powershell).escape_sandbox).toBeUndefined();
+    await expect(
+      powershell.execute("powershell", escapeArgs, undefined, undefined, extCtx),
+    ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+
+    ctx.config = { ...ctx.config, sandbox: { profile: { head: "off" } } };
+    expect(properties(bash).sandbox).toBeUndefined();
+    expect(properties(bash).escape_sandbox).toBeUndefined();
+    await expect(bash.execute("off", escapeArgs, undefined, undefined, extCtx)).rejects.toThrow(
+      "Sandbox escape is unavailable; the command did not run.",
+    );
+    expect(calls).toHaveLength(process.platform === "win32" ? 0 : 1);
+  });
+
+  for (const [mode, subc] of [
+    ["missing connection file", undefined],
+    ["blank connection file", { connection_file: "  " }],
+  ] as const) {
+    test(`hides escape_sandbox and refuses a stale call in standalone mode (${mode})`, async () => {
+      const tools = new Map<string, MockToolDef>();
+      const { bridge, calls } = makeTrackableMockBridge({ output: "ok", exit_code: 0 });
+      registerBashTool(
+        makeMockApi(tools),
+        makeMockContext(bridge, { sandbox: { profile: { head: "strict" } }, subc }),
+      );
+      const bash = tools.get("bash")!;
+      const { properties } = bash.parameters as { properties: Record<string, unknown> };
+
+      expect(properties.escape_sandbox).toBeUndefined();
+      const args = {
+        command: "pwd",
+        description: "Show working directory",
+        escape_sandbox: "Use the saved login once",
+      };
+      const validated = validateToolArguments(
+        { ...bash, parameters: bash.parameters as object },
+        { type: "toolCall", id: "standalone", name: bash.name, arguments: args },
+      );
+      expect(validated).toMatchObject(args);
+      await expect(
+        bash.execute("standalone", validated, undefined, undefined, {
+          cwd: projectRoot,
+          hasUI: false,
+        }),
+      ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+      expect(calls).toHaveLength(0);
+    });
+  }
 
   test("execute calls bridge with correct parameters", async () => {
     const tools = new Map<string, MockToolDef>();
