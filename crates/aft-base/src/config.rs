@@ -681,10 +681,19 @@ pub struct SandboxConfig {
     /// An authenticated Alfonso worker stamp selects worker; heads, standalone
     /// commands and unstamped first-party routes select head.
     pub profile: SandboxRoles,
+    /// Resolution metadata, not a configurable or serialized field.
+    #[serde(skip)]
+    pub profile_explicit: SandboxProfileExplicit,
     /// User-approved writable roots in addition to projects, task artifacts, and caches.
     pub write_allow: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SandboxProfileExplicit {
+    pub worker: bool,
+    pub head: bool,
 }
 
 impl SandboxConfig {

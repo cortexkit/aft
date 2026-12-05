@@ -3632,6 +3632,16 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
                 .and_then(|profile| profile.head)
                 .unwrap_or(defaults.head),
         },
+        profile_explicit: crate::config::SandboxProfileExplicit {
+            worker: raw
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.worker.is_some()),
+            head: raw
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.head.is_some()),
+        },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
     }

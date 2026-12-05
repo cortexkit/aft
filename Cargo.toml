@@ -9,6 +9,7 @@ members = [
     "crates/aft-github",
     "crates/aft-index",
     "crates/aft-inspect",
+    "crates/aft-mxc-launch",
     "crates/aft-parse",
     "crates/aft-shell",
     "crates/aft-store",

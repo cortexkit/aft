@@ -1167,6 +1167,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = remote_exec;
     let crate::config::SandboxConfig {
         profile: _,
+        profile_explicit: _,
         write_allow: _,
         read_deny: _,
     } = sandbox;

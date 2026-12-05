@@ -7,7 +7,6 @@ use crate::sandbox_profile::SandboxProfile;
 /// Credential clients may use HOME, the password database, or explicit config
 /// overrides. Include read/write denies for every location at every non-Off level,
 /// without private-store exceptions. Backends enforce them or report their limits.
-#[cfg(unix)]
 pub(super) fn add_credential_floor(
     profile: &mut SandboxProfile,
     home: &Path,
@@ -19,16 +18,14 @@ pub(super) fn add_credential_floor(
     add_credential_floor_with_account_home(profile, home, &account, roots)
 }
 
-#[cfg(unix)]
 fn credential_account_home() -> std::io::Result<PathBuf> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(home) = super::level_policy_tests::account_home_override() {
         return home;
     }
     crate::production_storage::account_home()
 }
 
-#[cfg(unix)]
 pub(super) fn add_credential_floor_with_account_home(
     profile: &mut SandboxProfile,
     home: &Path,
@@ -37,10 +34,12 @@ pub(super) fn add_credential_floor_with_account_home(
 ) -> Result<(), String> {
     let (denies, cargo_homes) =
         credential_floor_paths(home, Some(account), roots, |key| std::env::var_os(key))?;
+    #[cfg(unix)]
     let before_floor = profile.write_deny.len();
     profile.read_deny.extend(denies.iter().cloned());
     profile.write_deny.extend(denies);
     add_relaxed_cargo_credential_denies(profile, cargo_homes.clone())?;
+    #[cfg(unix)]
     if let Some(mounts) = &mut profile.linux_mounts {
         mounts.cargo_homes = cargo_homes;
         mounts
@@ -68,7 +67,6 @@ pub(super) fn add_credential_floor_with_account_home(
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn credential_floor_paths(
     home: &Path,
     account: Option<&Path>,
@@ -105,6 +103,13 @@ pub(super) fn credential_floor_paths(
             ]
             .map(|path| home.join(path)),
         );
+        #[cfg(windows)]
+        if let Some(appdata) = getenv("APPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            denies.extend(["GitHub CLI", "gnupg", "gcloud"].map(|path| appdata.join(path)));
+        }
         let (overrides, cargo) = relaxed_credential_paths(&home, roots, &getenv)?;
         denies.extend(overrides);
         cargo_homes.extend(cargo);
@@ -116,7 +121,6 @@ pub(super) fn credential_floor_paths(
     Ok((denies, cargo_homes))
 }
 
-#[cfg(unix)]
 pub(super) fn add_relaxed_cargo_credential_denies(
     profile: &mut SandboxProfile,
     cargo_homes: Vec<PathBuf>,
@@ -169,7 +173,6 @@ pub(super) fn add_relaxed_cargo_credential_denies(
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn relaxed_credential_paths(
     home: &Path,
     roots: &[PathBuf],
@@ -196,7 +199,6 @@ pub(super) fn relaxed_credential_paths(
     }
 }
 
-#[cfg(unix)]
 fn credential_paths_with_resolver(
     home: &Path,
     roots: &[PathBuf],

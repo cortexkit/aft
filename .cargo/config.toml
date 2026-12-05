@@ -28,6 +28,10 @@
 [build]
 incremental = false
 
+[env]
+# An unset variable can select the SDK's bundled telemetry routing component.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
+
 [profile.dev]
 debug = "line-tables-only"
 
