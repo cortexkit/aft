@@ -51,6 +51,7 @@ counters! {
     EnqueueLimitsLock => "enqueue_limits_lock_failed",
     EnqueueDetailTooLarge => "enqueue_detail_too_large",
     EnqueueOutboxLock => "enqueue_outbox_lock_failed",
+    EnqueueDetailWaitExpired => "enqueue_detail_wait_expired",
     WakeCoalesced => "wake_coalesced",
     WakeClosed => "wake_closed",
     AdmitNotObject => "admit_not_object",
@@ -74,7 +75,6 @@ counters! {
     StartNoIdentity => "start_no_consumer_identity",
     StartExisting => "start_existing",
     Started => "started",
-    WriterOutboxLock => "writer_outbox_lock_failed",
     WriterConnect => "writer_connect_failed",
     WriterCatalog => "writer_catalog_failed",
     WriterNoDisplay => "writer_no_display",
@@ -84,7 +84,6 @@ counters! {
     WriterDescriptionJson => "writer_description_invalid_json",
     WriterDescriptionMissing => "writer_description_missing_limits",
     WriterDescriptionLimits => "writer_description_invalid_limits",
-    WriterLimitsLock => "writer_limits_lock_failed",
     WriterTooLarge => "writer_store_limit",
     WriterRequest => "writer_request_failed",
     WriterModuleWarming => "writer_module_warming",
@@ -100,4 +99,9 @@ counters! {
 
 pub(in crate::subc::rich_ui) fn count(counter: Counter) {
     COUNTS[counter as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(in crate::subc::rich_ui) fn value_for_test(counter: Counter) -> u64 {
+    COUNTS[counter as usize].load(Ordering::Relaxed)
 }

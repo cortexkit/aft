@@ -10,10 +10,14 @@ The unified `@cortexkit/aft` CLI works across every supported harness:
 | `npx @cortexkit/aft@latest doctor lsp <file>` | Show exactly which LSP servers AFT would spawn for a file, where each binary resolves, and why a server failed to start |
 | `npx @cortexkit/aft@latest doctor --clear` | Interactive cache cleanup — pick which caches to clear (plugin packages, binary, LSP, semantic) |
 | `npx @cortexkit/aft@latest doctor --issue` | Collect diagnostics and open a GitHub issue with sanitized logs |
-| `npx @cortexkit/aft@latest backups purge --path <p> [--session <id>] [--yes]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
-| `npx @cortexkit/aft@latest cache prune-legacy [--yes]` | Delete the index folders AFT used before 0.64 (dry run unless `--yes`) |
+| `npx @cortexkit/aft@latest doctor --profile [<seconds>] [options]` | Profile a running AFT daemon |
+| `npx @cortexkit/aft@latest backups purge [options]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
+| `npx @cortexkit/aft@latest cache prune-legacy [options]` | Delete the index folders AFT used before 0.64 (dry run unless `--yes`) |
 
-Add `--harness opencode` or `--harness pi` to any command to target one harness explicitly.
+Run `npx @cortexkit/aft --help` or `aft --help` to list commands. Add `--help` or `-h` to
+any command or subcommand to see its own options, for example
+`npx @cortexkit/aft doctor filters trust --help` or `aft cache --help`. Commands that list
+`--harness` can target one harness explicitly; check the command's help for valid values.
 
 ---
 
@@ -28,7 +32,7 @@ run `doctor --reconfigure`, to change them. For scripts, three modes skip the pr
   (`off`, `building`, `ready`, `unavailable`) as JSON.
 - `aft setup --answers <file|->` applies `{"plan_version":1,"selections":{"<feature-id>":true}}`;
   features you leave out keep their setting.
-- `aft setup --yes` saves the defaults for settings your file does not have yet.
+- `aft setup --yes` (or `-y`) saves defaults for settings not yet present in the settings file.
 
 All three accept `--harness opencode|pi|omp`.
 
@@ -97,6 +101,12 @@ packages aggressively), or when you want to reset the LSP server cache to force 
 download. Targets harness plugin cache, binary cache, downloaded LSP servers, and semantic
 index storage.
 
+**`doctor --profile [<seconds>] [options]`** — Profile a running daemon. Use `--memory`
+to see memory usage or `--writes` to see where the daemon has written data; otherwise it
+samples CPU use.
+The native command is `aft profile [--memory | --writes] [options]` and uses `--seconds`
+instead of a positional duration. Use `--json` for a report or error as one JSON document.
+
 **`doctor --issue`** — Collects a full diagnostic report and sanitizes secrets, your username,
 and home path out of the logs. It always writes the report to `./aft-issue-<timestamp>.md`
 first and prompts you to review it. Only after you confirm does it submit via `gh` (when
@@ -109,7 +119,7 @@ idle for 72 hours, so a long-running session keeps every backup it made, includi
 taken by a large delete. The native binary runs the same command as `aft backups purge`.
 
 ```
-aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--yes] [--json]
+aft backups purge [options]
 ```
 
 - `--path` selects every backup recorded for that file, or for anything under that directory,
@@ -123,8 +133,8 @@ aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--
 - At least one of `--path` or `--session` is required.
 - Without `--yes` the command is a dry run: it prints what it examined and what it would
   remove (backup stacks, entries, files, bytes, database rows, the sessions affected, and a
-  few sample paths) and removes nothing. With `--yes` it also prints what it removed.
-- `--json` prints the same report as JSON.
+  few sample paths) and removes nothing. With `--yes` (or `-y`) it also prints what it removed.
+- `--json` prints the report as JSON, or a JSON error if no report is available.
 
 The command exits non-zero when any selected backup could not be fully removed and lists
 each one, saying whether undo can still see it or only leftover files remain.
@@ -153,7 +163,7 @@ the old ones, which can take hundreds of gigabytes. AFT does not delete them on 
 this release. The native binary runs the same command as `aft cache prune-legacy`.
 
 ```
-aft cache prune-legacy [--yes]
+aft cache prune-legacy [options]
 ```
 
 - It looks in the AFT storage folder (`AFT_STORAGE_DIR`, or `~/.local/share/cortexkit/aft`)
@@ -169,7 +179,7 @@ aft cache prune-legacy [--yes]
 - Without `--yes` it is a dry run: it lists each folder with its size and the total, and deletes
   nothing. A size that says "at least" comes from a walk that stopped early on a very large
   folder.
-- With `--yes` it first moves each folder into a `.prune-legacy-<time>` folder beside it, on the
+- With `--yes` (or `-y`) it first moves each folder into a `.prune-legacy-<time>` folder beside it, on the
   same disk, and then deletes that folder. A folder that cannot be moved (on Windows, a file in
   it may be open) is skipped and listed with the reason. A symbolic link, a mount point or a
   folder on another disk is never followed or deleted. If a run stops early, the next run

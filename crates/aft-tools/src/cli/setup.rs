@@ -24,19 +24,19 @@ use aft::setup_plan::{
     SETUP_HARNESS_ENV, UNSUPPORTED_PLAN_VERSION,
 };
 
-const USAGE: &str = "usage: aft setup (--plan [--plan-version 1] | --answers <file|-> | --yes) [--harness opencode|pi|omp]";
-
 #[derive(Debug)]
 pub struct SetupError {
     message: String,
     code: i32,
+    show_help: bool,
 }
 
 impl SetupError {
     fn usage(message: impl Into<String>) -> Self {
         Self {
-            message: format!("{}\n{USAGE}", message.into()),
+            message: message.into(),
             code: 2,
+            show_help: true,
         }
     }
 
@@ -44,11 +44,16 @@ impl SetupError {
         Self {
             message: message.into(),
             code: 1,
+            show_help: false,
         }
     }
 
     pub fn exit_code(&self) -> i32 {
         self.code
+    }
+
+    pub fn show_help(&self) -> bool {
+        self.show_help
     }
 }
 
@@ -130,13 +135,20 @@ fn parse_args(args: Vec<OsString>, env_harness: Option<String>) -> Result<Args, 
             return Err(SetupError::usage("--plan-version applies only to --plan"));
         }
         if version.trim() != PLAN_VERSION.to_string() {
-            return Err(SetupError::failed(UNSUPPORTED_PLAN_VERSION));
+            return Err(SetupError {
+                message: format!("{UNSUPPORTED_PLAN_VERSION}: --plan-version must be {PLAN_VERSION}, got {version}"),
+                code: 1,
+                show_help: true,
+            });
         }
     }
     // An explicit selector wins over the invoking adapter's context.
     let harness = harness_flag
         .or_else(|| env_harness.filter(|value| !value.is_empty()))
-        .map(|value| SetupHarness::from_selector(&value).map_err(SetupError::usage))
+        .map(|value| {
+            SetupHarness::from_selector(&value)
+                .map_err(|error| SetupError::usage(format!("--harness: {error}")))
+        })
         .transpose()?;
     Ok(Args {
         mode,
@@ -223,8 +235,11 @@ fn run_with(
     let Some(selections) = selections else {
         let json = serde_json::to_string_pretty(&outcome.plan)
             .map_err(|error| SetupError::failed(format!("could not serialize plan: {error}")))?;
-        report_unknown(stderr, &outcome.unknown_disabled_tools);
         writeln!(stdout, "{json}").map_err(|error| SetupError::failed(error.to_string()))?;
+        stdout
+            .flush()
+            .map_err(|error| SetupError::failed(error.to_string()))?;
+        report_unknown(stderr, &outcome.unknown_disabled_tools);
         return Ok(());
     };
 
@@ -365,7 +380,13 @@ mod tests {
             assert!(stdout.is_empty(), "{args:?}");
         }
         let (result, _, _) = invoke(&fixture, &["--plan", "--plan-version", "2"], None, "");
-        assert_eq!(result.unwrap_err().to_string(), UNSUPPORTED_PLAN_VERSION);
+        let error = result.unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.show_help());
+        assert_eq!(
+            error.to_string(),
+            "unsupported_setup_plan_version: --plan-version must be 1, got 2"
+        );
         assert_eq!(user_text(&fixture), None);
     }
 

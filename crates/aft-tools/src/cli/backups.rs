@@ -28,6 +28,7 @@ const DAEMON_PURGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub struct BackupsError {
     message: String,
     exit_code: i32,
+    report_printed: bool,
 }
 
 impl BackupsError {
@@ -35,6 +36,7 @@ impl BackupsError {
         Self {
             message: message.into(),
             exit_code: 2,
+            report_printed: false,
         }
     }
 
@@ -42,11 +44,16 @@ impl BackupsError {
         Self {
             message: message.into(),
             exit_code: 1,
+            report_printed: false,
         }
     }
 
     pub fn exit_code(&self) -> i32 {
         self.exit_code
+    }
+
+    pub fn report_printed(&self) -> bool {
+        self.report_printed
     }
 }
 
@@ -107,7 +114,7 @@ fn run_with(
 ) -> Result<(), BackupsError> {
     let args = parse_args(args)?;
     if args.help {
-        write_out(output, USAGE)?;
+        write_out(output, &super::help::usage_for("backups purge"))?;
         return Ok(());
     }
     if !storage_dir.is_absolute() {
@@ -132,7 +139,17 @@ fn run_with(
         harness: args.harness,
         dry_run: !args.yes,
     };
-    request.validate().map_err(BackupsError::usage)?;
+    request.validate().map_err(|error| {
+        let error = error
+            .replace(
+                "backups.purge needs a path, a session, or both",
+                "Specify --path, --session, or both",
+            )
+            .replace("session must not be empty", "--session must not be empty")
+            .replace("invalid harness name", "invalid --harness value")
+            .replace("path must be absolute", "--path must be absolute");
+        BackupsError::usage(error)
+    })?;
 
     let (ran_by, report) = purge_through_owner(&request, owner)?;
     if args.json {
@@ -145,10 +162,12 @@ fn run_with(
     if report.is_complete() {
         Ok(())
     } else {
-        Err(BackupsError::failure(format!(
+        let mut error = BackupsError::failure(format!(
             "{} backup stack(s) were not fully removed; they are listed above",
             report.failures.len()
-        )))
+        ));
+        error.report_printed = args.json;
+        Err(error)
     }
 }
 
@@ -171,21 +190,6 @@ fn purge_through_owner(
         ))),
     }
 }
-
-const USAGE: &str = "\
-Usage: aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--yes] [--json]
-
-Remove undo backups early. At least one of --path or --session is required.
-
-  --path <p>      entries recorded for this file, or for anything under this directory
-  --session <id>  entries of one session (with --path: only that session's entries under it)
-  --harness <n>   only this harness's storage namespace (opencode, pi, runner, mcp--..., fed--...)
-  --yes           remove; without it the command only reports what would be removed
-  --json          print the report as JSON
-
-Runs through the AFT daemon when one owns the storage, so its in-memory undo
-state is cleared together with the files and database rows.
-";
 
 fn parse_args(args: Vec<OsString>) -> Result<PurgeArgs, BackupsError> {
     let mut args = args.into_iter();
@@ -239,11 +243,7 @@ fn parse_args(args: Vec<OsString>) -> Result<PurgeArgs, BackupsError> {
             "--yes" | "-y" => parsed.yes = true,
             "--json" => parsed.json = true,
             "--help" | "-h" => parsed.help = true,
-            other => {
-                return Err(BackupsError::usage(format!(
-                    "unknown argument {other:?}\n\n{USAGE}"
-                )))
-            }
+            other => return Err(BackupsError::usage(format!("unknown argument {other:?}"))),
         }
     }
     Ok(parsed)
