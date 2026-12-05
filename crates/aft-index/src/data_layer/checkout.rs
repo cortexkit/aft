@@ -63,8 +63,10 @@ pub mod exactness;
 pub mod exactness_port;
 mod fold;
 mod grammar;
+mod kept_graph;
 mod memory_profile;
 mod recording;
+use recording::{changed_members, same_member, with_changes};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
@@ -1765,6 +1767,7 @@ impl Checkout {
         #[cfg(any(test, feature = "test-support"))]
         crate::disk_full::inject_for_test(self.family.dir(), "publish")
             .map_err(DataError::store)?;
+        let earlier = self.previous_for_keep(started_from.as_ref());
         attempt.publish(
             &mut session,
             &Publication {
@@ -1806,6 +1809,9 @@ impl Checkout {
             .map(|entry| entry.len)
             .sum();
         self.serve_new(snapshot, covered)?;
+        if let Some(earlier) = earlier {
+            self.keep_after_publication(earlier, written);
+        }
         #[cfg(feature = "callgraph-shape-census")]
         _census
             .write_if_requested(
@@ -4186,47 +4192,6 @@ fn next_inputs(
         parses,
         configs,
     })
-}
-
-/// `base` with every change's record in place of the base's.
-fn with_changes(base: &CheckoutState, changes: &BTreeMap<Vec<u8>, Change>) -> CheckoutState {
-    let mut records = base
-        .paths()
-        .iter()
-        .filter(|record| !changes.contains_key(&record.path))
-        .cloned()
-        .collect::<Vec<_>>();
-    records.extend(changes.values().filter_map(|change| change.record.clone()));
-    CheckoutState::new(base.git.clone(), base.conversion, records)
-        .expect("base paths without the changed ones, plus the changed ones")
-        .with_root_of(base)
-}
-
-/// Paths whose member differs between two states of one checkout: added,
-/// removed, or changed in content, kind, mode or link target.
-fn changed_members(before: &CheckoutState, after: &CheckoutState) -> Vec<Vec<u8>> {
-    let same = same_member;
-    let mut changed = BTreeSet::new();
-    for record in before.paths() {
-        match after.get(&record.path) {
-            Some(now) if same(record, now) => {}
-            _ => {
-                changed.insert(record.path.clone());
-            }
-        }
-    }
-    for record in after.paths() {
-        if before.get(&record.path).is_none() {
-            changed.insert(record.path.clone());
-        }
-    }
-    changed.into_iter().collect()
-}
-
-/// Whether two records of one path describe the same member: the same
-/// content, kind, mode and link target, whatever their stat says.
-fn same_member(a: &PathRecord, b: &PathRecord) -> bool {
-    a.kind == b.kind && a.content == b.content && a.mode == b.mode && a.link == b.link
 }
 
 /// A scan's sink that keeps nothing: the scan records each file's content

@@ -1,0 +1,637 @@
+//! A checkout's one earlier graph, copied out of the family while its
+//! source snapshot is leased. Queries only read graphs installed in the
+//! family, where the normal snapshot lease protects them.
+
+use super::refresh::RefreshWork;
+use super::*;
+use crate::data_layer::content;
+use aft_store::family::StateRef;
+use aft_store::segment::{SegmentMeta, SegmentWriter, FORMAT_VERSION};
+use aft_store::WriterIncarnation;
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+
+const GRAPH: &str = "graph.seg";
+const MANIFEST: &str = "manifest";
+const MAGIC: [u8; 8] = *b"AFTKEPT\x01";
+const MAX_STATE_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+mod tests;
+
+struct Slot {
+    dir: PathBuf,
+    pending: PathBuf,
+    _lock: File,
+}
+
+impl Slot {
+    fn lock(parent: &Path, name: &str) -> io::Result<Option<Self>> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parent.join(format!("{name}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                dir: parent.join(name),
+                pending: parent.join(format!("{name}.pending")),
+                _lock: lock,
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        remove_if_present(&self.dir)?;
+        remove_if_present(&self.pending)
+    }
+
+    fn replace(&self, family: &Family, published: &Published) -> Result<(), DataError> {
+        self.remove().map_err(DataError::store)?;
+        fs::create_dir(&self.pending).map_err(DataError::store)?;
+        let result = (|| {
+            let graph = self.pending.join(GRAPH);
+            let mut writer = SegmentWriter::create(
+                &graph,
+                SegmentMeta {
+                    family: family.id(),
+                    segment: SegmentId::new(0),
+                    incarnation: WriterIncarnation::new(published._snapshot.generation().get()),
+                    created_unix_ms: 0,
+                },
+            )
+            .map_err(DataError::store)?;
+            Checkout::project_graph(published, &mut writer)?;
+            let summary = writer.finish().map_err(DataError::store)?;
+            write_manifest(&self.pending, &published.state, summary.len)
+                .map_err(DataError::store)?;
+            fs::rename(&self.pending, &self.dir).map_err(DataError::store)
+        })();
+        if result.is_err() {
+            let _ = self.remove();
+        }
+        result
+    }
+}
+
+fn remove_if_present(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn write_manifest(dir: &Path, state: &CheckoutState, graph_len: u64) -> io::Result<()> {
+    let bytes = state.encode();
+    let temporary = dir.join("manifest.tmp");
+    let mut file = File::create_new(&temporary)?;
+    file.write_all(&MAGIC)?;
+    file.write_all(&FORMAT_VERSION.to_le_bytes())?;
+    file.write_all(&graph_len.to_le_bytes())?;
+    file.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    file.write_all(Digest128::of(&bytes).as_bytes())?;
+    let mut compressed = ZlibEncoder::new(file, Compression::fast());
+    compressed.write_all(&bytes)?;
+    let file = compressed.finish()?;
+    aft_store::sync::sync_all(&file, &temporary)?;
+    drop(file);
+    fs::rename(temporary, dir.join(MANIFEST))
+}
+
+fn read_manifest(dir: &Path) -> io::Result<CheckoutState> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid kept call graph");
+    let mut file = File::open(dir.join(MANIFEST))?;
+    fn field<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    if field(&mut file)? != MAGIC || u16::from_le_bytes(field(&mut file)?) != FORMAT_VERSION {
+        return Err(invalid());
+    }
+    let graph_len = u64::from_le_bytes(field(&mut file)?);
+    let raw_len = u64::from_le_bytes(field(&mut file)?);
+    let digest = Digest128::from_bytes(field(&mut file)?);
+    if raw_len > MAX_STATE_BYTES as u64 || fs::metadata(dir.join(GRAPH))?.len() != graph_len {
+        return Err(invalid());
+    }
+    let mut raw = vec![0; raw_len as usize];
+    let mut compressed = ZlibDecoder::new(file);
+    compressed.read_exact(&mut raw)?;
+    if compressed.read(&mut [0; 1])? != 0 || Digest128::of(&raw) != digest {
+        return Err(invalid());
+    }
+    let state = CheckoutState::decode_payload(&raw).map_err(|_| invalid())?;
+    if !state.has_fragments_for(&content::graph_version(&state)) {
+        return Err(invalid());
+    }
+    Ok(state)
+}
+
+fn keep_root(family: &Family) -> PathBuf {
+    family.dir().join("kept")
+}
+
+pub(super) fn remove_checkout(family: &Family, checkout: CheckoutId) {
+    let parent = keep_root(family);
+    let name = checkout.to_string();
+    if parent.join(&name).is_dir() || parent.join(format!("{name}.pending")).is_dir() {
+        if let Ok(Some(slot)) = Slot::lock(&parent, &name) {
+            let _ = slot.remove();
+        }
+    }
+}
+
+/// Drops the copies before the disk-full policy samples the volume. A
+/// restore holding one of the slots may still be reading its segment.
+pub(super) fn evict(family: &Family) {
+    let parent = keep_root(family);
+    let Ok(entries) = fs::read_dir(&parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if let Ok(Some(slot)) = Slot::lock(&parent, name) {
+                let _ = slot.remove();
+            }
+        }
+    }
+}
+
+impl Checkout {
+    pub(super) fn previous_for_keep(&self, before: Option<&StateRef>) -> Option<Arc<Published>> {
+        self.live
+            .read()
+            .expect("no panics while holding it")
+            .published
+            .as_ref()
+            .filter(|published| {
+                published.graph_built
+                    && published._snapshot.manifest().checkout(self.checkout) == before
+            })
+            .cloned()
+    }
+
+    pub(super) fn keep_after_publication(&self, previous: Arc<Published>, installed: StateRef) {
+        if !previous.graph_built {
+            return;
+        }
+        let dir = self.family.dir().to_path_buf();
+        let id = self.family.id();
+        let root = self.root.clone();
+        let task = move || {
+            let result = (|| {
+                let family = Family::open(&dir, id).map_err(DataError::store)?;
+                let parent = keep_root(&family);
+                fs::create_dir_all(&parent).map_err(DataError::store)?;
+                let Some(slot) = Slot::lock(&parent, &installed.checkout.to_string())
+                    .map_err(DataError::store)?
+                else {
+                    return Ok(());
+                };
+                let is_current = || {
+                    !folder_is_gone(&root)
+                        && family.snapshot().is_ok_and(|snapshot| {
+                            snapshot.manifest().checkout(installed.checkout) == Some(&installed)
+                        })
+                };
+                if is_current() {
+                    slot.replace(&family, &previous)?;
+                    if !is_current() {
+                        slot.remove().map_err(DataError::store)?;
+                    }
+                }
+                Ok::<_, DataError>(())
+            })();
+            if let Err(error) = result {
+                crate::slog_warn!(
+                    "could not keep earlier call graph: root={} {error}",
+                    root.display()
+                );
+            }
+        };
+        if cfg!(test) || cfg!(feature = "test-hooks") {
+            // Offline probes open the store in a fresh process for every step.
+            task();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("aft-kept-graph".into())
+                .spawn(task);
+        }
+    }
+}
+
+/// A stored record key is determined by the content and the current keyed
+/// language. The saved graph must have been produced by the current
+/// extractor and grammar versions before we compare these inputs.
+fn differing(before: &CheckoutState, after: &CheckoutState) -> Vec<Vec<u8>> {
+    let mut before = before.paths().iter().peekable();
+    let mut after = after.paths().iter().peekable();
+    let mut paths = Vec::new();
+    loop {
+        match (before.peek(), after.peek()) {
+            (Some(a), Some(b)) if a.path == b.path => {
+                if a.content != b.content || a.language != b.language {
+                    paths.push(a.path.clone());
+                }
+                before.next();
+                after.next();
+            }
+            (Some(a), Some(b)) if a.path < b.path => {
+                paths.push(before.next().unwrap().path.clone())
+            }
+            (_, Some(_)) => paths.push(after.next().unwrap().path.clone()),
+            (Some(_), None) => paths.push(before.next().unwrap().path.clone()),
+            (None, None) => return paths,
+        }
+    }
+}
+
+pub(super) enum Restore<'a> {
+    Skipped,
+    Applied(UpdateStats),
+    Fallback(EngineUpdate, RefreshWork<'a>, Option<BuildReservation>),
+}
+
+impl Checkout {
+    pub(super) fn try_kept_graph<'a>(
+        &self,
+        served: &Arc<Published>,
+        guard: &'a RefreshMemory,
+        building: Option<&mut DiskWrite<'_>>,
+    ) -> Result<Restore<'a>, DataError> {
+        let parent = keep_root(&self.family);
+        let name = self.checkout.to_string();
+        if !parent.join(&name).is_dir() {
+            return Ok(Restore::Skipped);
+        }
+        let Ok(Some(slot)) = Slot::lock(&parent, &name) else {
+            return Ok(Restore::Skipped);
+        };
+        let kept = match read_manifest(&slot.dir) {
+            Ok(kept) => kept,
+            Err(_) => {
+                let _ = slot.remove();
+                return Ok(Restore::Skipped);
+            }
+        };
+        let (state, text, changes, covered) = {
+            let live = self.live.read().expect("no panics while holding it");
+            let (Some(state), Some(current)) = (&live.state, &live.published) else {
+                return Ok(Restore::Skipped);
+            };
+            if !Arc::ptr_eq(current, served) || live.rescanning {
+                return Ok(Restore::Skipped);
+            }
+            (
+                Arc::clone(state),
+                Arc::clone(&live.text),
+                live.changes.clone(),
+                live.sequence,
+            )
+        };
+        let mut paths = differing(&kept, &state);
+        paths.extend(
+            changes
+                .keys()
+                .filter(|path| kept.skipped_parses().contains_key(*path))
+                .cloned(),
+        );
+        paths.sort_unstable();
+        paths.dedup();
+        if paths.len() >= differing(&served.state, &state).len()
+            || !state.skipped_directories().is_empty()
+            || !kept.skipped_directories().is_empty()
+        {
+            return Ok(Restore::Skipped);
+        }
+        let reservation = if building.is_none() {
+            let Some(reservation) = self.reserve_build() else {
+                return Ok(Restore::Skipped);
+            };
+            Some(reservation)
+        } else {
+            None
+        };
+        self.clear_engine_for_build();
+        let bound = self.bound_states();
+        let graph_path = slot.dir.join(GRAPH);
+        let mut work = RefreshWork {
+            guard: Some(guard),
+            stats: UpdateStats {
+                changed_paths: paths.len(),
+                ..UpdateStats::default()
+            },
+            ..RefreshWork::default()
+        };
+        let restore = |attempt: &mut DiskWrite<'_>| {
+            let Some(mut writer) = self.family.try_write().map_err(DataError::store)? else {
+                return Ok(KeptCommit::Skipped);
+            };
+            if writer.base().checkout(self.checkout)
+                != served._snapshot.manifest().checkout(self.checkout)
+            {
+                return Ok(KeptCommit::Skipped);
+            }
+            let segment = match Segment::open(
+                &graph_path,
+                self.family.id(),
+                &known_sections(),
+                Arc::new(BlockCache::new(16 << 20)),
+            ) {
+                Ok(segment) => Arc::new(segment),
+                Err(_) => {
+                    let _ = slot.remove();
+                    return Ok(KeptCommit::Skipped);
+                }
+            };
+            let snapshot = self.family.snapshot().map_err(DataError::store)?;
+            let base = Arc::new(Published::open(
+                self.root.clone(),
+                served.identity.clone(),
+                kept,
+                vec![segment],
+                snapshot,
+                Arc::clone(&self.memory_epoch),
+            )?);
+            if !base.graph_built {
+                drop(base);
+                let _ = slot.remove();
+                return Ok(KeptCommit::Skipped);
+            }
+            let mut budget = RefreshBudget::new(
+                base.graph.parsed_files().count(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
+            if let Err(limit) = budget.check_changed(paths.len()) {
+                return Ok(KeptCommit::Fallback(EngineUpdate::Cold(limit)));
+            }
+            let gaps = base
+                .state
+                .skipped_parses()
+                .iter()
+                .filter(|(path, _)| paths.binary_search(path).is_err())
+                .map(|(path, reason)| (path.clone(), reason.clone()))
+                .collect();
+            let state = Arc::new(
+                state
+                    .as_ref()
+                    .clone()
+                    .with_skipped_parses(gaps)
+                    .map_err(DataError::store)?,
+            );
+            let pending = if paths.is_empty() {
+                BTreeMap::new()
+            } else {
+                let Some(pending) =
+                    self.kept_changes(&base.state, &state, &changes, &paths, covered)?
+                else {
+                    return Ok(KeptCommit::Skipped);
+                };
+                pending
+            };
+            let mut engine = None;
+            if !pending.is_empty() {
+                work.stored = self.family_records().unwrap_or_default();
+                let update = self.update_engine(
+                    &mut engine,
+                    &base,
+                    &state,
+                    &pending,
+                    &mut budget,
+                    &mut work,
+                )?;
+                if !matches!(update, EngineUpdate::Applied(_)) {
+                    return Ok(KeptCommit::Fallback(update));
+                }
+            }
+            let graph = writer.copy_segment(&graph_path).map_err(DataError::store)?;
+            let mut delta = writer.create_segment().map_err(DataError::store)?;
+            self.write_kept_text(delta.writer(), &text, &changes)?;
+            let (state, fragments) = match &engine {
+                Some(engine) => (
+                    &engine.live.inputs.state,
+                    write_kept_changes(delta.writer(), engine, &pending)?,
+                ),
+                None => (state.as_ref(), BTreeMap::new()),
+            };
+            let delta = writer.finish_segment(delta).map_err(DataError::store)?;
+            let per_path = state
+                .paths()
+                .iter()
+                .map(|record| {
+                    std::str::from_utf8(&record.path)
+                        .ok()
+                        .and_then(|path| fragments.get(path))
+                        .map(|key| key.digest())
+                        .or_else(|| {
+                            base.state.position(&record.path).and_then(|old| {
+                                let before = &base.state.paths()[old];
+                                let removed = engine.as_ref().is_some_and(|engine| {
+                                    std::str::from_utf8(&record.path)
+                                        .is_ok_and(|path| engine.refreshed.removed.contains(path))
+                                });
+                                (!removed
+                                    && before.content == record.content
+                                    && before.language == record.language)
+                                    .then(|| base.state.fragment(old))
+                                    .flatten()
+                            })
+                        })
+                })
+                .collect();
+            let state = state
+                .clone()
+                .with_fragments_for(per_path, &content::graph_version(state))
+                .map_err(DataError::store)?;
+            let installed = writer
+                .write_checkout_state(self.checkout, &state)
+                .map_err(DataError::store)?;
+            let unneeded = self.unneeded(&state, true, &bound)?;
+            attempt.commit_delta(
+                writer,
+                &Publication {
+                    add_segments: vec![graph, delta],
+                    remove_segments: unneeded.segments,
+                    states: vec![installed],
+                    retire_checkouts: unneeded.checkouts,
+                },
+            )?;
+            drop(engine);
+            drop(base);
+            let _ = slot.remove();
+            let snapshot = self.family.snapshot().map_err(DataError::store)?;
+            self.serve_new(snapshot, covered)?;
+            Ok(KeptCommit::Published(installed))
+        };
+        let result = if let Some(attempt) = building {
+            restore(attempt)
+        } else {
+            self.disk_write_attempt(WriteClass::Large, restore)
+        }?;
+        drop(slot);
+        Ok(match result {
+            KeptCommit::Skipped => Restore::Skipped,
+            KeptCommit::Published(installed) => {
+                self.keep_after_publication(Arc::clone(served), installed);
+                Restore::Applied(work.stats)
+            }
+            KeptCommit::Fallback(fallback) => Restore::Fallback(fallback, work, reservation),
+        })
+    }
+
+    fn kept_changes(
+        &self,
+        base: &CheckoutState,
+        state: &CheckoutState,
+        served: &BTreeMap<Vec<u8>, Change>,
+        paths: &[Vec<u8>],
+        sequence: u64,
+    ) -> Result<Option<BTreeMap<Vec<u8>, Change>>, DataError> {
+        let missing: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                !served.contains_key(*path)
+                    && state
+                        .get(path)
+                        .is_some_and(|record| !record.language.is_empty())
+            })
+            .cloned()
+            .collect();
+        let mut read = if missing.is_empty() {
+            HashMap::new()
+        } else {
+            let sink = ChangeSink::default();
+            scan_paths(&self.root, &self.layer.policy, base, &missing, &sink)
+                .map_err(|error| DataError::Scan(error.to_string()))?;
+            sink.finish()
+        };
+        let mut changes = BTreeMap::new();
+        for path in paths {
+            if let Some(change) = served.get(path) {
+                changes.insert(path.clone(), change.clone());
+                continue;
+            }
+            let record = state.get(path).cloned();
+            let content = match record.as_ref() {
+                Some(record) if !record.language.is_empty() => {
+                    let Some(bytes) = read
+                        .remove(path)
+                        .filter(|bytes| ContentKey::of(bytes) == record.content)
+                    else {
+                        // The file changed again while we were reading it. Do
+                        // not pair its new bytes with the captured state.
+                        return Ok(None);
+                    };
+                    ChangeContent::recorded(record, bytes)
+                }
+                _ => ChangeContent::nothing(),
+            };
+            changes.insert(
+                path.clone(),
+                Change {
+                    sequence,
+                    record,
+                    content,
+                },
+            );
+        }
+        Ok(Some(changes))
+    }
+
+    fn write_kept_text(
+        &self,
+        writer: &mut SegmentWriter,
+        text: &TextOverlay,
+        changes: &BTreeMap<Vec<u8>, Change>,
+    ) -> Result<(), DataError> {
+        let mut units = TextSectionsBuilder::new();
+        if self.planes.text {
+            let mut seen = HashSet::new();
+            for (path, change) in changes {
+                let Some(record) = change
+                    .record
+                    .as_ref()
+                    .filter(|record| seen.insert(record.content))
+                else {
+                    continue;
+                };
+                let size = record.stat.size;
+                match text.get(path) {
+                    Some(OverlayEntry::Content(trigrams)) => {
+                        units.add_indexed(record.content, size, trigrams)
+                    }
+                    Some(OverlayEntry::Unindexed) if record.kind == PathKind::Binary => {
+                        units.add_unindexed(record.content, size, TextStatus::Binary);
+                    }
+                    Some(OverlayEntry::Unindexed)
+                        if record.kind == PathKind::Large
+                            || (record.kind == PathKind::Text
+                                && size > self.layer.policy.max_indexed_len) =>
+                    {
+                        units.add_unindexed(record.content, size, TextStatus::Oversize);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        units.write(writer).map_err(DataError::store)
+    }
+}
+
+enum KeptCommit {
+    Skipped,
+    Published(StateRef),
+    Fallback(EngineUpdate),
+}
+
+fn write_kept_changes(
+    writer: &mut SegmentWriter,
+    engine: &GraphEngine,
+    changes: &BTreeMap<Vec<u8>, Change>,
+) -> Result<BTreeMap<String, FragmentKey>, DataError> {
+    let mut records = ContentSectionsBuilder::new();
+    for change in changes.values() {
+        let Some(record) = &change.record else {
+            continue;
+        };
+        if let Extracted::Parse(_, _, stored)
+        | Extracted::Config(_, stored)
+        | Extracted::Markers(stored) = change.content.get()
+        {
+            records.add_encoded(
+                content::record_key(record.content, &record.language),
+                Arc::clone(stored),
+            );
+        }
+    }
+    let inputs = &engine.live.inputs;
+    let no_records = HashMap::new();
+    let mut sections = SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
+    let mut touched: BTreeSet<_> = engine.refreshed.replaced.keys().cloned().collect();
+    touched.extend(engine.live.refiled());
+    for file in touched {
+        if let Some(resolution) = inputs
+            .parses
+            .key(&file)
+            .and_then(|key| engine.live.resolved.encoded(&file, &key))
+        {
+            sections.add(inputs, &file, &resolution.decode(&file))?;
+        }
+    }
+    let failures = engine.published.graph.failures();
+    if !failures.is_empty() {
+        return Err(DataError::Damaged(format!(
+            "reading the kept call graph failed: {}",
+            failures.join("; ")
+        )));
+    }
+    sections.finish(writer, None)
+}

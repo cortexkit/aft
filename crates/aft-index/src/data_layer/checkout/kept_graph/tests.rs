@@ -1,0 +1,174 @@
+use super::*;
+use crate::data_layer::checkout::composed_checks::{candidates_for, family, write};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    store: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            store: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn bind(&self) -> Checkout {
+        Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            self.store.path(),
+            family(),
+            self.root.path(),
+        )
+        .unwrap()
+    }
+
+    fn a(&self) {
+        let _ = fs::remove_file(self.root.path().join("b.ts"));
+        write(self.root.path(), "api.ts", "export function alpha() {}\n");
+        write(
+            self.root.path(),
+            "a.ts",
+            "import {alpha} from './api'; alpha();\n",
+        );
+        write(
+            self.root.path(),
+            "shared.ts",
+            "export function sharedBefore() {}\n",
+        );
+    }
+
+    fn b(&self) {
+        fs::remove_file(self.root.path().join("a.ts")).unwrap();
+        write(self.root.path(), "api.ts", "export function beta() {}\n");
+        write(
+            self.root.path(),
+            "b.ts",
+            "import {beta} from './api'; beta();\n",
+        );
+        self.advance_a();
+    }
+
+    fn advance_a(&self) {
+        write(
+            self.root.path(),
+            "shared.ts",
+            "export function sharedAfter() {}\n",
+        );
+    }
+
+    fn cold_switch(&self) -> Checkout {
+        self.a();
+        let checkout = self.bind();
+        checkout.build().unwrap();
+        self.b();
+        checkout.build().unwrap();
+        assert!(self.kept_dir(&checkout).join(GRAPH).is_file());
+        checkout
+    }
+
+    fn kept_dir(&self, checkout: &Checkout) -> PathBuf {
+        keep_root(&checkout.family).join(checkout.checkout.to_string())
+    }
+
+    fn graph(&self, checkout: &Checkout) -> Vec<(Vec<u8>, Option<Digest128>, Option<String>)> {
+        let view = checkout.view().unwrap();
+        let published = &view.published;
+        published
+            .state
+            .paths()
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let file = std::str::from_utf8(&record.path).unwrap();
+                (
+                    record.path.clone(),
+                    published.state.fragment(index),
+                    published.graph.fragment_digest(file).unwrap(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn kept_graph_exact_restore_swaps_roles_without_resolution_after_restart() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let branch_b = fixture.graph(&checkout);
+    drop(checkout);
+
+    fixture.a();
+    let checkout = fixture.bind();
+    let before = source_work_for_test(fixture.root.path());
+    let restored = checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(!restored.cold_build);
+    assert_eq!(restored.changed_paths, 0);
+    assert_eq!(
+        source_work_for_test(fixture.root.path()).resolutions,
+        before.resolutions
+    );
+    let view = checkout.view().unwrap();
+    assert_eq!(candidates_for(&view, "alpha"), ["a.ts", "api.ts"]);
+    assert!(candidates_for(&view, "beta").is_empty());
+    let prior = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
+    assert!(prior.get(b"b.ts").is_some());
+    drop(checkout);
+
+    fixture.b();
+    let checkout = fixture.bind();
+    assert_eq!(
+        checkout.refresh_callgraph().unwrap().unwrap().changed_paths,
+        0
+    );
+    assert_eq!(fixture.graph(&checkout), branch_b);
+}
+
+#[test]
+fn kept_graph_near_restore_resolves_only_the_difference_and_matches_cold() {
+    let fixture = Fixture::new();
+    drop(fixture.cold_switch());
+    fixture.a();
+    fixture.advance_a();
+    let checkout = fixture.bind();
+    let result = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(result.changed_paths, 1);
+    assert!(!result.cold_build);
+    assert_eq!(checkout.changed_paths(), 0);
+    let store = tempfile::tempdir().unwrap();
+    let cold = Checkout::bind(
+        Arc::new(DataLayer::new(8 << 20, 2)),
+        store.path(),
+        family(),
+        fixture.root.path(),
+    )
+    .unwrap();
+    cold.build().unwrap();
+    assert_eq!(fixture.graph(&checkout), fixture.graph(&cold));
+}
+
+#[test]
+fn kept_graph_disk_cleanup_keeps_a_locked_copy_and_respects_reader_leases() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let held = checkout.view().unwrap();
+    let dir = fixture.kept_dir(&checkout);
+    let slot = Slot::lock(&keep_root(&checkout.family), &checkout.checkout.to_string())
+        .unwrap()
+        .unwrap();
+    evict(&checkout.family);
+    assert!(dir.join(GRAPH).is_file());
+    drop(slot);
+    evict(&checkout.family);
+    assert!(!dir.exists());
+    fixture.a();
+    checkout.build().unwrap();
+    evict(&checkout.family);
+    assert!(held
+        .published
+        .graph
+        .fragment_digest("b.ts")
+        .unwrap()
+        .is_some());
+}
