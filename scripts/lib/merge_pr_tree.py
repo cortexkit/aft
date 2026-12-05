@@ -49,6 +49,9 @@ class Trial:
         info = pull(self.repo, self.pr, self.head)
         if info["base"]["ref"] != self.base or info["state"] != "open":
             raise ValueError(f"PR #{self.pr} was retargeted or closed while preparing the trial merge")
+        # This path does not call GitHub's PR merge mutation, which rejects drafts.
+        if info["draft"]:
+            raise ValueError(f"PR #{self.pr} is a draft; mark it ready before testing a trial merge")
 
     def prepare(self, refuse_keywords):
         self.check_pull()

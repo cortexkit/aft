@@ -43,8 +43,10 @@ def commits():
     return [{'sha': oid, 'commit': {'message': g('show', '-s', '--format=%B', oid)}} for oid in oids]
 def pr():
     return {'number': 7, 'state': 'closed' if s.get('merged') else 'open',
+            'draft': s.get('draft', False),
             'merged_at': now() if s.get('merged') else None, 'merge_commit_sha': s.get('merge_oid'),
-            'head': {'sha': head(), 'ref': s['branch'], 'repo': {'full_name': s.get('source_repo', repo)}},
+            'head': {'sha': head(), 'ref': s['branch'], 'label': s.get('head_label', 'example:'+s['branch']),
+                     'repo': {'full_name': s.get('source_repo', repo)}},
             'base': {'ref': s.get('pr_base', 'main'), 'repo': {'full_name': repo}}}
 if s.get('release_pr_unreadable'):
     raise SystemExit('HTTP 503: GitHub unavailable')
@@ -668,6 +670,13 @@ class ClosingKeywordTests(PRFixture):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_generated_merge_subject_is_checked_with_pr_text(self):
+        self.write_state(head_label="example:fixes", title="#6")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED - closing keyword in PR #7 merge message", result.stderr)
+        self.assertEqual(self.merges(), [])
+
 
 class MergedTreeTests(PRFixture):
     def setUp(self):
@@ -774,6 +783,15 @@ with pathlib.Path(os.environ['PR_TEST_STATE']).with_suffix('.calls').open('a') a
         result = self.merge()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("merged-tree CI cannot bypass enabled queue protection", result.stderr)
+        self.assert_cleaned()
+
+    def test_draft_refuses_before_creating_trial_branch(self):
+        self.write_state(draft=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PR #7 is a draft", result.stderr)
+        self.assertNotIn("pushed trial merge", result.stdout)
+        self.assertFalse(any("event=push" in " ".join(call["args"]) for call in self.calls()))
         self.assert_cleaned()
 
 

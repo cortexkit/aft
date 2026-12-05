@@ -157,15 +157,24 @@ def check_message(value, where):
         raise ValueError(f"closing keyword in {where}: {match.group()!r}")
 
 
-def check_pr_messages(repo, pr, head):
+def check_pr_messages(repo, pr, head, ci_gate, merge_method):
     info = pull(repo, pr, head)
     title = info["title"]
     body = info["body"] if info["body"] is not None else ""
     check_message(title, f"PR #{pr} title")
     check_message(body, f"PR #{pr} description")
-    # GitHub can derive the merge/squash message from the title, description
-    # or commits. Check the combined form as well as each source on its own.
-    check_message(f"{title}\n\n{body}", f"PR #{pr} merge message")
+    if ci_gate == "head":
+        # GitHub can derive the merge/squash message from the title, description
+        # or commits. Check the combined form as well as each source on its own.
+        check_message(f"{title}\n\n{body}", f"PR #{pr} merge message")
+        label = info["head"].get("label")
+        if label and merge_method == "merge":
+            # A regular merge can prefix its message with the source branch.
+            # Check that prefix together with the text GitHub can place after it.
+            source = label.replace(":", "/", 1)
+            subject = f"Merge pull request #{pr} from {source}"
+            for text in (title, body):
+                check_message(f"{subject}\n\n{text}", f"PR #{pr} merge message")
     commits = pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")
     if (len(commits) != info["commits"] or not commits or commits[-1]["sha"] != head
             or len({commit["sha"] for commit in commits}) != len(commits)):
