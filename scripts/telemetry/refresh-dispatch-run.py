@@ -18,6 +18,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--owners", action="store_true", help="trace owner labels; skip the cold comparisons")
+    parser.add_argument("--trace-case", action="append", default=[], help="also run an owner trace for this case")
     args = parser.parse_args()
     fixture = args.fixture.resolve()
     root = fixture / "checkout"
@@ -25,12 +26,12 @@ def main():
     probe = [args.binary.resolve(), "--ignored", "--nocapture", "--exact",
              "data_layer::checkout::refresh_cost_measure::dispatch::measure_dispatch_refresh"]
 
-    def run(operation, store, label, paths=None):
+    def run(operation, store, label, paths=None, trace=False):
         env = dict(os.environ, AFT_REFRESH_ROOT=str(root), AFT_REFRESH_STORE=str(store),
                    AFT_REFRESH_THREADS=str(metadata["threads"]), AFT_REFRESH_OPERATION=operation)
         if paths is not None:
             env["AFT_REFRESH_PATHS"] = str(paths)
-        if args.owners and operation == "refresh":
+        if trace:
             env["AFT_REFRESH_TRACE_OWNERS"] = "1"
         log = fixture / f"{label}.log"
         print(f"Starting {label}; deadline 1500 s", flush=True)
@@ -68,11 +69,17 @@ def main():
                 git("checkout", "-qf", "--detach", metadata["switch_end"])
             else:
                 git("apply", str(fixture / f"{name}.patch"))
-            for operation in ("refresh",) if args.owners else ("refresh", "cold"):
-                label = f"{name}-{operation}"
+            operations = [("refresh", args.owners)]
+            if not args.owners:
+                operations.append(("cold", False))
+                if name in args.trace_case:
+                    operations.append(("refresh", True))
+            for operation, trace in operations:
+                suffix = "-owners" if trace and not args.owners else ""
+                label = f"{name}-{operation}{suffix}"
                 store = fixture / label
                 copy_store(initial, store)
-                run(operation, store, label, fixture / f"{name}.paths")
+                run(operation, store, label, fixture / f"{name}.paths", trace=trace)
                 shutil.rmtree(store)
         shutil.rmtree(initial)
 

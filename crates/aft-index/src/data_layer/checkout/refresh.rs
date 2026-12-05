@@ -488,21 +488,22 @@ impl Checkout {
                         guard.file()?;
                         let _label = carry.enter();
                         let (Some(resolution), Some((key, parse))) =
-                            (resolved.get(file), parses.get(file))
+                            (resolved.read(file), parses.read(file))
                         else {
                             return Ok(None);
                         };
-                        let slice = FileSlice::build_checked(file, key, parse, resolution, guard)?;
-                        let Some(resolution) = resolved.encoded(file, key) else {
+                        let slice =
+                            FileSlice::build_checked(file, &key, &parse, &resolution, guard)?;
+                        let Some(resolution) = resolved.encoded(file, &key) else {
                             return Ok(None);
                         };
                         let refreshed = RefreshedFile {
                             resolution,
                             parse: (graph.record_key_of(file) != Some(key.as_str()))
-                                .then(|| Arc::clone(parse)),
+                                .then_some(parse),
                         };
                         Ok(Some((
-                            PreparedSlice::of(&slice, key, &cached_as),
+                            PreparedSlice::of(&slice, &key, &cached_as),
                             refreshed,
                         )))
                     })

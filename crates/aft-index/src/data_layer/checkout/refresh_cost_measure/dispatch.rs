@@ -45,9 +45,10 @@ fn measure_dispatch_refresh() {
                 timed(|| !stats.cold_build && checkout.publish_changes().unwrap().is_some());
             assert!(published || stats.cold_build);
             let counts = checkout.refresh_counts();
+            let (evictions, recomputed) = aft_base::alloc_trace::refresh_probe::memo_counts();
             let admissions = RECORD.lock().unwrap().take().unwrap();
             eprintln!(
-                "DISPATCH {operation}: {time} cold_build={} published={published} guard_fallbacks={} record_paths={} record=({record}) publish=({publish}) {}",
+                "DISPATCH {operation}: {time} cold_build={} published={published} guard_fallbacks={} evictions={evictions} recomputed={recomputed} record_paths={} record=({record}) publish=({publish}) {}",
                 stats.cold_build,
                 counts.guard_fallbacks,
                 paths.len(),
