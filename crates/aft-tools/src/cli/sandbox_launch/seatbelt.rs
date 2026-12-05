@@ -1950,6 +1950,49 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn home_startup_write_denies_cover_missing_paths_and_symlink_paths() {
+        use crate::cli::sandbox_launch::tests::home_startup_controls;
+        use aft::config::SandboxMode;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let target = base.join("zlogin");
+        std::fs::write(&target, "disposable startup fixture").unwrap();
+        std::os::unix::fs::symlink(&target, home.join(".zlogin")).unwrap();
+        let controls = home_startup_controls(&home);
+
+        for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+            let mut profile = SandboxProfile::build(
+                vec![home.clone()],
+                controls.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                base.clone(),
+            )
+            .unwrap();
+            profile.mode = mode;
+            let source = render_profile(&profile.canonicalize_for_launch().unwrap()).unwrap();
+            for path in controls.iter().chain([&target]) {
+                let filter = if mode == SandboxMode::Standard {
+                    relaxed_filter(path, false).unwrap()
+                } else {
+                    format!("(subpath \"{}\")", escape_path(path).unwrap())
+                };
+                let rule = format!("(deny file-write* {filter})");
+                assert!(source.lines().any(|line| line == rule), "{mode}: {rule}");
+            }
+            assert!(!home.join(".bash_login").exists());
+            assert!(!home.join(".config/autostart").exists());
+        }
+    }
+
     #[test]
     fn relaxed_nested_checkout_ancestors_are_immutable_without_denying_own_contents() {
         let root = tempfile::tempdir().unwrap();

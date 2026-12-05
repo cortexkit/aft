@@ -2150,7 +2150,7 @@ fn build_native_profile(
             // a writable subtree. Landlock cannot subtract paths that way.
             let denies = configured_shell_read_denies(ctx, &env_home)?;
             profile.read_deny.extend(denies.iter().cloned());
-            profile.write_deny.extend(denies);
+            linux_mount_policy::deny_macos_strict_writes(&mut profile, &home, denies);
         }
         if jailed {
             profile.read_deny.extend(canary_dirs.iter().cloned());

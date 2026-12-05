@@ -263,6 +263,7 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
     let credential = root.join("home/cred");
     let read_mask = root.join("other/read");
     let read_only = root.join("other/write");
+    let startup_controls = home_startup_controls(&root.join("home"));
     let deferred = root.join("checkout");
     let cargo = root.join("home/cargo");
     let private = root.join("private/db");
@@ -293,6 +294,7 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
             if mode == SandboxMode::Standard {
                 mounts.read_masks.push(read_mask.clone());
                 mounts.read_only.push(read_only.clone());
+                mounts.read_only.extend(startup_controls.iter().cloned());
                 mounts.deferred_read_only.push(deferred.clone());
                 profile.data_policy.deny.push(private.clone());
                 profile.socket_deny.push(socket.clone());
@@ -306,6 +308,11 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
                     format!("read_only_bind:{}", deferred.display()),
                     format!("socket_deny:{}", socket.display()),
                 ]);
+                expected.extend(
+                    startup_controls
+                        .iter()
+                        .map(|path| format!("read_only_bind:{}", path.display())),
+                );
             } else {
                 profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
             }
@@ -389,6 +396,7 @@ fn bwrap_failures_strict_fallback_enforces_allowlist_and_refuses_mandatory_overl
     seed(&outside);
     let checkout = root.join("checkout");
     let nested = checkout.join("mandatory");
+    let startup_controls = home_startup_controls(&root.join("home"));
     seed(&nested);
     let mut profile = fixture(root, SandboxMode::Strict);
     profile.read_allow = ["/usr", "/lib", "/lib64"]
@@ -403,6 +411,7 @@ fn bwrap_failures_strict_fallback_enforces_allowlist_and_refuses_mandatory_overl
     ] {
         profile.linux_mounts = Some(LinuxMountPolicy {
             credential_masks: vec![outside.clone()],
+            read_only: startup_controls.to_vec(),
             fallback_write_deny: vec![outside.clone()],
             ..Default::default()
         });
@@ -447,6 +456,10 @@ for try_access in [lambda: outside.read_bytes(), lambda: outside.write_bytes(b'n
                 && stderr.contains(&format!("mask:{}", outside.display())),
             "{stderr}"
         );
+        for path in &startup_controls {
+            let expected = format!("read_only_bind:{}", path.display());
+            assert!(stderr.contains(&expected), "missing {expected} in {stderr}");
+        }
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "started\n");
         assert!(!marker.exists());
         assert_eq!(fs::read(&fd_contents).unwrap(), b"");

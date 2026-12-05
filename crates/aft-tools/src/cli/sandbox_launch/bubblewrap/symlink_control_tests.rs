@@ -140,25 +140,30 @@ fn bwrap_linked_worktree_git_pointer_file_stays_protected_and_launchable() {
 }
 
 #[test]
-fn bwrap_symlinked_home_dotfile_launches_and_reports_the_replaceable_link() {
+fn bwrap_core_symlinked_home_controls_launch_and_report_replaceable_links() {
     let linked = Linked::new();
     let home = linked.base.join("home");
-    fs::create_dir(&home).unwrap();
-    let gitconfig = home.join(".gitconfig");
-    symlink(linked.outside.join("config"), &gitconfig).unwrap();
-    let snapshot = take(&linked.profile(SandboxMode::Standard, vec![gitconfig.clone()])).unwrap();
-    assert_eq!(
-        snapshot.mounts[&linked.outside.join("config")],
-        Mount::ReadOnly
-    );
-    assert!(
-        snapshot.unenforced.contains(&format!(
-            "control_symlink_replaceable_on_bwrap:{}",
-            gitconfig.display()
-        )),
-        "{:?}",
-        snapshot.unenforced
-    );
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let pairs = [
+        (home.join(".gitconfig"), linked.outside.join("config")),
+        (home.join(".zlogin"), linked.outside.join("config")),
+        (home.join(".config/fish"), linked.outside.join("hooks")),
+    ];
+    for (link, target) in &pairs {
+        symlink(target, link).unwrap();
+    }
+    let controls = pairs
+        .iter()
+        .map(|(link, _)| link.clone())
+        .collect::<Vec<_>>();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let snapshot = take(&linked.profile(mode, controls.clone())).unwrap();
+        for (link, target) in &pairs {
+            assert_eq!(snapshot.mounts[target], Mount::ReadOnly, "{mode}: {link:?}");
+            let report = format!("control_symlink_replaceable_on_bwrap:{}", link.display());
+            assert!(snapshot.unenforced.contains(&report), "{mode}: {report}");
+        }
+    }
 }
 
 #[test]

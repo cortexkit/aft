@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli::sandbox_launch::tests::home_startup_controls;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
@@ -514,6 +515,47 @@ fn bwrap_core_standard_reports_missing_controls_but_not_enforced_store_masks() {
             absent.display()
         )]
     );
+}
+
+#[test]
+fn bwrap_core_home_startup_controls_bind_existing_and_report_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let file = home.join(".zshenv");
+    let folder = home.join(".config/fish");
+    seed(&file);
+    fs::create_dir_all(&folder).unwrap();
+    let controls = home_startup_controls(&home);
+
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = fixture(&base, mode);
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            read_only: controls.to_vec(),
+            ..Default::default()
+        });
+        let snapshot = Snapshot::take(&profile, &std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(snapshot.mounts[&file], Mount::ReadOnly);
+        assert_eq!(snapshot.mounts[&folder], Mount::ReadOnly);
+        let mut expected = Vec::new();
+        for path in controls
+            .iter()
+            .filter(|path| **path != file && **path != folder)
+        {
+            assert!(!snapshot.mounts.contains_key(path), "{mode}: {path:?}");
+            assert!(!path.exists(), "{mode}: {path:?}");
+            expected.push(format!(
+                "standard_control_target_absent_on_bwrap:{}",
+                path.display()
+            ));
+        }
+        expected.sort_unstable();
+        assert_eq!(
+            prepare_inner(profile, &snapshot).unenforced,
+            expected,
+            "{mode}"
+        );
+    }
 }
 
 #[test]

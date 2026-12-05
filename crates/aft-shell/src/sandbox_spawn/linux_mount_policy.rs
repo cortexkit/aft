@@ -33,7 +33,18 @@ pub(super) fn configured_shell_read_denies(
     Ok(denies)
 }
 
-pub(super) fn standard_home_write_denies(home: &Path) -> [PathBuf; 7] {
+const HOME_SESSION_STARTUP_CONTROLS: [&str; 8] = [
+    ".zshenv",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".ssh/rc",
+    ".config/fish",
+    ".config/systemd/user",
+    ".config/autostart",
+];
+
+fn standard_home_write_denies(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     [
         ".zshrc",
         ".zprofile",
@@ -43,7 +54,21 @@ pub(super) fn standard_home_write_denies(home: &Path) -> [PathBuf; 7] {
         ".config/git",
         "Library/LaunchAgents",
     ]
+    .into_iter()
+    .chain(HOME_SESSION_STARTUP_CONTROLS)
     .map(|path| home.join(path))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn deny_macos_strict_writes(
+    profile: &mut SandboxProfile,
+    home: &Path,
+    configured_read_denies: Vec<PathBuf>,
+) {
+    profile.write_deny.extend(configured_read_denies);
+    profile
+        .write_deny
+        .extend(HOME_SESSION_STARTUP_CONTROLS.map(|path| home.join(path)));
 }
 
 #[cfg(target_os = "linux")]
@@ -87,7 +112,7 @@ pub(super) fn strict(
     project_roots: &[PathBuf],
     control_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let mut read_only = standard_home_write_denies(home).to_vec();
+    let mut read_only: Vec<_> = standard_home_write_denies(home).collect();
     let roots = project_roots
         .iter()
         .chain(control_roots)

@@ -777,6 +777,20 @@ fn print_json(value: serde_json::Value) -> Result<(), SandboxLaunchError> {
 mod tests {
     use super::*;
 
+    pub(super) fn home_startup_controls(home: &Path) -> [PathBuf; 8] {
+        [
+            ".zshenv",
+            ".zlogin",
+            ".bash_profile",
+            ".bash_login",
+            ".ssh/rc",
+            ".config/fish",
+            ".config/systemd/user",
+            ".config/autostart",
+        ]
+        .map(|path| home.join(path))
+    }
+
     fn os_args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
