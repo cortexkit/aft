@@ -89,13 +89,14 @@ fn a_copied_segment_can_serve_after_its_source_is_removed() {
     std::fs::copy(family.layout.segment(original), &source).unwrap();
     let copy = session.copy_segment(&source).unwrap();
     assert_ne!(original, copy);
-    session
+    let outcome = session
         .publish(&Publication {
             add_segments: vec![copy],
             remove_segments: vec![original],
             ..Publication::default()
         })
         .unwrap();
+    assert_eq!(outcome.sync, PublishSync::Synced);
     std::fs::remove_file(source).unwrap();
     session.reclaim().unwrap();
     assert!(!family.layout.segment(original).exists());
