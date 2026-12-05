@@ -884,7 +884,7 @@ pub fn use_label_for_fetch(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::context::call_context::current_call_scopes;
 pub(crate) use crate::context::call_context::SecretScopeGuard;
 

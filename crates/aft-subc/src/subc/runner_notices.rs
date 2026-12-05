@@ -1084,8 +1084,10 @@ pub(super) mod test_endpoint {
         key: String,
         pub receiver: std::sync::mpsc::Receiver<Received>,
         pub effects: Arc<AtomicU64>,
+        #[cfg(test)]
         endpoint: Arc<Endpoint>,
     }
+    #[cfg(test)]
     impl Capture {
         pub(super) fn probe_incarnation(&self, daemon: &str, generation: u64) {
             *self.endpoint.probe_incarnation.lock().unwrap() = Some(RunnerIncarnation {
@@ -1188,6 +1190,7 @@ pub(super) mod test_endpoint {
             key,
             receiver,
             effects,
+            #[cfg(test)]
             endpoint,
         }
     }
