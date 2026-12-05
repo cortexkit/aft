@@ -162,7 +162,7 @@ fn bwrap_symlinked_home_dotfile_launches_and_reports_the_replaceable_link() {
 }
 
 #[test]
-fn bwrap_active_symlinked_git_config_refuses_before_the_command_runs() {
+fn bwrap_core_active_symlinked_git_config_refuses_before_the_command_runs() {
     let Some(launcher) = enforcing_launcher() else {
         return;
     };
