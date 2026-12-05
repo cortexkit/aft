@@ -4994,7 +4994,11 @@ mod policy_environment_startup_tests {
         // A Windows checkout may convert line endings to CRLF, so search a
         // copy with LF endings.
         let source = include_str!("main.rs").replace("\r\n", "\n");
-        let (_, main) = source.split_once("\nfn main() {\n").unwrap();
+        // `main` answers help, version, manifest and doctor before handing the
+        // rest of startup to `run`, which builds config and runtime contexts.
+        let (_, main) = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {\n")
+            .unwrap();
         let (main, _) = main.split_once("\n}\n").unwrap();
         let registration = main
             .find("aft::commands::policy_environment::register();")
