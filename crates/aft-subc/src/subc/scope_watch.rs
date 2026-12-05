@@ -274,7 +274,7 @@ impl Drop for Subscription {
     }
 }
 
-pub(super) enum Event {
+pub enum Event {
     Opened(usize, u64),
     Observe(usize, u64, Key),
     Failed(usize, u64, String),
@@ -322,10 +322,10 @@ impl Drop for Shard {
 }
 
 #[derive(Default, serde::Serialize)]
-pub(super) struct Health {
-    pub(super) watches: usize,
-    pub(super) watched: usize,
-    pub(super) polled: usize,
+pub struct Health {
+    pub watches: usize,
+    pub watched: usize,
+    pub polled: usize,
     pub(super) opens: u64,
     pub(super) fallbacks: u64,
     pub(super) descriptions: u64,

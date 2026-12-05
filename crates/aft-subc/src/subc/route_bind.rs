@@ -24,26 +24,26 @@ const _: () = assert!(
 
 #[derive(Debug)]
 pub struct PendingBind {
-    pub(super) ack_publication: Option<a0_egress::AckPublication>,
-    pub(super) bind_root_id: ProjectRootId,
-    pub(super) inserted_new_actor: bool,
-    pub(super) cancelled: bool,
-    pub(super) configure_request_id: String,
-    pub(super) started_at: Instant,
-    pub(super) warned_half_deadline: bool,
+    pub ack_publication: Option<a0_egress::AckPublication>,
+    pub bind_root_id: ProjectRootId,
+    pub inserted_new_actor: bool,
+    pub cancelled: bool,
+    pub configure_request_id: String,
+    pub started_at: Instant,
+    pub warned_half_deadline: bool,
     pub deadline_reported: bool,
-    pub(super) corr: u64,
-    pub(super) ver: u8,
-    pub(super) flags: Flags,
+    pub corr: u64,
+    pub ver: u8,
+    pub flags: Flags,
     /// Exact-job cancellation for the submitted configure: Goodbye and
     /// deadline expiry cancel the executor job operationally (queued jobs are
     /// removed, running configures return at their next checkpoint) instead of
     /// only marking bookkeeping.
-    pub(super) cancellation: crate::executor::JobCancellation,
+    pub cancellation: crate::executor::JobCancellation,
     /// Session that requested this bind. Periodic warnings about the bind run
     /// on the frame loop, which serves every session, so they log inside this
     /// session's scope to carry the right session tag.
-    pub(super) session: Option<String>,
+    pub session: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]

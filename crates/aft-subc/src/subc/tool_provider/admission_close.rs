@@ -4,7 +4,7 @@ use super::{LedgerEdge, LedgerWait};
 use crate::db::{call_ledger as ledger, TrackedConnection};
 use crate::subc::{DispatchPathMetrics, RouteChannel, SubcError, WriterSender};
 
-pub(super) struct Undispatched {
+pub struct Undispatched {
     pub(super) db: Arc<Mutex<TrackedConnection>>,
     pub(super) key: ledger::Key,
     pub(super) event_id: String,

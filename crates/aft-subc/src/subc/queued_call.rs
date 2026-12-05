@@ -75,7 +75,7 @@ pub struct AdmissionWait {
 }
 
 impl AdmissionWait {
-    pub(super) fn from_decoded(decoded: &DecodedFrame, bare_name: &str) -> Self {
+    pub fn from_decoded(decoded: &DecodedFrame, bare_name: &str) -> Self {
         Self {
             route: route_key(decoded.frame.header.channel, decoded.frame.header.epoch),
             corr: decoded.frame.header.corr,

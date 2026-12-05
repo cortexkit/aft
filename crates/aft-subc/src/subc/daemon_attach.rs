@@ -237,10 +237,10 @@ impl fmt::Display for AttachErrorClass {
 
 #[derive(Clone, Copy)]
 pub struct AttachRetryPolicy {
-    pub(super) budget: Duration,
-    pub(super) initial_backoff: Duration,
-    pub(super) max_backoff: Duration,
-    pub(super) jitter_percent: u64,
+    pub budget: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub jitter_percent: u64,
 }
 
 const ATTACH_RETRY_POLICY: AttachRetryPolicy = AttachRetryPolicy {

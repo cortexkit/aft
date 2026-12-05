@@ -164,7 +164,7 @@ impl RootChannels {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl From<HashMap<ProjectRootId, HashSet<RouteChannel>>> for RootChannels {
     fn from(channels: HashMap<ProjectRootId, HashSet<RouteChannel>>) -> Self {
         Self {

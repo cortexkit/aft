@@ -9,6 +9,7 @@ pub mod bash {
 }
 pub use super::super::bash_elicitation::{PendingBashAsk, ReverseCorrKey};
 pub use super::super::bind_reply::send_cached_health_response;
+pub use super::super::consent::held_frame;
 pub mod a0_egress {
     pub use super::super::super::a0_egress::{A0Egress, ControlCompletion, BIND_BUSY_MESSAGE};
 }

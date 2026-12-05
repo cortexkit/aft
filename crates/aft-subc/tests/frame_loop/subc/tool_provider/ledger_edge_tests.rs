@@ -5,7 +5,6 @@
 use super::*;
 use crate::db::call_ledger::{self as ledger, Key, RecordedFrame, State};
 use crate::executor::Lane;
-use crate::subc::*;
 use std::sync::Arc;
 
 fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
@@ -495,7 +494,7 @@ async fn proxy_parses_each_body_at_most_once_and_never_a_flagged_hold() {
     let (actual, mut socket) = tokio::sync::mpsc::channel(8);
     let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
     PROXY_BODY_PARSES.with(|parses| parses.set(0));
-    let hold = consent::held_frame(PROTOCOL_VERSION, route_key(42, 3), 7, control_flags()).unwrap();
+    let hold = held_frame(PROTOCOL_VERSION, route_key(42, 3), 7, control_flags()).unwrap();
     send_reliable_writer_frame(&writer, &metrics, hold, "test")
         .await
         .unwrap();

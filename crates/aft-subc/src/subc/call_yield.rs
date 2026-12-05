@@ -52,7 +52,7 @@ pub(crate) use cortexkit_role_tool_provider::consumer_reads_call_yield_v1 as con
 
 /// The tools whose waiting calls AFT can hand back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum YieldableTool {
+pub enum YieldableTool {
     Bash,
     BashWatch,
 }
@@ -183,7 +183,7 @@ impl YieldAnswer {
 ///
 /// A pending stop keeps the signal alive until it has checked for completion.
 /// Other dead entries are pruned whenever a new watch registers.
-pub(super) struct WatchYields {
+pub struct WatchYields {
     state: Mutex<WatchState>,
     recovery_until: Instant,
 }
@@ -226,7 +226,7 @@ pub(super) struct WatchStop {
 
 impl WatchYields {
     /// A new signal for the watch answering request `corr` on `route`.
-    pub(super) fn register(
+    pub fn register(
         &self,
         route: RouteChannel,
         corr: u64,

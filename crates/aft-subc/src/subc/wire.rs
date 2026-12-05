@@ -86,7 +86,7 @@ impl ToolResponseWriteTrace {
         self.writer_active_at_enqueue = writer_active;
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         self,
         dequeued: std::time::Instant,
         write_started: std::time::Instant,
@@ -1443,7 +1443,7 @@ pub struct ToolResponsePolicy {
     pub(super) tool_result_body: bool,
     pub(super) model_only: bool,
     pub(super) codemode: bool,
-    pub(super) output_scope: Option<Arc<crate::output_store::OutputScope>>,
+    pub output_scope: Option<Arc<crate::output_store::OutputScope>>,
 }
 
 impl ToolResponsePolicy {

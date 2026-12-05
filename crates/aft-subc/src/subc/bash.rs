@@ -57,8 +57,8 @@ impl BashWaitCancel {
 }
 
 pub struct RouteBashCancel {
-    pub(super) token: PersistentCancelSignal,
-    pub(super) active_waits: usize,
+    pub token: PersistentCancelSignal,
+    pub active_waits: usize,
 }
 
 pub(super) struct BashElicitationPlan {
@@ -95,11 +95,12 @@ impl BashDeferredCompletion {
 
     /// The text the caller sees, or `None` for a completion that carries no
     /// result (the call was already answered elsewhere, or cancelled).
+    #[cfg(test)]
     pub(super) fn text_for_test(&self) -> Option<&str> {
         self.result.as_ref().map(|result| result.text.as_str())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(super) fn reply_frame_for_test(
         &self,
         policy: super::wire::ToolResponsePolicy,

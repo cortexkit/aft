@@ -42,8 +42,8 @@ pub const CONFIGURE_TAIL_ADMISSIONS_PER_TICK: usize = 4;
 /// [`ConfigureTailLimits::PRODUCTION`].
 #[derive(Clone, Copy, Debug)]
 pub struct ConfigureTailLimits {
-    pub(super) concurrency: usize,
-    pub(super) admissions_per_tick: usize,
+    pub concurrency: usize,
+    pub admissions_per_tick: usize,
 }
 
 impl ConfigureTailLimits {
@@ -120,7 +120,7 @@ pub struct MaintenanceCompletion {
     pub(super) diagnostics_on_edit: Option<bool>,
     /// A bind the identity retry found ready to replay; the loop submits it
     /// as a route bind of this root.
-    pub identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
+    pub(super) identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +155,7 @@ pub struct MaintenanceJobOutcome {
     /// route loop keeps its own copy of for tool calls.
     diagnostics_on_edit: Option<bool>,
     /// See [`MaintenanceCompletion::identity_replay`].
-    pub(super) identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
+    pub identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
 }
 
 impl RootMeta {

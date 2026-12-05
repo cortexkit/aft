@@ -2075,18 +2075,18 @@ pub struct ReceivedCall {
 }
 
 pub struct LedgerWait {
-    admission: super::AdmissionWait,
-    cancel: super::PersistentCancelSignal,
-    terminal_claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    undispatched: Option<admission_close::Undispatched>,
+    pub admission: super::AdmissionWait,
+    pub cancel: super::PersistentCancelSignal,
+    pub terminal_claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub undispatched: Option<admission_close::Undispatched>,
     /// True once the wait attached to a call that already started
     /// (`Admission::Repeat` on a running row). Route close must not tell it
     /// the tool did not run.
-    attached_repeat: bool,
-    stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
+    pub attached_repeat: bool,
+    pub stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
 }
 
-pub(super) enum LedgerStopOutcome {
+pub enum LedgerStopOutcome {
     Stopped,
     Settled,
 }
@@ -2097,20 +2097,20 @@ pub(super) struct LedgerStop {
 }
 
 pub struct LedgerCall {
-    root: crate::path_identity::ProjectRootId,
-    key: crate::db::call_ledger::Key,
-    shell: bool,
-    detached: bool,
-    detach_ready: Option<tokio::sync::oneshot::Receiver<()>>,
-    expires_at: std::time::Instant,
+    pub root: crate::path_identity::ProjectRootId,
+    pub key: crate::db::call_ledger::Key,
+    pub shell: bool,
+    pub detached: bool,
+    pub detach_ready: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub expires_at: std::time::Instant,
     /// A `tool.withdraw` settled this held call before the frame loop filed
     /// its question; the request is answered `not_started` when it arrives.
-    withdrawn: Option<&'static str>,
+    pub withdrawn: Option<&'static str>,
     /// Set for a `bash` or `bash_watch` call, which `tool.yield` may hand back.
-    yieldable: Option<super::call_yield::YieldableTool>,
+    pub yieldable: Option<super::call_yield::YieldableTool>,
     /// A `tool.yield` was accepted for this call; a repeat answers
     /// `unknown_call`, as the contract asks.
-    yielded: bool,
+    pub yielded: bool,
 }
 
 /// Test-only gate between a keyed call's durable admission and the frame
@@ -2642,7 +2642,7 @@ impl LedgerEdge {
 
     /// A test that holds admission on purpose can't depend on finishing its
     /// checks inside the production wait on a loaded machine.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new_with_yield_admission_wait(
         yield_admission_wait: Duration,
     ) -> (

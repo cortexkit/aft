@@ -2926,7 +2926,7 @@ impl HealthRollupCache {
         )
     }
 
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             dependencies: dependencies::Dependencies::default(),
             origin: Instant::now(),
@@ -3020,7 +3020,7 @@ impl HealthRollupCache {
     }
 
     /// Assemble outside the cache lock. Returns whether the refresh published.
-    pub(super) fn refresh(&self, executor: &Executor, shared_app: &App) -> bool {
+    pub fn refresh(&self, executor: &Executor, shared_app: &App) -> bool {
         #[cfg(test)]
         self.root_details_assembled.store(0, Ordering::Relaxed);
         let rollup = build_health_diagnostic_rollup(self, executor, shared_app);

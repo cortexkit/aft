@@ -49,20 +49,20 @@ impl Drop for Resident {
 }
 
 #[derive(Clone, Default)]
-pub(in crate::subc) struct Lifetime(Option<Arc<Resident>>);
+pub struct Lifetime(Option<Arc<Resident>>);
 
 impl Lifetime {
-    pub(in crate::subc) fn can_ask(&self) -> bool {
+    pub fn can_ask(&self) -> bool {
         self.0.is_some()
     }
 
-    pub(in crate::subc) fn ended(&self) -> bool {
+    pub fn ended(&self) -> bool {
         self.0
             .as_ref()
             .is_some_and(|resident| resident.ended.is_cancelled())
     }
 
-    pub(in crate::subc) async fn wait_for_live(&self) -> bool {
+    pub async fn wait_for_live(&self) -> bool {
         let Some(resident) = self.0.as_ref() else {
             // Without a verified selector, the existing no-ask policy still
             // allows using an already saved folder approval.
@@ -85,7 +85,7 @@ impl Lifetime {
 
 type Epochs = HashMap<u64, (ScopeStamp, Weak<Resident>)>;
 
-struct Group {
+pub struct Group {
     // None means the worker retired. A new admission cannot revive it.
     epochs: parking_lot::Mutex<Option<Epochs>>,
     wake: Arc<Notify>,

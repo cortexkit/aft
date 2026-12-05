@@ -28,7 +28,7 @@ pub type BgSubsBySession =
     HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), HashSet<RouteChannel>>;
 
 #[derive(Default)]
-pub(super) struct ReliableIngressState {
+pub struct ReliableIngressState {
     pub(super) overflowed: AtomicU64,
     pub(super) unrecoverable: AtomicU64,
     completions_missed: AtomicBool,

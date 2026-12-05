@@ -1,32 +1,25 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::ops::Deref;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::context::{App, AppContext, Executor, ProgressSender, RootHealthSnapshot};
-use crate::executor::{JobCancellation, Lane, PreExecutionCancelOutcome};
-use crate::fleet_status::{spawn_fleet_status_dial, FleetStatusClient};
+use crate::context::{App, AppContext, Executor};
+use crate::executor::{JobCancellation, Lane};
+use crate::fleet_status::FleetStatusClient;
 use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
-use crate::run_tool_call::{
-    finish_tool_call_response, prepare_tool_call, run_tool_call, strip_agent_preview_arg_owned,
-    PhaseTrace, ToolCallContext, ToolCallOutcome, ToolCallResult,
-};
-use crate::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};
+use crate::run_tool_call::{PhaseTrace, ToolCallResult};
+use crate::sandbox_spawn::AuthenticatedPrincipal;
 use aft_base::log_ctx;
-use aft_base::subc_fake;
 use aft_engine::bash_background::registry::RouteDeliverySessions;
 use aft_engine::path_identity::ProjectRootId;
 use aft_engine::runtime_drain;
 use aft_subc::subc::run_subc_mode;
-use aft_subc::subc::{manifest, SubcError, SubcLifecycleEvent, SubcTestLifecycleProbe};
-use aft_subc::subc::{run_subc_mode_for_test, run_subc_mode_for_test_with_lifecycle_probe};
+use aft_subc::subc::{SubcError, SubcLifecycleEvent, SubcTestLifecycleProbe};
 use aft_subc::testing::frame_loop::a0_egress::*;
 use aft_subc::testing::frame_loop::health::{
     build_health_report, warn_slow_pending_binds, HealthRollupCache,
@@ -34,36 +27,32 @@ use aft_subc::testing::frame_loop::health::{
 use aft_subc::testing::frame_loop::push::{BgSubsBySession, BgWakePending};
 use aft_subc::testing::frame_loop::queued_call::AdmissionWait;
 use aft_subc::testing::frame_loop::root_presence::{RootPresence, RootPresenceProbe};
-use aft_subc::testing::frame_loop::root_quiesce::{
-    quiesce_connection_roots, quiesce_unbound_root, submit_ignore_rule_load,
-};
+use aft_subc::testing::frame_loop::root_quiesce::{quiesce_connection_roots, quiesce_unbound_root};
 use aft_subc::testing::frame_loop::route_delivery::sync_bg_live_delivery_sessions;
 use aft_subc::testing::frame_loop::wire::*;
 use aft_subc::testing::frame_loop::*;
 use aft_subc::testing::installed_routes::insert_route_channel;
 use aft_subc::testing::{
-    active_tool_call_is_registered, cancel_active_tool_call, cancel_all_active_tool_calls,
-    control_flags, handle_tool_call, principal_id, route_key, ActiveToolCall, ActiveToolCalls,
-    BindTrust, DecodedFrame, DeferredResponseSender, DispatchFn, DispatchPathMetrics,
-    ModuleLoopExit, PendingDeferredSetups, PersistentCancelSignal, QuiescedLsp, ReclaimedRoutes,
-    RequestFrameMeta, RouteChannel, RouteIdentity, RouteIdentityData, HELLO_CORR,
+    active_tool_call_is_registered, cancel_active_tool_call, control_flags, handle_tool_call,
+    route_key, ActiveToolCall, ActiveToolCalls, BindTrust, DecodedFrame, DeferredResponseSender,
+    DispatchFn, DispatchPathMetrics, ModuleLoopExit, PendingDeferredSetups, PersistentCancelSignal,
+    QuiescedLsp, ReclaimedRoutes, RequestFrameMeta, RouteChannel, RouteIdentity, RouteIdentityData,
+    HELLO_CORR,
 };
 use serde_json::{json, Value};
-use subc_protocol::manifest::*;
 use subc_protocol::session::*;
 use subc_protocol::{
-    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal, Priority,
-    RouteTarget, MAX_FRAME_BODY_LEN, PROTOCOL_VERSION,
+    ErrorBody, Flags, Frame, FrameType, Principal, Priority, RouteTarget, MAX_FRAME_BODY_LEN,
+    PROTOCOL_VERSION,
 };
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use subc_transport::{connection_file, read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use aft_subc::testing::{
-    self as consent_fixtures, access_grants, call_policy, codemode, consent, permissions,
-    persistence, readiness, remote_policy, standalone, stop_session,
+    self as consent_fixtures, access_grants, persistence, readiness, remote_policy,
 };
 
 #[path = "../../../../aft/tests/helpers/fake_lsp.rs"]
@@ -97,6 +86,7 @@ mod terminal_lifecycle_tests;
 mod writer_setup_tests;
 
 mod bash {
+    #[cfg(unix)]
     use super::*;
     pub(super) use aft_subc::testing::{bash::*, frame_loop::bash::*};
     #[cfg(unix)]
@@ -105,12 +95,11 @@ mod bash {
 mod drain {
     use super::*;
     pub(super) use aft_subc::testing::{drain::*, frame_loop::drain::*};
-    use std::{collections::BTreeMap, sync::atomic::AtomicU8};
     mod tests;
 }
 mod installed_routes {
     use super::*;
-    pub(super) use aft_subc::testing::{frame_loop::installed_routes::*, installed_routes::*};
+    pub(super) use aft_subc::testing::frame_loop::installed_routes::*;
     mod tests;
 }
 use installed_routes::{
@@ -118,12 +107,12 @@ use installed_routes::{
 };
 mod keepalive {
     use super::*;
-    use crate::tool_progress::Progress;
-    pub(super) use aft_subc::testing::{frame_loop::keepalive::*, keepalive::*};
+    pub(super) use aft_subc::testing::frame_loop::keepalive::*;
+    #[cfg(unix)]
+    pub(super) use aft_subc::testing::keepalive::TestClock;
     mod tests;
 }
 mod lower_hooks {
-    use super::*;
     pub(super) use aft_subc::testing::frame_loop::lower_hooks::*;
     mod call_ledger_recovery_tests;
 }
@@ -135,7 +124,6 @@ mod root_quiesce {
 mod route_census {
     use super::*;
     pub(super) use aft_subc::testing::frame_loop::route_census::*;
-    use std::collections::BTreeMap;
     use subc_protocol::scope::ScopeStamp;
     mod tests;
 }
@@ -163,7 +151,6 @@ mod scope_describe {
 
     mod indexed_scopes {
         use super::*;
-        use aft_subc::testing::frame_loop::scope_describe::indexed_scopes::*;
         mod tests;
     }
     mod remote {
@@ -173,7 +160,6 @@ mod scope_describe {
     }
     mod scope_routes {
         use super::*;
-        use aft_subc::testing::frame_loop::scope_describe::scope_routes::*;
         mod tests;
     }
     #[cfg(unix)]
@@ -183,10 +169,8 @@ mod scope_describe {
 }
 mod tool_provider {
     use super::*;
-    use crate::bash_background::TaskIdentityAuth;
     pub(super) use aft_subc::testing::{frame_loop::tool_provider::*, tool_provider::*};
     use cortexkit_role_tool_provider::errors;
-    use std::{collections::BTreeMap, sync::Mutex};
     mod ledger_edge_tests;
     mod ledger_terminal_tests;
 }

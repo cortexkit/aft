@@ -5,9 +5,9 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RunBudget {
-    deadline: Option<Instant>,
+    pub deadline: Option<Instant>,
     #[cfg(any(test, feature = "test-hooks"))]
-    now_for_test: Option<Instant>,
+    pub now_for_test: Option<Instant>,
 }
 
 impl RunBudget {
