@@ -54,9 +54,6 @@ use notify::RecommendedWatcher;
 use serde::Serialize;
 
 use crate::access_policy::linked_worktree;
-use crate::alert_state::{
-    AcceptedObservationBatch, AcceptedObservationResult, AlertDeltaState, ObservationError,
-};
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
@@ -2709,9 +2706,6 @@ pub struct AppContext {
     /// The omission-preserving source of truth. Legacy projections never enter
     /// this cache, so a cache hit cannot recreate an absent category as zero.
     status_bar_cached: RwLock<StatusBarCache>,
-    /// Authoritative diagnostics observations are retained per session and
-    /// producer. Only explicit observation sources may mutate this state.
-    alert_state: parking_lot::Mutex<AlertDeltaState>,
     repeat_breaker: crate::repeat_state::RepeatBreaker,
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
@@ -3168,7 +3162,6 @@ impl AppContext {
             fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
-            alert_state: parking_lot::Mutex::new(AlertDeltaState::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
             compression_aggregates,
             bash_background,
@@ -3624,16 +3617,6 @@ impl AppContext {
         counts: &StatusBarCountValues,
     ) -> bool {
         self.status_bar_last_emitted.should_emit(session_id, counts)
-    }
-
-    /// Record an atomic batch of complete per-producer diagnostics observations.
-    /// Callers must construct the batch from a source that proved the document
-    /// version; passive count reads have no access to this mutation boundary.
-    pub fn accept_alert_observation_batch(
-        &self,
-        batch: &AcceptedObservationBatch,
-    ) -> Result<Vec<AcceptedObservationResult>, ObservationError> {
-        self.alert_state.lock().accept_batch(batch)
     }
 
     /// Invalidate the status-bar tsconfig-membership cache. Called from the

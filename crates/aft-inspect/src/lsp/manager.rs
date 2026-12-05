@@ -910,10 +910,9 @@ pub struct DrainedLspEvents {
     pub processed: usize,
     pub diagnostics_changed: bool,
     /// Complete snapshots accepted from document-version-verified publishes
-    /// emitted by already-live, quiescent producers. Runtime consumers must
-    /// retain each producer's snapshot until they construct an
-    /// `AcceptedObservation` that records those producer-specific results;
-    /// flattening the snapshots would erase producer ownership.
+    /// emitted by already-live, quiescent producers. Each snapshot keeps its
+    /// producer's identity until consumers finish reading it; flattening the
+    /// snapshots would erase producer ownership.
     pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
     pub has_more: bool,
 }

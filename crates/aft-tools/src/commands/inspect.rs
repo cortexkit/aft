@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
-use crate::alert_state::{AcceptedDiagnosticSnapshot, AcceptedObservationBatch};
+use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
@@ -1638,37 +1638,6 @@ fn refresh_status_bar_counts(ctx: &AppContext, outcomes: &BTreeMap<InspectCatego
     ctx.update_status_bar_todos(todos);
 }
 
-/// A blocking `aft_inspect` may update alert state only from accepted snapshots
-/// whose document versions were verified. Other inspect operations compute
-/// payloads or fleet values and must not update alert state.
-fn record_blocking_inspect_observations(
-    ctx: &AppContext,
-    req: &RawRequest,
-    snapshot: &InspectSnapshot,
-    accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-) {
-    if accepted_snapshots.is_empty() {
-        return;
-    }
-
-    let batch = match AcceptedObservationBatch::from_diagnostic_snapshots(
-        req.session(),
-        &snapshot.project_root,
-        ctx.current_lsp_observations(accepted_snapshots),
-    ) {
-        Ok(batch) => batch,
-        Err(error) => {
-            crate::slog_warn!(
-                "[inspect:diagnostics] omitted duplicate producer observation batch: {error}"
-            );
-            return;
-        }
-    };
-    if let Err(error) = ctx.accept_alert_observation_batch(&batch) {
-        crate::slog_warn!("[inspect:diagnostics] failed to accept observation batch: {error}");
-    }
-}
-
 /// `reports_diagnostics` is false only for a scoped inspect that did not
 /// select diagnostics; every other inspect first waits for the background
 /// applicability walk (see `wait_for_project_applicability_walk`).
@@ -1940,10 +1909,10 @@ fn run_blocking_inspect_body(
         }
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    // A blocking inspection is an explicit diagnostics observation source. Keep
-    // accepted producer snapshots intact until the inspect response is built;
-    // flattened category payloads cannot recover producer ownership.
-    let (accepted_snapshots, indexing_gaps) = match wait_outcome {
+    // The quiescence wait drains accepted producer snapshots as a side effect.
+    // The diagnostics themselves stay in the language-server store, which the
+    // response below reads when it builds the diagnostics payload.
+    let (_, indexing_gaps) = match wait_outcome {
         Ok((snapshots, blocked, gaps)) => {
             if blocked {
                 phase_log.note_blocking_wait();
@@ -1976,7 +1945,6 @@ fn run_blocking_inspect_body(
             phase.complete();
         }
     }
-    let inspect_snapshot = build_snapshot(ctx).ok();
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -2032,9 +2000,6 @@ fn run_blocking_inspect_body(
             )
         }
         Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
-    }
-    if let Some(inspect_snapshot) = inspect_snapshot.as_ref().filter(|_| diagnostics_requested) {
-        record_blocking_inspect_observations(ctx, req, inspect_snapshot, accepted_snapshots);
     }
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
