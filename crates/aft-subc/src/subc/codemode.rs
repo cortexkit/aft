@@ -535,9 +535,9 @@ fn ambiguous_owner(
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectiveSavedPolicy {
-    confined: bool,
-    params: Option<Value>,
-    task_identity: Option<crate::bash_background::TaskIdentity>,
+    pub confined: bool,
+    pub params: Option<Value>,
+    pub task_identity: Option<crate::bash_background::TaskIdentity>,
 }
 
 #[cfg(test)]
