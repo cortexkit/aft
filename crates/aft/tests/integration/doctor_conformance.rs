@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -8,14 +8,18 @@ use chrono::{DateTime, Utc};
 use cortexkit_doctor::{CheckOutput, FindingId, FixClass};
 use cortexkit_doctor_conformance::{Adapter, Outcome};
 
-const FIX_ID: &str = "config.retired_keys";
-const AFT: &str = env!("CARGO_BIN_EXE_aft");
+use crate::test_helpers::aft_binary;
 
-struct DoctorAdapter(FindingId);
+const FIX_ID: &str = "config.retired_keys";
+
+struct DoctorAdapter {
+    fixable_id: FindingId,
+    program: PathBuf,
+}
 
 impl Adapter for DoctorAdapter {
     fn program(&self) -> &Path {
-        Path::new(AFT)
+        &self.program
     }
 
     fn seed(&mut self, data: &Path, config: &Path) -> io::Result<()> {
@@ -23,7 +27,7 @@ impl Adapter for DoctorAdapter {
     }
 
     fn fixable_id(&self) -> Option<&FindingId> {
-        Some(&self.0)
+        Some(&self.fixable_id)
     }
 
     fn non_prompting(&self) -> bool {
@@ -52,7 +56,10 @@ fn seed(data: &Path, config: &Path) -> io::Result<()> {
 
 #[test]
 fn doctor_conformance_kit() {
-    let mut adapter = DoctorAdapter(FindingId::new(FIX_ID).unwrap());
+    let mut adapter = DoctorAdapter {
+        fixable_id: FindingId::new(FIX_ID).unwrap(),
+        program: aft_binary::source_binary(),
+    };
     let results = cortexkit_doctor_conformance::run(&mut adapter);
     let skipped: Vec<_> = results
         .iter()
@@ -78,8 +85,9 @@ fn doctor_documents_map_existing_checks_and_preserve_wire_framing() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     seed(data.path(), config.path()).unwrap();
+    let aft = aft_binary::source_binary();
     let run = |args: &[&str]| {
-        Command::new(AFT)
+        Command::new(&aft)
             .env_clear()
             .env("XDG_DATA_HOME", data.path())
             .env("XDG_CONFIG_HOME", config.path())
