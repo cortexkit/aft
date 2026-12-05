@@ -26,6 +26,9 @@ use aft_store::ids::{Digest128, FamilyId};
 use super::{Checkout, DataLayer};
 use crate::data_layer::refresh_budget::RECORD;
 
+#[cfg(target_os = "linux")]
+mod dispatch;
+
 fn copy_tree(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();

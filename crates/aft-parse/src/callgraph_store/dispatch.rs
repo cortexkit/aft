@@ -3493,22 +3493,28 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
             return answer.resolved.clone();
         }
         let outer = self.resolver.take_dependencies();
-        let resolved = if key.static_receiver.is_some() {
-            if let Some(answer) = self.resolver.resolve_static(file, site) {
-                std::sync::Arc::new(answer)
+        let resolved = {
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            let _owner = aft_base::alloc_trace::refresh_probe::owner(
+                aft_base::alloc_trace::refresh_probe::Owner::Answer,
+            );
+            if key.static_receiver.is_some() {
+                if let Some(answer) = self.resolver.resolve_static(file, site) {
+                    std::sync::Arc::new(answer)
+                } else {
+                    let mut fallback = key.clone();
+                    fallback.static_receiver = None;
+                    fallback.scope = self
+                        .resolver
+                        .lookup(file)
+                        .expect("resolved file has facts")
+                        .language
+                        .clone();
+                    self.resolve_key(file, site, fallback)
+                }
             } else {
-                let mut fallback = key.clone();
-                fallback.static_receiver = None;
-                fallback.scope = self
-                    .resolver
-                    .lookup(file)
-                    .expect("resolved file has facts")
-                    .language
-                    .clone();
-                self.resolve_key(file, site, fallback)
+                std::sync::Arc::new(self.resolver.resolve_nonstatic(file, site))
             }
-        } else {
-            std::sync::Arc::new(self.resolver.resolve_nonstatic(file, site))
         };
         let dependencies = self.resolver.take_dependencies();
         {
@@ -3519,6 +3525,10 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
         // Large projects can have almost one distinct receiver expression per
         // site. Retain the hot set, not every answer for the whole manifest.
         if self.resolved.borrow().len() < 4096 {
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            let _owner = aft_base::alloc_trace::refresh_probe::owner(
+                aft_base::alloc_trace::refresh_probe::Owner::Memo,
+            );
             self.resolved.borrow_mut().insert(
                 key,
                 MemoizedResolution {
