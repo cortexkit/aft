@@ -93,12 +93,12 @@ pub struct ModuleDrainWindow {
 }
 
 impl ModuleDrainWindow {
-    pub(super) fn begin(&self, until: Instant) {
+    pub fn begin(&self, until: Instant) {
         *self.lock() = Some(until);
     }
 
     /// True while the drain window is open.
-    pub(super) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.lock().is_some_and(|until| Instant::now() < until)
     }
 
@@ -129,11 +129,11 @@ impl BashHoldPhase {
     /// opens. A call in one of these phases will answer shortly after the
     /// release step without anything else acting on it. A call still spawning
     /// has not reached that loop yet, so it is not counted as detaching.
-    fn detaches_on_drain(self) -> bool {
+    pub fn detaches_on_drain(self) -> bool {
         matches!(self, Self::Foreground | Self::Block | Self::Wait)
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Spawning => "bash:spawning",
             Self::Foreground => "bash:foreground",
@@ -168,7 +168,7 @@ pub struct BashCallClaim {
 impl BashCallClaim {
     /// Reserves the answer for deadline handoff. Queued polls must not finalize
     /// a second result after the handoff has observed and answered the call.
-    pub(super) fn claim_for_deadline_handoff(&self) -> bool {
+    pub fn claim_for_deadline_handoff(&self) -> bool {
         self.state
             .compare_exchange(
                 CLAIM_UNCLAIMED,
@@ -182,7 +182,7 @@ impl BashCallClaim {
     /// Reserves the caller's single terminal response for a ready executor result.
     /// The task-state and registry locks, storage writes and status formatting
     /// have already finished, so a blocked job cannot prevent the deadline reply.
-    pub(super) fn try_claim_for_wait_task(&self) -> bool {
+    pub fn try_claim_for_wait_task(&self) -> bool {
         self.state
             .compare_exchange(
                 CLAIM_UNCLAIMED,
@@ -196,7 +196,7 @@ impl BashCallClaim {
     /// Claims the call for its wait task. True when the wait task owns the
     /// answer (it just claimed it, or had already); false when the module loop
     /// answered, in which case the wait task must stop without a frame.
-    pub(super) fn claim_for_wait_task(&self) -> bool {
+    pub fn claim_for_wait_task(&self) -> bool {
         match self.state.compare_exchange(
             CLAIM_UNCLAIMED,
             CLAIM_WAIT_TASK,
@@ -208,7 +208,7 @@ impl BashCallClaim {
         }
     }
 
-    fn claim_for_module_loop(&self) -> bool {
+    pub fn claim_for_module_loop(&self) -> bool {
         let claimed = self
             .state
             .compare_exchange(
@@ -453,7 +453,7 @@ impl HeldBashCalls {
     }
 
     /// Starts tracking a call and returns the claim its wait task must honour.
-    pub(super) fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
+    pub fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
         let claim = Arc::new(BashCallClaim::default());
         self.insert_claim(route, corr, claim.clone());
         claim
@@ -573,7 +573,7 @@ impl HeldBashCalls {
             .collect()
     }
 
-    pub(super) fn record_keepalive(
+    pub fn record_keepalive(
         &self,
         route: RouteChannel,
         corr: u64,
@@ -584,7 +584,7 @@ impl HeldBashCalls {
         }
     }
 
-    pub(super) fn try_keepalive(
+    pub fn try_keepalive(
         &self,
         route: RouteChannel,
         corr: u64,
@@ -621,7 +621,7 @@ impl HeldBashCalls {
         }
     }
 
-    pub(super) fn set_phase(&self, route: RouteChannel, corr: u64, phase: BashHoldPhase) {
+    pub fn set_phase(&self, route: RouteChannel, corr: u64, phase: BashHoldPhase) {
         if let Some(call) = self.lock().get_mut(&(route, corr)) {
             call.phase = phase;
         }
@@ -645,13 +645,13 @@ impl HeldBashCalls {
         self.lock().get(&(route, corr)).map(|call| call.phase)
     }
 
-    pub(super) fn remove(&self, route: RouteChannel, corr: u64) {
+    pub fn remove(&self, route: RouteChannel, corr: u64) {
         self.lock().remove(&(route, corr));
     }
 
     /// Records a client Cancel for a held call. Returns false when no bash
     /// call is held under that id.
-    pub(super) fn request_cancel(&self, route: RouteChannel, corr: u64) -> bool {
+    pub fn request_cancel(&self, route: RouteChannel, corr: u64) -> bool {
         match self.lock().get_mut(&(route, corr)) {
             Some(call) => {
                 call._progress.take();
@@ -745,7 +745,7 @@ impl HeldBashCalls {
         Ok(target)
     }
 
-    fn snapshot(&self) -> Vec<(Instant, BashHoldPhase)> {
+    pub fn snapshot(&self) -> Vec<(Instant, BashHoldPhase)> {
         self.lock()
             .values()
             .map(|call| (call.since, call.phase))
@@ -777,11 +777,11 @@ pub struct HeldRequestCensus {
 }
 
 impl HeldRequestCensus {
-    fn add(&mut self, kind: impl Into<String>, age: Option<Duration>) {
+    pub fn add(&mut self, kind: impl Into<String>, age: Option<Duration>) {
         self.add_kind(kind, age, false);
     }
 
-    fn add_kind(&mut self, kind: impl Into<String>, age: Option<Duration>, detaching: bool) {
+    pub fn add_kind(&mut self, kind: impl Into<String>, age: Option<Duration>, detaching: bool) {
         let entry = self.kinds.entry(kind.into()).or_default();
         entry.count += 1;
         entry.detaching = detaching;
@@ -792,25 +792,25 @@ impl HeldRequestCensus {
     }
 
     /// Number of route-held requests (excludes the module's own control requests).
-    pub(super) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.kinds.values().map(|kind| kind.count).sum()
     }
 
     /// `(kind, count)` pairs in kind order.
-    pub(super) fn counts(&self) -> Vec<(String, usize)> {
+    pub fn counts(&self) -> Vec<(String, usize)> {
         self.kinds
             .iter()
             .map(|(kind, held)| (kind.clone(), held.count))
             .collect()
     }
 
-    pub(super) fn oldest(&self) -> Option<Duration> {
+    pub fn oldest(&self) -> Option<Duration> {
         self.kinds.values().filter_map(|kind| kind.oldest).max()
     }
 
     /// Route-held requests that will release themselves without further action
     /// now that the drain window is open.
-    pub(super) fn detaching(&self) -> usize {
+    pub fn detaching(&self) -> usize {
         self.kinds
             .values()
             .filter(|kind| kind.detaching)
@@ -823,7 +823,7 @@ impl HeldRequestCensus {
     /// `held` there counts only requests nothing is about to answer. The other
     /// phases report every route-held request: before the release step nothing
     /// is detaching yet, and a bash wait still held at the deadline is stuck.
-    pub(super) fn held(&self, phase: &str) -> usize {
+    pub fn held(&self, phase: &str) -> usize {
         if phase == DRAIN_PHASE_RELEASED {
             self.total() - self.detaching()
         } else {
@@ -834,7 +834,7 @@ impl HeldRequestCensus {
     /// The single log line for this census, e.g.
     /// `subc attach: drain census phase=start held=3 oldest=12.3s kinds=[bash:wait=1 (12.3s), bg_events=2] control_requests=0`.
     /// The `released` line adds `detaching=<n>` after `held` (see [`Self::held`]).
-    pub(super) fn line(&self, phase: &str) -> String {
+    pub fn line(&self, phase: &str) -> String {
         let kinds = self
             .kinds
             .iter()

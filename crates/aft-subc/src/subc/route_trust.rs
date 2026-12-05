@@ -28,6 +28,11 @@ impl BindTrust {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn bind_trust_sandbox_trust(trust: BindTrust) -> PrincipalTrust {
+    trust.sandbox_trust()
+}
+
 pub fn trust_for_principal(principal: &Option<Principal>) -> BindTrust {
     match principal {
         Some(Principal::Direct) => BindTrust::FirstParty,

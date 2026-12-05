@@ -87,7 +87,7 @@ impl Readiness {
         }
     }
 
-    pub(super) async fn service(&self) -> Option<Arc<service::Service>> {
+    pub async fn service(&self) -> Option<Arc<service::Service>> {
         loop {
             let update = self.shared.updated.notified();
             tokio::pin!(update);
@@ -130,7 +130,7 @@ impl Readiness {
     }
 }
 
-pub(super) struct Startup {
+pub struct Startup {
     shared: Arc<Shared>,
     retain: bool,
 }

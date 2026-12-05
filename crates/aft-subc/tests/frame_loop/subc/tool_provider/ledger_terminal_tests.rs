@@ -646,7 +646,7 @@ async fn runner_restart_yield_waits_for_call_ledger_admission() {
     let signal = metrics.watch_yields.register(route, 7, None);
     crate::tools_test_support::install_watch_wait_fixture(
         &signal,
-        crate::subc::call_yield::WatchWait::new(
+        crate::commands::bash_watch::restart::WatchWait::new(
             ctx.clone(),
             crate::protocol::RawRequest {
                 id: "7".into(),
@@ -722,7 +722,7 @@ async fn runner_restart_yield_waits_for_call_ledger_admission() {
             .state,
         crate::db::call_ledger::State::DispatchStarted
     );
-    assert!(crate::subc::call_yield::watch_finished(
+    assert!(crate::commands::bash_watch::restart::watch_finished(
         &signal,
         &crate::protocol::Response::success(
             "7",

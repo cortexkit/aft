@@ -31,7 +31,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub(super) fn snapshot(&self) -> Value {
+    pub fn snapshot(&self) -> Value {
         use std::sync::atomic::Ordering::Relaxed;
         json!({
             "answered": self.answered.load(Relaxed),
@@ -58,7 +58,7 @@ pub struct Observation {
 }
 
 impl Observation {
-    fn from_response(response: &Response) -> Self {
+    pub fn from_response(response: &Response) -> Self {
         Self {
             success: response.success,
             complete: response.data["complete"].as_bool().unwrap_or(false),
@@ -68,7 +68,7 @@ impl Observation {
         }
     }
 
-    fn record(
+    pub fn record(
         &self,
         metrics: &Metrics,
         principal: Option<&Principal>,
@@ -150,7 +150,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn incomplete(reason: impl Into<String>) -> Self {
+    pub fn incomplete(reason: impl Into<String>) -> Self {
         Self {
             running: Vec::new(),
             complete: false,
@@ -245,7 +245,7 @@ pub fn authorize(params: &Value, principal: Option<&Principal>) -> Result<(), Re
 
 #[derive(Default)]
 pub struct Expected {
-    roots: Vec<ProjectRootId>,
+    pub roots: Vec<ProjectRootId>,
     sessions: Vec<PathBuf>,
 }
 

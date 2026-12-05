@@ -2,19 +2,19 @@
 use super::*;
 use crate::subc_config::BindConfigCache;
 
-pub(super) struct RouteBindCompletion {
-    pub(super) expected_snapshot_id: Option<u64>,
-    pub(super) applied_snapshot_id: Option<u64>,
-    pub(super) route: RouteChannel,
-    pub(super) identity: RouteIdentity,
-    pub(super) bind_root_id: ProjectRootId,
-    pub(super) inserted_new_actor: bool,
-    pub(super) configure_response: Response,
-    pub(super) diagnostics_on_edit: bool,
-    pub(super) gh_shim_enabled: bool,
-    pub(super) ver: u8,
-    pub(super) corr: u64,
-    pub(super) flags: Flags,
+pub struct RouteBindCompletion {
+    pub expected_snapshot_id: Option<u64>,
+    pub applied_snapshot_id: Option<u64>,
+    pub route: RouteChannel,
+    pub identity: RouteIdentity,
+    pub bind_root_id: ProjectRootId,
+    pub inserted_new_actor: bool,
+    pub configure_response: Response,
+    pub diagnostics_on_edit: bool,
+    pub gh_shim_enabled: bool,
+    pub ver: u8,
+    pub corr: u64,
+    pub flags: Flags,
 }
 
 #[derive(Debug)]
@@ -24,7 +24,7 @@ pub struct RouteIdentity(
 );
 
 impl RouteIdentityData {
-    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+    pub fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         if let Some(identity) = self
             .run_owner
             .as_ref()
@@ -77,8 +77,8 @@ impl Clone for RouteIdentity {
 
 #[derive(Default)]
 pub struct RootChannels {
-    pub(super) channels: HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    pub(super) config: BindConfigCache,
+    pub channels: HashMap<ProjectRootId, HashSet<RouteChannel>>,
+    pub config: BindConfigCache,
     projects: HashMap<ProjectRootId, Arc<settings::Project>>,
 }
 
@@ -146,7 +146,7 @@ impl RootChannels {
         self.projects.remove(root);
     }
 
-    pub(super) fn release_if_unbound(
+    pub fn release_if_unbound(
         &mut self,
         root: &ProjectRootId,
         pending_binds: &HashMap<RouteChannel, PendingBind>,

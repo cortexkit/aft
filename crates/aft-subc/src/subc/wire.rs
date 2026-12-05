@@ -35,7 +35,7 @@ pub struct ToolResponseWriteTrace {
 }
 
 impl ToolResponseWriteTrace {
-    pub(super) fn new(
+    pub fn new(
         phase_trace: PhaseTrace,
         name: String,
         caller: ToolCallCaller,
@@ -145,7 +145,7 @@ pub struct WriterFrame {
     /// The route-specific header. Shared Push bodies remain outside this frame.
     pub frame: Frame,
     body_storage: WriterFrameBody,
-    pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
+    pub tool_response_trace: Option<ToolResponseWriteTrace>,
     pub held_reply: bool,
     /// Set with `held_reply` by [`WriterFrame::held`].
     pub(super) held_mark: Option<HeldMark>,
@@ -176,7 +176,7 @@ impl std::ops::Deref for WriterFrame {
 }
 
 impl WriterFrame {
-    pub(super) fn plain(frame: Frame) -> Self {
+    pub fn plain(frame: Frame) -> Self {
         Self {
             frame,
             body_storage: WriterFrameBody::Owned,
@@ -233,7 +233,7 @@ impl WriterFrame {
         (outgoing, rx)
     }
 
-    pub(super) fn begin_ack_write(&mut self) -> bool {
+    pub fn begin_ack_write(&mut self) -> bool {
         if self
             .ack_receipt
             .as_ref()
@@ -252,7 +252,7 @@ impl WriterFrame {
         true
     }
 
-    pub(super) fn finish_ack_write(&mut self, written: bool) {
+    pub fn finish_ack_write(&mut self, written: bool) {
         let retracted = self
             .ack_receipt
             .as_ref()
@@ -305,7 +305,7 @@ impl WriterFrame {
         outgoing
     }
 
-    pub(super) fn retained_tool_response(
+    pub fn retained_tool_response(
         mut frame: Frame,
         policy: ToolResponsePolicy,
         image_alt: Option<&str>,
@@ -658,11 +658,11 @@ impl WriterFrame {
         Ok(Some((projected.0, projected.1, policy, limit)))
     }
 
-    pub(super) fn frame(&self) -> &Frame {
+    pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
-    pub(super) fn body(&self) -> &[u8] {
+    pub fn body(&self) -> &[u8] {
         match &self.body_storage {
             WriterFrameBody::Owned => &self.frame.body,
             WriterFrameBody::SharedPush(body) => body,

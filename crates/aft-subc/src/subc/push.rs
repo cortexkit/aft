@@ -13,7 +13,7 @@ pub struct BgWakeState {
 }
 
 impl BgWakeState {
-    pub(super) fn armed(now: Instant) -> Self {
+    pub fn armed(now: Instant) -> Self {
         Self {
             next_nudge_at: now,
             nudges_sent: 0,
@@ -42,9 +42,7 @@ pub struct ReliableIngress {
 }
 
 impl ReliableIngress {
-    pub(super) fn channel(
-        state: Arc<ReliableIngressState>,
-    ) -> (Self, mpsc::Receiver<PushEnvelope>) {
+    pub fn channel(state: Arc<ReliableIngressState>) -> (Self, mpsc::Receiver<PushEnvelope>) {
         // Hold two full session batches (128 registry completion notices each),
         // shared with watch matches and warnings. Larger bursts rely on replay,
         // not a daemon-wide reservation for every root's pending notices.
@@ -86,7 +84,7 @@ pub struct ReplayKey {
 }
 
 impl ReplayKey {
-    pub(super) fn from_identity(identity: &RouteIdentity) -> Self {
+    pub fn from_identity(identity: &RouteIdentity) -> Self {
         Self {
             root: identity.root.clone(),
             principal: identity.task_identity().principal,

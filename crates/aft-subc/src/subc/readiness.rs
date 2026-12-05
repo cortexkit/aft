@@ -552,8 +552,8 @@ pub struct DaemonControl {
     pending: PendingControlReplies,
     next_corr: AtomicU64,
     describe_slots: tokio::sync::Semaphore,
-    #[cfg(test)]
-    pub(super) panic_next_describe: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub panic_next_describe: std::sync::atomic::AtomicBool,
 }
 
 impl DaemonControl {
@@ -619,7 +619,7 @@ impl DaemonControl {
             pending,
             next_corr: AtomicU64::new(first_corr),
             describe_slots: tokio::sync::Semaphore::new(4),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             panic_next_describe: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -705,7 +705,7 @@ impl DaemonControl {
         owner: &subc_protocol::Principal,
         scope_ref: &str,
     ) -> Result<ModuleControlResponseToModule, ControlError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.panic_next_describe.swap(false, Ordering::Relaxed) {
             panic!("injected scope describe task panic");
         }

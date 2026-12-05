@@ -518,7 +518,7 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
 type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);
 
 fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     ADMISSION_WORK.with(|count| {
         let (catalogs, validators) = count.get();
         count.set((catalogs + 1, validators));
@@ -1957,9 +1957,11 @@ pub(super) fn note_native_outcome(
 const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
 pub struct LedgerEdge {
-    calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
-    received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
-    waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
+    pub calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
+    pub received:
+        std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
+    pub waiting:
+        std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
     ready: tokio::sync::mpsc::UnboundedSender<super::DecodedFrame>,
     recent_sweeps: std::sync::Mutex<
@@ -2068,7 +2070,7 @@ fn copy_terminal_body(body: &[u8]) -> Vec<u8> {
     body.to_vec()
 }
 struct ReceivedCall {
-    key: crate::db::call_ledger::Key,
+    pub key: crate::db::call_ledger::Key,
     live: tokio::sync::watch::Sender<bool>,
 }
 
@@ -2361,8 +2363,8 @@ struct CustodyReply {
 /// The kill a withdraw still owes, and the answer to store once it lands.
 pub struct WithdrawKill {
     key: crate::db::call_ledger::Key,
-    task: String,
-    body: Vec<u8>,
+    pub task: String,
+    pub body: Vec<u8>,
 }
 
 /// The refusal for a withdraw whose running call is not yet confirmed
@@ -2641,7 +2643,7 @@ impl LedgerEdge {
     /// A test that holds admission on purpose can't depend on finishing its
     /// checks inside the production wait on a loaded machine.
     #[cfg(test)]
-    pub(super) fn new_with_yield_admission_wait(
+    pub fn new_with_yield_admission_wait(
         yield_admission_wait: Duration,
     ) -> (
         std::sync::Arc<Self>,
@@ -2651,7 +2653,7 @@ impl LedgerEdge {
     }
 
     // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
-    fn sweep_due(
+    pub fn sweep_due(
         &self,
         root: &crate::path_identity::ProjectRootId,
         now: std::time::Instant,
@@ -2699,7 +2701,7 @@ impl LedgerEdge {
 
     /// Track received keys before waiting for stored access rules or database work.
     /// The observers neither send replies nor count as held requests.
-    pub(super) fn note_received(
+    pub fn note_received(
         &self,
         decoded: &super::DecodedFrame,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
@@ -3572,7 +3574,7 @@ impl LedgerEdge {
     /// contract it follows). Ordinary handoffs need only in-memory state.
     /// Restart holds are persisted off the frame loop before the final frame
     /// and acceptance are sent, so losing the runner cannot lose the result.
-    fn call_yield(
+    pub fn call_yield(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
         body: &Value,
@@ -3614,7 +3616,7 @@ impl LedgerEdge {
         });
     }
 
-    fn admission_for_yield(
+    pub fn admission_for_yield(
         &self,
         route: super::RouteChannel,
         key: &crate::db::call_ledger::Key,
@@ -3864,8 +3866,8 @@ impl LedgerEdge {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn unrouted_shells(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn unrouted_shells(
         &self,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
     ) -> std::collections::HashSet<super::RouteChannel> {
@@ -3960,21 +3962,21 @@ impl LedgerEdge {
     /// The connection is gone, so no request is answered. Admitted calls that
     /// were never dispatched are settled `not_started`, as module drain does,
     /// so they are not later reported as having run with an unknown outcome.
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         self.received.lock().unwrap().clear();
         for (key, mut wait) in self.waiting.lock().unwrap().drain() {
             self.retire_wait(key, &mut wait);
         }
     }
 
-    pub(super) fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
+    pub fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
         self.waiting.lock().unwrap().contains_key(&(
             super::route_key(request.header.channel, request.header.epoch),
             request.header.corr,
         ))
     }
 
-    pub(super) fn held_since(&self) -> Vec<std::time::Instant> {
+    pub fn held_since(&self) -> Vec<std::time::Instant> {
         self.waiting
             .lock()
             .unwrap()
@@ -3983,9 +3985,7 @@ impl LedgerEdge {
             .collect()
     }
 
-    pub(super) fn drain_for_module_drain(
-        &self,
-    ) -> Result<Vec<subc_protocol::Frame>, super::SubcError> {
+    pub fn drain_for_module_drain(&self) -> Result<Vec<subc_protocol::Frame>, super::SubcError> {
         let mut frames = Vec::new();
         for (key, mut wait) in self.waiting.lock().unwrap().drain() {
             if self.retire_wait(key, &mut wait) {

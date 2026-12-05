@@ -47,7 +47,7 @@ pub struct ConfigureTailLimits {
 }
 
 impl ConfigureTailLimits {
-    pub(super) const PRODUCTION: Self = Self {
+    pub const PRODUCTION: Self = Self {
         concurrency: CONFIGURE_TAIL_CONCURRENCY,
         admissions_per_tick: CONFIGURE_TAIL_ADMISSIONS_PER_TICK,
     };
@@ -62,47 +62,47 @@ pub const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAIN_KINDS
 /// while this count is greater than zero, because a foreground bash response may
 /// still arrive later.
 pub struct RootMeta {
-    pub(super) maintenance_pending: bool,
-    pub(super) maintenance_jobs_in_flight: usize,
-    pub(super) maintenance_queued_kinds: VecDeque<MaintenanceDrainKind>,
+    pub maintenance_pending: bool,
+    pub maintenance_jobs_in_flight: usize,
+    pub maintenance_queued_kinds: VecDeque<MaintenanceDrainKind>,
     maintenance_last_submitted: Option<Instant>,
-    pub(super) maintenance_poisoned: bool,
-    pub(super) last_touched: Instant,
+    pub maintenance_poisoned: bool,
+    pub last_touched: Instant,
     /// The request stamp whose idle views have already been released.
     pub(super) views_released_for_request_at: Option<Instant>,
     /// Tool demand clocks; unlike last_touched, polling and teardown do not reset them.
     pub(super) last_tool_call: Option<Instant>,
-    pub(super) route_activity: HashMap<RouteChannel, route_census::RouteActivity>,
+    pub route_activity: HashMap<RouteChannel, route_census::RouteActivity>,
     pub(super) diagnostics_on_edit: bool,
-    pub(super) active_bash_waits: usize,
-    pub(super) idle_artifacts_evicted: bool,
+    pub active_bash_waits: usize,
+    pub idle_artifacts_evicted: bool,
     pub(super) idle_release_context: std::sync::Weak<AppContext>,
-    pub(super) unbound_quiesced: bool,
-    pub(super) goodbye_quiesce_at: Option<tokio::time::Instant>,
-    pub(super) consecutive_missing_sweeps: u8,
+    pub unbound_quiesced: bool,
+    pub goodbye_quiesce_at: Option<tokio::time::Instant>,
+    pub consecutive_missing_sweeps: u8,
     /// The newest [`RootPresence`] generation already counted in
     /// `consecutive_missing_sweeps`, so a probe result is counted once even
     /// when several sweeps run before the next probe finishes.
-    pub(super) presence_generation_seen: u64,
+    pub presence_generation_seen: u64,
     /// Set while a background thread terminates this deleted root's bash
     /// tasks. The kill waits out signal grace periods, so it never runs on
     /// the frame loop; the reaper retains the root until it finishes.
-    pub(super) reclaim_kill_in_flight: Option<Arc<AtomicBool>>,
+    pub reclaim_kill_in_flight: Option<Arc<AtomicBool>>,
     /// Minimum spacing between kill submissions, including failed spawns and
     /// kills that leave surviving processes. Sweeps must not create a thread
     /// on every tick while a process cannot be terminated.
-    pub(super) reclaim_kill_submitted_at: Option<Instant>,
+    pub reclaim_kill_submitted_at: Option<Instant>,
     /// When the idle reaper last submitted the unbound-teardown persist for
     /// this root. Sweeps run every few hundred milliseconds, so a persist that
     /// could not clear its blocker (cache lock contention, a failed write) is
     /// retried at most once per [`UNBOUND_TEARDOWN_PERSIST_RETRY`].
-    pub(super) teardown_persist_submitted_at: Option<Instant>,
+    pub teardown_persist_submitted_at: Option<Instant>,
     /// Label of the blocker last logged for a root retained past its idle
     /// TTL, so each distinct retention reason is logged once.
-    pub(super) ttl_retention_logged: Option<&'static str>,
+    pub ttl_retention_logged: Option<&'static str>,
     /// A ConfigureTail drain for this root is submitted and has not completed.
     /// Counted across roots against `CONFIGURE_TAIL_CONCURRENCY`.
-    pub(super) configure_tail_in_flight: bool,
+    pub configure_tail_in_flight: bool,
     /// Cancellation for the background identity retry's replayed bind while
     /// it is queued or running. Maintenance treats the root as having a bind
     /// in flight, and quiescing the root cancels it, as route teardown
@@ -110,17 +110,17 @@ pub struct RootMeta {
     pub(super) identity_replay: Option<JobCancellation>,
 }
 
-pub(super) struct MaintenanceCompletion {
+pub struct MaintenanceCompletion {
     pub(super) root_id: ProjectRootId,
     pub(super) kind: MaintenanceDrainKind,
-    pub(super) response: Response,
+    pub response: Response,
     pub(super) empty_bg_sessions: Vec<(crate::bash_background::TaskIdentity, u64)>,
     pub(super) unacked_bg_keys: Option<HashSet<String>>,
-    pub(super) requeue_kind: Option<MaintenanceDrainKind>,
+    pub requeue_kind: Option<MaintenanceDrainKind>,
     pub(super) diagnostics_on_edit: Option<bool>,
     /// A bind the identity retry found ready to replay; the loop submits it
     /// as a route bind of this root.
-    pub(super) identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
+    pub identity_replay: Option<crate::provisional_identity_retry::PreparedReplay>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +147,7 @@ impl MaintenanceDrainKind {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct MaintenanceJobOutcome {
+pub struct MaintenanceJobOutcome {
     empty_bg_sessions: Vec<(crate::bash_background::TaskIdentity, u64)>,
     unacked_bg_keys: Option<HashSet<String>>,
     requeue_kind: Option<MaintenanceDrainKind>,
@@ -159,7 +159,7 @@ pub(super) struct MaintenanceJobOutcome {
 }
 
 impl RootMeta {
-    pub(super) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             maintenance_pending: false,
             maintenance_jobs_in_flight: 0,
@@ -187,11 +187,11 @@ impl RootMeta {
         }
     }
 
-    pub(super) fn note_activity(&mut self) {
+    pub fn note_activity(&mut self) {
         self.last_touched = Instant::now();
     }
 
-    pub(super) fn reactivate_bound(&mut self) {
+    pub fn reactivate_bound(&mut self) {
         self.note_activity();
         self.idle_artifacts_evicted = false;
         self.idle_release_context = std::sync::Weak::new();

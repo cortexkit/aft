@@ -74,7 +74,7 @@ pub struct BashDeferredCompletion {
     ver: u8,
     root: ProjectRootId,
     request_id: String,
-    result: Option<ToolCallResult>,
+    pub result: Option<ToolCallResult>,
     held_frame: Option<WriterFrame>,
     fatal: bool,
     /// True for the completion that removes the held request and decrements its
@@ -83,9 +83,9 @@ pub struct BashDeferredCompletion {
     settles_hold: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl BashDeferredCompletion {
-    pub(super) fn response_for_test(&self) -> &Response {
+    pub fn response_for_test(&self) -> &Response {
         &self
             .result
             .as_ref()

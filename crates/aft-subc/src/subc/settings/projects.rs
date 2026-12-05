@@ -6,7 +6,7 @@ use tokio::task::JoinSet;
 #[derive(Default)]
 pub(super) struct Projects(parking_lot::Mutex<HashMap<String, Weak<Project>>>);
 
-pub(in crate::subc) struct Project {
+pub struct Project {
     pub(in crate::subc) id: String,
     pub(in crate::subc) settings: ApprovedUser,
     schema: Arc<Schema>,

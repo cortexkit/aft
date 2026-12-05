@@ -43,7 +43,7 @@ pub struct Verifications {
     slot: Option<tokio::time::Instant>,
 }
 impl Verifications {
-    pub(super) fn reconcile(&mut self, keys: &HashSet<Key>, held: &HashMap<Key, ScopeStamp>) {
+    pub fn reconcile(&mut self, keys: &HashSet<Key>, held: &HashMap<Key, ScopeStamp>) {
         self.due.retain(|key, _| held.contains_key(key));
         self.active = keys.clone();
         if keys.is_empty() {
@@ -79,7 +79,7 @@ impl Verifications {
             .min()
             .map(|due| self.slot.map_or(due, |slot| due.max(slot)))
     }
-    pub(super) fn take_due(&mut self) -> Option<Key> {
+    pub fn take_due(&mut self) -> Option<Key> {
         let now = tokio::time::Instant::now();
         if self.deadline()? > now {
             return None;
@@ -95,7 +95,7 @@ impl Verifications {
         self.slot = Some(now + VERIFY_INTERVAL / self.active.len() as u32);
         Some(key)
     }
-    pub(super) fn verified(&mut self, keys: impl Iterator<Item = Key>) {
+    pub fn verified(&mut self, keys: impl Iterator<Item = Key>) {
         let next = tokio::time::Instant::now() + VERIFY_INTERVAL;
         for key in keys {
             self.due.insert(key, next);
@@ -111,18 +111,18 @@ pub(super) use aft_base::scope_watch_events::{notifier, revisions};
 #[derive(Default)]
 pub struct Inventory {
     pub(super) sources: [HashMap<Key, ScopeStamp>; 4],
-    pub(super) failed: HashSet<usize>,
-    pub(super) skipped: [u64; 2],
+    pub failed: HashSet<usize>,
+    pub skipped: [u64; 2],
 }
 impl Inventory {
-    pub(super) fn add(&mut self, source: Source, stamps: impl IntoIterator<Item = ScopeStamp>) {
+    pub fn add(&mut self, source: Source, stamps: impl IntoIterator<Item = ScopeStamp>) {
         self.sources[source.index()].extend(
             stamps
                 .into_iter()
                 .map(|stamp| (scope_describe::stamp_key(&stamp), stamp)),
         );
     }
-    pub(super) fn scopes(&self) -> HashMap<Key, ScopeStamp> {
+    pub fn scopes(&self) -> HashMap<Key, ScopeStamp> {
         self.sources
             .iter()
             .rev()
@@ -364,8 +364,8 @@ pub struct Watches {
     shards: Vec<Shard>,
     next_generation: u64,
     sender: mpsc::UnboundedSender<Event>,
-    pub(super) receiver: mpsc::UnboundedReceiver<Event>,
-    pub(super) health: Health,
+    pub receiver: mpsc::UnboundedReceiver<Event>,
+    pub health: Health,
     warned_capacity: bool,
     warned_fallback: bool,
     epochs: HashMap<Key, u64>,
@@ -374,14 +374,14 @@ pub struct Watches {
     retirement_barrier: Option<Shared<BoxFuture<'static, ()>>>,
 }
 impl Watches {
-    #[cfg(test)]
-    pub(super) fn pause_retirement_for_test(&mut self) -> oneshot::Sender<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pause_retirement_for_test(&mut self) -> oneshot::Sender<()> {
         let (resume, queued) = oneshot::channel();
         self.retiring.push(queued);
         resume
     }
 
-    pub(super) fn new(metrics: Arc<DispatchPathMetrics>) -> Self {
+    pub fn new(metrics: Arc<DispatchPathMetrics>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
             shards: vec![],
@@ -397,14 +397,14 @@ impl Watches {
             retirement_barrier: None,
         }
     }
-    pub(super) fn healthy_keys(&self) -> HashSet<Key> {
+    pub fn healthy_keys(&self) -> HashSet<Key> {
         self.shards
             .iter()
             .filter(|shard| shard.healthy)
             .flat_map(|shard| shard.keys.clone())
             .collect()
     }
-    pub(super) fn coverage(&self, total: usize) -> Coverage {
+    pub fn coverage(&self, total: usize) -> Coverage {
         let keys: HashSet<_> = self
             .shards
             .iter()
@@ -622,8 +622,8 @@ impl Watches {
         self.refresh(scopes.len());
     }
 
-    #[cfg(test)]
-    pub(super) fn reconcile(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reconcile(
         &mut self,
         scopes: &HashMap<Key, ScopeStamp>,
         control: &Arc<readiness::DaemonControl>,
@@ -632,7 +632,7 @@ impl Watches {
         self.update_membership(scopes);
         self.open_due(scopes, control, interval);
     }
-    pub(super) fn rebind(&mut self, key: &Key, epoch: u64) -> bool {
+    pub fn rebind(&mut self, key: &Key, epoch: u64) -> bool {
         if self.epochs.get(key).copied().unwrap_or(key.2) == epoch {
             return false;
         }
@@ -644,7 +644,7 @@ impl Watches {
         }
         true
     }
-    pub(super) fn event(&mut self, event: Event, total: usize) -> Vec<Key> {
+    pub fn event(&mut self, event: Event, total: usize) -> Vec<Key> {
         let (index, generation) = match &event {
             Event::Opened(i, g) | Event::Observe(i, g, _) | Event::Failed(i, g, _) => (*i, *g),
         };
@@ -696,7 +696,7 @@ impl Watches {
             .sum();
         self.health.polled = total.saturating_sub(self.health.watched);
     }
-    pub(super) fn next_retry(&self) -> Option<tokio::time::Instant> {
+    pub fn next_retry(&self) -> Option<tokio::time::Instant> {
         self.shards
             .iter()
             .filter(|shard| !shard.keys.is_empty())

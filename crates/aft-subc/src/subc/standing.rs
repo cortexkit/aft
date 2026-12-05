@@ -241,8 +241,8 @@ pub struct StandingActor {
 }
 
 impl StandingActor {
-    #[cfg(test)]
-    pub(super) fn hold_locks_for_test(&self, while_held: impl FnOnce()) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_locks_for_test(&self, while_held: impl FnOnce()) {
         let _reconciliation = self.reconciliation.lock();
         let _config = self.observed_config.lock();
         let _failures = self.reconciliation_failures.lock();
@@ -251,12 +251,12 @@ impl StandingActor {
     }
 
     /// Whether the one-time startup reconciliation has finished.
-    #[cfg(test)]
-    pub(super) fn startup_reconciled_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn startup_reconciled_for_test(&self) -> bool {
         self.startup.is_completed()
     }
 
-    pub(super) fn new(app: Arc<App>, executor: Arc<Executor>) -> Self {
+    pub fn new(app: Arc<App>, executor: Arc<Executor>) -> Self {
         let config = Config::default();
         #[cfg(test)]
         let config = app.isolate_test_config(config);
@@ -278,7 +278,7 @@ impl StandingActor {
 
     /// Point startup reconciliation at the daemon's storage directory, so it
     /// never opens the default store when the daemon runs with another one.
-    pub(super) fn with_startup_storage_dir(mut self, storage_dir: &std::path::Path) -> Self {
+    pub fn with_startup_storage_dir(mut self, storage_dir: &std::path::Path) -> Self {
         let config = Config {
             storage_dir: Some(storage_dir.to_path_buf()),
             ..Config::default()
@@ -333,7 +333,7 @@ impl StandingActor {
     /// shared artifact family. The bounded wait is part of the bind transition,
     /// not a timer or scheduler, and stale standing publication remains fenced
     /// even if a worker reaches its checkpoint late.
-    pub(super) fn begin_session_bind(&self, ctx: &AppContext) {
+    pub fn begin_session_bind(&self, ctx: &AppContext) {
         ctx.begin_configure_ack_phase("standing_bind");
         let snapshot = ctx.config().as_ref().clone();
         if !snapshot.index.roots.is_empty() {
@@ -504,7 +504,7 @@ impl StandingActor {
     /// Reconcile the observed snapshot and enqueue one coalesced pass per root.
     /// Entry order and `search`, `semantic`, `callgraph` kind order are retained
     /// by `StandingRoots::entries` and `IndexKind::ALL` respectively.
-    pub(super) fn tick(&self) {
+    pub fn tick(&self) {
         self.tick_at(std::time::Instant::now());
     }
 

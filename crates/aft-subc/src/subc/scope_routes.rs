@@ -9,15 +9,15 @@ use std::{
 #[derive(Default)]
 pub struct RoutedScopes {
     identities: Vec<Weak<RouteIdentityData>>,
-    pub(super) keys: Arc<HashSet<(String, String, u64)>>,
-    #[cfg(test)]
-    rebuilds: usize,
-    #[cfg(test)]
-    key_builds: usize,
+    pub keys: Arc<HashSet<(String, String, u64)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub rebuilds: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub key_builds: usize,
 }
 
 impl RoutedScopes {
-    pub(super) fn update(&mut self, routes: &HashMap<RouteChannel, RouteIdentity>) {
+    pub fn update(&mut self, routes: &HashMap<RouteChannel, RouteIdentity>) {
         let scoped = routes.values().filter(|route| route.scope.is_some());
         // Weak pointers prevent address reuse but do not keep closed routes alive.
         // An unchanged map yields the same immutable identities in the same order.
@@ -29,7 +29,7 @@ impl RoutedScopes {
             return;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.rebuilds += 1;
         }
@@ -39,7 +39,7 @@ impl RoutedScopes {
             self.identities.push(Arc::downgrade(&route.0));
             let stamp = route.scope.as_ref().expect("scoped route");
             let key = stamp_key(stamp);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.key_builds += 1;
             }

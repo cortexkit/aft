@@ -190,15 +190,15 @@ impl Group {
     }
 }
 
-pub(in crate::subc) struct Tracker {
+pub struct Tracker {
     control: Arc<readiness::DaemonControl>,
-    owners: HashMap<Selector, String>,
+    pub owners: HashMap<Selector, String>,
     groups: HashMap<Selector, Arc<Group>>,
-    probes: JoinSet<(Selector, Arc<Group>)>,
+    pub probes: JoinSet<(Selector, Arc<Group>)>,
     ends: mpsc::UnboundedSender<ScopeStamp>,
     ended_notices: mpsc::UnboundedReceiver<ScopeStamp>,
     ended: CompletedEnds,
-    interval: Duration,
+    pub interval: Duration,
 }
 
 impl Tracker {
@@ -222,7 +222,7 @@ impl Tracker {
         }
     }
 
-    pub(in crate::subc) fn enroll(&mut self, stamp: &ScopeStamp) {
+    pub fn enroll(&mut self, stamp: &ScopeStamp) {
         // The daemon selects a scope by owner and reference, not by
         // pairing. Keep the first pairing's reservation even after probes
         // retire or their ended-epoch records expire.
@@ -239,7 +239,7 @@ impl Tracker {
         }
     }
 
-    pub(in crate::subc) fn begin_work(&mut self, stamp: &ScopeStamp) -> Lifetime {
+    pub fn begin_work(&mut self, stamp: &ScopeStamp) -> Lifetime {
         let selector = selector(stamp);
         if !self.owners.contains_key(&selector) {
             self.enroll(stamp);
@@ -280,7 +280,7 @@ impl Tracker {
         lifetime
     }
 
-    pub(in crate::subc) async fn next(&mut self) -> ScopeStamp {
+    pub async fn next(&mut self) -> ScopeStamp {
         loop {
             tokio::select! {
                 Some(stamp) = self.ended_notices.recv() => return stamp,
@@ -296,7 +296,7 @@ impl Tracker {
         }
     }
 
-    pub(in crate::subc) fn finish_confirmed_end(&mut self, stamp: &ScopeStamp) {
+    pub fn finish_confirmed_end(&mut self, stamp: &ScopeStamp) {
         self.ended.insert(stamp_key(stamp));
         if let Some(group) = self.groups.get(&selector(stamp)) {
             if let Some((_, resident)) = group

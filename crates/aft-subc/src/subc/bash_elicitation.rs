@@ -8,39 +8,39 @@ pub const BASH_ELICITATION_CREATE_METHOD: &str = "elicitation/create";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReverseCorrKey {
-    pub(super) route: RouteChannel,
-    pub(super) corr: u64,
+    pub route: RouteChannel,
+    pub corr: u64,
 }
 
 pub struct PendingBashAsk {
-    pub(super) handles_progress: bool,
-    pub(super) route: RouteChannel,
-    pub(super) tool_corr: u64,
-    pub(super) tool_flags: Flags,
-    pub(super) tool_ver: u8,
-    pub(super) root: ProjectRootId,
-    pub(super) project_root: PathBuf,
-    pub(super) session_id: String,
-    pub(super) spawn_principal: AuthenticatedPrincipal,
-    pub(super) edit_slot_survives: Option<bool>,
+    pub handles_progress: bool,
+    pub route: RouteChannel,
+    pub tool_corr: u64,
+    pub tool_flags: Flags,
+    pub tool_ver: u8,
+    pub root: ProjectRootId,
+    pub project_root: PathBuf,
+    pub session_id: String,
+    pub spawn_principal: AuthenticatedPrincipal,
+    pub edit_slot_survives: Option<bool>,
     /// The consumer's `call_key`, already validated, for the task this call
     /// starts once the user allows it.
-    pub(super) call_key: Option<String>,
-    pub(super) request_id: String,
-    pub(super) arguments: Value,
-    pub(super) format_context: crate::subc_format::FormatContext,
-    pub(super) cancel: bash::BashWaitCancel,
-    pub(super) grants: Vec<String>,
+    pub call_key: Option<String>,
+    pub request_id: String,
+    pub arguments: Value,
+    pub format_context: crate::subc_format::FormatContext,
+    pub cancel: bash::BashWaitCancel,
+    pub grants: Vec<String>,
     /// The call as the repeat breaker counts it, observed once the ask is
     /// allowed and the command answers.
-    pub(super) repeat: Option<crate::run_tool_call::RepeatObservation>,
+    pub repeat: Option<crate::run_tool_call::RepeatObservation>,
     /// The caller is a delegated worker session (the call body's flag).
-    pub(super) worker_session: bool,
+    pub worker_session: bool,
     /// The call selected the catalog's worker preset rather than a plugin flag.
-    pub(super) worker_preset: bool,
-    pub(super) reply_budget: crate::blocking_wait::ReplyBudget,
-    pub(super) asked_at: Instant,
-    pub(super) expires_at: Instant,
+    pub worker_preset: bool,
+    pub reply_budget: crate::blocking_wait::ReplyBudget,
+    pub asked_at: Instant,
+    pub expires_at: Instant,
 }
 
 pub(super) fn bash_elicitation_timeout() -> Duration {

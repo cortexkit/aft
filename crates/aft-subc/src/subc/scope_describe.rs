@@ -83,10 +83,10 @@ pub const COMPLETED_END_TTL: Duration = Duration::from_secs(10 * 60);
 pub const COMPLETED_END_CAP: usize = 4_096;
 
 #[derive(Default)]
-pub struct CompletedEnds(std::collections::VecDeque<(scope_watch::Key, tokio::time::Instant)>);
+pub struct CompletedEnds(pub std::collections::VecDeque<(scope_watch::Key, tokio::time::Instant)>);
 
 impl CompletedEnds {
-    fn contains(&mut self, key: &scope_watch::Key) -> bool {
+    pub fn contains(&mut self, key: &scope_watch::Key) -> bool {
         let now = tokio::time::Instant::now();
         while self
             .0
@@ -98,7 +98,7 @@ impl CompletedEnds {
         self.0.iter().any(|(completed, _)| completed == key)
     }
 
-    fn insert(&mut self, key: scope_watch::Key) {
+    pub fn insert(&mut self, key: scope_watch::Key) {
         if self.contains(&key) {
             return;
         }
@@ -115,13 +115,13 @@ impl CompletedEnds {
 pub struct ScopeDescribes {
     goodbye: mpsc::UnboundedSender<ScopeStamp>,
     routed: Arc<StdMutex<RoutedScopes>>,
-    observed: mpsc::UnboundedSender<ScopeStamp>,
+    pub observed: mpsc::UnboundedSender<ScopeStamp>,
     #[cfg(any(test, feature = "test-hooks"))]
-    iterations: Arc<std::sync::atomic::AtomicUsize>,
+    pub iterations: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(any(test, feature = "test-hooks"))]
-    verification_reconciles: Arc<std::sync::atomic::AtomicUsize>,
+    pub verification_reconciles: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(any(test, feature = "test-hooks"))]
-    completed: Arc<StdMutex<CompletedEnds>>,
+    pub completed: Arc<StdMutex<CompletedEnds>>,
 }
 
 pub fn start_for_speech(
@@ -156,7 +156,7 @@ impl ScopeDescribes {
         })
     }
 
-    pub(super) fn routes(&self, routes: &HashMap<RouteChannel, RouteIdentity>) {
+    pub fn routes(&self, routes: &HashMap<RouteChannel, RouteIdentity>) {
         self.routed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -169,7 +169,7 @@ impl ScopeDescribes {
 
 pub struct EndedScope {
     pub stamp: ScopeStamp,
-    pub(super) keys: Vec<crate::db::call_ledger::Key>,
+    pub keys: Vec<crate::db::call_ledger::Key>,
 }
 
 fn trigger_describe(
@@ -1105,8 +1105,8 @@ pub async fn finish_confirmed_end_with<F: std::future::Future<Output = ScopeRevo
 }
 
 pub struct ScopeRevokeResult {
-    keys: Vec<crate::db::call_ledger::Key>,
-    complete: bool,
+    pub keys: Vec<crate::db::call_ledger::Key>,
+    pub complete: bool,
 }
 
 pub async fn revoke(executor: Arc<Executor>, stamp: &ScopeStamp) -> ScopeRevokeResult {

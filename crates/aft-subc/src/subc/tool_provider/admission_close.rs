@@ -65,7 +65,7 @@ impl LedgerEdge {
         Ok(())
     }
 
-    pub(in crate::subc) fn release_route_admissions(
+    pub fn release_route_admissions(
         &self,
         route: RouteChannel,
     ) -> Result<Vec<subc_protocol::Frame>, SubcError> {

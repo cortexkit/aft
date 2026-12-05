@@ -10,21 +10,18 @@ pub enum Observation {
 /// Completed directory checks. A failed stat is evidence of deletion only
 /// if the filesystem explicitly reports that the path does not exist.
 #[derive(Clone, Debug, Default)]
-pub(super) struct RootPresence {
+pub struct RootPresence {
     /// Increases with every probe; zero means no probe has finished.
-    pub(super) generation: u64,
-    pub(super) observations: HashMap<ProjectRootId, Observation>,
+    pub generation: u64,
+    pub observations: HashMap<ProjectRootId, Observation>,
 }
 
 impl RootPresence {
-    pub(super) fn probe<'a>(
-        generation: u64,
-        roots: impl IntoIterator<Item = &'a ProjectRootId>,
-    ) -> Self {
+    pub fn probe<'a>(generation: u64, roots: impl IntoIterator<Item = &'a ProjectRootId>) -> Self {
         Self::probe_with(generation, roots, |path| path.metadata().map(drop))
     }
 
-    pub(super) fn probe_with<'a>(
+    pub fn probe_with<'a>(
         generation: u64,
         roots: impl IntoIterator<Item = &'a ProjectRootId>,
         mut stat: impl FnMut(&Path) -> std::io::Result<()>,
@@ -67,16 +64,16 @@ impl RootPresence {
 
 /// Runs directory checks off the frame loop, at most one at a time and at
 /// most once a second.
-pub(super) struct RootPresenceProbe {
+pub struct RootPresenceProbe {
     latest: Arc<parking_lot::Mutex<Arc<RootPresence>>>,
     in_flight: Arc<AtomicBool>,
-    pub(super) next_generation: u64,
+    pub next_generation: u64,
     seen_generation: u64,
     next_at: tokio::time::Instant,
 }
 
 impl RootPresenceProbe {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             latest: Arc::default(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -97,7 +94,7 @@ impl RootPresenceProbe {
 
     /// A probe stuck on a hung filesystem only delays deletion detection.
     /// Roots whose idle artifacts are already evicted are not probed.
-    pub(super) fn request(&mut self, live_roots: &HashMap<ProjectRootId, RootMeta>) {
+    pub fn request(&mut self, live_roots: &HashMap<ProjectRootId, RootMeta>) {
         let now = tokio::time::Instant::now();
         if now < self.next_at || self.in_flight.load(Ordering::Acquire) {
             return;

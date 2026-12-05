@@ -302,10 +302,10 @@ use root_reaping::*;
 use route_bind::*;
 use route_state::*;
 pub(super) use route_trust::trust_for_bind;
-#[cfg(test)]
-pub(super) use route_trust::trust_for_principal;
 pub use route_trust::BindTrust;
 use route_trust::*;
+#[cfg(test)]
+pub(super) use route_trust::{bind_trust_sandbox_trust, trust_for_principal};
 pub use shutdown::exit_elapsed;
 pub use shutdown::exit_log_flush_wait;
 pub use shutdown::exit_tail_remaining;

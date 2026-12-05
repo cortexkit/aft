@@ -8,14 +8,14 @@ pub(super) const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct PendingDeferredSetups {
-    pub(super) count: AtomicUsize,
-    pub(super) changed: Notify,
+    pub count: AtomicUsize,
+    pub changed: Notify,
 }
 
 pub struct PendingDeferredSetupGuard(Arc<PendingDeferredSetups>);
 
 impl PendingDeferredSetupGuard {
-    pub(super) fn new(count: Arc<PendingDeferredSetups>) -> Self {
+    pub fn new(count: Arc<PendingDeferredSetups>) -> Self {
         count.count.fetch_add(1, Ordering::SeqCst);
         Self(count)
     }
@@ -42,30 +42,30 @@ pub(super) enum DeferredSetupOutcome {
 }
 
 pub struct PendingSubcResponse {
-    pub(super) io_budget: Option<crate::bounded_io::Budget>,
-    pub(super) route: RouteChannel,
-    pub(super) corr: u64,
-    pub(super) flags: Flags,
-    pub(super) ver: u8,
-    pub(super) root: ProjectRootId,
-    pub(super) session_id: String,
-    pub(super) bare_name: String,
-    pub(super) format_context: crate::subc_format::FormatContext,
-    pub(super) bind_trust: BindTrust,
-    pub(super) pending: PendingResponse,
-    pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
-    pub(super) surface_downgraded: bool,
-    pub(super) phase_trace: PhaseTrace,
+    pub io_budget: Option<crate::bounded_io::Budget>,
+    pub route: RouteChannel,
+    pub corr: u64,
+    pub flags: Flags,
+    pub ver: u8,
+    pub root: ProjectRootId,
+    pub session_id: String,
+    pub bare_name: String,
+    pub format_context: crate::subc_format::FormatContext,
+    pub bind_trust: BindTrust,
+    pub pending: PendingResponse,
+    pub ledger_key: Option<crate::db::call_ledger::Key>,
+    pub surface_downgraded: bool,
+    pub phase_trace: PhaseTrace,
     /// When the deferred response was handed to the module loop.
-    pub(super) held_since: Instant,
+    pub held_since: Instant,
 }
 
-pub(super) struct ResolvedSubcResponse {
+pub struct ResolvedSubcResponse {
     pub(super) entry: PendingSubcResponse,
     pub(super) response: Response,
 }
 
-#[cfg_attr(test, derive(Default))]
+#[cfg_attr(any(test, feature = "test-hooks"), derive(Default))]
 pub struct PendingSubcResponses {
     pub(super) entries: Vec<PendingSubcResponse>,
     pub(super) dirty: bool,
@@ -102,7 +102,7 @@ impl PendingSubcResponses {
         }
     }
 
-    pub(super) fn register(&mut self, pending: PendingSubcResponse) {
+    pub fn register(&mut self, pending: PendingSubcResponse) {
         self.dirty = true;
         if let Some(interval) = pending.pending.poll_interval() {
             let due = Instant::now() + interval;

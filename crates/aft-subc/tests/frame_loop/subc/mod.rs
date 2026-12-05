@@ -19,16 +19,28 @@ use crate::run_tool_call::{
     PhaseTrace, ToolCallContext, ToolCallOutcome, ToolCallResult,
 };
 use crate::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};
+use aft_base::log_ctx;
 use aft_base::subc_fake;
 use aft_engine::bash_background::registry::RouteDeliverySessions;
 use aft_engine::path_identity::ProjectRootId;
+use aft_engine::runtime_drain;
+use aft_subc::subc::run_subc_mode;
 use aft_subc::subc::{manifest, SubcError, SubcLifecycleEvent, SubcTestLifecycleProbe};
 use aft_subc::subc::{run_subc_mode_for_test, run_subc_mode_for_test_with_lifecycle_probe};
+use aft_subc::testing::frame_loop::a0_egress::*;
+use aft_subc::testing::frame_loop::health::{
+    build_health_report, warn_slow_pending_binds, HealthRollupCache,
+};
+use aft_subc::testing::frame_loop::push::{BgSubsBySession, BgWakePending};
+use aft_subc::testing::frame_loop::queued_call::AdmissionWait;
+use aft_subc::testing::frame_loop::root_presence::{RootPresence, RootPresenceProbe};
+use aft_subc::testing::frame_loop::root_quiesce::{
+    quiesce_connection_roots, quiesce_unbound_root, submit_ignore_rule_load,
+};
 use aft_subc::testing::frame_loop::route_delivery::sync_bg_live_delivery_sessions;
 use aft_subc::testing::frame_loop::wire::*;
 use aft_subc::testing::frame_loop::*;
 use aft_subc::testing::installed_routes::insert_route_channel;
-use aft_subc::testing::wire::ToolResponsePolicy;
 use aft_subc::testing::{
     active_tool_call_is_registered, cancel_active_tool_call, cancel_all_active_tool_calls,
     control_flags, handle_tool_call, principal_id, route_key, ActiveToolCall, ActiveToolCalls,
@@ -50,8 +62,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use aft_subc::testing::{
-    self as consent_fixtures, access_grants, call_policy, codemode, permissions, persistence,
-    readiness, remote_policy, standalone, stop_session,
+    self as consent_fixtures, access_grants, call_policy, codemode, consent, permissions,
+    persistence, readiness, remote_policy, standalone, stop_session,
 };
 
 #[path = "../../../../aft/tests/helpers/fake_lsp.rs"]
@@ -101,6 +113,9 @@ mod installed_routes {
     pub(super) use aft_subc::testing::{frame_loop::installed_routes::*, installed_routes::*};
     mod tests;
 }
+use installed_routes::{
+    remove_root_channel, remove_route_channel, RootChannels, RouteBindCompletion,
+};
 mod keepalive {
     use super::*;
     use crate::tool_progress::Progress;
@@ -170,6 +185,7 @@ mod tool_provider {
     use super::*;
     use crate::bash_background::TaskIdentityAuth;
     pub(super) use aft_subc::testing::{frame_loop::tool_provider::*, tool_provider::*};
+    use cortexkit_role_tool_provider::errors;
     use std::{collections::BTreeMap, sync::Mutex};
     mod ledger_edge_tests;
     mod ledger_terminal_tests;

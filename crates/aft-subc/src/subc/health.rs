@@ -416,19 +416,19 @@ struct BgEventRecord {
     suppressed: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static BG_OBSERVABILITY_TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn emit_bg_observability_info(line: String) {
     log::info!("{line}");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
 }
 
-#[cfg(test)]
-pub(super) fn take_bg_observability_logs_for_test() -> Vec<String> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_bg_observability_logs_for_test() -> Vec<String> {
     BG_OBSERVABILITY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
 
@@ -608,9 +608,9 @@ pub struct DispatchPathMetrics {
     frame_operation: StdMutex<FrameOperation>,
     /// Stall counts published by the stall watchdog thread.
     pub(super) stall_stats: Arc<super::stall_watchdog::StallStats>,
-    pub(super) writer_queued: AtomicUsize,
-    pub(super) writer_active: AtomicBool,
-    pub(super) writer_saturation_count: AtomicU64,
+    pub writer_queued: AtomicUsize,
+    pub writer_active: AtomicBool,
+    pub writer_saturation_count: AtomicU64,
     root_broadcast_over_1mib_total: AtomicU64,
     pub(super) status_push_compacted_total: AtomicU64,
     pub(super) status_push_aggregate_limited_total: AtomicU64,
@@ -622,9 +622,9 @@ pub struct DispatchPathMetrics {
     pub(super) deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
     pub held_bash_calls: super::drain::HeldBashCalls,
-    pub(super) step_order: Arc<super::step_order::StepOrder>,
+    pub step_order: Arc<super::step_order::StepOrder>,
     /// `bash_watch` calls a `tool.yield` can end early.
-    pub(super) watch_yields: super::call_yield::WatchYields,
+    pub watch_yields: super::call_yield::WatchYields,
     /// Test-only probe that learns when a bash call reaches its foreground
     /// wait. Production never installs one; integration tests wait on its
     /// `BashForegroundWait` event instead of sleeping past the spawn job.
@@ -651,7 +651,7 @@ pub struct DispatchPathMetrics {
     /// call, each counted once.
     scoped_routes_with_tool_calls: AtomicU64,
     pub scope_descriptions: StdMutex<super::route_census::ScopeDescriptions>,
-    pub(super) scope_background_tasks: super::scope_background_tasks::Metrics,
+    pub scope_background_tasks: super::scope_background_tasks::Metrics,
 }
 
 impl DispatchPathMetrics {
@@ -932,7 +932,7 @@ impl DispatchPathMetrics {
         }
     }
 
-    pub(super) fn frame_loop_context(&self) -> String {
+    pub fn frame_loop_context(&self) -> String {
         let context = match self.frame_loop_phase.load(Ordering::Acquire) {
             0 => "phase=turn_work frame=none".to_string(),
             1 => "phase=select_wait frame=none".to_string(),
@@ -984,8 +984,8 @@ impl DispatchPathMetrics {
 
     /// The last sweep's census as the health surface reports it, without the
     /// wall-clock sweep time.
-    #[cfg(test)]
-    pub(super) fn reap_census_for_test(&self) -> Value {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reap_census_for_test(&self) -> Value {
         let mut census = self.reap.snapshot();
         if let Some(fields) = census.as_object_mut() {
             fields.remove("last_sweep_ms");
@@ -1006,8 +1006,8 @@ impl DispatchPathMetrics {
             .store(unacked_total, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(super) fn bg_runtime_for_test(&self) -> (usize, usize, usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn bg_runtime_for_test(&self) -> (usize, usize, usize) {
         (
             self.bg_subscriptions.load(Ordering::Relaxed),
             self.bg_wake_pending.load(Ordering::Relaxed),
@@ -1284,7 +1284,7 @@ impl DispatchPathMetrics {
         self.reap.snapshot()
     }
 
-    pub(super) fn snapshot(&self, pending_binds: &HashMap<RouteChannel, PendingBind>) -> Value {
+    pub fn snapshot(&self, pending_binds: &HashMap<RouteChannel, PendingBind>) -> Value {
         let now = Instant::now();
         let oldest_pending_age_ms = pending_binds
             .values()
@@ -1520,7 +1520,7 @@ fn take_interactive_occupancy_logs_for_test() -> Vec<String> {
     INTERACTIVE_OCCUPANCY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
 
-pub(super) fn warn_slow_pending_binds(
+pub fn warn_slow_pending_binds(
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     executor: &Executor,
 ) {
@@ -1561,7 +1561,7 @@ pub(super) fn warn_slow_pending_binds(
     }
 }
 
-pub(super) fn pending_bind_breadcrumb(
+pub fn pending_bind_breadcrumb(
     route: RouteChannel,
     root_id: &crate::path_identity::ProjectRootId,
     age: Duration,
@@ -2850,7 +2850,7 @@ struct RetentionCountSample {
     rows: usize,
 }
 
-pub(super) struct HealthRollupCache {
+pub struct HealthRollupCache {
     dependencies: dependencies::Dependencies,
     origin: Instant,
     #[cfg(test)]
@@ -5007,7 +5007,7 @@ fn render_cold_build_limiter_census(
     })
 }
 
-pub(super) fn build_health_report(
+pub fn build_health_report(
     cache: &HealthRollupCache,
     executor: &Executor,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
@@ -5024,7 +5024,7 @@ pub(super) fn build_health_report(
     )
 }
 
-pub(super) fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
+pub fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
     if let Some(Value::Object(metrics)) = report.metrics.as_mut() {
         metrics.insert("route_ownership_summary".into(), summary);
     }

@@ -362,7 +362,7 @@ pub(super) fn route_identity_with_harness(
         role: tool_provider::RouteRole::Legacy,
         trust,
         spawn_principal: AuthenticatedPrincipal::RouteBind {
-            trust: trust.sandbox_trust(),
+            trust: bind_trust_sandbox_trust(trust),
             route_channel: 0,
             route_epoch: 0,
             project_root: root.as_path().to_path_buf(),

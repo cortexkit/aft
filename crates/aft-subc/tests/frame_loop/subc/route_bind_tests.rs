@@ -12,13 +12,13 @@ fn subc_bridge_routebind_ack_is_prioritized_over_reliable_flood_probe() {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let probe = SubcTestLifecycleProbe::new(events_tx);
         let _release = probe.hold_reliable_push_turn_for_test(19);
-        probe.reliable_push_batch_drained(RELIABLE_PUSH_DRAIN_BUDGET);
-        probe.route_bind_completion_queued(19);
-        probe.reliable_push_batch_drained(0);
+        lifecycle::reliable_push_batch_drained(&probe, RELIABLE_PUSH_DRAIN_BUDGET);
+        lifecycle::route_bind_completion_queued(&probe, 19);
+        lifecycle::reliable_push_batch_drained(&probe, 0);
         for _ in 0..batches_after_arrival {
-            probe.reliable_push_batch_drained(RELIABLE_PUSH_DRAIN_BUDGET);
+            lifecycle::reliable_push_batch_drained(&probe, RELIABLE_PUSH_DRAIN_BUDGET);
         }
-        probe.route_bind_ack_queued(19);
+        lifecycle::route_bind_ack_queued(&probe, 19);
         assert_eq!(
             events_rx.try_recv().unwrap(),
             SubcLifecycleEvent::RouteBindCompletionQueued { corr: 19 }

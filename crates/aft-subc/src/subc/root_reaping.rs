@@ -140,14 +140,14 @@ pub(super) const ROUTE_RECLAIMED_MESSAGE: &str =
     "project root was removed; the route must be reopened with a fresh bind before retrying";
 
 impl ReclaimedRoutes {
-    pub(super) fn insert(&mut self, route: RouteChannel) {
+    pub fn insert(&mut self, route: RouteChannel) {
         self.highest_epoch_by_channel
             .entry(route.channel)
             .and_modify(|epoch| *epoch = (*epoch).max(route.epoch))
             .or_insert(route.epoch);
     }
 
-    pub(super) fn contains(&self, route: RouteChannel) -> bool {
+    pub fn contains(&self, route: RouteChannel) -> bool {
         self.highest_epoch_by_channel
             .get(&route.channel)
             .is_some_and(|epoch| route.epoch <= *epoch)
@@ -156,8 +156,8 @@ impl ReclaimedRoutes {
 
 #[derive(Debug, Default)]
 pub struct IdleReapOutcome {
-    pub(super) evicted: usize,
-    pub(super) forgotten_deleted_roots: Vec<ProjectRootId>,
+    pub evicted: usize,
+    pub forgotten_deleted_roots: Vec<ProjectRootId>,
 }
 
 /// Minimum gap between unbound-teardown persist attempts for one root.

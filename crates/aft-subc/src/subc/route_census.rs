@@ -18,7 +18,7 @@ pub struct RouteActivity {
 }
 
 impl RouteActivity {
-    pub(super) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             bound_at: now,
             last_tool_call: None,
@@ -35,9 +35,9 @@ pub fn note_tool_call(meta: &mut RootMeta, route: RouteChannel, now: Instant) {
 
 #[derive(Default)]
 pub struct ScopeDescriptions {
-    entries: HashMap<ScopeKey, (Instant, Value)>,
+    pub entries: HashMap<ScopeKey, (Instant, Value)>,
     order: VecDeque<ScopeKey>,
-    evicted: u64,
+    pub evicted: u64,
     cleanup_pending: HashSet<ScopeKey>,
     cleanup_failed_attempts: u64,
     saved_grant_sweep: access_grants::sweep::Stats,
@@ -48,8 +48,8 @@ impl ScopeDescriptions {
     pub(super) fn watch_health(&mut self, health: &scope_watch::Health) {
         self.watch = serde_json::to_value(health).expect("scope watch counters are JSON");
     }
-    #[cfg(test)]
-    pub(super) fn scope_watch_health(&self) -> Value {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn scope_watch_health(&self) -> Value {
         self.watch.clone()
     }
     pub(super) fn grant_sweep(&mut self, stats: access_grants::sweep::Stats) {
@@ -82,7 +82,7 @@ impl ScopeDescriptions {
             "last_pass_at_ms": sweep.last_pass_at_ms})
     }
 
-    pub(super) fn record(
+    pub fn record(
         &mut self,
         stamp: &ScopeStamp,
         reply: Option<&ModuleControlResponseToModule>,
@@ -114,7 +114,7 @@ impl ScopeDescriptions {
         self.entries.insert(key, (now, value));
     }
 
-    pub(super) fn get(&self, stamp: &ScopeStamp, now: Instant) -> Value {
+    pub fn get(&self, stamp: &ScopeStamp, now: Instant) -> Value {
         self.entries
             .get(&scope_describe::stamp_key(stamp))
             .map_or(Value::Null, |(at, value)| {
@@ -138,8 +138,8 @@ pub struct Snapshot {
     roots: Vec<RootRow>,
     summary: Value,
     roots_omitted: usize,
-    #[cfg(test)]
-    routes_examined: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub routes_examined: usize,
 }
 
 struct RootRow {
@@ -232,7 +232,7 @@ pub fn snapshot(
     let mut idle_roots = 0;
     let mut ended_roots = 0;
     let mut route_count = 0;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let mut routes_examined = 0;
     let mut scoped = Counts::default();
     let mut unscoped = Counts::default();
@@ -246,7 +246,7 @@ pub fn snapshot(
         channels.sort_unstable_by_key(|route| (route.channel, route.epoch));
         route_count += channels.len();
         for channel in &channels {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 routes_examined += 1;
             }
@@ -327,7 +327,7 @@ pub fn snapshot(
         }
     }
     Snapshot {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         routes_examined,
         roots_omitted: root_count.saturating_sub(rows.len()),
         roots: rows,
@@ -344,11 +344,11 @@ pub fn snapshot(
 }
 
 impl Snapshot {
-    pub(super) fn summary(&self) -> Value {
+    pub fn summary(&self) -> Value {
         self.summary.clone()
     }
 
-    pub(super) fn render(self, executor: &Executor) -> Value {
+    pub fn render(self, executor: &Executor) -> Value {
         let contexts = executor
             .try_actor_entries()
             .map(|entries| entries.into_iter().collect::<HashMap<_, _>>());

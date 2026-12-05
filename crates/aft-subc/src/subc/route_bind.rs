@@ -31,7 +31,7 @@ pub struct PendingBind {
     pub(super) configure_request_id: String,
     pub(super) started_at: Instant,
     pub(super) warned_half_deadline: bool,
-    pub(super) deadline_reported: bool,
+    pub deadline_reported: bool,
     pub(super) corr: u64,
     pub(super) ver: u8,
     pub(super) flags: Flags,
@@ -219,7 +219,7 @@ pub fn route_bind_error_code_for_configure_response(response: &Response) -> &'st
 /// bind reply is out, instead of waiting for the root's configure tail. Tails
 /// are admitted a few at a time across all roots, so after a restart a root's
 /// tail can start minutes after its bind.
-pub(super) fn start_post_ack_database_open(executor: &Executor, root_id: &ProjectRootId) {
+pub fn start_post_ack_database_open(executor: &Executor, root_id: &ProjectRootId) {
     if let Some(ctx) = executor.actor_context(root_id) {
         crate::database_open::dispatch(&ctx);
     }

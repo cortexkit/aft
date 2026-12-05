@@ -37,7 +37,7 @@ impl RunBudget {
     /// its completion wakes the owner as the launch reply promises. A
     /// foreground command blocks until it completes, and its wait is cut at
     /// the run's deadline.
-    pub(super) fn constrain_bash(
+    pub fn constrain_bash(
         &self,
         args: &mut serde_json::Map<String, Value>,
     ) -> Result<(), ErrorBody> {
@@ -80,8 +80,8 @@ pub struct RunScope {
     describe_lock: tokio::sync::Mutex<()>,
     saved_owner_proofs: codemode_owners::Proofs,
     budget: StdMutex<Option<RunBudget>>,
-    revoked: AtomicBool,
-    authorization: StdMutex<()>,
+    pub revoked: AtomicBool,
+    pub authorization: StdMutex<()>,
     /// Permission asks this run's calls left open with `access_pending`.
     /// They are withdrawn once the run's scope is confirmed ended.
     parked_asks: StdMutex<Vec<super::consent::ParkedAsk>>,
@@ -107,7 +107,7 @@ impl RunScope {
     }
 
     /// Serialize the final grant/dispatch decision with a scope-end notification.
-    pub(super) fn with_live_authority<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+    pub fn with_live_authority<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
         let _authorization = self
             .authorization
             .lock()
@@ -119,7 +119,7 @@ impl RunScope {
         }
     }
 
-    fn revoke(&self) {
+    pub fn revoke(&self) {
         let _authorization = self
             .authorization
             .lock()
@@ -240,7 +240,7 @@ impl RunScope {
 
 pub struct RunScopes {
     control: Arc<readiness::DaemonControl>,
-    scopes: records::Registry,
+    pub scopes: records::Registry,
     waits: budget_waits::BudgetWaits,
 }
 
@@ -257,7 +257,7 @@ impl RunScopes {
         }
     }
 
-    pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
+    pub fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
         self.waits.cancel(route, corr)
     }
 
@@ -430,7 +430,7 @@ impl fmt::Debug for RunScope {
 }
 
 impl RunBudget {
-    pub(super) fn guard_pending(&self, pending: PendingResponse) -> PendingResponse {
+    pub fn guard_pending(&self, pending: PendingResponse) -> PendingResponse {
         let Some(deadline) = self.deadline else {
             return pending;
         };

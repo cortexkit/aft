@@ -6,12 +6,12 @@ pub struct IndexedScopes {
     active: HashMap<scope_watch::Key, ScopeStamp>,
     epochs: HashMap<String, HashMap<String, Vec<u64>>>,
     dirty: bool,
-    #[cfg(test)]
-    rebuilds: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub rebuilds: usize,
 }
 
 impl IndexedScopes {
-    pub(super) fn refresh(
+    pub fn refresh(
         &mut self,
         inventory: &scope_watch::Inventory,
         current: &scope_watch::Inventory,
@@ -31,11 +31,11 @@ impl IndexedScopes {
         &self.active
     }
 
-    pub(super) fn mark_dirty(&mut self) {
+    pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
-    pub(super) fn reconcile(&mut self, confirmed: &HashSet<scope_watch::Key>) -> bool {
+    pub fn reconcile(&mut self, confirmed: &HashSet<scope_watch::Key>) -> bool {
         if !std::mem::take(&mut self.dirty) {
             return false;
         }
@@ -50,14 +50,14 @@ impl IndexedScopes {
                 .or_default()
                 .push(key.2);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.rebuilds += 1;
         }
         true
     }
 
-    pub(super) fn group(
+    pub fn group(
         &self,
         reference: &ScopeReference,
     ) -> impl Iterator<Item = (scope_watch::Key, ScopeStamp)> + '_ {

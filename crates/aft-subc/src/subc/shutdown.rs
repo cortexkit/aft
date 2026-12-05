@@ -117,13 +117,13 @@ pub(super) fn record_exit_phase_event(_phase: &str, _boundary: &str) {}
 pub const DAEMON_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
 /// How the daemon connection ended at teardown.
-pub(super) struct ConnectionClose {
+pub struct ConnectionClose {
     /// The writer task's result: every queued frame written and the write
     /// side half-closed, or why not.
-    pub(super) writer: Result<(), SubcError>,
+    pub writer: Result<(), SubcError>,
     /// True when the daemon closed its side (or the connection failed) before
     /// the socket was dropped, so no unread input was left behind.
-    pub(super) input_ended: bool,
+    pub input_ended: bool,
 }
 
 /// Ends the daemon connection once the module loop is done with it.

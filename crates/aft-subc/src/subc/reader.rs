@@ -7,7 +7,7 @@ use subc_protocol::FrameType;
 use subc_transport::read_frame;
 use tokio::{io::AsyncRead, sync::mpsc, task::JoinHandle};
 
-pub(super) fn spawn_reader_task<R>(
+pub fn spawn_reader_task<R>(
     mut read: R,
     tx: mpsc::Sender<Result<DecodedFrame, SubcError>>,
 ) -> JoinHandle<()>

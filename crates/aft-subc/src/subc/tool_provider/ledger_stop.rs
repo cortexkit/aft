@@ -63,7 +63,7 @@ impl LedgerEdge {
         }
     }
 
-    pub(super) fn finish_recorded_result(
+    pub fn finish_recorded_result(
         &self,
         request: &subc_protocol::Frame,
         key: &crate::db::call_ledger::Key,
