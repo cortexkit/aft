@@ -44,6 +44,22 @@
       "tool": "a76b1f852d8ecd9dc11a46e7b37012728617e71da463386a30ed52ce6f70abbf"
     }
   },
+  "tp1:bash:46c52461a0244c14503c90952df51d728ce6951de9120b4e13ca190e3b01fb26:3": {
+    "template_revision": 5,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "3288f92d97f05e5821beb6f895be06583f914d2a2e395758d40ce37df209256a"
+    }
+  },
+  "tp1:bash:86ba84028c4885127513f9a5377099b4f18a19b82bee7bf9b2ef669c4eb6a533:3": {
+    "template_revision": 5,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "e90e404ce189bb9c44e2706416ec8feaab1dad9f92e8518ec2f138b5139bd223"
+    }
+  },
   "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3": {
     "template_revision": 7,
     "fields": {
@@ -114,6 +130,22 @@
       "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
       "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
       "tool": "2623e11d1eb93b59b5317b9fdc400a0513a14089adfa4f51a0864d1f8db81c90"
+    }
+  },
+  "tp2:bash:46c52461a0244c14503c90952df51d728ce6951de9120b4e13ca190e3b01fb26:1": {
+    "template_revision": 5,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "3b1fbc3d7d23d7afbbd31fcde2e0b6b8649fb6a3bdcf9f2a788b2e285e0e8158"
+    }
+  },
+  "tp2:bash:86ba84028c4885127513f9a5377099b4f18a19b82bee7bf9b2ef669c4eb6a533:1": {
+    "template_revision": 5,
+    "fields": {
+      "record_schema": "048997c75a3ba20d223f35ddd28c26da68d08f1239b2fa778de4c096acec20a6",
+      "template": "5fdaca45301d751c81bf8961a842f7518ddf0de9872c562702db09eebe2794a9",
+      "tool": "df2c9677b772e8aa326e64e9c92872b488c4cf091f9e24cf7b14bbcea2973f6d"
     }
   },
   "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:1": {

@@ -341,7 +341,7 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
         image.path().display().to_string().replace('\'', "'\\''")
     );
     let stamp = serde_json::from_value(json!({
-        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
         "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
     }))
     .unwrap();
@@ -365,13 +365,19 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
                 let response = handle(&request, &ctx);
                 assert!(response.success, "{:?}", response.data);
                 tasks.push(response.data["task_id"].as_str().unwrap().to_owned());
-                wait_for_file(&result, &ctx, tasks.last().unwrap(), root.path());
-                assert_eq!(std::fs::read(&result).unwrap(), b"verified");
+                wait_for_file(
+                    &result.with_extension("socket"),
+                    &ctx,
+                    tasks.last().unwrap(),
+                    root.path(),
+                );
                 let socket = PathBuf::from(
                     std::fs::read_to_string(result.with_extension("socket")).unwrap(),
                 );
                 assert!(socket.exists());
                 assert_ne!(socket, upstream.socket);
+                wait_for_file(&result, &ctx, tasks.last().unwrap(), root.path());
+                assert_eq!(std::fs::read(&result).unwrap(), b"verified");
                 sockets.push(socket);
             }
         });
@@ -408,7 +414,7 @@ fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
     });
     let request = spawn_test_request("ssh-seatbelt", "/usr/bin/ssh-add -l >/dev/null 2>&1; result=$?; test $result -eq 1 && test -S \"$SSH_AUTH_SOCK\" && printf 'live-agent-connected\\n'", false);
     let stamp = serde_json::from_value(json!({
-        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
         "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
     }))
     .unwrap();

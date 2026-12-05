@@ -63,7 +63,7 @@ impl Backend for CallBackend {
     }
 
     fn refused(&self, refusal: Refusal<'_>) {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         eprintln!("ssh request refused: {refusal:?}");
         self.refusals
             .lock()
