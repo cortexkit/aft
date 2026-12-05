@@ -1,5 +1,7 @@
 //! Read-only diagnoses from evidence the serving process already keeps.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -306,6 +308,36 @@ fn root_key(root: &Value) -> String {
     format!("{:x}", Sha256::digest(label.as_bytes()))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct RootScanClock {
+    elapsed: Duration,
+    budget: Option<Duration>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOT_SCAN_CLOCK_FOR_TEST: std::cell::Cell<Option<RootScanClock>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_root_scan_clock_for_test<T>(
+    elapsed: Duration,
+    budget: Option<Duration>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct RestoreClock(Option<RootScanClock>);
+    impl Drop for RestoreClock {
+        fn drop(&mut self) {
+            ROOT_SCAN_CLOCK_FOR_TEST.set(self.0);
+        }
+    }
+
+    let _restore =
+        RestoreClock(ROOT_SCAN_CLOCK_FOR_TEST.replace(Some(RootScanClock { elapsed, budget })));
+    run()
+}
+
 pub(super) fn from_health(
     metrics: &Value,
     age_ms: Option<u64>,
@@ -313,14 +345,25 @@ pub(super) fn from_health(
     now: u64,
     index_plane_outages: &[super::health::index_planes::IndexPlaneOutage],
 ) -> Vec<Finding> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    let started_at = Instant::now();
+    let budget = Duration::from_millis(20);
+    #[cfg(test)]
+    let clock = ROOT_SCAN_CLOCK_FOR_TEST.get();
+    #[cfg(test)]
+    let budget = clock.and_then(|clock| clock.budget).unwrap_or(budget);
+    let deadline = started_at + budget;
     from_health_with_budget(
         metrics,
         age_ms,
         stale_reason,
         now,
         index_plane_outages,
-        || std::time::Instant::now() >= deadline,
+        || {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = clock.map_or(now, |clock| started_at + clock.elapsed);
+            now >= deadline
+        },
     )
 }
 
