@@ -42,6 +42,24 @@ pub(in crate::commands) fn resolve(
     let config = ctx.config();
     let project_root = config.project_root.as_deref();
     let requested = ctx.resolve_relative_path(path);
+    if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
+        let canonical = crate::bounded_io::canonicalize(&requested)
+            .map(|path| normalize_path(&path))
+            .map_err(|error| probe_error(&req.id, error))?;
+        if !canonical.starts_with(&root)
+            || (ctx.request_outside_roots(&req.id) == OutsideRoots::Deny
+                && !project_root.is_some_and(|origin| under_root(&canonical, origin)))
+        {
+            return Err(outside(&req.id, &canonical, project_root.unwrap_or(&root)));
+        }
+        read_for_search(req, ctx, path)?;
+        read_for_search(req, ctx, &root)?;
+        read_for_search(req, ctx, &canonical)?;
+        return Ok(Target {
+            path: canonical,
+            side: Some(External::Held { root, reader }),
+        });
+    }
     let Some(project_root) = project_root.filter(|root| !under_root(&requested, root)) else {
         let path = validate_local(req, ctx, path)?;
         return Ok(Target { path, side: None });
@@ -51,20 +69,6 @@ pub(in crate::commands) fn resolve(
     let refuse = || outside(&req.id, &path, project_root);
     if ctx.request_outside_roots(&req.id) == OutsideRoots::Deny {
         return Err(refuse());
-    }
-    if let Some((root, reader)) = ctx.held_project_folder(req.session(), &path) {
-        let canonical = crate::bounded_io::canonicalize(&path)
-            .map(|path| normalize_path(&path))
-            .map_err(|error| probe_error(&req.id, error))?;
-        if !canonical.starts_with(&root) {
-            return Err(refuse());
-        }
-        read_for_search(req, ctx, &root)?;
-        read_for_search(req, ctx, &canonical)?;
-        return Ok(Target {
-            path: canonical,
-            side: Some(External::Held { root, reader }),
-        });
     }
     let (canonical, root) = git_location(&path)
         .map_err(|error| probe_error(&req.id, error))?

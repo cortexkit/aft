@@ -822,8 +822,7 @@ fn resolve_grep_scope_for_root(
                 && !is_same_directory(&scope.root, &project_root)
                 && target_is_ignored(&scope.root);
             let authorized_task_artifact = task_filter_root.is_some();
-            let held = (is_external
-                && !confined
+            let held = (!confined
                 && !ignored_target
                 && !authorized_task_artifact
                 && paths.is_some_and(|paths| !paths.is_null()))

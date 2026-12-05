@@ -6,11 +6,96 @@ fn record(root: &Path, state: &str) -> Value {
         "rootKey": {"kind": "label", "rootKey": "source"}})
 }
 
-fn catalog(roots: &[&Path], records: &[Value], generation: u64) -> EnumerateReply {
+fn catalog(roots: &[&Path], records: &[Value], generation: i64) -> EnumerateReply {
     serde_json::from_value(json!({"workspaces": [], "generation": generation,
         "incarnation": "fixture", "projects": [{"projectId": "project-one", "name": "Project",
         "roots": roots, "implicit": false, "refKind": "local", "rootRecords": records}]}))
     .unwrap()
+}
+
+fn resolution(root: &Path, generation: i64, incarnation: &str) -> ResolveReply {
+    serde_json::from_value(
+        json!({"projectId": "project-one", "via": "root", "gone": false,
+        "canonicalRoot": root, "generation": generation, "incarnation": incarnation}),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn project_folder_registry_checks_versions_before_reenumerating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new_root = |name| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let primary = new_root("primary");
+    let old = new_root("old");
+    let added = new_root("added");
+    let observe = |g| std::future::ready(Ok(resolution(primary.as_path(), g, "fixture")));
+    let enumerate = |root: &ProjectRootId, generation| {
+        let path = root.as_path();
+        std::future::ready(Ok(catalog(
+            &[path],
+            &[record(path, "approved")],
+            generation,
+        )))
+    };
+    let Change::Replace(Some(first)) =
+        refresh("project-one", None, observe(1), enumerate(&old, 1)).await
+    else {
+        panic!("initial enumeration must publish the approved set");
+    };
+    assert_eq!(first.roots, HashSet::from([old]));
+    assert!(matches!(
+        refresh(
+            "project-one",
+            Some(first.version.clone()),
+            observe(1),
+            async { panic!("same version should not enumerate") }
+        )
+        .await,
+        Change::Unchanged
+    ));
+    let Change::Replace(Some(next)) = refresh(
+        "project-one",
+        Some(first.version),
+        observe(2),
+        enumerate(&added, 2),
+    )
+    .await
+    else {
+        panic!("generation change must replace the approved set");
+    };
+    assert_eq!(next.roots, HashSet::from([added.clone()]));
+    let mut restarted = catalog(&[], &[], 0);
+    restarted.incarnation = "restarted".to_owned();
+    assert!(matches!(refresh("project-one", Some(next.version.clone()),
+        std::future::ready(Ok(resolution(primary.as_path(), 0, "restarted"))),
+        std::future::ready(Ok(restarted))).await, Change::Replace(Some(snapshot)) if snapshot.roots.is_empty()));
+    assert!(
+        matches!(
+            refresh(
+                "project-one",
+                Some(next.version.clone()),
+                observe(3),
+                enumerate(&added, 2)
+            )
+            .await,
+            Change::Replace(None)
+        ),
+        "a response older than resolve does not verify approvals"
+    );
+    assert!(matches!(
+        refresh(
+            "project-one",
+            Some(next.version),
+            std::future::ready(Err("offline".into())),
+            async { panic!("an unreachable resolve should not enumerate") }
+        )
+        .await,
+        Change::Unchanged
+    ));
 }
 
 #[test]
@@ -60,4 +145,255 @@ fn worker_stamp_is_not_a_project_index_holder() {
     };
     assert_eq!(project_id(&make(ScopeKind::Head)), Some("project-one"));
     assert_eq!(project_id(&make(ScopeKind::Worker)), None);
+}
+
+#[tokio::test]
+async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
+    crate::subc::lower_hooks::register();
+    let tmp = tempfile::tempdir().unwrap();
+    let create = |name| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let primary = create("origin");
+    let side = create("side");
+    let storage = tmp.path().join("storage");
+    let file = side.as_path().join("src/lib.rs");
+    std::fs::write(
+        side.as_path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &file,
+        "pub fn the_target() {}\npub fn held_folder_witness() { the_target(); }\n",
+    )
+    .unwrap();
+    let user_config = tmp.path().join("aft.jsonc");
+    std::fs::write(
+        &user_config,
+        r#"{"indexes":{"trigram":true,"callgraph":true,"semantic":false}}"#,
+    )
+    .unwrap();
+
+    let app = crate::test_app();
+    let executor = Arc::new(Executor::new());
+    let standing = Arc::new(standing::StandingActor::new(app.clone(), executor.clone()));
+    let (lossy_tx, _lossy) = mpsc::channel(8);
+    let (reliable_tx, _reliable) = push::ReliableIngress::channel(Arc::default());
+    let senders = PushSenders {
+        lossy_tx,
+        reliable_tx,
+        lossy_overflow: Arc::default(),
+        lossy_seq: Arc::default(),
+        fleet_status_client: FleetStatusClient::channel(1).0,
+    };
+    let runtime = || Runtime {
+        app: &app,
+        executor: &executor,
+        standing: &standing,
+        push: &senders,
+        storage: &storage,
+        user_config: Some(&user_config),
+        settings: None,
+        dispatch: |req, ctx| crate::commands::configure::handle_configure(&req, ctx),
+    };
+    let channel_a = route_key(7, 1);
+    let channel_b = route_key(8, 1);
+    let make = |session: &str| {
+        let mut identity = test_support::route_identity(&primary, session);
+        let mut stamp = ScopeStamp::new(
+            subc_protocol::Principal::Direct,
+            session,
+            1,
+            ScopeKind::Head,
+        );
+        stamp.project_id = Some("project-one".into());
+        Arc::get_mut(&mut identity.0).unwrap().scope = Some(stamp);
+        identity
+    };
+    let mut routes = HashMap::from([(channel_a, make("first")), (channel_b, make("second"))]);
+    let primary_channels = RootChannels::from(HashMap::from([(
+        primary.clone(),
+        HashSet::from([channel_a, channel_b]),
+    )]));
+    let pending = HashMap::new();
+    let mut live = HashMap::new();
+    let mut projects = Projects::default();
+    let Change::Replace(Some(snapshot)) = refresh(
+        "project-one",
+        None,
+        std::future::ready(Ok(resolution(primary.as_path(), 1, "fixture"))),
+        std::future::ready(Ok(catalog(
+            &[side.as_path()],
+            &[record(side.as_path(), "approved")],
+            1,
+        ))),
+    )
+    .await
+    else {
+        panic!("the fake registry must resolve both chats' project")
+    };
+    projects.projects.insert(
+        "project-one".into(),
+        Project {
+            snapshot: Some(snapshot),
+            routes: HashSet::from([channel_a, channel_b]),
+            next_check: Some(Instant::now() + CHECK_INTERVAL),
+            checking: false,
+        },
+    );
+    let holds = projects.observe(&routes, Path::new("no-live-registry"));
+    assert_eq!(
+        holds.get(&side),
+        Some(&HashSet::from([channel_a, channel_b]))
+    );
+    projects.reconcile(
+        runtime(),
+        holds.clone(),
+        &routes,
+        &mut live,
+        &primary_channels,
+        &pending,
+    );
+    let reader = executor.actor_context(&side).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while live[&side].project_bind.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "project folder configure did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        projects.reconcile(
+            runtime(),
+            holds.clone(),
+            &routes,
+            &mut live,
+            &primary_channels,
+            &pending,
+        );
+    }
+    assert!(!live[&side].unbound_quiesced);
+    assert!(reader.has_meaning_opener());
+    assert_eq!(projects.next_bind, 1, "the two chats share one configure");
+    run_configure_tail_maintenance(&reader);
+    while reader
+        .data_checkout()
+        .and_then(|checkout| checkout.view())
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "project folder index did not publish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_configure_tail_maintenance(&reader);
+    }
+
+    let caller = AppContext::from_app(
+        Arc::clone(&app),
+        Config {
+            project_root: Some(primary.as_path().to_path_buf()),
+            storage_dir: Some(storage.clone()),
+            ..Default::default()
+        },
+    );
+    caller.set_canonical_cache_root(primary.as_path().to_path_buf());
+    let req = |command: &str, params: Value| RawRequest {
+        id: format!("project-folder-{command}"),
+        command: command.into(),
+        session_id: Some("first".into()),
+        lsp_hints: None,
+        params,
+    };
+    let grep = crate::commands::grep::handle_grep(
+        &req(
+            "grep",
+            json!({
+                "pattern": "held_folder_witness", "path": side.as_path(),
+            }),
+        ),
+        &caller,
+    );
+    assert_eq!(grep.data["index_status"], "Ready", "{grep:?}");
+    assert!(grep.data.to_string().contains("held_folder_witness"));
+    let default = crate::commands::grep::handle_grep(
+        &req(
+            "grep",
+            json!({
+                "pattern": "held_folder_witness",
+            }),
+        ),
+        &caller,
+    );
+    assert_eq!(default.data["total_matches"], 0, "{default:?}");
+    let callgraph = crate::commands::callers::handle_callers(
+        &req(
+            "callers",
+            json!({
+                "file": file, "symbol": "the_target",
+            }),
+        ),
+        &caller,
+    );
+    assert!(callgraph.success, "{callgraph:?}");
+    assert_eq!(callgraph.data["total_callers"], 1, "{callgraph:?}");
+    assert!(callgraph.data.to_string().contains("held_folder_witness"));
+    let search = crate::commands::semantic_search::handle_semantic_search(
+        &req(
+            "semantic_search",
+            json!({
+                "pattern": "held_folder_witness", "path": side.as_path(),
+            }),
+        ),
+        &caller,
+    );
+    assert!(search.success, "{search:?}");
+    assert_eq!(
+        search.data["external_root"],
+        side.as_path().display().to_string(),
+        "{search:?}"
+    );
+
+    let metrics = DispatchPathMetrics::new();
+    let status = route_census::snapshot(
+        &live,
+        &primary_channels,
+        &routes,
+        &ActiveToolCalls::default(),
+        &executor,
+        &metrics,
+        Instant::now(),
+    )
+    .render(&executor);
+    assert_eq!(status["summary"]["bound_routes"], 2);
+    assert!(status["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["root_id"] == json!(side.as_path()) && row["route_count"] == 2));
+
+    for (channel, is_last) in [(channel_a, false), (channel_b, true)] {
+        routes.remove(&channel);
+        remove_route_hold(channel, &mut live, &primary_channels, &pending, &executor);
+        assert_eq!(live[&side].unbound_quiesced, is_last);
+    }
+    assert!(!reader.has_meaning_opener());
+    let after_idle = Instant::now() + IDLE_ROOT_TTL + Duration::from_secs(1);
+    while !live[&side].idle_artifacts_evicted {
+        assert!(
+            Instant::now() < deadline,
+            "idle artifacts were not released"
+        );
+        let _ = reap_idle_roots(
+            after_idle,
+            &mut live,
+            &pending,
+            &primary_channels,
+            &executor,
+            &metrics,
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

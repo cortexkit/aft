@@ -38,9 +38,16 @@ impl AppContext {
             .read()
             .get(&key)?
             .iter()
-            .filter(|(root, _)| path.starts_with(root))
+            .filter(|(root, _)| {
+                path.starts_with(root) && (!path.starts_with(&key.0) || root.starts_with(&key.0))
+            })
             .max_by_key(|(root, _)| root.components().count())
             .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
+            .filter(|(_, reader)| {
+                reader
+                    .project_folder_index_held
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
     }
 }
 

@@ -6286,7 +6286,7 @@ async fn run_module_loop_with_task_scopes(
                 project_folders.reconcile(project_folders::Runtime {
                     app: &shared_app, executor: &executor, dispatch, push: &push_senders,
                     standing: &standing_actor, storage: storage_dir,
-                    user_config: user_config_path.as_deref(), settings: session.as_ref(),
+                    user_config: user_config_path.as_deref(), settings: session.as_deref(),
                 }, holds, &routes, &mut live_roots, &root_channels, &pending_binds);
                 dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
                 record_bg_runtime_from_snapshots(
