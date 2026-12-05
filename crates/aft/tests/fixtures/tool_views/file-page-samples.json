@@ -277,7 +277,8 @@
           "path": "src/new.txt",
           "diff": "--- /dev/null\n+++ b/src/new.txt\n@@ -0,0 +1,2 @@\n+a new example\n+second line\n"
         }
-      ]
+      ],
+      "savedText": "a new example\nsecond line\n"
     },
     "page": [
       {
