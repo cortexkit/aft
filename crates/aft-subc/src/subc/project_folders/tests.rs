@@ -221,6 +221,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
             ScopeKind::Head,
         );
         stamp.project_id = Some("project-one".into());
+        stamp.attributes.agent_id = Some(format!("agent-{session}"));
         Arc::get_mut(&mut identity.0).unwrap().scope = Some(stamp);
         identity
     };
@@ -287,6 +288,10 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
     }
     assert!(!live[&side].unbound_quiesced);
     assert!(reader.has_meaning_opener());
+    assert_eq!(
+        reader.project_folder_agent_ids(),
+        ["agent-first", "agent-second"]
+    );
     assert_eq!(projects.next_bind, 1, "the two chats share one configure");
     run_configure_tail_maintenance(&reader);
     while reader
@@ -453,6 +458,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         assert_eq!(live[&side].unbound_quiesced, is_last);
     }
     assert!(!reader.has_meaning_opener());
+    assert!(reader.project_folder_agent_ids().is_empty());
     assert!(reader.project_folder_checkout().is_none());
     let released = crate::commands::grep::handle_grep(
         &req(
