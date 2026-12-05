@@ -1,0 +1,12 @@
+{
+  "slice_class": "ranking",
+  "targeted_mechanism": "none",
+  "kind": "ranking",
+  "fixtures": [
+    "crates/aft-index/src/search_state/rerank/synapse.rs"
+  ],
+  "slices": [
+    "synapse-rerank-token-budget"
+  ],
+  "note": "Synapse-only candidate inputs change to keep rerank requests within the estimated token budget. The standard benchmark leaves reranking off; the backend tests verify the request sent to Synapse and local refusal when the headers alone cannot fit with the query."
+}
