@@ -1,1 +1,12 @@
-{"fixtures":["harness-goldens"],"kind":"harness","slice_class":"non_ranking","targeted_mechanism":"none"}
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "note": "The only fenced change is a unit test in the semantic-search module's test section: the first-text deadline test now checks the wait's exit signal instead of a 500 ms wall-clock bound. Search ranking, routing and replies are unchanged; ranked rows must stay byte-identical to the committed reference."
+}
