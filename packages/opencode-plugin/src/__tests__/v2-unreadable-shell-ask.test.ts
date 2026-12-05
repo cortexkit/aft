@@ -80,7 +80,7 @@ function fakeEngine(ask: Record<string, unknown>) {
 
 async function runShell(command: string, ask: Record<string, unknown>, rules: V2PermissionRule[]) {
   const evaluate = await registeredEvaluateHooks();
-  const { host, prompts } = permissionHost({
+  const { host, calls, prompts } = permissionHost({
     agentRules: rules,
     evaluate: (input, effect) => evaluate({ ...input, effect }) as V2PermissionRule["effect"],
   });
@@ -106,7 +106,7 @@ async function runShell(command: string, ask: Record<string, unknown>, rules: V2
       },
     ),
   );
-  return { exit, prompts, ran: ran() };
+  return { exit, calls, prompts, ran: ran() };
 }
 
 describe("OpenCode 2: a command the scanner could not read", () => {
@@ -118,6 +118,7 @@ describe("OpenCode 2: a command the scanner could not read", () => {
     );
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toMatchObject({ action: "shell", resources: ["*"] });
+    expect(prompts[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
     expect(exit._tag).toBe("Success");
   });
 
@@ -152,4 +153,26 @@ describe("OpenCode 2: a command the scanner could not read", () => {
     expect(prompts).toHaveLength(0);
     expect(ran).toBe(1);
   });
+
+  test("an unmarked `*` prompt does not attach the command", async () => {
+    const { prompts } = await runShell("> out.txt", { kind: "bash", patterns: ["*"], always: [] }, [
+      { action: "shell", resource: "*", effect: "ask" },
+    ]);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.metadata).toBeUndefined();
+  });
+});
+
+test("OpenCode 2: unknown cwd approval sends the exact command and an AFT-owned reason", async () => {
+  const command = 'cd "$DEST" && cat checksums';
+  const reason = "Working directory is unknown; approve this exact command.";
+  const { calls, exit } = await runShell(
+    command,
+    { kind: "bash", patterns: [command], always: [], reason },
+    ALLOW_ALL_BUT_STASH,
+  );
+  expect(calls).toMatchObject([{ action: "shell", resources: [command], save: [] }]);
+  expect(calls[0]?.metadata).not.toHaveProperty("reason");
+  expect(calls[0]?.metadata).toEqual({ aftReason: reason });
+  expect(exit._tag).toBe("Success");
 });

@@ -5,15 +5,19 @@ use std::path::PathBuf;
 /// fails the probe instead of opening a network connection.
 pub fn run(args: Vec<OsString>) -> Result<(), String> {
     let mut args = args.into_iter();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--storage-dir")) {
-        return Err(
-            "usage: aft grammar-smoke --storage-dir <absolute-directory> [--file <luau-file>]"
-                .into(),
-        );
+    match args.next() {
+        Some(flag) if flag == "--storage-dir" => {}
+        Some(flag) => {
+            return Err(format!(
+                "expected --storage-dir before {}",
+                flag.to_string_lossy()
+            ))
+        }
+        None => return Err("missing --storage-dir".into()),
     }
-    let storage = PathBuf::from(args.next().ok_or("missing storage directory")?);
+    let storage = PathBuf::from(args.next().ok_or("--storage-dir needs a value")?);
     if !storage.is_absolute() {
-        return Err("grammar smoke storage directory must be absolute".into());
+        return Err("--storage-dir must be absolute".into());
     }
     let mut file = None;
     #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
@@ -21,15 +25,18 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--file") if file.is_none() => {
-                file = Some(PathBuf::from(
-                    args.next().ok_or("missing grammar smoke file")?,
-                ));
+                file = Some(PathBuf::from(args.next().ok_or("--file needs a value")?));
             }
             #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
             Some("--download") => download = true,
             #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
             Some("--parallel") => parallel = true,
-            _ => return Err("unexpected grammar smoke argument".into()),
+            _ => {
+                return Err(format!(
+                    "unexpected grammar smoke argument: {}",
+                    flag.to_string_lossy()
+                ))
+            }
         }
     }
     #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]

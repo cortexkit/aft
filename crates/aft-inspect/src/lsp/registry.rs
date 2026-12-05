@@ -298,10 +298,19 @@ impl ServerKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TeardownMode {
+    #[default]
+    ProtocolShutdown,
+    /// Stop the client process without sending a daemon-wide LSP shutdown.
+    DisconnectOnly,
+}
+
 /// Definition of a language server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerDef {
     pub kind: ServerKind,
+    pub teardown: TeardownMode,
     /// Display name.
     pub name: String,
     /// File extensions this server handles.
@@ -859,16 +868,19 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         // Biome: lint+format LSP for the JS/TS family. Coexists with the
         // TypeScript Language Server (different responsibilities). Disable
         // via `lsp.disabled: ["biome"]` when not desired.
-        builtin_server(
-            ServerKind::Biome,
-            "Biome",
-            &[
-                "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
-            ],
-            "biome",
-            &["lsp-proxy"],
-            &["biome.json", "biome.jsonc"],
-        ),
+        ServerDef {
+            teardown: TeardownMode::DisconnectOnly,
+            ..builtin_server(
+                ServerKind::Biome,
+                "Biome",
+                &[
+                    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
+                ],
+                "biome",
+                &["lsp-proxy"],
+                &["biome.json", "biome.jsonc"],
+            )
+        },
         builtin_server(
             ServerKind::Svelte,
             "Svelte Language Server",
@@ -1517,6 +1529,7 @@ fn select_typescript_server(
         .unwrap_or_else(|| "tsc".into());
     ServerDef {
         kind: ServerKind::TypeScriptNative(native.identity),
+        teardown: server.teardown,
         name: "TypeScript native language server".into(),
         extensions: server.extensions,
         binary,
@@ -1622,6 +1635,7 @@ fn resolved_servers(config: &Config) -> Vec<ServerDef> {
             let builtin = &servers[position];
             let merged = ServerDef {
                 kind: builtin.kind.clone(),
+                teardown: builtin.teardown,
                 name: builtin.name.clone(),
                 extensions: if user.extensions.is_empty() {
                     builtin.extensions.clone()
@@ -1775,6 +1789,7 @@ fn builtin_server(
 ) -> ServerDef {
     ServerDef {
         kind,
+        teardown: TeardownMode::default(),
         name: name.to_string(),
         extensions: strings(extensions),
         binary: binary.to_string(),
@@ -1823,6 +1838,7 @@ fn custom_server(server: &UserServerDef) -> Option<ServerDef> {
 
     Some(ServerDef {
         kind: ServerKind::Custom(Arc::from(server.id.as_str())),
+        teardown: TeardownMode::default(),
         name: server.id.clone(),
         extensions: server.extensions.clone(),
         binary: server.binary.clone(),

@@ -66,14 +66,21 @@ const WAIT_MARKERS: &[&str] = &[
 pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
     let args = ProfileArgs::parse(args)?;
     if args.help {
-        print_usage();
+        super::help::print_usage("profile");
         return Ok(());
     }
     if args.memory {
         let census = match fetch_memory_census() {
             Ok(census) => census,
             Err(_) => {
-                println!("AFT memory census unavailable: no daemon is connected.");
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"error": "AFT memory census unavailable: no daemon is connected."})
+                    );
+                } else {
+                    println!("AFT memory census unavailable: no daemon is connected.");
+                }
                 return Ok(());
             }
         };
@@ -187,14 +194,17 @@ pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
                     )
                 }
             };
-            eprintln!("aft profile: symbols unavailable: {reason}");
+            if !args.json {
+                eprintln!("aft profile: symbols unavailable: {reason}");
+            }
             mark_symbols_unavailable(&mut threads, &target.image, &reason);
         }
-        Ok(()) => {
+        Ok(()) if !args.json => {
             if let Some(warning) = partial_symbols_warning(&threads) {
                 eprintln!("{warning}");
             }
         }
+        Ok(()) => {}
     }
 
     let mut report = build_report(target_report, captured.sampler, threads);
@@ -297,7 +307,10 @@ impl ProfileArgs {
                 .map_err(|_| ProfileError::usage("arguments must be valid UTF-8"))?;
             match arg.as_str() {
                 "--pid" => parsed.pid = Some(parse_pid(next_value(&mut iter, "--pid")?)?),
-                "--seconds" => parsed.seconds = parse_seconds(next_value(&mut iter, "--seconds")?)?,
+                "--seconds" => {
+                    parsed.seconds =
+                        parse_seconds("--seconds", next_value(&mut iter, "--seconds")?)?
+                }
                 "--dsym" => parsed.dsym = Some(PathBuf::from(next_value(&mut iter, "--dsym")?)),
                 "--json" => parsed.json = true,
                 "--raw" => parsed.raw = true,
@@ -307,14 +320,18 @@ impl ProfileArgs {
                     parsed.since_ms = Some(parse_duration(&next_value(&mut iter, "--since")?)?)
                 }
                 "--root" => parsed.root = Some(PathBuf::from(next_value(&mut iter, "--root")?)),
-                "--live" => parsed.live = Some(parse_seconds(next_value(&mut iter, "--live")?)?),
+                "--live" => {
+                    parsed.live = Some(parse_seconds("--live", next_value(&mut iter, "--live")?)?)
+                }
                 "--help" | "-h" => parsed.help = true,
                 value if value.starts_with("--pid=") => {
                     parsed.pid = Some(parse_pid(value.trim_start_matches("--pid=").to_string())?)
                 }
                 value if value.starts_with("--seconds=") => {
-                    parsed.seconds =
-                        parse_seconds(value.trim_start_matches("--seconds=").to_string())?
+                    parsed.seconds = parse_seconds(
+                        "--seconds",
+                        value.trim_start_matches("--seconds=").to_string(),
+                    )?
                 }
                 value if value.starts_with("--since=") => {
                     parsed.since_ms = Some(parse_duration(value.trim_start_matches("--since="))?)
@@ -328,6 +345,7 @@ impl ProfileArgs {
                 }
                 value if value.starts_with("--live=") => {
                     parsed.live = Some(parse_seconds(
+                        "--live",
                         value.trim_start_matches("--live=").to_string(),
                     )?)
                 }
@@ -381,13 +399,13 @@ fn parse_pid(value: String) -> Result<u32, ProfileError> {
         })
 }
 
-fn parse_seconds(value: String) -> Result<u64, ProfileError> {
+fn parse_seconds(flag: &str, value: String) -> Result<u64, ProfileError> {
     value
         .parse::<u64>()
         .ok()
         .filter(|seconds| *seconds > 0)
         .ok_or_else(|| {
-            ProfileError::usage(format!("--seconds must be a positive integer, got {value}"))
+            ProfileError::usage(format!("{flag} must be a positive integer, got {value}"))
         })
 }
 
@@ -677,14 +695,6 @@ fn human_bytes_signed(bytes: i64) -> String {
     } else {
         human_bytes(bytes as u64)
     }
-}
-
-fn print_usage() {
-    println!(
-        "aft profile [--pid <pid>] [--seconds <N>] [--dsym <path>] [--json] [--raw] [--memory] [--writes [--since <duration>] [--root <path>] [--live <secs>]]"
-    );
-    println!("  Profiles the running AFT subc daemon when --pid is omitted.");
-    println!("  --raw includes the platform sampler output; it is omitted by default.");
 }
 
 #[derive(Debug, Clone)]
