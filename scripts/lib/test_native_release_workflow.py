@@ -568,6 +568,9 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             dry_run = subprocess.run([*sync, "--dry-run"], check=True, capture_output=True, text=True).stdout
             for change in (
                 f"crates/aft-compress/Cargo.toml:\n  version: {current} → {version}",
+                f"crates/aft-net/Cargo.toml:\n  version: {current} → {version}",
+                f"crates/aft-net/Cargo.toml:\n  secret-rules dep version: {current} → {version}",
+                f"crates/aft-engine/Cargo.toml:\n  aft-net dep version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-compress dep version: {current} → {version}",
                 f"crates/aft-edit/Cargo.toml:\n  version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-edit dep version: {current} → {version}",

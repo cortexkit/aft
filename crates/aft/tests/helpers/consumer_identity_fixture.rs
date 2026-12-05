@@ -1,6 +1,6 @@
 //! Real-daemon peers for production vault transports using implicit launch identity.
 
-use aft::secret::SecretUseTransport;
+use aft_net::secret::SecretUseTransport;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -184,7 +184,7 @@ async fn run_aft(fixture: &Path, connection: &Path) {
         7,
         ScopeKind::Head,
     );
-    let transport = aft::secret::transport::SubcSecretUseTransport::new(
+    let transport = aft_net::secret::transport::SubcSecretUseTransport::new(
         connection.to_path_buf(),
         BindIdentity::new("aft-secret-use", "identity-proof"),
         Duration::from_secs(5),
@@ -193,7 +193,7 @@ async fn run_aft(fixture: &Path, connection: &Path) {
     let secret = tokio::task::spawn_blocking(move || transport.secret_use(json!({
         "stamp":stamp, "name":"test-key", "target":{"scheme":"https","host":"example.test","path":"/proof"},
     }))).await.unwrap().unwrap();
-    let manifest = aft::secret::transport::manifest_latest_for_test(connection)
+    let manifest = aft_net::secret::transport::manifest_latest_for_test(connection)
         .await
         .unwrap();
     std::fs::write(

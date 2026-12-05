@@ -65,6 +65,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let engine_dir = manifest.join("../aft-engine/src");
     let subc_dir = manifest.join("../aft-subc/src");
     let compress_dir = manifest.join("../aft-compress/src");
+    let net_dir = manifest.join("../aft-net/src");
     let parse_dir = manifest.join("../aft-parse/src");
     let shell_dir = manifest.join("../aft-shell/src");
     let index_dir = manifest.join("../aft-index/src");
@@ -80,7 +81,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(subc_dir.join("subc/diagnostics_findings.rs"));
     // Remote downloads and the emergency rendered-reply ceiling also cut
     // bytes and must remain registered even though they are not list payloads.
-    files_to_scan.push(index_dir.join("url_fetch.rs"));
+    files_to_scan.push(net_dir.join("url_fetch.rs"));
     files_to_scan.push(tools_dir.join("response_finalize.rs"));
     files_to_scan.push(tools_dir.join("tool_output.rs"));
     files_to_scan.push(shell_dir.join("output_store.rs"));
@@ -122,6 +123,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| file.strip_prefix(&index_dir))
                 .or_else(|_| file.strip_prefix(&edit_dir))
                 .or_else(|_| file.strip_prefix(&compress_dir))
+                .or_else(|_| file.strip_prefix(&net_dir))
                 .or_else(|_| file.strip_prefix(&parse_dir))
                 .or_else(|_| file.strip_prefix(&shell_dir))
                 .unwrap_or(&file),
