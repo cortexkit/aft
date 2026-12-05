@@ -61,8 +61,8 @@ pub struct PendingSubcResponse {
 }
 
 pub struct ResolvedSubcResponse {
-    pub(super) entry: PendingSubcResponse,
-    pub(super) response: Response,
+    pub entry: PendingSubcResponse,
+    pub response: Response,
 }
 
 #[cfg_attr(any(test, feature = "test-hooks"), derive(Default))]

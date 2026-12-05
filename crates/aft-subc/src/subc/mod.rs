@@ -110,7 +110,7 @@ use gh_shim_session::speech_launch_seed;
 mod health;
 mod installed_routes;
 #[cfg(test)]
-use installed_routes::{insert_route_channel, remove_root_channel};
+use installed_routes::insert_route_channel;
 use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
 mod legacy_root;
 mod management;
@@ -128,8 +128,6 @@ use crate::bash_background::registry::RouteDeliverySessions;
 use root_quiesce::{
     quiesce_connection_roots, quiesce_unbound_root, submit_ignore_rule_load, QuiescedLsp,
 };
-#[cfg(test)]
-use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
 mod settings;
 #[cfg(test)]

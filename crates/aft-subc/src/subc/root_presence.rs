@@ -17,7 +17,10 @@ pub struct RootPresence {
 }
 
 impl RootPresence {
-    pub fn probe<'a>(generation: u64, roots: impl IntoIterator<Item = &'a ProjectRootId>) -> Self {
+    pub(super) fn probe<'a>(
+        generation: u64,
+        roots: impl IntoIterator<Item = &'a ProjectRootId>,
+    ) -> Self {
         Self::probe_with(generation, roots, |path| path.metadata().map(drop))
     }
 

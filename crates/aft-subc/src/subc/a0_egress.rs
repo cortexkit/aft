@@ -93,7 +93,7 @@ impl AckPublication {
         self.0.phase.load(Ordering::Acquire) == CANCELLED
     }
     #[cfg(test)]
-    pub fn cancel_before_write(&self) -> bool {
+    pub(super) fn cancel_before_write(&self) -> bool {
         self.retract(ErrorBody::new("cancelled", "request cancelled"))
     }
     pub(super) fn retract(&self, error: ErrorBody) -> bool {

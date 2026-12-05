@@ -118,14 +118,14 @@ impl ToolResponseWriteTrace {
     }
 }
 
-pub(super) struct CompletedToolResponseTrace {
+pub struct CompletedToolResponseTrace {
     pub(super) name: String,
     pub(super) caller: ToolCallCaller,
     pub(super) root: PathBuf,
     pub(super) session: String,
     pub(super) channel: u16,
     pub(super) corr: u64,
-    pub(super) phases: ToolCallPhaseDurations,
+    pub phases: ToolCallPhaseDurations,
 }
 
 enum WriterFrameBody {
