@@ -54,12 +54,14 @@ impl Fixture {
         let mut request = ContainerRequest::new(command);
         request.containment = Containment::ProcessContainer(Default::default());
         request.timeout_ms = Some(25_000);
-        request.set_working_directory(path(&self.rw));
-        request.inherit_default_env([
-            ("TEMP", path(&self.rw)),
-            ("TMP", path(&self.rw)),
-            ("HOME", path(&self.rw)),
-        ]);
+        request.working_directory = Some(path(&self.rw).into());
+        request.inherit_default_environment = Some(true);
+        request.environment = Some(
+            ["TEMP", "TMP", "HOME"]
+                .into_iter()
+                .map(|name| (name.into(), path(&self.rw).into()))
+                .collect(),
+        );
         request.filesystem = Some(FilesystemPolicy {
             readwrite_paths: vec![path(&self.rw).into()],
             readonly_paths: vec![

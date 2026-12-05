@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE,
 };
 
-use crate::{expect, path, print_result, Fixture, Result};
+use crate::{expect, print_result, Fixture, Result};
 
 pub(crate) fn wait_file(file: &Path) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(12);
