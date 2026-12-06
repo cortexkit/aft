@@ -1094,8 +1094,17 @@ fn collect_at_store_revision(
         }
     }
     if observe {
+        let observed_at = now();
         for saved in facts.saved.iter().cloned() {
             if sources.contains_key(&saved.task_id) {
+                continue;
+            }
+            // `facts.saved` is reloaded only when the store changes, so a row
+            // loaded while in the window can expire later. Skip it before
+            // sampling, or each collection would reopen its files and then
+            // drop the sample again.
+            let completed_at = saved.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
+            if !state::ended_retained(completed_at, observed_at) {
                 continue;
             }
             if let Some((snapshot, reader)) =
