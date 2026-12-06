@@ -47,10 +47,10 @@ pub(crate) use shell_oom_priority;
 /// Bash and zsh keep per-segment pipeline statuses only in the shell that ran
 /// the pipeline, which is also the shell running the user's command. So the
 /// command runs as that shell's own `-c` script, byte for byte, after a
-/// one-line prefix on the same line that sets an EXIT trap to report the
-/// statuses. Nothing is added after the command: text appended there could be
-/// absorbed by a trailing backslash or pipe or an unterminated heredoc and
-/// become part of the command.
+/// one-line prefix that sets an EXIT trap to report the statuses unless a
+/// startup trap needs to be preserved. Nothing is added after the command:
+/// appended text could be absorbed by a trailing backslash or pipe or an
+/// unterminated heredoc and become part of the command.
 ///
 /// The payload shell never sees an artifact path, only a descriptor to an
 /// unlinked staging file. The command can rewrite variables or helpers, and
@@ -152,17 +152,24 @@ run_captured_pipeline() {
 # command that reused the number for its own non-empty file or a pipe gets
 # nothing added, and `|| builtin :` keeps a failed write from tripping set -e.
 # A shell's exit status is not changed by its EXIT trap.
+# List traps in the payload shell itself: a subshell can lose them. The listing
+# goes to descriptor 5, not the command's stdout; the publisher rejects it
+# because it is not a list of numeric statuses.
 case "$pipeline_shell" in
   bash)
     # A forked segment can inherit the trap on expansion errors, but only the
     # main shell has the whole pipeline's statuses. Bash 3.2 has no BASHPID,
     # so ask a child shell for its parent PID instead.
-    capture_prefix='exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; '
+    capture_prefix='if ! builtin trap -p EXIT 2>/dev/null >&5 || builtin test -s /dev/fd/5; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; fi; '
     ;;
   zsh)
+    # Unlike bash, zsh can only list all traps, so skip capture if it lists any
+    # rather than risk replacing an EXIT trap (including a TRAPEXIT function).
     # Parse the descriptor allocation in zsh mode even if .zshenv disables
     # brace syntax. The command still runs with the startup options intact.
-    capture_prefix='builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; '
+    capture_prefix='if ! builtin trap 2>/dev/null >&5 || builtin test -s /dev/fd/5; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; fi; '
     ;;
   *) capture_prefix= ;;
 esac
