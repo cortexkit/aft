@@ -57,8 +57,10 @@ pub(crate) use shell_oom_priority;
 /// it can make its shell report well-formed but false statuses (the only
 /// effect is a wrong note about a segment), but it cannot choose where the
 /// report is written. The outer POSIX shell keeps every path, validates what
-/// came back and publishes it. Plain POSIX sh has no per-segment status array
-/// and runs the original command unchanged.
+/// came back and publishes it. Capture is enabled only when the launch plan
+/// does not restrict filesystem writes beyond the user's own permissions.
+/// Plain POSIX sh has no per-segment status array and runs the original
+/// command unchanged.
 #[cfg(unix)]
 pub(crate) const PAYLOAD_WRAPPER: &[u8] = concat!(
     r#"#!/bin/sh
@@ -137,6 +139,8 @@ run_captured_pipeline() {
   # regular file, so it cannot hold a wait open the way a pipe would. Junk
   # written to it fails validation below. A command that sets or clears its
   # own EXIT trap, or execs another program, simply publishes nothing.
+  # In bash 3.2, a command that reopens descriptor 19 without closing it first
+  # can still write to the capture file instead of its own file.
   rm -f -- "$capture_path" || return
   ran_payload=yes
   "$shell" -c "$capture_prefix$command" "$shell" 3>&- 4>&- 6<&-
@@ -150,10 +154,15 @@ run_captured_pipeline() {
 # A shell's exit status is not changed by its EXIT trap.
 case "$pipeline_shell" in
   bash)
-    capture_prefix='exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; '
+    # A forked segment can inherit the trap on expansion errors, but only the
+    # main shell has the whole pipeline's statuses. Bash 3.2 has no BASHPID,
+    # so ask a child shell for its parent PID instead.
+    capture_prefix='exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; '
     ;;
   zsh)
-    capture_prefix='exec {__aft_status_fd}>&5 5>&-; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; '
+    # Parse the descriptor allocation in zsh mode even if .zshenv disables
+    # brace syntax. The command still runs with the startup options intact.
+    capture_prefix='builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; '
     ;;
   *) capture_prefix= ;;
 esac
