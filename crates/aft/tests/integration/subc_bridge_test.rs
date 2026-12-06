@@ -1075,9 +1075,6 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
         "apply_patch" => aft::commands::apply_patch::handle_apply_patch(&req, ctx),
         "delete_file" => aft::commands::delete_file::handle_delete_file(&req, ctx),
         "move_file" => aft::commands::move_file::handle_move_file(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "glob" => aft::commands::glob::handle_glob(&req, ctx),
         "grep" => aft::commands::grep::handle_grep(&req, ctx),
         "outline" => aft::commands::outline::handle_outline(&req, ctx),
@@ -13795,18 +13792,6 @@ async fn drive_manifest_reachability_daemon(input: FakeDaemonInput) {
         json!({ "filePath": "move-source.txt", "destination": "moved/move-target.txt" }),
     )
     .await;
-    expect_manifest_tool_success(
-        &mut stream,
-        304,
-        "import",
-        json!({
-            "op": "add",
-            "filePath": root1.join("src/import-target.ts").to_string_lossy(),
-            "module": "node:path",
-            "names": ["join"],
-        }),
-    )
-    .await;
     expect_manifest_tool_success(&mut stream, 305, "safety", json!({ "op": "list" })).await;
 
     send_connection_goodbye(&mut stream).await;
@@ -13824,8 +13809,6 @@ fn prepare_manifest_reachability_fixture(root: &std::path::Path) {
         "pub fn caller() { callee(); }\npub fn callee() {}\n",
     )
     .expect("write callgraph fixture");
-    std::fs::write(root.join("src/import-target.ts"), "const value = 1;\n")
-        .expect("write import fixture");
     std::fs::write(root.join("patch-target.txt"), "old\n").expect("write patch fixture");
     std::fs::write(root.join("delete-target.txt"), "delete me\n").expect("write delete fixture");
     std::fs::write(root.join("move-source.txt"), "move me\n").expect("write move fixture");

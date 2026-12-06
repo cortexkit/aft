@@ -97,8 +97,6 @@ mod grep_glob_multi_path_test;
 mod grep_glob_test;
 mod harness_semantic_default_test;
 mod honest_failures_test;
-mod import_golden_test;
-mod import_test;
 mod inline_symbol_test;
 mod inspect_command_test;
 mod inspect_cycles_binary_test;
@@ -115,7 +113,7 @@ mod is_semantic_indexed_extension_test;
 // Edits that used to leave Python with an IndentationError while reporting success
 // (issue #824).
 mod issue_824_edit_indentation_test;
-mod issue_827_828_repro_test;
+mod issue_827_repro_test;
 #[cfg(target_os = "linux")]
 mod landlock_storage_test;
 mod lexical_score_test;

@@ -878,19 +878,13 @@ import { c } from 'charlie';
 
     #[test]
     fn generate_go_standalone() {
-        let line = generate_go_import_line("fmt", None, false);
+        let line = generate_go_import_line("fmt", None);
         assert_eq!(line, "import \"fmt\"");
     }
 
     #[test]
-    fn generate_go_grouped_spec() {
-        let line = generate_go_import_line("fmt", None, true);
-        assert_eq!(line, "\t\"fmt\"");
-    }
-
-    #[test]
     fn generate_go_with_alias() {
-        let line = generate_go_import_line("github.com/pkg/errors", Some("errs"), false);
+        let line = generate_go_import_line("github.com/pkg/errors", Some("errs"));
         assert_eq!(line, "import errs \"github.com/pkg/errors\"");
     }
 

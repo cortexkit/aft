@@ -147,7 +147,6 @@ export const V2_SCHEMA_PROJECTION_EXCLUSIONS = {
 function canonicalToolName(name: string): string {
   const aliases: Record<string, string> = {
     aft_delete: "delete",
-    aft_import: "import",
     aft_move: "move",
     aft_safety: "safety",
     aft_callgraph: "callgraph",

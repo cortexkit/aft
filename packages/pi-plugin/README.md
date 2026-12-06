@@ -46,7 +46,6 @@ Filesystem calls on oh-my-pi (OMP) use AFT's argument forms; unsupported native-
 | `aft_search`        | Semantic code search (embeddings, local ONNX or OpenAI-compatible)                |
 | `aft_callgraph`      | Call-graph navigation: callers, call_tree, impact, trace_to, trace_data           |
 | `aft_conflicts`     | One-call merge-conflict inspection across all conflicted files                    |
-| `aft_import`        | Language-aware import add / remove / organize (TS, JS, Python, Rust, Go)          |
 | `aft_safety`        | Per-file undo, named checkpoints, restore                                         |
 | `ast_grep_search`   | AST-aware pattern search across the filesystem                                    |
 | `ast_grep_replace`  | AST-aware pattern rewrite                                                         |
@@ -126,7 +125,7 @@ Sensitive semantic backend fields (`backend`, `base_url`, `api_key_env`) are onl
 
 Every AFT tool registers unless listed in `disabled_tools`: `read`, `write`, `edit`, `grep`,
 `bash` and its companions, `aft_outline`, `aft_zoom`, `aft_search`, `aft_callgraph`,
-`aft_inspect`, `aft_import`, `aft_safety`, `aft_conflicts`, `ast_grep_search`,
+`aft_inspect`, `aft_safety`, `aft_conflicts`, `ast_grep_search`,
 `ast_grep_replace`, `aft_delete` and `aft_move` (the last two are in the default disabled
 list). Pi has no AFT `apply_patch` or `glob` tool. Index state and runtime settings never
 remove a registration. `tool_surface`, `hoist_builtin_tools` and the `search_index` /

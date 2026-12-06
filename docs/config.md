@@ -349,7 +349,7 @@ Omit an optional setting instead of using `null`.
   // Tools that are NOT registered. Every other AFT tool is registered:
   // read, write, edit, apply_patch, grep, glob, bash (plus the independent
   // bash_status/bash_watch/bash_write/bash_kill companions), aft_outline,
-  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_import, aft_safety,
+  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_safety,
   // aft_conflicts, aft_delete, aft_move, ast_grep_search, ast_grep_replace.
   // Absent from the user config => ["aft_move", "aft_delete"]. An explicit list
   // replaces that default: [] enables both, ["aft_search"] disables only search.
