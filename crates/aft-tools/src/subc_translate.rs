@@ -256,7 +256,7 @@ pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, T
     };
 
     match bare_name {
-        "read" | "write" | "move" | "import" => {
+        "read" | "write" | "move" => {
             normalize_path_alias_pair(&mut map, "path", "filePath", false)?;
         }
         "edit" => normalize_edit_arguments(&mut map)?,
@@ -1260,7 +1260,6 @@ pub fn subc_translate_owned_with_edit_target_probe(
         "ast_replace" => translate_ast_replace(agent_args, project_root),
         "delete" => translate_delete(agent_args, project_root),
         "move" => translate_move(agent_args, project_root),
-        "import" => translate_import(agent_args, project_root),
         "safety" => translate_safety(agent_args, project_root),
         "bash_status" | "bash_kill" | "bash_write" | "bash_watch" => {
             Ok(translate_bash_task_tool(bare_name, agent_args))
@@ -2193,61 +2192,6 @@ fn translate_move(args: Value, project_root: &Path) -> Result<Translated, Transl
     })
 }
 
-fn translate_import(args: Value, project_root: &Path) -> Result<Translated, TranslateError> {
-    let map_in = agent_args_map(args);
-    let op = map_in
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_request("aft_import: missing required param 'op'"))?;
-    let command = match op {
-        "add" => "add_import",
-        "remove" => "remove_import",
-        "organize" => "organize_imports",
-        other => {
-            return Err(invalid_request(format!(
-                "aft_import: invalid op {other:?}; expected 'add', 'remove', or 'organize'"
-            )));
-        }
-    };
-
-    let file_path = map_in
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid_request("aft_import: missing required param 'filePath'"))?;
-    reject_github_file_target("aft_import", file_path)?;
-    let file_path = resolve_path_from_project_root(project_root, file_path);
-
-    if matches!(op, "add" | "remove") && map_in.get("module").map_or(true, is_empty_param) {
-        return Err(invalid_request(format!(
-            "'module' is required for '{op}' op"
-        )));
-    }
-
-    let mut out = Map::new();
-    out.insert(
-        "file".to_string(),
-        Value::String(file_path.to_string_lossy().into_owned()),
-    );
-    insert_present_renamed(&mut out, &map_in, "module", "module");
-    insert_present_renamed(&mut out, &map_in, "names", "names");
-    insert_present_renamed(&mut out, &map_in, "defaultImport", "default_import");
-    insert_present_renamed(&mut out, &map_in, "namespace", "namespace");
-    insert_present_renamed(&mut out, &map_in, "alias", "alias");
-    insert_present_renamed(&mut out, &map_in, "modifiers", "modifiers");
-    insert_present_renamed(&mut out, &map_in, "importKind", "import_kind");
-    if let Some(value) = map_in.get("typeOnly") {
-        out.insert("type_only".to_string(), Value::Bool(coerce_boolean(value)));
-    }
-    insert_present_renamed(&mut out, &map_in, "removeName", "name");
-    insert_present_renamed(&mut out, &map_in, "validate", "validate");
-
-    Ok(Translated {
-        command: command.into(),
-        args: out,
-    })
-}
-
 fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, TranslateError> {
     let map_in = agent_args_map(args);
     let op = map_in
@@ -2956,16 +2900,6 @@ mod tests {
     fn relative_tool_paths_resolve_against_project_root() {
         let project_root = Path::new("/workspace/project");
         let expected_file = "/workspace/project/src/main.ts";
-        for op in ["add", "remove", "organize"] {
-            let mut args = serde_json::json!({ "op": op, "filePath": "src/main.ts" });
-            if matches!(op, "add" | "remove") {
-                args["module"] = Value::String("pkg".to_string());
-            }
-            let translated = subc_translate_owned("import", args, project_root)
-                .expect("translate import operation");
-            assert_same_path(&translated.args["file"], expected_file, &format!("op {op}"));
-        }
-
         let cases = [
             (
                 "ast_search",
@@ -3645,10 +3579,6 @@ mod tests {
                 serde_json::json!({ "path": "issue://7", "destination": "src/a.rs" }),
             ),
             (
-                "import",
-                serde_json::json!({ "op": "organize", "path": "issue://7" }),
-            ),
-            (
                 "safety",
                 serde_json::json!({ "op": "checkpoint", "name": "c", "files": ["issue://7"] }),
             ),
@@ -3745,7 +3675,7 @@ mod tests {
         // `edit` is excluded: its full translation runs the edit contract
         // (mode selection) before path validation, so an empty path reports
         // the no-mode error, matching the TypeScript prepareCanonicalEditArguments.
-        for tool in ["read", "write", "move", "import"] {
+        for tool in ["read", "write", "move"] {
             let error = subc_translate_owned(tool, serde_json::json!({ "path": "" }), project)
                 .expect_err("empty required path");
             assert_eq!(error.code, "invalid_request");
@@ -4826,7 +4756,6 @@ mod tests {
             "ast_replace",
             "delete",
             "move",
-            "import",
             "safety",
             "bash_status",
             "bash_kill",
@@ -4946,11 +4875,6 @@ mod model_boolean_tests {
                 "dry_run",
             ),
             ("delete", json!({"files": ["old"]}), "recursive"),
-            (
-                "import",
-                json!({"path": "file.ts", "op": "add", "module": "pkg"}),
-                "typeOnly",
-            ),
             (
                 "edit",
                 json!({"path": "file.ts", "oldString": "old", "newString": "new"}),

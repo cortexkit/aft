@@ -508,7 +508,6 @@ fn every_remote_edit_spelling_requires_read_write() {
         ("patch", "apply_patch"),
         ("delete", "aft_delete"),
         ("move", "aft_move"),
-        ("import", "aft_import"),
         ("ast_replace", "ast_grep_replace"),
     ] {
         for spelling in [name, canonical] {

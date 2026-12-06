@@ -446,7 +446,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     tool("ast_replace"),
                     tool("delete"),
                     tool("move"),
-                    tool("import"),
                     tool("safety"),
                     // Companions for the task ids `bash`/`powershell` hand back
                     // (explicit background, PTY, promotion after the wait
@@ -725,7 +724,6 @@ mod tests {
         "ast_replace",
         "delete",
         "move",
-        "import",
         "safety",
         "bash_status",
         "bash_kill",
@@ -1243,7 +1241,6 @@ mod tests {
             "ast_replace",
             "delete",
             "move",
-            "import",
             "safety",
             "bash_kill",
             "bash_write",

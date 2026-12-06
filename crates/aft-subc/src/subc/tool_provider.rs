@@ -264,7 +264,6 @@ pub(super) const METADATA: &[(&str, &str, bool)] = &[
     ("ast_replace", "aft:code.ast_grep/v1", false),
     ("delete", "code.files/v1", false),
     ("move", "code.files/v1", false),
-    ("import", "aft:code.imports/v1", false),
     ("safety", "aft:safety/v1", false),
     ("bash_status", "shell.exec/v1", false),
     ("bash_kill", "shell.exec/v1", false),
@@ -4990,7 +4989,6 @@ mod tests {
             ("ast_replace", false),
             ("delete", false),
             ("move", false),
-            ("import", false),
             ("safety", false),
             ("bash_status", false),
             ("bash_kill", false),
@@ -6840,7 +6838,6 @@ mod tests {
                 for name in [
                     "aft_callgraph",
                     "aft_conflicts",
-                    "aft_import",
                     "aft_inspect",
                     "aft_outline",
                     "aft_safety",
@@ -6934,7 +6931,6 @@ mod tests {
             "ast_replace",
             "delete",
             "move",
-            "import",
             "safety",
         ];
         let head_names = [
@@ -6951,7 +6947,6 @@ mod tests {
             "ast_grep_replace",
             "aft_delete",
             "aft_move",
-            "aft_import",
             "aft_safety",
         ];
         for preset in ["head", "worker", "reader"] {
@@ -8458,7 +8453,6 @@ pub(in crate::subc) mod route_tests {
             "aft_inspect",
             "aft_delete",
             "aft_move",
-            "aft_import",
             "aft_safety",
             "future_tool",
             "configure",
@@ -10020,7 +10014,6 @@ pub(in crate::subc) mod route_tests {
             .collect();
         let arguments = |bare: &str| match bare {
             "callgraph" => json!({"op": "callers", "path": "a.rs", "symbol": "f"}),
-            "import" => json!({"op": "organize", "path": "a.rs"}),
             "outline" => json!({"target": "a.rs"}),
             "safety" => json!({"op": "list"}),
             "search" => json!({"query": "f"}),
@@ -10055,7 +10048,6 @@ pub(in crate::subc) mod route_tests {
                 "aft_callgraph",
                 "aft_conflicts",
                 "aft_delete",
-                "aft_import",
                 "aft_inspect",
                 "aft_move",
                 "aft_outline",

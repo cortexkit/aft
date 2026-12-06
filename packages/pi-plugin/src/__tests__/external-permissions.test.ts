@@ -149,7 +149,6 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
       // The mutating bridge command must never run for a blocked external path.
       // (Safety undo/restore may preview first; assert the terminal op did not fire.)
       const terminalCommands = new Set([
-        "organize_imports",
         "extract_function",
         "undo",
         "ast_search",

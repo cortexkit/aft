@@ -1794,9 +1794,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "edit_symbol" => aft::commands::edit_symbol::handle_edit_symbol(&req, ctx),
         "edit_match" => aft::commands::edit_match::handle_edit_match(&req, ctx),
         "batch" => aft::commands::batch::handle_batch(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
@@ -2136,9 +2133,6 @@ fn is_validating_mutation_command(command: &str) -> bool {
             | "edit_symbol"
             | "batch"
             | "apply_patch"
-            | "add_import"
-            | "remove_import"
-            | "organize_imports"
             | "inline_symbol"
             | "extract_function"
             | "move_symbol"
@@ -2149,10 +2143,7 @@ fn is_validating_mutation_command(command: &str) -> bool {
 /// commands above through `tool_call`.
 fn is_validating_mutation_tool(name: &str) -> bool {
     let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(
-        bare_name,
-        "write" | "edit" | "apply_patch" | "import" | "refactor"
-    )
+    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
 }
 
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
@@ -4070,11 +4061,7 @@ mod deferred_semantic_search_tests {
             "tool_call",
             serde_json::json!({"name": "edit", "arguments": {}}),
         );
-        let prefixed_tool = request(
-            "t",
-            "tool_call",
-            serde_json::json!({"name": "aft_import", "arguments": {}}),
-        );
+        let prefixed_tool = request("t", "tool_call");
         let outline_tool = request(
             "t",
             "tool_call",

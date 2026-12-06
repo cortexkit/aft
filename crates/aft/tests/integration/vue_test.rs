@@ -190,7 +190,7 @@ fn vue_ast_search_documents_opaque_script_contents() {
 }
 
 #[test]
-fn vue_unsupported_formatter_but_import_organize_succeeds() {
+fn vue_write_succeeds_when_formatter_is_unsupported() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("src/App.vue");
 
@@ -213,82 +213,6 @@ fn vue_unsupported_formatter_but_import_organize_succeeds() {
     assert_eq!(write["formatted"], false);
     assert_eq!(write["format_skipped_reason"], "unsupported_language");
     assert_eq!(write["syntax_valid"], true);
-
-    // Vue import management IS supported (the engine re-parses the <script>
-    // body as TypeScript). organize_imports should succeed; only the formatter
-    // remains unsupported for Vue (format_skipped_reason), which must not turn
-    // the organize into a failure.
-    let organize = send(
-        &mut aft,
-        json!({
-            "id": "vue-organize-imports",
-            "command": "organize_imports",
-            "file": file,
-        }),
-    );
-    assert_eq!(
-        organize["success"], true,
-        "organize_imports should support Vue script imports: {organize:?}"
-    );
-    assert_eq!(
-        organize["format_skipped_reason"], "unsupported_language",
-        "Vue has no formatter, so formatting is skipped (but organize still succeeds): {organize:?}"
-    );
-
-    let status = aft.shutdown();
-    assert!(status.success());
-}
-#[test]
-fn vue_add_import_errors_without_script_block() {
-    let dir = TempDir::new().unwrap();
-    let content = "<template>\n  <div />\n</template>\n";
-    let file = write_file(dir.path(), "src/NoScript.vue", content);
-
-    let mut aft = AftProcess::spawn();
-    assert_eq!(aft.configure(dir.path())["success"], true);
-
-    let resp = send(
-        &mut aft,
-        json!({
-            "id": "vue-add-no-script",
-            "command": "add_import",
-            "file": file,
-            "module": "vue",
-            "names": ["ref"],
-        }),
-    );
-
-    assert_eq!(resp["success"], false, "add_import should fail: {resp:?}");
-    assert_eq!(resp["code"], "missing_vue_script");
-    assert_eq!(fs::read_to_string(&file).unwrap(), content);
-
-    let status = aft.shutdown();
-    assert!(status.success());
-}
-
-#[test]
-fn vue_add_import_errors_with_multiple_script_blocks() {
-    let dir = TempDir::new().unwrap();
-    let content = "<template>\n  <div />\n</template>\n\n<script>\nconst a = 1\n</script>\n\n<script setup lang=\"ts\">\nconst b = 2\n</script>\n";
-    let file = write_file(dir.path(), "src/MultiScript.vue", content);
-
-    let mut aft = AftProcess::spawn();
-    assert_eq!(aft.configure(dir.path())["success"], true);
-
-    let resp = send(
-        &mut aft,
-        json!({
-            "id": "vue-add-multi-script",
-            "command": "add_import",
-            "file": file,
-            "module": "vue",
-            "names": ["computed"],
-        }),
-    );
-
-    assert_eq!(resp["success"], false, "add_import should fail: {resp:?}");
-    assert_eq!(resp["code"], "ambiguous_vue_script");
-    assert_eq!(fs::read_to_string(&file).unwrap(), content);
 
     let status = aft.shutdown();
     assert!(status.success());

@@ -412,10 +412,7 @@ fn result_probes() -> Vec<CallSpec> {
             "move".into(),
             json!({"path":".cortexkit", "destination":"tool-result-moved"}),
         ),
-        (
-            "import".into(),
-            json!({"op":"organize", "path":".cortexkit/aft.jsonc"}),
-        ),
+        (json!({"op":"organize", "path":".cortexkit/aft.jsonc"}),),
         (
             "safety".into(),
             json!({"op":"restore", "name":"tool-result-no-such-checkpoint"}),

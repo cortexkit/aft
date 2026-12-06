@@ -310,12 +310,6 @@ fn mutating_tools_refuse_github_addresses_without_touching_the_project_when_writ
             None,
         ),
         (
-            "import add",
-            "import",
-            json!({ "op": "add", "path": "issue://7", "module": "std::fmt" }),
-            None,
-        ),
-        (
             "safety checkpoint",
             "safety",
             json!({ "op": "checkpoint", "name": "gh", "path": "issue://7" }),
@@ -399,7 +393,6 @@ fn native_mutation_commands_refuse_github_addresses_without_touching_the_project
         }),
         json!({ "command": "delete_file", "files": ["issue://7"] }),
         json!({ "command": "move_file", "file": seed, "destination": "issue://7" }),
-        json!({ "command": "add_import", "file": "issue://7", "module": "std::fmt" }),
         json!({
             "command": "apply_patch",
             "patch_text": "*** Begin Patch\n*** Add File: pr://3\n+body\n*** End Patch",

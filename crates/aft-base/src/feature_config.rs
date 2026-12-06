@@ -37,7 +37,6 @@ pub const CANONICAL_TOOLS: [&str; 23] = [
     "aft_callgraph",
     "aft_conflicts",
     "aft_delete",
-    "aft_import",
     "aft_inspect",
     "aft_move",
     "aft_outline",

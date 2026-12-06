@@ -23,8 +23,8 @@ pub(crate) fn classification(name: &str) -> Option<bool> {
     match name {
         "write" | "edit" | "edit_symbol" | "edit_match" | "patch" | "apply_patch" | "delete"
         | "delete_file" | "move" | "move_file" | "move_symbol" | "extract_function"
-        | "inline_symbol" | "ast_replace" | "batch" | "import" | "add_import" | "remove_import"
-        | "organize_imports" | "lsp_rename" | "hashline" | "hashline_edit" | "safety" | "undo"
+        | "inline_symbol" | "ast_replace" | "batch" | "lsp_rename" | "hashline" | "hashline_edit"
+        | "safety" | "undo"
         | "undo_preview" | "edit_history" | "checkpoint" | "checkpoint_paths"
         | "list_checkpoints" | "restore_checkpoint" | "safety_purge" | "safety_purge_paths"
         | "snapshot" => Some(true),

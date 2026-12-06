@@ -320,7 +320,6 @@ fn confined_call_time_tool_check() {
         "apply_patch",
         "delete",
         "move",
-        "import",
         "safety",
         "ast_search",
         "ast_replace",

@@ -236,14 +236,6 @@ pub const CATALOG: [CatalogEntry; 27] = [
         &[],
     ),
     tool(
-        "aft_import",
-        EDITING,
-        13,
-        "aft_import",
-        "Language-aware import add/remove/organize.",
-        &[],
-    ),
-    tool(
         "aft_move",
         EDITING,
         14,
