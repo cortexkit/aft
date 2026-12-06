@@ -190,6 +190,7 @@ struct TypeScript5InspectReadiness {
 }
 
 const TS5_SYNC_TIMEOUT: &str = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.";
+const TS5_WRITE_DIAGNOSTICS_WAIT: Duration = Duration::from_secs(30);
 
 impl TypeScript5InspectReadiness {
     fn still_pending(&mut self, report: &Value) -> bool {
@@ -244,10 +245,14 @@ impl TypeScript5InspectReadiness {
     }
 }
 
-fn inspect_waiting_for_typescript_5(test: &str, inspect: impl FnMut() -> Value) -> Value {
+fn inspect_waiting_for_typescript_5(
+    test: &str,
+    timeout: Duration,
+    inspect: impl FnMut() -> Value,
+) -> Value {
     let mut readiness = TypeScript5InspectReadiness::default();
     let mut retries = 0;
-    let result = crate::helpers::poll_inspect_until(inspect, test, |report| {
+    let result = crate::helpers::poll_inspect_for(inspect, test, timeout, |report| {
         // A silent client refuses sends until its next LSP frame. Keep the
         // first inspect responsible for opening the workspace, and re-ask only
         // while the report shows the specific cold TS 5 diagnostic gap.
@@ -414,12 +419,9 @@ fn typescript_5_inspect_resolves_module_created_by_aft_write() {
     // AftProcess disables the OS project watcher, so resolution must come from
     // the write notification rather than a later filesystem event.
     let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
-    let inspect = |aft: &mut AftProcess| {
-        let response = aft.send(&json!({"id": "inspect-importer", "command": "inspect", "scope": importer, "sections": ["diagnostics"]}).to_string());
-        assert_eq!(response["success"], true, "{response}");
-        response
-    };
-    let before = crate::helpers::inspect_retrying_cold_deadline(|| inspect(&mut aft));
+    let inspect = |aft: &mut AftProcess| inspect_diagnostics(aft, &importer);
+    let before = inspect_before_typescript_5_write(|| inspect(&mut aft));
+    assert_eq!(before["complete"], true, "{before}");
     assert_eq!(before["summary"]["diagnostics"]["errors"], 2, "{before}");
     assert!(
         before["details"]["diagnostics"]
@@ -432,22 +434,102 @@ fn typescript_5_inspect_resolves_module_created_by_aft_write() {
 
     // Keep the independent assignment error as a positive control: an empty
     // or missing diagnostics report must not look like successful resolution.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = Instant::now() + TS5_WRITE_DIAGNOSTICS_WAIT;
     loop {
         let after = inspect(&mut aft);
         let messages = after["details"]["diagnostics"].to_string();
-        if after["summary"]["diagnostics"]["errors"] == 1
+        if after["complete"] == true
+            && after["summary"]["diagnostics"]["errors"] == 1
             && !messages.contains("Cannot find module")
             && messages.contains("not assignable")
         {
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "importer stayed stale after AFT write: {after}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn inspect_diagnostics(aft: &mut AftProcess, file: &Path) -> Value {
+    let response = aft.send(
+        &json!({"id": "inspect-importer", "command": "inspect", "scope": file, "sections": ["diagnostics"]})
+            .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    response
+}
+
+fn inspect_before_typescript_5_write(inspect: impl FnMut() -> Value) -> Value {
+    inspect_waiting_for_typescript_5(
+        "authoritative TS 5 diagnostics before a write",
+        TS5_WRITE_DIAGNOSTICS_WAIT,
+        inspect,
+    )
+}
+
+#[test]
+fn typescript_5_inspect_recovers_after_a_retry_while_server_is_silent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let sdk = root.join("node_modules/typescript");
+    write(&sdk.join("package.json"), r#"{"version":"5.9.3"}"#);
+    write(&sdk.join("lib/tsserver.js"), "");
+    write(&root.join("tsconfig.json"), "{}");
+    let importer = root.join("lib/use.ts");
+    write(&importer, "export const value: number = 'wrong';\n");
+    let bin = root.join("bin");
+    let server = bin.join("typescript-language-server");
+    write(
+        &server,
+        include_str!("typescript_native_lsp_test/slow_server.py"),
+    );
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut aft = spawn_configured(&root, &[bin]);
+    let mut attempts = 0;
+    let response = inspect_before_typescript_5_write(|| {
+        attempts += 1;
+        let report = inspect_diagnostics(&mut aft, &importer);
+        let has_cause = |prefix| {
+            report["gaps"].as_array().into_iter().flatten().any(|gap| {
+                gap["kind"] == "uncovered_file"
+                    && gap["file"] == "lib/use.ts"
+                    && gap["cause"]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.starts_with(prefix))
+            })
+        };
+        match attempts {
+            1 => assert!(has_cause(TS5_SYNC_TIMEOUT), "first inspect: {report:#}"),
+            2 => {
+                assert!(
+                    has_cause("typescript_sync_failed: server not ready: server not responding"),
+                    "immediate retry: {report:#}"
+                );
+                // The second inspect has returned; only now may the same
+                // server write its first (late) executeCommand response.
+                write(&root.join(".release-ts-response"), "");
+            }
+            _ => {}
+        }
+        report
+    });
+    assert!(attempts >= 3);
+    assert_eq!(response["complete"], true, "{response:#}");
+    assert_eq!(
+        response["summary"]["diagnostics"]["coverage"]["authoritative"], 1,
+        "{response:#}"
+    );
+    assert!(
+        response["details"]["diagnostics"]
+            .to_string()
+            .contains("gated TypeScript error"),
+        "{response:#}"
+    );
 }
 
 #[test]
@@ -468,7 +550,7 @@ fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
     // readable without an ask only because it sits under AFT's TMPDIR. This
     // fixture's own temp directory still gives its server a private temp dir.
     let mut aft = spawn_configured_with_tmp(&root, &[ts5.join(".bin")], &parent);
-    let response = inspect_waiting_for_typescript_5(test, || {
+    let response = inspect_waiting_for_typescript_5(test, Duration::from_secs(180), || {
         aft.send(
             &json!({
                 "id": "inspect-external", "command": "inspect", "scope": broken,
@@ -759,7 +841,7 @@ fn typescript_4_and_5_shared_root_preserves_version_specific_diagnostics() {
         files.push(file);
     }
     let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
-    let response = inspect_waiting_for_typescript_5(test, || {
+    let response = inspect_waiting_for_typescript_5(test, Duration::from_secs(180), || {
         aft.send(&json!({
         "id": "sdk-parity", "command": "inspect", "scope": files, "sections": ["diagnostics"]
     }).to_string())
