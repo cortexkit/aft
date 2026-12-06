@@ -195,8 +195,13 @@ impl State {
 }
 
 pub(super) fn retained(row: &Row, now_ms: u64) -> bool {
-    row.ended_at_ms
-        .is_none_or(|ended| now_ms.saturating_sub(ended) < RETENTION_MS)
+    ended_retained(row.ended_at_ms, now_ms)
+}
+
+/// Whether a shell that ended at `ended_at_ms` (or is still running) is
+/// still inside the feed's retention window.
+pub(super) fn ended_retained(ended_at_ms: Option<u64>, now_ms: u64) -> bool {
+    ended_at_ms.is_none_or(|ended| now_ms.saturating_sub(ended) < RETENTION_MS)
 }
 
 pub(super) fn matches(row: &Row, filter: &Filter) -> bool {
