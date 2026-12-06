@@ -145,13 +145,13 @@ fn inspect_launcher(
     result: &mut Delegation,
 ) -> Known<()> {
     match name {
-        "zsh" | "fish" | "csh" | "tcsh" => return Err(()),
+        "fish" | "csh" | "tcsh" => return Err(()),
         "busybox" => match word(args, 0)? {
             shell @ ("sh" | "ash") => return inspect_launcher(shell, shell, &args[1..], result),
             _ => return Err(()),
         },
-        "bash" | "sh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash" | "yash"
-        | "posh" => {
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash"
+        | "yash" | "posh" => {
             if args
                 .iter()
                 .any(|arg| arg.as_deref().is_some_and(|arg| arg.starts_with('+')))
@@ -176,6 +176,10 @@ fn inspect_launcher(
             )?;
             if !help(&flags) {
                 if has(&flags, "c") {
+                    // The Bash grammar does not model zsh's inline scripts.
+                    if name == "zsh" {
+                        return Err(());
+                    }
                     result.code_with_tail(
                         word(args, 0)?.to_owned(),
                         true,

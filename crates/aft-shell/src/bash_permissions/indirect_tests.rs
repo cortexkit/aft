@@ -122,7 +122,6 @@ fn literal_launcher_targets_reach_command_rules() {
     assert_scanned(&[
         "/bin/bash -lc 'git status'",
         "sh -c 'git status'",
-        "zsh -c 'git status'",
         "command git status",
         "env -u NAME DEMO=1 git status",
         "nohup git status",
@@ -145,6 +144,7 @@ fn literal_launcher_targets_reach_command_rules() {
         "ssh -p 22 example.invalid git status",
         "ssh example.invalid -p 22 git status",
     ]);
+    assert_unreadable(&["zsh -c 'git status'"]);
 }
 
 #[test]

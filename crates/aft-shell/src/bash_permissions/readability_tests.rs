@@ -408,6 +408,7 @@ fn review_2_git_program_options_are_opaque() {
         "git fetch --upload-pack=: origin",
         "git ls-remote --upload-pack=: origin",
         "git push --receive-pack=: origin",
+        "git push -q origin $REF",
         "git send-pack --exec=: origin",
     ] {
         assert_unreadable(command, cwd);
@@ -420,6 +421,7 @@ fn review_2_git_program_options_are_opaque() {
         "git mergetool --tool-help",
         "git grep -e -O",
         "git grep -- marker -O",
+        "git push -q -- origin \"$REF\"",
         "git log -t -- --upload-pack",
     ]);
 }
