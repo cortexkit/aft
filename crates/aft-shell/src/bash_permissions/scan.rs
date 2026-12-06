@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
-use super::executable_case::{basename, host_patterns, FOLD_EXECUTABLE_CASE};
+use super::executable_case::{basename, fold_basename, host_patterns, FOLD_EXECUTABLE_CASE};
 use super::PermissionScanHost;
 
 use super::{arity, PermissionAsk, PermissionKind};
@@ -199,8 +199,16 @@ fn scan_with_read_exemption(
         }
 
         unknown_cwd |= scan_cwd.is_none();
-        if FILE_COMMANDS.contains(&head) {
-            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
+        if fold_executable_case && !basename(head).is_ascii() {
+            // macOS and Windows match names with Unicode case folding, so a
+            // non-ASCII name such as `ſh` can run `sh`. Which program it runs
+            // can't be told from the spelling, so the line is unreadable.
+            return vec![parse_failed_ask(true)];
+        }
+        let file_head = fold_basename(head, fold_executable_case);
+        let file_head = file_head.as_ref();
+        if FILE_COMMANDS.contains(&file_head) {
+            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&file_head) {
                 read_exemption
             } else {
                 None
@@ -1924,6 +1932,37 @@ mod tests {
             .filter(|ask| matches!(ask.kind, PermissionKind::ExternalDirectory))
             .map(|ask| (ask.patterns, ask.always))
             .collect()
+    }
+
+    #[test]
+    fn executable_case_marks_non_ascii_heads_unreadable_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for command in [
+            "\u{17f}h -c 'git push'",
+            "ba\u{17f}h -c 'git push'",
+            "ma\u{212a}e --eval=x x",
+        ] {
+            let asks = scan_with_read_exemption(command, root, root, None, true);
+            assert_eq!(asks.len(), 1, "{command}");
+            assert!(asks[0].unreadable, "{command}");
+            let asks = scan_with_read_exemption(command, root, root, None, false);
+            assert!(asks.iter().all(|ask| !ask.unreadable), "{command}");
+        }
+    }
+
+    #[test]
+    fn executable_case_checks_file_command_targets_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        // The system temp folder is exempt from these asks, so aim outside it.
+        let command = "Touch /etc/aft-case-fold-probe";
+        let external = |fold| {
+            scan_with_read_exemption(command, project.path(), project.path(), None, fold)
+                .iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        };
+        assert!(external(true));
+        assert!(!external(false));
     }
 
     #[test]
