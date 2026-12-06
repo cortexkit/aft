@@ -16,7 +16,6 @@ const CATALOG: [string, string][] = [
   ["write", "Editing"],
   ["edit", "Editing"],
   ["apply_patch", "Editing"],
-  ["aft_import", "Editing"],
   ["aft_move", "Editing"],
   ["aft_delete", "Editing"],
   ["aft_safety", "Editing"],

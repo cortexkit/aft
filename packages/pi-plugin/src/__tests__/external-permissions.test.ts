@@ -16,13 +16,12 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BinaryBridge } from "@cortexkit/aft-bridge";
 import { registerAstTools } from "../tools/ast.js";
 import { registerFsTools } from "../tools/fs.js";
 import { registerHoistedTools } from "../tools/hoisted.js";
-import { registerImportTools } from "../tools/imports.js";
 import { registerInspectTool } from "../tools/inspect.js";
 import { registerNavigateTool } from "../tools/navigate.js";
 import { registerReadingTools } from "../tools/reading.js";
@@ -56,11 +55,6 @@ const BLOCK_MESSAGE = /restrict_to_project_root/;
 describe("AFT external-directory isolation (restrict_to_project_root)", () => {
   test("restrict=true HARD-BLOCKS external paths on every path tool before any bridge call", async () => {
     const cases = [
-      {
-        label: "aft_import",
-        toolName: "aft_import",
-        params: { op: "organize", filePath: "/outside/imports.ts" },
-      },
       {
         label: "aft_safety undo",
         toolName: "aft_safety",
@@ -126,7 +120,6 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
         return { success: true, text: "ok" };
       });
 
-      if (entry.label === "aft_import") registerImportTools(api, restrictedContext(bridge));
       if (entry.label === "aft_safety undo") registerSafetyTool(api, restrictedContext(bridge));
       if (entry.label === "ast_grep_search") {
         registerAstTools(api, restrictedContext(bridge), { astSearch: true, astReplace: false });
@@ -216,60 +209,6 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
         }
       }
     }
-  });
-
-  test("restrict=false allows external paths through to the bridge (no block, no prompt)", async () => {
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(
-      api,
-      makePluginContext(bridge, { config: { restrict_to_project_root: false } }),
-    );
-
-    await executeTool(
-      tools.get("aft_import")!,
-      { op: "organize", filePath: "/outside/open.ts" },
-      makeExtContext(projectRoot),
-    );
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ command: "tool_call", params: { name: "import" } });
-  });
-
-  test("restrict=true allows IN-ROOT paths untouched", async () => {
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(api, restrictedContext(bridge));
-
-    await executeTool(
-      tools.get("aft_import")!,
-      { op: "organize", filePath: join(projectRoot, "src", "in-root.ts") },
-      makeExtContext(projectRoot),
-    );
-
-    expect(
-      calls.some((call) => call.command === "tool_call" && call.params.name === "import"),
-    ).toBe(true);
-  });
-
-  test("restrict=true blocks tilde paths that resolve outside the project", async () => {
-    const tildeOutside = "~/aft-pi-tilde/imports.ts";
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(api, restrictedContext(bridge));
-
-    await expect(
-      executeTool(
-        tools.get("aft_import")!,
-        { op: "organize", filePath: tildeOutside },
-        makeExtContext(projectRoot),
-      ),
-    ).rejects.toThrow(BLOCK_MESSAGE);
-    // Sanity: the resolved home path really is outside the temporary project.
-    expect(resolve(homedir(), "aft-pi-tilde/imports.ts").startsWith(projectRoot)).toBe(false);
-    expect(
-      calls.some((call) => call.command === "tool_call" && call.params.name === "import"),
-    ).toBe(false);
   });
 });
 

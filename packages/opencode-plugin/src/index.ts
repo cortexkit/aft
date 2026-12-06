@@ -225,7 +225,6 @@ const ANNOUNCEMENT_FOOTER = "Join us on Discord: https://discord.gg/DSa65w8wuf";
  * - File ops: aft_delete, aft_move
  * - Reading: aft_outline
  * - Safety: aft_safety
- * - Imports: aft_import
  * - Navigation: aft_callgraph
  */
 // OpenCode currently calls this function more than once per process when a
