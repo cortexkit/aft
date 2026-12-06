@@ -47,7 +47,7 @@ fn complete(
 fn warm_context(root: &ProjectRootId) -> Arc<AppContext> {
     std::fs::write(root.as_path().join("source.txt"), "warm search fixture\n").unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = crate::git_test_support::git_command()
             .current_dir(root.as_path())
             .args([
                 "-c",
