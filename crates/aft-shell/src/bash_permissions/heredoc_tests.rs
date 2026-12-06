@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::bash_permissions::scan::scan_with_project_root;
 #[cfg(unix)]
 use crate::bash_permissions::scan::top_level_directory_targets;
-use crate::bash_permissions::PermissionAsk;
+use crate::bash_permissions::{PermissionAsk, PermissionKind};
 
 fn asks(command: &str) -> Vec<PermissionAsk> {
     let project = tempfile::tempdir().unwrap();
@@ -29,6 +29,112 @@ fn fails_closed(command: &str) -> bool {
 /// `command` reaches the host as its own bash ask, so rules for it apply.
 fn reaches(command: &str, expected: &str) -> bool {
     patterns(command).iter().any(|pattern| pattern == expected)
+}
+
+#[cfg(unix)]
+fn assert_external_target(asks: &[PermissionAsk], expected: &str) {
+    let expected = crate::system_temp::resolve_with_existing_ancestors(Path::new(expected));
+    assert!(
+        asks.iter()
+            .any(|ask| ask.kind == PermissionKind::ExternalDirectory
+                && ask.targets.iter().any(|target| target.path == expected)),
+        "missing target {expected:?}: {asks:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_output_redirect_on_the_opener_line_has_an_external_target() {
+    assert_external_target(&asks("cat <<EOF >/etc/zz4\nbody\nEOF\n"), "/etc/zz4");
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_stderr_redirect_before_and_has_an_external_target() {
+    let asks = asks("cat <<EOF 2>/etc/zz5 && true\nbody\nEOF\n");
+    assert_external_target(&asks, "/etc/zz5");
+    assert!(asks
+        .iter()
+        .any(|ask| ask.kind == PermissionKind::Bash && ask.patterns == ["true"]));
+}
+
+#[test]
+fn a_pipeline_after_the_heredoc_opener_has_its_own_command() {
+    let asks = asks("cat <<EOF | grep body\nbody\nEOF\n");
+    let bash: Vec<_> = asks
+        .iter()
+        .filter(|ask| ask.kind == PermissionKind::Bash)
+        .collect();
+    assert_eq!(bash.len(), 2, "{asks:?}");
+    assert_eq!(bash[0].always, ["cat *"]);
+    assert_eq!(bash[1].patterns, ["grep body"]);
+    assert_eq!(bash[1].always, ["grep *"]);
+    assert!(!bash.iter().any(|ask| ask.unreadable));
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_arguments_include_the_external_operand() {
+    let asks = asks("rm <<EOF -rf /etc\nbody\nEOF\n");
+    assert_external_target(&asks, "/etc");
+    let bash = asks
+        .iter()
+        .find(|ask| ask.kind == PermissionKind::Bash)
+        .unwrap();
+    assert_eq!(bash.patterns, ["rm -rf /etc"]);
+    assert_eq!(bash.always, ["rm *"]);
+}
+
+#[test]
+fn heredoc_arguments_match_the_deny_glob_for_an_in_project_operand() {
+    let asks = asks("rm <<EOF -rf src\nbody\nEOF\n");
+    let deny = glob::Pattern::new("rm -rf *").unwrap();
+    assert!(
+        asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+            && !ask.unreadable
+            && ask.patterns.iter().any(|pattern| deny.matches(pattern))),
+        "{asks:?}"
+    );
+    assert!(!asks
+        .iter()
+        .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
+}
+
+#[test]
+fn heredoc_arguments_preserve_order_in_bash_and_saved_allow_patterns() {
+    let asks = asks("git stash <<EOF show\nbody\nEOF\n");
+    let bash = asks
+        .iter()
+        .find(|ask| ask.kind == PermissionKind::Bash)
+        .unwrap();
+    assert_eq!(bash.patterns, ["git stash show"]);
+    assert_eq!(bash.always, ["git stash show *"]);
+}
+
+#[test]
+fn ambiguous_arguments_on_the_heredoc_opener_line_are_unreadable() {
+    let asks = asks("printf <<EOF >out word\nbody\nEOF\n");
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].kind, PermissionKind::Bash);
+    assert!(asks[0].unreadable, "{asks:?}");
+    assert!(asks[0].always.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn number_as_a_file_redirect_resolves_against_the_current_directory() {
+    assert_external_target(&asks("cd /etc && echo hi >2"), "/etc/2");
+}
+
+#[cfg(unix)]
+#[test]
+fn number_as_a_descriptor_is_not_a_file_redirect() {
+    for command in ["cd /etc && echo hi >&2", "cd /etc && cat <&2"] {
+        let asks = asks(command);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].kind, PermissionKind::Bash);
+        assert!(!asks[0].unreadable, "{asks:?}");
+    }
 }
 
 #[test]
