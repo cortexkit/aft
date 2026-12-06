@@ -106,6 +106,36 @@ async fn settings_review_names_invalid_field_without_echoing_values() {
 }
 
 #[tokio::test]
+async fn settings_review_accepts_plugin_settings_in_existing_jsonc() {
+    let schema = Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
+    let candidate = ConfigLayerSnapshot::file(
+        "aft",
+        ConfigLayer::User,
+        "/config/aft.jsonc",
+        Some(
+            br#"{
+                // Plugin preferences share this file with the module's settings.
+                "auto_update": false,
+                "pi": {"tool_presentation": "host_default"},
+                "format_on_edit": true,
+            }"#
+            .to_vec(),
+        ),
+    );
+    let request = ConfigReviewRequest::new(0, vec![candidate], None);
+    let reply = review::response(&schema, &frame(FrameType::Request, 8, json!(request)))
+        .await
+        .unwrap()
+        .unwrap();
+    let response: ConfigReviewReply = serde_json::from_slice(&reply.body).unwrap();
+    assert!(response.refusals.is_empty(), "{:?}", response.refusals);
+    assert!(response
+        .fields
+        .iter()
+        .any(|field| field.path == "/format_on_edit"));
+}
+
+#[tokio::test]
 async fn settings_review_classifies_live_and_restart_fields() {
     let schema = Arc::new(Schema::new(sample_schema()).unwrap());
     let candidate = ConfigLayerSnapshot::file(

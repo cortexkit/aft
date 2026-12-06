@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 mod defaults;
 mod harness;
 mod layers;
+mod levels;
 mod titles;
 
 #[doc(hidden)]
@@ -14,6 +15,20 @@ pub fn settings_restart_required(path: &str) -> bool {
 }
 
 const MAP_KEY: &str = "^.+$";
+
+// These settings act only inside a plugin process, so the daemon never reads their values.
+const PLUGIN_ONLY_KEYS: &[&str] = &[
+    "$schema",
+    "auto_update",
+    "bridge",
+    "pi",
+    "bash.powershell_tool",
+    "configure_warnings_delivery",
+    "bash.host_fallback",
+    "bash.subagent_background",
+    "bash.detach_on_user_message",
+    "subc.client_reaper",
+];
 
 /// Generate the declaration without registering it or reading a settings file.
 pub fn settings_declaration() -> Value {
@@ -32,6 +47,7 @@ pub fn settings_declaration() -> Value {
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
     declare(&mut schema, "", Some(&defaults::values()), "", false);
     annotate_string_choices(&mut schema);
+    levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.
     schema
