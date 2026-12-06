@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-// macOS volumes are case-insensitive by default, so a program runs under
-// any letter-case spelling of its name.
+// macOS volumes and Windows file systems are case-insensitive by default, so a
+// program runs under any letter-case spelling of its name.
 pub(super) const FOLD_EXECUTABLE_CASE: bool = cfg!(any(target_os = "macos", windows));
 
 pub(super) fn basename(word: &str) -> &str {
