@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use super::executable_case::{basename, host_patterns, FOLD_EXECUTABLE_CASE};
 use super::PermissionScanHost;
 
 use super::{arity, PermissionAsk, PermissionKind};
@@ -87,7 +88,13 @@ pub fn scan_with_cwd_for_session(
     };
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_read_exemption(command, &project_root, cwd, Some(&owned_artifact), false)
+    scan_with_read_exemption(
+        command,
+        &project_root,
+        cwd,
+        Some(&owned_artifact),
+        FOLD_EXECUTABLE_CASE,
+    )
 }
 
 pub fn scan_with_project_root(
@@ -95,7 +102,7 @@ pub fn scan_with_project_root(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    scan_with_read_exemption(command, project_root, cwd, None, false)
+    scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
 }
 
 fn scan_with_read_exemption(
@@ -103,7 +110,7 @@ fn scan_with_read_exemption(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
-    _fold_executable_case: bool,
+    fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
@@ -246,14 +253,16 @@ fn scan_with_read_exemption(
         if !CWD_COMMANDS.contains(&head) {
             // A heredoc opener between words is not part of argv. Rules must
             // see the recovered command words, not the opener or body.
-            let pattern = if recovered.is_some() {
-                tokens.join(" ")
+            let patterns = if recovered.is_some() {
+                host_patterns(&tokens.join(" "), Some(0..head.len()), fold_executable_case)
             } else {
-                source(command, node)
+                command_patterns(command, node, fold_executable_case)
             };
-            push_bash_ask(&mut asks, &mut seen, pattern, &tokens);
-            if head == "xargs" {
-                push_xargs_ask(&mut asks, &mut seen, &tokens);
+            push_bash_ask(&mut asks, &mut seen, patterns, &tokens);
+            if head == "xargs"
+                || (fold_executable_case && basename(head).eq_ignore_ascii_case("xargs"))
+            {
+                push_xargs_ask(&mut asks, &mut seen, &tokens, fold_executable_case);
             }
         }
     }
@@ -1418,12 +1427,16 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     out
 }
 
-fn source(command: &str, node: Node<'_>) -> String {
-    let node = node
+fn command_patterns(command: &str, node: Node<'_>, fold_executable_case: bool) -> Vec<String> {
+    let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")
         .unwrap_or(node);
-    node_text(command, node).trim().to_string()
+    let offset = statement.start_byte();
+    let head = node
+        .child_by_field_name("name")
+        .map(|head| head.start_byte() - offset..head.end_byte() - offset);
+    host_patterns(node_text(command, statement), head, fold_executable_case)
 }
 
 fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
@@ -1739,7 +1752,7 @@ fn display_path(path: &Path) -> String {
 fn push_bash_ask(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
-    pattern: String,
+    patterns: Vec<String>,
     tokens: &[String],
 ) {
     let stable = arity::prefix(tokens).join(" ");
@@ -1751,7 +1764,7 @@ fn push_bash_ask(
         seen,
         PermissionAsk {
             kind: PermissionKind::Bash,
-            patterns: vec![pattern],
+            patterns,
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
@@ -1760,7 +1773,12 @@ fn push_bash_ask(
     );
 }
 
-fn push_xargs_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, tokens: &[String]) {
+fn push_xargs_ask(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    tokens: &[String],
+    fold_executable_case: bool,
+) {
     let mut index = 1;
     while index < tokens.len() && tokens[index].starts_with('-') {
         index += 1;
@@ -1768,7 +1786,12 @@ fn push_xargs_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, tok
     if index >= tokens.len() {
         return;
     }
-    push_bash_ask(asks, seen, tokens[index..].join(" "), &tokens[index..]);
+    let patterns = host_patterns(
+        &tokens[index..].join(" "),
+        Some(0..tokens[index].len()),
+        fold_executable_case,
+    );
+    push_bash_ask(asks, seen, patterns, &tokens[index..]);
 }
 
 /// Match POSIX device-file paths on the RAW string the agent typed (not a
@@ -1911,10 +1934,18 @@ mod tests {
             let asks = scan_with_read_exemption("Git push --force", root, root, None, fold);
             assert_eq!(asks.len(), 1);
             let patterns = &asks[0].patterns;
-            let matches_prefix = |prefix| patterns.iter().any(|pattern| pattern.starts_with(prefix));
+            let matches_prefix =
+                |prefix| patterns.iter().any(|pattern| pattern.starts_with(prefix));
             assert_eq!(matches_prefix("git push"), fold, "deny `git push*`");
             assert!(matches_prefix("Git push"), "deny `Git push*`");
-            assert_eq!(patterns[0], if fold { "git push --force" } else { "Git push --force" });
+            assert_eq!(
+                patterns[0],
+                if fold {
+                    "git push --force"
+                } else {
+                    "Git push --force"
+                }
+            );
             assert_eq!(patterns.len(), if fold { 2 } else { 1 });
         }
     }

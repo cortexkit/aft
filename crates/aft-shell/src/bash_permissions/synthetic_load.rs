@@ -1,7 +1,10 @@
 //! Narrow, syntax-based detection of obvious synthetic CPU load.
 
+use std::borrow::Cow;
+
 use tree_sitter::Node;
 
+use super::executable_case::{basename, fold_basename, FOLD_EXECUTABLE_CASE};
 use super::scan::{collect_commands, parse_tree_best_effort};
 
 type Words = [Option<String>];
@@ -18,10 +21,10 @@ pub fn is_synthetic_load(source: &str) -> bool {
     collect_commands(tree.root_node(), &mut commands);
     commands.into_iter().any(|node| {
         let words = command_words(source, node);
-        let Some((words, indirect)) = executable_words(&words, false) else {
+        let Some((words, indirect)) = executable_words(&words, FOLD_EXECUTABLE_CASE) else {
             return false;
         };
-        match command_name(&words) {
+        match command_name(&words, FOLD_EXECUTABLE_CASE).as_deref() {
             Some("stress" | "stress-ng") => true,
             // Only a directly connected, tiny head is an exception for yes.
             // One gigabyte is bounded too, but is still substantial CPU load.
@@ -97,17 +100,22 @@ fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
     words
 }
 
-fn command_name(words: &Words) -> Option<&str> {
-    words.first()?.as_deref()?.rsplit('/').next()
+fn command_name(words: &Words, fold_executable_case: bool) -> Option<Cow<'_, str>> {
+    let name = basename(words.first()?.as_deref()?);
+    Some(fold_basename(name, fold_executable_case))
 }
 
 /// Peel only known execution wrappers and launcher options. In particular,
 /// `command -v yes` is a lookup, and `xargs -Iyes echo yes` executes echo.
-fn executable_words(words: &Words, _fold_executable_case: bool) -> Option<(Vec<Option<String>>, bool)> {
+fn executable_words(
+    words: &Words,
+    fold_executable_case: bool,
+) -> Option<(Vec<Option<String>>, bool)> {
     let mut words = words.to_vec();
     let mut indirect = false;
     'wrappers: loop {
-        let name = command_name(&words)?;
+        let name = command_name(&words, fold_executable_case)?;
+        let name = name.as_ref();
         let index = match name {
             "env" | "nice" | "timeout" | "command" | "xargs" | "parallel" | "exec" | "nohup"
             | "setsid" | "stdbuf" | "time" | "caffeinate" => {
@@ -378,8 +386,12 @@ fn pipes_to_device_reader(source: &str, node: Node<'_>) -> bool {
         return false;
     };
     let words = command_words(source, next);
-    executable_words(&words, false)
-        .is_some_and(|(words, _)| matches!(command_name(&words), Some("cat" | "dd" | "pv")))
+    executable_words(&words, FOLD_EXECUTABLE_CASE).is_some_and(|(words, _)| {
+        matches!(
+            command_name(&words, FOLD_EXECUTABLE_CASE).as_deref(),
+            Some("cat" | "dd" | "pv")
+        )
+    })
 }
 
 /// Visit redirects on the command and enclosing groups, but not those on a
@@ -445,10 +457,12 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
         return false;
     }
     let words = command_words(source, head);
+    // Keep the exception exact: an uppercase launcher or consumer could be
+    // a different executable on a case-sensitive volume.
     let Some((words, indirect)) = executable_words(&words, false) else {
         return false;
     };
-    if indirect || command_name(&words) != Some("head") {
+    if indirect || command_name(&words, false).as_deref() != Some("head") {
         return false;
     }
     // Allow at most 100 lines or 64 KiB, with a literal positive decimal
@@ -495,7 +509,10 @@ mod tests {
             executable_words(&words, true),
             Some((words[3..].to_vec(), true)),
         );
-        assert_eq!(executable_words(&words, false), Some((words.to_vec(), false)));
+        assert_eq!(
+            executable_words(&words, false),
+            Some((words.to_vec(), false))
+        );
     }
 
     #[test]
