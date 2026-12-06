@@ -29,7 +29,7 @@ pub fn scoped_listing_failure(pgid: i32) -> impl Drop {
 }
 
 #[cfg(unix)]
-pub use registry::runon_capture::set_test_cap;
+pub use registry::runon_capture::{control_test_capture_wait, CaptureWaitGate};
 
 pub fn canonical_root_path(path: &Path) -> std::io::Result<PathBuf> {
     persistence::canonical_root_path(path)

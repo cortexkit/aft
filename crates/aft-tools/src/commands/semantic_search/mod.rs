@@ -12886,11 +12886,38 @@ mod tests {
     /// than calling the runtime missing.
     #[test]
     fn waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting() {
+        const CHILD: &str = "AFT_TEST_ONNX_DOWNLOAD_DISCLOSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An explicit runtime path bypasses the download check. A storage
+            // override points it at a different directory, even if another test
+            // clears the override after the checkout binds. Run this fixture alone
+            // with neither override instead of changing the parent process's env.
+            let name = concat!(
+                module_path!(),
+                "::waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting"
+            );
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                    .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("ORT_DYLIB_PATH")
+                    .env_remove("AFT_STORAGE_DIR")
+                    .output()
+                    .expect("run ONNX download fixture in a separate process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "ONNX download fixture exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let project = tempfile::tempdir().expect("create project dir");
         let storage = tempfile::tempdir().expect("create storage dir");
         let (root, ctx) = data_layer_context(project.path(), storage.path());
-        // The plugin's installer holds this lock, with its pid, while it
-        // downloads.
+        // The plugin holds this lock with its own PID until the download ends.
         let lock = storage
             .path()
             .join("onnxruntime")
@@ -12900,10 +12927,15 @@ mod tests {
         let _failing =
             aft_engine::test_bridge::display_data::data_layer::meaning::fail_model_loads_for_test(
                 &root,
-                "ONNX Runtime not found. dlopen('libonnxruntime.so') failed: no such file.",
+                "ONNX Runtime not found. Simulated model load failure.",
             );
         wait_for_data_semantic(&ctx, |data| {
-            matches!(data.status(), SemanticIndexStatus::Building { stage, .. }
+            let status = data.status();
+            assert!(
+                !matches!(status, SemanticIndexStatus::Failed(_)),
+                "the meaning plane failed instead of waiting: {status:?}"
+            );
+            matches!(status, SemanticIndexStatus::Building { stage, .. }
                 if stage == crate::semantic_index::WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE)
         });
 
