@@ -240,6 +240,13 @@ fn scan_at_depth(
     ) else {
         return vec![parse_failed_ask(true)];
     };
+    // A signal trap's handler may `cd` between any two commands, so no
+    // relative path in the line has a known base. Any path that needs one
+    // makes the line unreadable below.
+    let signal_trap = readable.signal_trap();
+    if signal_trap {
+        scan_cwd = None;
+    }
     let mut builtins = Vec::new();
     collect_rule_builtins(root, &mut builtins);
     // Code-file checks need the cwd of every reachable path, not the last
@@ -377,13 +384,15 @@ fn scan_at_depth(
                 },
             );
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            track_cwd_change(
-                head,
-                &parts,
-                home.as_deref(),
-                &mut scan_cwd,
-                &mut directory_stack,
-            );
+            if !signal_trap {
+                track_cwd_change(
+                    head,
+                    &parts,
+                    home.as_deref(),
+                    &mut scan_cwd,
+                    &mut directory_stack,
+                );
+            }
             continue;
         }
 
@@ -524,6 +533,9 @@ fn scan_at_depth(
         );
     }
 
+    if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
+        return vec![parse_failed_ask(true)];
+    }
     if unknown_cwd {
         // A relative folder approval has no stable identity after a dynamic cd.
         // Add exact-command approval without replacing the individual command
@@ -1859,7 +1871,16 @@ fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
-    let Some(text) = expand_tilde_prefix(&unquote(arg), cwd) else {
+    let unquoted = unquote(arg);
+    // Bash expands a tilde prefix only when it is unquoted; `'~root/f'` names
+    // a folder called `~root` in the working directory.
+    let tilde_expands = unquoted_tilde_prefix(arg);
+    let expanded = if tilde_expands {
+        expand_tilde_prefix(&unquoted)
+    } else {
+        Some(unquoted)
+    };
+    let Some(text) = expanded else {
         // The word names a directory the scanner cannot determine, so its
         // location is unknown in the same way as a path after a dynamic cd.
         return PathArgTarget::RelativeToUnknown;
@@ -1942,26 +1963,37 @@ fn home(text: &str, cwd: Option<&Path>) -> String {
     }
 }
 
-/// Bash expands a leading `~+` to the working directory, `~-` to the previous
-/// one, `~N`, `~+N` and `~-N` to directory-stack entries, and `~name` to that
-/// user's home before the command sees the word. Plain `~` and `~/` are left
-/// for `home`. `None` means the prefix names a directory the scanner cannot
-/// determine, so the caller must not treat the word as a path in the project.
-fn expand_tilde_prefix(text: &str, cwd: Option<&Path>) -> Option<String> {
+/// Whether the raw word starts with a tilde prefix Bash will expand: a leading
+/// `~` and, up to the first `/`, no quote, backslash or expansion character.
+fn unquoted_tilde_prefix(raw: &str) -> bool {
+    let Some(after) = raw.strip_prefix('~') else {
+        return false;
+    };
+    let prefix = &after[..after.find('/').unwrap_or(after.len())];
+    !prefix.contains(['\'', '"', '\\', '$', '`'])
+}
+
+/// Bash expands a leading `~+` to `$PWD`, `~-` to `$OLDPWD`, `~N`, `~+N` and
+/// `~-N` to directory-stack entries, and `~name` to that user's home before the
+/// command sees the word. Plain `~` and `~/` are left for `home`. `None` means
+/// the prefix names a directory the scanner cannot determine, so the caller
+/// must not treat the word as a path in the project.
+fn expand_tilde_prefix(text: &str) -> Option<String> {
     let Some(after) = text.strip_prefix('~') else {
         return Some(text.to_owned());
     };
     let (prefix, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
     let base = match prefix {
         "" => return Some(text.to_owned()),
-        "+" => cwd?.to_path_buf(),
         _ if prefix
             .trim_start_matches(['+', '-'])
             .bytes()
             .all(|byte| byte.is_ascii_digit()) =>
         {
-            // `~-` and the directory-stack forms depend on earlier directory
-            // changes, including ones made before this command line.
+            // `~+` and `~-` read `PWD` and `OLDPWD`, which the command can set
+            // to anything (`export PWD=/etc`), and the directory-stack forms
+            // depend on earlier directory changes, including ones made before
+            // this command line. None of them follows the scan's directory.
             return None;
         }
         name => user_home(name)?,
@@ -3514,9 +3546,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tilde_prefixes_expand_before_the_external_directory_check() {
-        // The system temp folder is exempt from external-directory asks, so
-        // use a project whose parent is an ordinary folder.
-        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // A fixed project path keeps the result independent of where the
+        // checkout lives (the system temp folder is exempt from these asks).
+        let project = Path::new("/aft-tilde-fixture/project");
         let external = |command: &str| {
             scan_with_project_root(command, project, project)
                 .into_iter()
@@ -3524,14 +3556,6 @@ mod tests {
                 .flat_map(|ask| ask.patterns)
                 .collect::<Vec<_>>()
         };
-        let outside = external("echo fixture > ~+/../aft-outside-fixture/f");
-        assert!(
-            outside
-                .iter()
-                .any(|pattern| pattern.contains("aft-outside-fixture")),
-            "{outside:?}"
-        );
-        assert!(external("echo fixture > ~+/f").is_empty());
         let root_home = user_home("root").expect("the root account has a home directory");
         let root = external("echo fixture >> ~root/.profile");
         assert!(
@@ -3539,8 +3563,18 @@ mod tests {
                 .any(|pattern| pattern.starts_with(&*root_home.to_string_lossy())),
             "{root:?}"
         );
+        // A quoted tilde is a literal folder name inside the working folder.
+        for command in [
+            "touch '~root/file'",
+            "echo fixture > \"~root\"/f",
+            "echo fixture > \\~root/f",
+            "echo fixture > '~-/f'",
+        ] {
+            assert!(external(command).is_empty(), "{command}");
+        }
         let temp = tempfile::tempdir().unwrap();
         for command in [
+            "echo fixture > ~+/f",
             "echo fixture > ~-/f",
             "echo fixture > ~2/f",
             "echo fixture > ~+1/f",
@@ -3549,6 +3583,14 @@ mod tests {
         ] {
             assert_unknown_cwd_ask(command, temp.path());
         }
+        // This scanner refuses a write to PWD outright.
+        assert!(scan_with_project_root(
+            "export PWD=/etc; echo fixture > ~+/f",
+            temp.path(),
+            temp.path()
+        )
+        .iter()
+        .any(|ask| ask.unreadable));
     }
 
     #[test]

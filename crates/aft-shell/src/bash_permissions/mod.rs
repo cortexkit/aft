@@ -27,6 +27,8 @@ mod readability;
 #[cfg(test)]
 mod readability_tests;
 #[cfg(test)]
+mod review_eight_tests;
+#[cfg(test)]
 mod review_five_tests;
 #[cfg(test)]
 mod review_seven_tests;

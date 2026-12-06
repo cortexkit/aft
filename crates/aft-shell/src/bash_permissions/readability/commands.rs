@@ -5,7 +5,7 @@ use super::super::{
 use super::words::{name_operand, path_head, simple_name};
 use super::{
     checked_value, children, fields, fixed, integer, name, protected_assignment,
-    requires_checked_value, text, Checker, State, Value,
+    requires_checked_value, shell_written, text, Checker, PrefixScope, State, Value,
 };
 use std::path::Path;
 use tree_sitter::Node;
@@ -49,13 +49,9 @@ impl Checker<'_> {
         }
         let proven = if let Some(value) = value {
             self.word(value, state, local)?;
-            if self.value_is_integer(value, state) {
-                Some(Value::Integer)
-            } else {
-                fixed(value, self.source).map(Value::Literal)
-            }
+            self.proven(Some(value), state)
         } else {
-            Some(Value::Literal(String::new()))
+            self.proven(None, state)
         };
         if matches!(var, "RANDOM" | "SRANDOM")
             && !match &proven {
@@ -67,26 +63,71 @@ impl Checker<'_> {
             return None;
         }
         if !matches!(assignment, Assignment::Inline { .. }) {
-            state.values.remove(var);
-            if let Some(proven) = proven.filter(|_| {
-                !matches!(
-                    var,
-                    "SECONDS"
-                        | "RANDOM"
-                        | "SRANDOM"
-                        | "LINENO"
-                        | "PPID"
-                        | "UID"
-                        | "EUID"
-                        | "EPOCHSECONDS"
-                        | "BASHPID"
-                        | "FUNCNAME"
-                )
-            }) {
-                state.values.insert(var.to_owned(), proven);
-            }
+            self.track(state, var, proven);
         }
         Some(())
+    }
+
+    /// The value an assignment stores, when the scanner can prove it.
+    fn proven(&self, value: Option<Node<'_>>, state: &State) -> Option<Value> {
+        let Some(value) = value else {
+            return Some(Value::Literal(String::new()));
+        };
+        if self.value_is_integer(value, state) {
+            Some(Value::Integer)
+        } else {
+            fixed(value, self.source).map(Value::Literal)
+        }
+    }
+
+    fn track(&self, state: &mut State, var: &str, proven: Option<Value>) {
+        state.values.remove(var);
+        if let Some(proven) = proven.filter(|_| !shell_written(var)) {
+            state.values.insert(var.to_owned(), proven);
+        }
+    }
+
+    /// In a POSIX-mode shell an assignment written before a special built-in
+    /// stays set after it. The built-in's words were expanded first, so this
+    /// runs after they are checked and before the built-in's own effect
+    /// (`x=1 unset x` leaves `x` unset).
+    fn special_builtin_prefixes(&self, node: Node<'_>, head: &str, state: &mut State) {
+        if self.prefix_scope == PrefixScope::Temporary
+            || !matches!(
+                head,
+                ":" | "."
+                    | "break"
+                    | "continue"
+                    | "eval"
+                    | "exec"
+                    | "exit"
+                    | "export"
+                    | "readonly"
+                    | "return"
+                    | "set"
+                    | "shift"
+                    | "times"
+                    | "trap"
+                    | "unset"
+            )
+        {
+            return;
+        }
+        let args = fields(node, "argument");
+        for child in children(node) {
+            if child.kind() != "variable_assignment" || args.contains(&child) {
+                continue;
+            }
+            let Some(target) = child.child_by_field_name("name") else {
+                continue;
+            };
+            let var = text(target, self.source);
+            let proven = match self.prefix_scope {
+                PrefixScope::Persistent => self.proven(child.child_by_field_name("value"), state),
+                _ => None,
+            };
+            self.track(state, var, proven);
+        }
     }
 
     pub(super) fn declaration(
@@ -163,16 +204,23 @@ impl Checker<'_> {
 
     fn bound(&self, node: Node<'_>, state: &State) -> Option<String> {
         let var = simple_name(node, self.source)?;
+        if shell_written(var) {
+            return None;
+        }
         let Value::Literal(value) = state.values.get(var)? else {
             return None;
         };
         let quoted = text(node, self.source).starts_with('"');
-        (!value.is_empty()
+        let value = (!value.is_empty()
             && (quoted
                 || value
                     .bytes()
                     .all(|b| !b.is_ascii_whitespace() && !b"*?[".contains(&b))))
-        .then(|| value.clone())
+        .then(|| value.clone());
+        if value.is_some() {
+            self.used_state.set(true);
+        }
+        value
     }
 
     fn cargo_target(&mut self, node: Node<'_>, assignment: Assignment, path: String) -> Option<()> {
@@ -241,6 +289,13 @@ impl Checker<'_> {
             self.word(arg, state, local)?;
             args.push(arg);
         }
+        self.special_builtin_prefixes(node, &head, state);
+        // The `time` keyword runs its command in this shell, but the scanner
+        // checks that command as a separate script, so an assignment,
+        // `cd`, `trap`, `read` or `unset` there would go unseen here.
+        if raw_head == "time" && self.timed_command_changes_shell(&args, state) {
+            return None;
+        }
         self.readable.heads.insert(node.id(), head.clone());
         self.may_change_cwd |= self.functions.contains(head.as_str())
             || matches!(
@@ -274,6 +329,7 @@ impl Checker<'_> {
                 let file = indirect::CodeFile::new(path, true).ok()?;
                 self.readable.code_files.insert(node.id(), vec![file]);
                 self.readable.may_change_exports = true;
+                self.may_unset_specials = true;
                 state.values.clear();
             }
             "trap" => {
@@ -282,19 +338,23 @@ impl Checker<'_> {
                 if action == "--" {
                     action = fixed(*args.next()?, self.source)?;
                 }
+                let signals = args
+                    .map(|arg| fixed(*arg, self.source))
+                    .collect::<Option<Vec<_>>>()?;
                 if action.starts_with('-')
-                    || args.len() == 0
-                    || !args.all(|arg| {
-                        fixed(*arg, self.source).is_some_and(|sig| {
-                            !matches!(
-                                sig.strip_prefix("SIG").unwrap_or(&sig),
-                                "DEBUG" | "ERR" | "RETURN"
-                            ) && sig.bytes().all(|b| b.is_ascii_alphanumeric())
-                                && !sig.is_empty()
-                        })
+                    || signals.is_empty()
+                    || !signals.iter().all(|sig| {
+                        !implicit_trap(sig)
+                            && sig.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && !sig.is_empty()
                     })
                 {
                     return None;
+                }
+                // An empty action ignores the signals. An EXIT handler runs
+                // only as the shell ends, after every command in it.
+                if !action.is_empty() && !signals.iter().all(|sig| exit_signal(sig)) {
+                    self.signal_trap();
                 }
                 self.readable.delegated.insert(
                     node.id(),
@@ -311,11 +371,22 @@ impl Checker<'_> {
                 state.values.clear();
             }
             "command" => {
+                // `command command trap …` still reaches the builtin.
                 let target = args
-                    .first()
-                    .and_then(|arg| fixed(*arg, self.source).or_else(|| self.bound(*arg, state)));
+                    .iter()
+                    .map(|arg| fixed(*arg, self.source).or_else(|| self.bound(*arg, state)))
+                    .find(|word| word.as_deref() != Some("command"))
+                    .flatten();
                 if matches!(target.as_deref(), Some("." | "source" | "trap" | "command")) {
                     self.readable.may_change_exports = true;
+                }
+                // The builtin it runs is scanned as a separate script, so its
+                // trap handler or unset name is not visible here.
+                if target.as_deref().is_none_or(|target| target == "trap") {
+                    self.signal_trap();
+                }
+                if target.as_deref() != Some("-v") {
+                    self.may_unset_specials = true;
                 }
                 self.launcher(node, &head, &args, state)?;
                 state.values.clear();
@@ -388,6 +459,63 @@ impl Checker<'_> {
             self.readable.cwd_effects.insert(node.start_byte());
         }
         Some(())
+    }
+
+    fn signal_trap(&mut self) {
+        self.readable.signal_trap = true;
+        self.may_unset_specials = true;
+    }
+
+    fn timed_command_changes_shell(&self, args: &[Node<'_>], state: &State) -> bool {
+        let mut words = args
+            .iter()
+            .map(|arg| fixed(*arg, self.source).or_else(|| self.bound(*arg, state)))
+            .skip_while(|word| matches!(word.as_deref(), Some("-p" | "!")));
+        let Some(word) = words.next() else {
+            return false;
+        };
+        let Some(word) = word else {
+            return true;
+        };
+        word.split_once('=').is_some_and(|(var, _)| name(var))
+            || self.functions.contains(word.as_str())
+            || matches!(
+                word.as_str(),
+                "." | "source"
+                    | "cd"
+                    | "pushd"
+                    | "popd"
+                    | "trap"
+                    | "read"
+                    | "unset"
+                    | "export"
+                    | "wait"
+                    | "set"
+                    | "shift"
+                    | "exit"
+                    | "return"
+                    | "break"
+                    | "continue"
+                    | "command"
+                    | "builtin"
+                    | "eval"
+                    | "exec"
+                    | "printf"
+                    | "local"
+                    | "declare"
+                    | "typeset"
+                    | "readonly"
+                    | "let"
+                    | "getopts"
+                    | "mapfile"
+                    | "readarray"
+                    | "shopt"
+                    | "alias"
+                    | "unalias"
+                    | "hash"
+                    | "enable"
+                    | "time"
+            )
     }
 
     fn launcher(
@@ -594,6 +722,22 @@ fn binary_test_operator(word: &str) -> bool {
             | "-gt"
             | "-ge"
     )
+}
+
+/// Bash matches the DEBUG, ERR and RETURN pseudo-signals without regard to
+/// case. It rejects a `SIG` prefix on them, but refusing it too costs nothing.
+fn implicit_trap(sig: &str) -> bool {
+    let sig = sig.to_ascii_uppercase();
+    matches!(
+        sig.strip_prefix("SIG").unwrap_or(&sig),
+        "DEBUG" | "ERR" | "RETURN"
+    )
+}
+
+/// EXIT in any case, or signal number 0 (Bash reads `00` as 0 too). Bash and
+/// dash reject `SIGEXIT`, so that spelling is treated as some other signal.
+fn exit_signal(sig: &str) -> bool {
+    sig.eq_ignore_ascii_case("EXIT") || !sig.is_empty() && sig.bytes().all(|b| b == b'0')
 }
 
 fn set_options(args: &[Node<'_>], source: &str) -> Option<()> {

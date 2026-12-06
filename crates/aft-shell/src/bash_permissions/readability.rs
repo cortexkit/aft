@@ -1,5 +1,6 @@
 //! Only shell syntax the permission scanner can account for is readable.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -40,6 +41,7 @@ pub(super) struct Readable {
     cwd_effects: HashSet<usize>,
     may_change_exports: bool,
     write_dirs: Vec<(String, Option<Range<usize>>)>,
+    signal_trap: bool,
 }
 
 impl Readable {
@@ -66,6 +68,23 @@ impl Readable {
     pub(super) fn unknown_cwd_effect(&self, node: Node<'_>) -> bool {
         self.cwd_effects.contains(&node.start_byte())
     }
+
+    /// A trap handler installed for a signal other than EXIT can run between
+    /// any two commands, and it may change directory there. No path in the
+    /// line can then be resolved against a working directory the scanner tracked.
+    pub(super) fn signal_trap(&self) -> bool {
+        self.signal_trap
+    }
+}
+
+/// How an assignment written before a POSIX special built-in (`x=1 :`) behaves.
+/// Bash keeps it for that one command; a POSIX-mode shell keeps it afterwards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixScope {
+    Temporary,
+    Persistent,
+    /// The shell may or may not be in POSIX mode, so the value is unknown.
+    Unknown,
 }
 
 struct Checker<'a> {
@@ -76,6 +95,14 @@ struct Checker<'a> {
     functions: HashSet<&'a str>,
     unstable: HashSet<String>,
     may_change_cwd: bool,
+    prefix_scope: PrefixScope,
+    /// A command can unset a shell-maintained integer such as SECONDS where
+    /// the scanner cannot see it (`command unset`, a sourced file, a trap).
+    may_unset_specials: bool,
+    /// Some decision relied on a value tracked in `State`.
+    used_state: Cell<bool>,
+    /// Some decision relied on a shell-maintained integer such as SECONDS.
+    used_special: Cell<bool>,
     readable: Readable,
 }
 
@@ -100,7 +127,15 @@ pub(super) fn check(
     if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
         return None;
     }
-    let classify = |launch_names| {
+    let classify = |launch_names: Option<&HashSet<String>>| {
+        // Only a launch whose environment names are known proves Bash did not
+        // inherit POSIXLY_CORRECT or SHELLOPTS=posix (`bounded_bash_names`
+        // returns no name set when either is present).
+        let prefix_scope = match syntax {
+            ShellSyntax::Bash if launch_names.is_some() => PrefixScope::Temporary,
+            ShellSyntax::Posix => PrefixScope::Persistent,
+            _ => PrefixScope::Unknown,
+        };
         let mut checker = Checker {
             source,
             input_tail,
@@ -109,10 +144,24 @@ pub(super) fn check(
             functions: HashSet::new(),
             unstable: HashSet::new(),
             may_change_cwd: false,
+            prefix_scope,
+            may_unset_specials: false,
+            used_state: Cell::new(false),
+            used_special: Cell::new(false),
             readable: Readable::default(),
         };
         checker.gather(root);
         checker.statement(root, &mut State::default(), false)?;
+        // A signal trap's handler can rewrite any variable between two
+        // commands, after the scanner last saw an assignment. Nothing the
+        // line proves about a variable then holds, wherever the trap is
+        // installed relative to the use (loops and functions reorder them).
+        let used_value = checker.used_state.get() || checker.used_special.get();
+        if checker.readable.signal_trap && used_value
+            || checker.may_unset_specials && checker.used_special.get()
+        {
+            return None;
+        }
         // A persistent relative environment path is resolved when Cargo
         // starts, not when the shell makes the assignment. A delegated
         // program can use a directory the outer scanner cannot establish.
@@ -405,7 +454,9 @@ impl<'a> Checker<'a> {
                         "for" | "in" | ";" => {}
                         "variable_name" if node.child_by_field_name("variable") == Some(child) => {}
                         _ if child == body => {
-                            if integer_loop {
+                            // Bash rewrites `_` (and the other names in
+                            // SHELL_WRITTEN_NAMES) after the loop assigns it.
+                            if integer_loop && !shell_written(variable?) {
                                 inside.values.insert(variable?.to_owned(), Value::Integer);
                             }
                             self.statement(child, &mut inside, local)?;
@@ -537,6 +588,58 @@ pub(super) fn checked_value(name: &str, value: &str) -> bool {
         _ => super::locale::safe_literal(value),
     }
 }
+
+/// The shell can rewrite these parameters without an assignment in the line:
+/// `_` after every command, REPLY from `read` or `select`, PIPESTATUS after
+/// every pipeline, BASH_SUBSHELL in a subshell, COLUMNS and LINES after a
+/// child exits (checkwinsize), and so on. Bash ignores assignments to some
+/// (GROUPS) and discards them for others (readonly UID). A value written by
+/// the line is never trusted for them. SECONDS, RANDOM, LINENO and PPID still
+/// count as integers while the shell maintains them (`numbers::shell_integer`).
+pub(super) fn shell_written(name: &str) -> bool {
+    SHELL_WRITTEN_NAMES.contains(&name)
+        || name.starts_with("COMP_")
+        || name.starts_with("READLINE_")
+}
+
+const SHELL_WRITTEN_NAMES: &[&str] = &[
+    "_",
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_ARGV0",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_LINENO",
+    "BASH_REMATCH",
+    "BASH_SOURCE",
+    "BASH_SUBSHELL",
+    "BASH_TRAPSIG",
+    "BASHPID",
+    "COLUMNS",
+    "COPROC",
+    "DIRSTACK",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "FUNCNAME",
+    "GROUPS",
+    "HISTCMD",
+    "LINENO",
+    "LINES",
+    "MAPFILE",
+    "OLDPWD",
+    "OPTARG",
+    "OPTIND",
+    "PIPESTATUS",
+    "PPID",
+    "PWD",
+    "RANDOM",
+    "REPLY",
+    "SECONDS",
+    "SRANDOM",
+    "UID",
+];
 
 // These variables can change shell behavior or expansion without being exported.
 // PATH retains its explicit policy exception. SECONDS is not a control variable:

@@ -64,11 +64,19 @@ impl Checker<'_> {
     }
 
     fn known_integer(&self, var: &str, state: &State) -> bool {
-        (shell_integer(var) && !self.unstable.contains(var))
-            || state.values.get(var).is_some_and(|value| match value {
+        if shell_integer(var) && !self.unstable.contains(var) {
+            self.used_special.set(true);
+            return true;
+        }
+        let known = !super::shell_written(var)
+            && state.values.get(var).is_some_and(|value| match value {
                 Value::Integer => true,
                 Value::Literal(value) => integer(value),
-            })
+            });
+        if known {
+            self.used_state.set(true);
+        }
+        known
     }
 
     pub(super) fn value_is_integer(&self, node: Node<'_>, state: &State) -> bool {
