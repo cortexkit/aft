@@ -28,6 +28,7 @@ use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
 mod attach;
+mod catalog_guides;
 mod guidance;
 mod ledger_admission;
 mod ledger_stop;
@@ -255,7 +256,7 @@ pub(super) const METADATA: &[(&str, &str, bool)] = &[
     ("edit", "code.edit/v1", false),
     ("patch", "code.edit/v1", false),
     ("grep", "code.search/v1", false),
-    ("glob", "code.search/v1", false),
+    ("glob", "code.files/v1", false),
     ("search", "code.search/v1", false),
     ("outline", "code.outline/v1", false),
     ("zoom", "code.outline/v1", false),
@@ -263,10 +264,10 @@ pub(super) const METADATA: &[(&str, &str, bool)] = &[
     ("callgraph", "code.callgraph/v1", false),
     ("conflicts", "aft:git.conflicts/v1", false),
     ("ast_search", "aft:code.ast_grep/v1", false),
-    ("ast_replace", "aft:code.ast_grep/v1", false),
-    ("delete", "code.files/v1", false),
-    ("move", "code.files/v1", false),
-    ("safety", "aft:safety/v1", false),
+    ("ast_replace", "code.edit/v1", false),
+    ("delete", "code.edit/v1", false),
+    ("move", "code.edit/v1", false),
+    ("safety", "code.edit/v1", false),
     ("bash_status", "shell.exec/v1", false),
     ("bash_kill", "shell.exec/v1", false),
     ("bash_write", "shell.exec/v1", false),
@@ -1557,6 +1558,9 @@ fn render_catalog_answer(
             text_hashline_tags = None;
         }
         answer.tools = selected.into_iter().cloned().collect();
+        // Tool selection powers capability discovery; keep preset-only replies free of guides.
+        let guides = catalog_guides::for_tools(&answer.tools);
+        answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
