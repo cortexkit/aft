@@ -460,9 +460,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn payload_status_rejects_malformed_or_missing_snapshot() {
-        // A command can corrupt or skip the snapshot (here by shadowing the
-        // `builtin` helper, or by replacing the shell). Nothing is published
-        // then and the exit status stays authoritative.
+        // A command can corrupt or skip the per-segment status data its shell
+        // hands back (here by shadowing the `builtin` helper, or by replacing
+        // the shell). Nothing is published then and the exit status stays
+        // authoritative.
         for (shell, kind) in pipeline_shells() {
             for (payload, code) in [
                 ("builtin() { command printf 'evil\\n'; }\nfalse | true", 0),
@@ -512,7 +513,7 @@ mod tests {
                 .file_type()
                 .is_symlink());
 
-            // Nor is anything staged inside an io folder reached through a symlink.
+            // Nor is anything staged in a status directory reached through a symlink.
             let real_dir = temp.path().join("real");
             std::fs::create_dir(&real_dir).unwrap();
             let linked_dir = temp.path().join("linked");
