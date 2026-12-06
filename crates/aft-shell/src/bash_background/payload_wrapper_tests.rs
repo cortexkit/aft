@@ -53,22 +53,20 @@ fn output_within_limit(mut command: Command) -> Option<Output> {
 /// Runs `wrapper` the way the background spawn path does, with the exit and
 /// failure markers in `io` and the command's working directory `cwd`.
 fn run_wrapper(
+    mut command: Command,
     wrapper: &str,
     shell: &str,
     kind: &str,
     payload: &str,
     status_path: &Path,
     io: &Path,
-    cwd: &Path,
 ) -> Option<Output> {
     let exit_file = std::fs::File::create(io.join("exit")).unwrap();
     let failure_file = std::fs::File::create(io.join("failure")).unwrap();
-    let mut command = Command::new("/bin/sh");
     command
         .args(["-c", wrapper, "aft-payload-wrapper", shell, payload, "3"])
         .arg(status_path)
-        .arg(kind)
-        .current_dir(cwd);
+        .arg(kind);
     crate::sandbox_spawn::apply_marker_fd_allowlist(
         &mut command,
         exit_file.as_raw_fd(),
@@ -109,6 +107,16 @@ struct Comparison {
 
 impl Comparison {
     fn run(shell: &str, kind: &str, payload: &str, seed: &[&str]) -> Self {
+        Self::run_with_zdotdir(shell, kind, payload, seed, None)
+    }
+
+    fn run_with_zdotdir(
+        shell: &str,
+        kind: &str,
+        payload: &str,
+        seed: &[&str],
+        zdotdir: Option<&Path>,
+    ) -> Self {
         let reference_dir = tempfile::tempdir().unwrap();
         let captured_dir = tempfile::tempdir().unwrap();
         for name in seed {
@@ -119,17 +127,23 @@ impl Comparison {
         reference
             .args(["-c", payload])
             .current_dir(reference_dir.path());
+        let mut wrapper = Command::new("/bin/sh");
+        wrapper.current_dir(captured_dir.path());
+        if let Some(zdotdir) = zdotdir {
+            reference.env("ZDOTDIR", zdotdir);
+            wrapper.env("ZDOTDIR", zdotdir);
+        }
         let reference = output_within_limit(reference)
             .unwrap_or_else(|| panic!("{kind}: reference run of {payload:?} hung"));
         let io = tempfile::tempdir().unwrap();
         let captured = run_wrapper(
+            wrapper,
             wrapper_text(),
             shell,
             kind,
             payload,
             &io.path().join("pipeline-status"),
             io.path(),
-            captured_dir.path(),
         )
         .unwrap_or_else(|| panic!("{kind}: wrapper run of {payload:?} hung"));
         Self {
@@ -251,6 +265,44 @@ fn payload_status_trap_keeps_exit_status_and_yields_to_command_traps() {
     }
 }
 
+#[test]
+fn payload_bash_expansion_failure_reports_the_whole_pipeline() {
+    for (payload, statuses) in [
+        (r#"echo "${AFT_WRAPPER_UNSET:?}" | tee log"#, "127\n0\n"),
+        (r#"echo "${AFT_WRAPPER_UNSET?}" | cat | cat"#, "127\n0\n0\n"),
+        ("echo $((1/0)) | cat", "1\n0\n"),
+        (r#"true | echo "${AFT_WRAPPER_UNSET:?}""#, "0\n127\n"),
+    ] {
+        let command = format!("unset AFT_WRAPPER_UNSET\n{payload}");
+        let run = Comparison::run("/bin/bash", "bash", &command, &[]);
+        run.assert_same_run(payload, false);
+        assert_eq!(run.published().as_deref(), Some(statuses), "{payload}");
+    }
+}
+
+#[test]
+fn payload_zsh_startup_options_do_not_break_capture_or_change_parsing() {
+    let shell = "/bin/zsh";
+    if !Path::new(shell).is_file() {
+        eprintln!("skipping zsh startup options: {shell} is unavailable");
+        return;
+    }
+    let zdotdir = tempfile::tempdir().unwrap();
+    for startup in ["setopt ignore_braces", "emulate sh"] {
+        std::fs::write(zdotdir.path().join(".zshenv"), startup).unwrap();
+        let run = Comparison::run_with_zdotdir(
+            shell,
+            "zsh",
+            "false | printf '%s\\n' {left,right} | cat",
+            &[],
+            Some(zdotdir.path()),
+        );
+        assert_eq!(run.reference.stdout, b"{left,right}\n", "{startup}");
+        run.assert_same_run(startup, true);
+        assert_eq!(run.published().as_deref(), Some("1\n0\n0\n"), "{startup}");
+    }
+}
+
 /// The two places where the outer shell creates a staging file, as written in
 /// the wrapper. The tests below replace the fresh file right after creation.
 const CAPTURE_MKTEMP: &str =
@@ -297,13 +349,15 @@ fn payload_staging_file_swapped_for_fifo_or_symlink_never_blocks_or_redirects() 
                 let status = temp.path().join("pipeline");
                 std::fs::write(&status, b"").unwrap();
                 let label = format!("{kind}: {variable} swapped for a {swap}");
+                let mut command = Command::new("/bin/sh");
+                command.current_dir(temp.path());
                 let output = run_wrapper(
+                    command,
                     &wrapper,
                     shell,
                     kind,
                     "false | true",
                     &status,
-                    temp.path(),
                     temp.path(),
                 )
                 .unwrap_or_else(|| panic!("{label}: wrapper hung"));
