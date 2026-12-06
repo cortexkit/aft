@@ -10241,7 +10241,7 @@ async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, refusal, "invalid_request refusal").await;
     }
     note_route_tool_call(&identity, metrics);
-    let scoped_route = identity.scope.is_some();
+    let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
     // The preset rule covers the model's tool calls, the names the catalog
     // serves. A legacy route's management op (`op` + `params`) and the
     // plugins' own plumbing commands are not model calls and name no preset.
@@ -10249,10 +10249,10 @@ async fn handle_tool_call_with_capabilities(
     // The call's preset decides its role. A v1 call was refused at admission
     // already; a legacy call is refused here, before anything runs, with the
     // same error frame a v1 refusal gets.
-    let role = match call.caller_role(scoped_route && agent_tool) {
+    let role = match call.caller_role(route_scope.filter(|_| agent_tool)) {
         Ok(role) => role,
         Err(error) => {
-            if scoped_route && agent_tool && call.preset.is_none() {
+            if route_scope.is_some() && agent_tool && call.preset.is_none() {
                 tool_provider::log_scoped_preset_refusal(
                     &identity.session,
                     &identity.project_root,
@@ -10264,7 +10264,7 @@ async fn handle_tool_call_with_capabilities(
         }
     };
     let worker_preset = role.is_worker() && call.preset.as_deref() == Some("worker");
-    if agent_tool && call.preset.is_none() && !scoped_route {
+    if agent_tool && call.preset.is_none() && route_scope.is_none() {
         metrics.record_presetless_tool_call(&identity.harness);
     }
     if role == tool_provider::CallerRole::Reader
@@ -11869,13 +11869,13 @@ impl ToolCallRequest {
     /// downstream reads the resolved role's `is_worker()`.
     fn caller_role(
         &self,
-        scoped_route: bool,
+        route_scope: Option<subc_protocol::scope::ScopeKind>,
     ) -> Result<tool_provider::CallerRole, subc_protocol::ErrorBody> {
         match self.v1_role {
             Some(role) => Ok(role),
             None => tool_provider::resolve_caller_role(
                 self.preset.as_deref(),
-                scoped_route,
+                route_scope,
                 self.worker_session,
             ),
         }
