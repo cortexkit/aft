@@ -215,33 +215,38 @@ fn payload_status_trap_keeps_exit_status_and_yields_to_command_traps() {
     // The statuses come from an EXIT trap the wrapper sets before the command.
     // It must never change how the shell exits, and a command that sets or
     // clears its own EXIT trap wins: its trap runs as written and nothing is
-    // published.
+    // published. Each row lists the reports it accepts.
     for (shell, kind) in pipeline_shells() {
         for (payload, statuses, compare_stderr) in [
-            ("false | (exit 3) | true", Some("1\n3\n0\n"), true),
-            ("true | (exit 4)", Some("0\n4\n"), true),
-            ("set -eu\nfalse | true", Some("1\n0\n"), true),
+            ("false | (exit 3) | true", &[Some("1\n3\n0\n")][..], true),
+            ("true | (exit 4)", &[Some("0\n4\n")], true),
+            ("set -eu\nfalse | true", &[Some("1\n0\n")], true),
             (
                 "set -e\nfalse | true\nfalse\necho unreachable",
-                Some("1\n"),
+                &[Some("1\n")],
                 true,
             ),
             // An explicit exit leaves the statuses of the last pipeline that
             // ran; production capture is limited to single pipelines.
-            ("false | true\nexit 7", Some("1\n0\n"), true),
-            // The outer /bin/sh (dash) reports a child killed by a signal
-            // ("Terminated") whether or not statuses are captured.
-            ("kill -TERM $$", None, false),
+            ("false | true\nexit 7", &[Some("1\n0\n")], true),
+            // Bash 5 runs EXIT traps on SIGTERM (reporting the `kill` itself);
+            // bash 3.2 and zsh do not. The outer /bin/sh reports the signal
+            // death on stderr whether or not statuses are captured.
+            ("kill -TERM $$", &[None, Some("0\n")], false),
             // Bash reports the killed segment with process ids on stderr.
-            ("true | sh -c 'kill -9 $$'", Some("0\n137\n"), false),
-            ("false | true\nexec /bin/sh -c 'exit 3'", None, true),
-            ("trap 'echo own trap' EXIT\nfalse | true", None, true),
-            ("trap - EXIT\nfalse | true", None, true),
+            ("true | sh -c 'kill -9 $$'", &[Some("0\n137\n")], false),
+            ("false | true\nexec /bin/sh -c 'exit 3'", &[None], true),
+            ("trap 'echo own trap' EXIT\nfalse | true", &[None], true),
+            ("trap - EXIT\nfalse | true", &[None], true),
         ] {
             let label = format!("{kind}: {payload:?}");
             let run = Comparison::run(shell, kind, payload, &[]);
             run.assert_same_run(&label, compare_stderr);
-            assert_eq!(run.published().as_deref(), statuses, "{label}: statuses");
+            let published = run.published();
+            assert!(
+                statuses.contains(&published.as_deref()),
+                "{label}: statuses {published:?}, expected one of {statuses:?}"
+            );
         }
     }
 }
