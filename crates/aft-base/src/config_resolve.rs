@@ -395,12 +395,12 @@ pub enum RawCacheDir {
 // fields are all top-level, so nested unknowns are harmlessly ignored.
 pub struct RawSemantic {
     #[schemars(
-        description = "Choose the embedding provider for meaning search; the default is Local AI Engine (Synapse) under CortexKit and fastembed in standalone mode."
+        description = "Choose the embedding provider for meaning search; the default is Local AI Engine."
     )]
     pub backend: Option<SemanticBackend>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
-        description = "Choose the embedding model; Synapse uses its default when none is set."
+        description = "Choose the embedding model; Local AI Engine uses its default model when none is set."
     )]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
@@ -464,7 +464,7 @@ impl RawSemantic {
 #[serde(default)]
 pub struct RawSearch {
     #[schemars(
-        description = "Reorder the top search results with a ranking model; the default is Local AI Engine (Synapse) under CortexKit and off in standalone mode."
+        description = "Reorder the top search results with a ranking model; on with Local AI Engine by default."
     )]
     pub rerank: Option<RawRerank>,
 }
@@ -474,13 +474,11 @@ pub struct RawSearch {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawRerank {
-    #[schemars(
-        description = "Choose the reranking provider; the default is Local AI Engine (Synapse) under CortexKit and off in standalone mode."
-    )]
+    #[schemars(description = "Choose the reranking provider; the default is Local AI Engine.")]
     pub backend: Option<RerankBackendKind>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
-        description = "Choose the reranking model; the remote provider needs a model, and Synapse uses its default when none is set."
+        description = "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set."
     )]
     pub model: Option<String>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]

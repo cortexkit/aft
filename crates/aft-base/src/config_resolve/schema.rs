@@ -222,7 +222,7 @@ mod tests {
             {
                 continue;
             }
-            // These descriptions now explain the mode-specific Synapse defaults.
+            // The search defaults changed; the shipped schema pins their new descriptions.
             if key.1 == "description"
                 && [
                     ".semantic.backend",

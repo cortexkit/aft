@@ -539,6 +539,7 @@ fn config_settings_accepts_mac_user_shape_with_env_only_bash_override() {
 
 #[test]
 fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let provider = &schema.normalized()["properties"]["shell"]["properties"]["env_provider"];
     assert_eq!(provider["type"], "object");
@@ -555,8 +556,9 @@ fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
         .unwrap()
         .effective;
     assert!(effective.pointer("/shell/env_provider").is_none());
-    let reviewed = crate::config_resolve::resolve_config(&[user_fixture(effective)]);
-    let ungated = crate::config_resolve::resolve_config(&[user_fixture(blank)]);
+    let reviewed =
+        resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
+    let ungated = resolve_config_for_mode(&[user_fixture(blank)], None, ConfigMode::Subc(None));
     assert!(reviewed.errors.is_empty());
     assert!(ungated.errors.is_empty());
     assert!(reviewed.config.shell.env_provider.is_none());
