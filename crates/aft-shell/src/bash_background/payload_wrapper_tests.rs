@@ -12,10 +12,18 @@ use std::time::Duration;
 /// Longer than any case here needs; a run that reaches it is hung.
 const RUN_LIMIT: Duration = Duration::from_secs(20);
 
+fn zsh_for_tests() -> Option<&'static str> {
+    if Path::new("/bin/zsh").is_file() {
+        Some("/bin/zsh")
+    } else {
+        which::which("zsh").ok().map(|_| "zsh")
+    }
+}
+
 fn pipeline_shells() -> Vec<(&'static str, &'static str)> {
     let mut shells = vec![("/bin/bash", "bash")];
-    if Path::new("/bin/zsh").is_file() {
-        shells.push(("/bin/zsh", "zsh"));
+    if let Some(zsh) = zsh_for_tests() {
+        shells.push((zsh, "zsh"));
     }
     shells
 }
@@ -51,7 +59,7 @@ fn output_within_limit(mut command: Command) -> Option<Output> {
 }
 
 /// Runs `wrapper` the way the background spawn path does, with the exit and
-/// failure markers in `io` and the command's working directory `cwd`.
+/// failure markers in `io`. The caller sets the working directory on `command`.
 fn run_wrapper(
     mut command: Command,
     wrapper: &str,
@@ -282,11 +290,10 @@ fn payload_bash_expansion_failure_reports_the_whole_pipeline() {
 
 #[test]
 fn payload_zsh_startup_options_do_not_break_capture_or_change_parsing() {
-    let shell = "/bin/zsh";
-    if !Path::new(shell).is_file() {
-        eprintln!("skipping zsh startup options: {shell} is unavailable");
+    let Some(shell) = zsh_for_tests() else {
+        eprintln!("skipping zsh startup options: zsh is unavailable");
         return;
-    }
+    };
     let zdotdir = tempfile::tempdir().unwrap();
     for startup in ["setopt ignore_braces", "emulate sh"] {
         std::fs::write(zdotdir.path().join(".zshenv"), startup).unwrap();
