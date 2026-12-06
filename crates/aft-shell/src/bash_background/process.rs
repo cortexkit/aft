@@ -283,46 +283,66 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    #[test]
-    fn payload_wrapper_captures_bash_and_zsh_pipeline_statuses() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
-        use std::process::Command;
-
+    fn pipeline_shells() -> Vec<(&'static str, &'static str)> {
         let mut shells = vec![("/bin/bash", "bash")];
         if Path::new("/bin/zsh").is_file() {
             shells.push(("/bin/zsh", "zsh"));
         }
+        shells
+    }
 
-        for (shell, kind) in shells {
-            let temp = tempfile::tempdir().expect("create wrapper test directory");
-            let exit_path = temp.path().join("exit");
-            let status_path = temp.path().join("pipeline ' status");
-            let exit_file = std::fs::File::create(&exit_path).expect("create exit marker");
-            let status_file = std::fs::File::create(&status_path).expect("create status file");
-            let original_status_inode = status_file.metadata().unwrap().ino();
-            let failure_file = std::fs::File::create(temp.path().join("failure")).unwrap();
-            let mut command = Command::new("/bin/sh");
-            command.args([
+    #[cfg(unix)]
+    fn run_pipeline_payload(
+        shell: &str,
+        kind: &str,
+        payload: &str,
+        status_path: &Path,
+        workdir: &Path,
+    ) -> std::process::Output {
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+
+        let exit_file = std::fs::File::create(workdir.join("exit")).unwrap();
+        let failure_file = std::fs::File::create(workdir.join("failure")).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
                 "-c",
                 std::str::from_utf8(PAYLOAD_WRAPPER).expect("wrapper is UTF-8"),
                 "aft-payload-wrapper",
                 shell,
-                "false | true",
+                payload,
                 "3",
-                status_path.to_str().unwrap(),
-                kind,
-            ]);
-            crate::sandbox_spawn::apply_marker_fd_allowlist(
-                &mut command,
-                exit_file.as_raw_fd(),
-                failure_file.as_raw_fd(),
-            )
-            .unwrap();
-            let result = command.status().expect("run payload wrapper");
-            drop(exit_file);
-            drop(status_file);
-            assert!(result.success(), "wrapper failed for {kind}");
+            ])
+            .arg(status_path)
+            .arg(kind)
+            .current_dir(workdir);
+        crate::sandbox_spawn::apply_marker_fd_allowlist(
+            &mut command,
+            exit_file.as_raw_fd(),
+            failure_file.as_raw_fd(),
+        )
+        .unwrap();
+        command.output().expect("run payload wrapper")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_wrapper_captures_bash_and_zsh_pipeline_statuses() {
+        use std::os::unix::fs::MetadataExt;
+
+        for (shell, kind) in pipeline_shells() {
+            let temp = tempfile::tempdir().expect("create wrapper test directory");
+            let exit_path = temp.path().join("exit");
+            let status_path = temp.path().join("pipeline ' status");
+            let status_file = std::fs::File::create(&status_path).expect("create status file");
+            let original_status_inode = status_file.metadata().unwrap().ino();
+            let result =
+                run_pipeline_payload(shell, kind, "false | true", &status_path, temp.path());
+            assert!(
+                result.status.success(),
+                "wrapper failed for {kind}: {result:?}"
+            );
             assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "1\n0\n");
             assert_ne!(
                 std::fs::metadata(&status_path).unwrap().ino(),
@@ -330,6 +350,33 @@ mod tests {
                 "status must be published through an atomic rename"
             );
             assert_eq!(std::fs::read_to_string(&exit_path).unwrap(), "0");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_ignores_shell_state() {
+        for (shell, kind) in pipeline_shells() {
+            for setup in [
+                "__aft_pipeline_status=''",
+                "unset __aft_pipeline_status",
+                "readonly __aft_status_tmp=''",
+                "unset __aft_status_tmp",
+                "readonly __aft_code=0 __aft_ps=''",
+                "mv() { return 1; }; rm() { return 1; }",
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let status = temp.path().join("pipeline");
+                std::fs::write(&status, b"").unwrap();
+                let payload = format!("{setup}\nfalse | true");
+                let result = run_pipeline_payload(shell, kind, &payload, &status, temp.path());
+                assert!(result.status.success(), "{kind}: {setup}: {result:?}");
+                assert_eq!(
+                    std::fs::read_to_string(&status).unwrap(),
+                    "1\n0\n",
+                    "{kind}: {setup}"
+                );
+            }
         }
     }
 
