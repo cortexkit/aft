@@ -268,10 +268,14 @@ test.each([
 });
 
 test.each([
-  ["darwin", "Git push --force", "git push*", true],
+  // The host ignores case only on Windows; on macOS the scanner sends the
+  // lower-case program-name variant as its own part.
+  ["darwin", "Git push --force", "git push*", false],
+  ["darwin", "git push --force", "git push*", true],
+  ["darwin", "git show HEAD", "git show head", false],
   ["linux", "Git push --force", "git push*", false],
   ["win32", "Git push --force", "git push*", true],
-  ["darwin", "/Tools/Git push --force", "/tools/git push*", true],
+  ["darwin", "/Tools/Git push --force", "/tools/git push*", false],
   ["linux", "/Tools/Git push --force", "/tools/git push*", false],
   ["win32", "C:\\Tools\\Git push --force", "c:/tools/git push*", true],
 ] as const)("permission loop attributes denials on %s for %s against %s", async (platform, part, resource, matches) => {
