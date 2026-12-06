@@ -1366,6 +1366,147 @@ fn v22_pull_patch_is_routed_as_the_same_own_pr_edit() {
 }
 
 #[test]
+fn pull_patch_operator_bypass_refuses_before_discovery_or_delegation() {
+    let _guard = crate::test_env::gh_shim_state_guard();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().to_str().unwrap();
+    let mut env = vec![EnvGuard::set("GH_SHIM_BYPASS", Some("operator"))];
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "AFT_GH_SHIM_STATE_DIR",
+    ] {
+        env.push(EnvGuard::set(key, Some(dir)));
+    }
+    for key in [
+        "GH_REPO",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "AFT_GH_SHIM_WORKER",
+        "AFT_GH_READ_SOCKET",
+        "AFT_GH_READ_CAPABILITY_FILE",
+        "AFT_GH_SHIM_TICKET",
+        "AFT_GH_WORKER_WRITE_POLICY",
+        "AFT_GH_SPEECH_PROVISIONED",
+        "AFT_GH_SPEECH_START_VIEW",
+    ] {
+        env.push(EnvGuard::set(key, None));
+    }
+
+    let connection_file = home.path().join("connection.json");
+    fs::write(&connection_file, b"{}").unwrap();
+    let config_file = crate::subc_config::cortexkit_user_config_path().unwrap();
+    fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+    fs::write(
+        config_file,
+        json!({"github": {"shim": true}, "subc": {"connection_file": connection_file}}).to_string(),
+    )
+    .unwrap();
+    let paths = StatePaths::from_process();
+    tests::write_signed_manifest(&paths, manifest(), unix_seconds());
+
+    for raw in [
+        &[
+            "api",
+            "-X",
+            "PATCH",
+            "repos/cortexkit/aft/pulls/7",
+            "-F",
+            "body=@missing-file",
+        ][..],
+        &[
+            "api",
+            "--method=patch",
+            "/repos/cortexkit/aft/pulls/7",
+            "-f",
+            "title=new",
+        ],
+        &[
+            "api",
+            "-XPATCH",
+            "repos/test-org/unbound/pulls/7",
+            "--input",
+            "-",
+        ],
+        &[
+            "api",
+            "--hostname",
+            "github.com",
+            "-XPATCH",
+            "repos/test-org/unbound/pulls/7",
+            "-F",
+            "labels[]=trivial",
+        ],
+    ] {
+        let (_guard, lines) = capture_refusals_for_test();
+        let status = run_with(
+            &args(raw),
+            |_| panic!("a pull request PATCH reached native gh: {raw:?}"),
+            |_, _, _, _| panic!("a pull request PATCH went through worker read dispatch: {raw:?}"),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{raw:?}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["gh-shim: gh_shim_unsupported_flag: under GH_SHIM_BYPASS=operator `gh pr edit` admits only label changes: --add-label, --remove-label, one pull request number or URL, and --repo/-R"],
+            "{raw:?}"
+        );
+        assert!(!paths.rung.exists(), "governance discovery ran: {raw:?}");
+        assert!(!paths.last_probe.exists());
+        assert!(!paths.seam_state.exists(), "the bot route ran: {raw:?}");
+        assert!(!paths.bypass_audit.exists());
+    }
+}
+
+#[test]
+fn pull_patch_without_operator_bypass_still_reaches_the_bot_route() {
+    let _lock = crate::test_env::process_env_lock();
+    let _bypass = EnvGuard::set("GH_SHIM_BYPASS", None);
+    let directory = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_root(directory.path().to_path_buf());
+    let manifest = manifest();
+    let argv = args(&[
+        "api",
+        "-XPATCH",
+        "repos/cortexkit/aft/pulls/7",
+        "-f",
+        "body=new",
+    ]);
+    let relay = RelayContext {
+        worker_broker: None,
+        connection_file: None,
+        ticket: None,
+        transient_delays: [Duration::ZERO; 2],
+        relay_budget: Duration::ZERO,
+    };
+    let (_guard, lines) = capture_refusals_for_test();
+    let status = dispatch_r3_with_relay_at(
+        &argv,
+        classify(&argv, &manifest, "linux"),
+        &manifest,
+        &paths,
+        &rung(),
+        &binding(),
+        unix_seconds(),
+        |_| panic!("bot speech must not use operator credentials"),
+        &relay,
+        directory.path(),
+    );
+    assert_eq!(status, REFUSAL_EXIT_STATUS);
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [refusal_line(
+            RefusalCode::UnboundIdentity,
+            NO_AGENT_SESSION_TEXT
+        )]
+    );
+    assert!(paths.seam_state.exists());
+    assert!(!paths.bypass_audit.exists());
+}
+
+#[test]
 fn v22_review_reply_carries_the_thread_from_the_path_and_one_body() {
     let request = api_request(
         &[
