@@ -460,3 +460,149 @@ fn added_tool_environment_names_require_approval() {
         );
     }
 }
+
+#[test]
+fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "git unknown",
+            "git status --unmodeled",
+            "git push --forc",
+            "git config --sho-origin --list",
+            "npm --yes true exec -- fixture",
+            "npm -y true exec -- fixture",
+            "npm --workspaces false exec -- fixture",
+            "npm exe -- fixture",
+            "npm exe fixture",
+            "npm run fixture --script-sh=fixture",
+            "npm run fixture --scr=fixture",
+            "npm run fixture --script-s=fixture",
+            "npm run fixture --node-o=fixture",
+            "npm run fixture --userconfig=/dev/stdin",
+            "npm run fixture --globalconfig=/dev/stdin",
+            "npm config edit --editor=fixture",
+            "npm explore fixture --shell=fixture",
+            "npm explore fixture --shell fixture",
+            "npm explore fixture -- fixture",
+            "npm install --git=fixture",
+            "pnpm fixture",
+            "pnpm sh --version",
+            "pnpm bash --version",
+            "pnpm env fixture",
+            "bun run sh --version",
+            "bun run fixture",
+            "bun exec 'true; true'",
+            "pnpx --unmodeled fixture",
+            "yarnpkg exec fixture",
+            "yarn exec 'true; true'",
+            "uv tool unknown",
+            "pipx unknown",
+            "poetry unknown",
+            "rg --hostname-bin=fixture --hyperlink-format=default text file",
+            "rg --hostname-bin fixture text",
+            "rg --gl='*.md' text",
+            "make --direct=fixture all",
+            "make -f - all",
+            "make -f- all",
+            "make -f /dev/stdin all",
+            "make -f/dev/stdin all",
+            "make --file=/dev/stdin all",
+            "make --makefile=- all",
+            "make -f /dev/fd/0 all",
+            "make -f /proc/self/fd/0 all",
+            "make -f <(printf '') all",
+            "gmake -f - all",
+            "cargo rustc -- -Clinker=fixture",
+            "cargo rustc -- -C linker=fixture",
+            "cargo rustc --bin fixture -- -Clinker=fixture",
+            "cargo rustdoc -- -Clinker=fixture",
+            "cargo check \"$OPTION\"",
+            "cargo check --features $FEATURES",
+            "tar -xzf $ARCHIVE -C fixture",
+            "gsed 'e :' fixture",
+            "gtar --to-command=fixture -xf fixture.tar",
+            "gmake --eval='all:' all",
+            "bsdtar -I fixture -cf fixture.tar file",
+            "man -C fixture.conf ls",
+            "tar --rmt-command=fixture -cf host:/a file",
+            "tar --rmt=fixture -cf host:/a file",
+            "sftp -b - host",
+            "sftp -b file host",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn git_config_cannot_reclassify_a_write_after_its_first_operand() {
+    for action in [
+        "--get",
+        "-l",
+        "--list",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "--null --get",
+        "--type=bool --get",
+        "--get --global",
+    ] {
+        let line = format!("git config core.pager fixture {action}");
+        assert_verdicts("/bin/bash", &[&line], true);
+    }
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "git config --global core.pager fixture --get",
+            "git config --local core.pager fixture --get",
+            "git config --file=fixture core.pager fixture --get",
+            "git config -f fixture core.pager fixture -l",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn modeled_environment_families_require_known_inert_names() {
+    for key in [
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_FUTURE_OPTION",
+        "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "RIPGREP_CONFIG_PATH",
+        "RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+        "CARGO_TARGET_FIXTURE_RUSTDOCFLAGS",
+        "CARGO_DOC_BROWSER",
+        "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+        "RSYNC_RSH",
+        "RSYNC_CONNECT_PROG",
+        "TARGET_CC",
+        "HOST_CC",
+        "CC_x86_64_unknown_linux_gnu",
+        "CFLAGS",
+        "MAKE_FIXTURE",
+    ] {
+        assert_verdicts(
+            "/bin/bash",
+            &[
+                &format!("{key}=fixture true"),
+                &format!("env {key}=fixture true"),
+                &format!("export {key}=fixture; true"),
+            ],
+            true,
+        );
+    }
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "GIT_TERMINAL_PROMPT=0 git status",
+            "CARGO_BUILD_JOBS=2 cargo check",
+            "npm_config_loglevel=warn npm --version",
+            "APP_FIXTURE=1 true",
+        ],
+        false,
+    );
+}
