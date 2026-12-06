@@ -33,11 +33,17 @@ fn reaches(command: &str, expected: &str) -> bool {
 
 #[cfg(unix)]
 fn assert_external_target(asks: &[PermissionAsk], expected: &str) {
-    let expected = crate::system_temp::resolve_with_existing_ancestors(Path::new(expected));
+    // Absolute targets are reported as written and `cd` targets resolved, so
+    // compare both sides resolved: on macOS `/etc` is a link to `/private/etc`.
+    let resolve = |path: &Path| crate::system_temp::resolve_with_existing_ancestors(path);
+    let expected = resolve(Path::new(expected));
     assert!(
         asks.iter()
             .any(|ask| ask.kind == PermissionKind::ExternalDirectory
-                && ask.targets.iter().any(|target| target.path == expected)),
+                && ask
+                    .targets
+                    .iter()
+                    .any(|target| resolve(&target.path) == expected)),
         "missing target {expected:?}: {asks:?}"
     );
 }
