@@ -45,7 +45,7 @@ fn reply_text(resp: &Value) -> String {
         .to_string()
 }
 
-// #827 ast_grep_replace / ast_grep_search
+// AST search and replace regression cases
 // ---------------------------------------------------------------------------
 
 #[test]
