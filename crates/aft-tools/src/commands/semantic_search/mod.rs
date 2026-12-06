@@ -8349,12 +8349,8 @@ fn rerank_semantic_candidates(results: &mut Vec<SemanticResult>, shape: &QuerySh
     }
 }
 
-#[derive(Clone, Copy)]
-enum SemanticKindPriorStrength {
-    NaturalLanguage,
-    Mixed,
-    Inert,
-}
+mod kind_priors;
+use kind_priors::{semantic_kind_multiplier, SemanticKindPriorStrength};
 
 fn semantic_kind_prior_strength(
     shape: &QueryShape,
@@ -8375,37 +8371,6 @@ fn semantic_rerank_tokens(query: &str, shape: &QueryShape) -> (Vec<String>, bool
         QueryKind::Mixed => (query_shape::extract_tokens(query, shape), true),
         QueryKind::NaturalLanguage => (query_shape::extract_explicit_code_tokens(query), true),
         QueryKind::Path | QueryKind::ErrorCode | QueryKind::Regex => (Vec::new(), false),
-    }
-}
-
-fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStrength) -> f32 {
-    match strength {
-        SemanticKindPriorStrength::NaturalLanguage => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.08,
-            SymbolKind::Variable => 0.92,
-            SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Mixed => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.03,
-            SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Inert => 1.0,
     }
 }
 

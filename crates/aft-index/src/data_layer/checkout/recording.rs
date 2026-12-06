@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// The language a changed file is parsed as: the one its path and bytes
+/// choose, for a text file.
+fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
+    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
+        return String::new();
+    }
+    std::str::from_utf8(&record.path)
+        .ok()
+        .and_then(|path| language_for(path, bytes))
+        .unwrap_or_default()
+}
+
 impl Checkout {
     /// Gets the state to scan against, or queues the paths for the first publication.
     pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {
