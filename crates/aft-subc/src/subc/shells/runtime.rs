@@ -100,6 +100,8 @@ pub(in crate::subc) struct Service {
     collect_calls: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     driver_done: CancellationToken,
+    #[cfg(test)]
+    fixed_revisions: Option<(u64, u64)>,
 }
 
 fn now() -> u64 {
@@ -111,6 +113,21 @@ fn now() -> u64 {
 
 impl Service {
     pub(in crate::subc) fn new(app: Arc<App>, executor: Arc<Executor>) -> Arc<Self> {
+        Self::with_changes(
+            app,
+            executor,
+            crate::bash_background::shell_metadata::subscribe(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn with_changes(
+        app: Arc<App>,
+        executor: Arc<Executor>,
+        mut changes: watch::Receiver<u64>,
+        #[cfg(test)] fixed_revisions: Option<(u64, u64)>,
+    ) -> Arc<Self> {
         let mut epoch = [0u8; 16];
         getrandom::fill(&mut epoch).expect("OS entropy is required for shell watch cursor epochs");
         let service = Arc::new(Self {
@@ -128,10 +145,11 @@ impl Service {
             collect_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             driver_done: CancellationToken::new(),
+            #[cfg(test)]
+            fixed_revisions,
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
-        let mut changes = crate::bash_background::shell_metadata::subscribe();
         #[cfg(test)]
         let driver_done = service.driver_done.clone();
         tokio::spawn(async move {
@@ -187,9 +205,23 @@ impl Service {
         let previous = self.db_facts.read().await.clone();
         #[cfg(test)]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
-        let collected =
-            tokio::task::spawn_blocking(move || collect(&executor, db.as_deref(), rows, previous))
-                .await;
+        #[cfg(test)]
+        let fixed_revisions = self.fixed_revisions;
+        let collected = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((revision, generation)) = fixed_revisions {
+                return collect_at_store_revision(
+                    &executor,
+                    db.as_deref(),
+                    rows,
+                    previous,
+                    revision,
+                    generation,
+                );
+            }
+            collect(&executor, db.as_deref(), rows, previous)
+        })
+        .await;
         let Ok(mut collected) = collected else {
             return;
         };

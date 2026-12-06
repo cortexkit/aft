@@ -73,6 +73,89 @@ async fn settled_calls(service: &Service) -> u64 {
     service.collect_calls.load(Ordering::Relaxed)
 }
 
+#[tokio::test(start_paused = true)]
+async fn shells_v1_watch_ticks_sample_retired_and_running_output_without_a_wake() {
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+
+    let (dir, ctx, executor, app) = status_context();
+    let registry = ctx.bash_background();
+    let (_, _, retired) = captured(dir.path(), b"initial\n", false, true);
+    let (_, _, running) = captured(dir.path(), b"initial\n", false, false);
+    let retired_metadata = read_task_at(&retired).unwrap();
+    assert!(retired_metadata.is_terminal());
+    registry
+        .insert_shell_fixture(retired_metadata, retired.paths.clone())
+        .unwrap();
+    let mut running_metadata = read_task_at(&running).unwrap();
+    // Keep the running fixture independent of any actual child process.
+    running_metadata.remote = Some(
+        serde_json::from_value(json!({
+            "harness":"test", "session":"plain-session",
+            "job_id":"0b816da2-78cb-4fef-8abc-000000000001",
+            "stdout_len":8, "stderr_len":0, "cancel_requested":false
+        }))
+        .unwrap(),
+    );
+    write_task_at(&running, &running_metadata).unwrap();
+    registry
+        .insert_shell_fixture(running_metadata, running.paths.clone())
+        .unwrap();
+    assert!(!registry.watchdog_started_for_test());
+
+    // Only timer ticks may refresh these rows. Unrelated tests can publish
+    // process-wide metadata and store revisions, so isolate both signals.
+    let (_changes, rx) = watch::channel(0);
+    let service = Service::with_changes(app, executor, rx, Some((0, 0)));
+    let _stop = service.stop.clone().drop_guard();
+    let identity = ManagementIdentity {
+        principal: Some(subc_protocol::Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+        ..Default::default()
+    };
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (tx, mut output) = tokio::sync::mpsc::channel(32);
+    request(&service, &tx, &metrics, &identity, 1, "shells.watch").await;
+    let first = receive(&mut output, 1, FrameType::StreamData).await;
+    assert_eq!(first["type"], "resync");
+    let mut pending = BTreeMap::new();
+    for (task, extra) in [(&retired, &b"late\n"[..]), (&running, &b"progress\n"[..])] {
+        let id = &task.paths.task_id;
+        let row = first["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task_id"] == *id)
+            .expect("task is listed on the first frame");
+        assert_eq!(row["output_bytes"]["stdout"], 8);
+        assert!(!service.sources.read().await[id].is_persisted());
+        pending.insert(id.as_str(), 8 + extra.len() as u64);
+        // A descendant can still hold stdout open after its shell has exited.
+        super::cache::append(&task.paths.stdout, extra);
+    }
+    assert_eq!(service.sources.read().await.len(), 2);
+
+    let updated = tokio::time::timeout(Duration::from_secs(5), async {
+        while !pending.is_empty() {
+            let frame = receive(&mut output, 1, FrameType::StreamData).await;
+            if frame["type"] == "upsert" {
+                let row = &frame["row"];
+                let id = row["task_id"].as_str().unwrap();
+                if let Some(expected) = pending.get(id) {
+                    if row["output_bytes"]["stdout"] == *expected {
+                        pending.remove(id);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        updated.is_ok(),
+        "watch missed stdout appends after five timer ticks: {pending:?}"
+    );
+    assert!(service.cancel(route_key(41, 1), 1).await);
+}
+
 #[tokio::test]
 async fn shells_v1_last_watch_stops_collection_and_reopens_with_current_first_frame() {
     let (dir, ctx, executor, app) = status_context();

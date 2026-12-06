@@ -37,6 +37,8 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(path: &Path) -> Option<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::bash_background::persistence::work_counts::record_stat();
         let metadata = fs::symlink_metadata(path).ok()?;
         Some(Self {
             len: metadata.len(),

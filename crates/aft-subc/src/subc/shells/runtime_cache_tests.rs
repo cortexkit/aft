@@ -370,7 +370,7 @@ fn measured(
     )
 }
 
-fn append(path: &std::path::Path, bytes: &[u8]) {
+pub(super) fn append(path: &std::path::Path, bytes: &[u8]) {
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
@@ -386,6 +386,7 @@ fn append(path: &std::path::Path, bytes: &[u8]) {
 /// reopen only the task that wrote it.
 #[test]
 fn shells_v1_idle_collection_opens_nothing_and_new_output_reopens_one_task() {
+    use aft_engine::test_bridge::bash_remote::work_counts;
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     let (dir, ctx, executor, app) = status_context();
     let db = app.db().unwrap();
@@ -406,13 +407,24 @@ fn shells_v1_idle_collection_opens_nothing_and_new_output_reopens_one_task() {
     // Without a watchdog no task gets an in-memory output revision, so every
     // retained task here is checked through its own file stamps.
     assert!(!registry.watchdog_started_for_test());
-    let primed = collect_at_revision(&executor, Some(&db), true, DbFacts::default(), 0);
+    let primed = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 0, 0);
     assert_eq!(primed.rows.len(), 200);
-    let (idle, artifact_opens, file_opens, elapsed) = measured(&executor, &db, primed.db);
+    work_counts::reset();
+    let tick = collect_at_store_revision(&executor, Some(&db), false, primed.db, 0, 0);
+    let counts = work_counts::get();
     println!(
-        "idle collection, 200 retained + 200 expired live tasks: {:.3} ms, {artifact_opens} artifact opens, {file_opens} persistence opens",
+        "ordinary idle timer collection: {} persistence opens, {} stats",
+        counts.opens, counts.stats
+    );
+    assert!(!tick.rows_refreshed);
+    assert_eq!((counts.opens, counts.stats), (0, 0));
+    let (idle, artifact_opens, file_opens, elapsed) = measured(&executor, &db, tick.db);
+    let stats = work_counts::get().stats;
+    println!(
+        "explicit idle row collection, 200 retained + 200 expired live tasks: {:.3} ms, {artifact_opens} artifact opens, {file_opens} persistence opens, {stats} stats",
         elapsed.as_secs_f64() * 1e3
     );
+    assert_eq!(stats, 400, "only the retained tasks should be stamped");
     assert_eq!(
         (artifact_opens, file_opens),
         (0, 0),
