@@ -115,15 +115,15 @@ struct Comparison {
 
 impl Comparison {
     fn run(shell: &str, kind: &str, payload: &str, seed: &[&str]) -> Self {
-        Self::run_with_zdotdir(shell, kind, payload, seed, None)
+        Self::run_with_startup_env(shell, kind, payload, seed, None)
     }
 
-    fn run_with_zdotdir(
+    fn run_with_startup_env(
         shell: &str,
         kind: &str,
         payload: &str,
         seed: &[&str],
-        zdotdir: Option<&Path>,
+        startup_env: Option<(&str, &Path)>,
     ) -> Self {
         let reference_dir = tempfile::tempdir().unwrap();
         let captured_dir = tempfile::tempdir().unwrap();
@@ -137,9 +137,9 @@ impl Comparison {
             .current_dir(reference_dir.path());
         let mut wrapper = Command::new("/bin/sh");
         wrapper.current_dir(captured_dir.path());
-        if let Some(zdotdir) = zdotdir {
-            reference.env("ZDOTDIR", zdotdir);
-            wrapper.env("ZDOTDIR", zdotdir);
+        if let Some((name, value)) = startup_env {
+            reference.env(name, value);
+            wrapper.env(name, value);
         }
         let reference = output_within_limit(reference)
             .unwrap_or_else(|| panic!("{kind}: reference run of {payload:?} hung"));
@@ -288,6 +288,46 @@ fn payload_bash_expansion_failure_reports_the_whole_pipeline() {
     }
 }
 
+// The startup trap must run, and must not inherit the wrapper's descriptor.
+const STARTUP_CLEANUP: &str =
+    "if test -e /dev/fd/5; then echo descriptor-leaked; else echo cleanup; fi >startup-exit";
+
+fn assert_startup_trap_preserved(shell: &str, kind: &str, env: (&str, &Path), label: &str) {
+    let run = Comparison::run_with_startup_env(shell, kind, "false | true", &[], Some(env));
+    assert_eq!(run.reference.status.code(), Some(0), "{label}");
+    assert_eq!(
+        std::fs::read(run.reference_dir.path().join("startup-exit")).unwrap(),
+        b"cleanup\n",
+        "{label}: startup trap in the bare shell"
+    );
+    run.assert_same_run(label, true);
+    assert_eq!(run.published(), None, "{label}: must not publish statuses");
+}
+
+#[test]
+fn payload_preserves_bash_startup_exit_trap() {
+    let startup = tempfile::tempdir().unwrap();
+    let bash_env = startup.path().join("bash-env");
+    std::fs::write(&bash_env, format!("trap '{STARTUP_CLEANUP}' EXIT\n")).unwrap();
+    assert_startup_trap_preserved("/bin/bash", "bash", ("BASH_ENV", &bash_env), "BASH_ENV");
+}
+
+#[test]
+fn payload_preserves_zsh_startup_exit_trap() {
+    let Some(shell) = zsh_for_tests() else {
+        eprintln!("skipping zsh startup traps: zsh is unavailable");
+        return;
+    };
+    let zdotdir = tempfile::tempdir().unwrap();
+    for (form, startup) in [
+        ("trap", format!("trap '{STARTUP_CLEANUP}' EXIT\n")),
+        ("TRAPEXIT", format!("TRAPEXIT() {{ {STARTUP_CLEANUP}; }}\n")),
+    ] {
+        std::fs::write(zdotdir.path().join(".zshenv"), startup).unwrap();
+        assert_startup_trap_preserved(shell, "zsh", ("ZDOTDIR", zdotdir.path()), form);
+    }
+}
+
 #[test]
 fn payload_zsh_startup_options_do_not_break_capture_or_change_parsing() {
     let Some(shell) = zsh_for_tests() else {
@@ -297,12 +337,12 @@ fn payload_zsh_startup_options_do_not_break_capture_or_change_parsing() {
     let zdotdir = tempfile::tempdir().unwrap();
     for startup in ["setopt ignore_braces", "emulate sh"] {
         std::fs::write(zdotdir.path().join(".zshenv"), startup).unwrap();
-        let run = Comparison::run_with_zdotdir(
+        let run = Comparison::run_with_startup_env(
             shell,
             "zsh",
             "false | printf '%s\\n' {left,right} | cat",
             &[],
-            Some(zdotdir.path()),
+            Some(("ZDOTDIR", zdotdir.path())),
         );
         assert_eq!(run.reference.stdout, b"{left,right}\n", "{startup}");
         run.assert_same_run(startup, true);
