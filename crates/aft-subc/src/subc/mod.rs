@@ -12008,7 +12008,7 @@ pub(crate) mod test_support {
         let (main_dir, main) = test_root(&format!("{name}-main"));
         let (linked_dir, linked) = test_root(&format!("{name}-linked"));
         let git = |args: &[&str]| {
-            let result = std::process::Command::new("git")
+            let result = crate::git_test_support::git_command()
                 .current_dir(main.as_path())
                 .args(args)
                 .output()
@@ -19306,9 +19306,12 @@ mod tests {
                     "initial",
                 ][..],
             ] {
-                let mut command = std::process::Command::new("git");
-                crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-                assert!(command.args(args).status().unwrap().success());
+                assert!(crate::git_test_support::git_command()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
             }
             let root = ProjectRootId::from_path(dir.path()).unwrap();
             let ctx = Arc::new(crate::test_context(
@@ -19502,9 +19505,12 @@ mod tests {
                     "initial",
                 ][..],
             ] {
-                let mut command = std::process::Command::new("git");
-                crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-                assert!(command.args(args).status().unwrap().success());
+                assert!(crate::git_test_support::git_command()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
             }
             let root = ProjectRootId::from_path(dir.path()).unwrap();
             let canonical_root = std::fs::canonicalize(dir.path()).unwrap();

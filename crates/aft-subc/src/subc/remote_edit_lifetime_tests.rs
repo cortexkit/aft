@@ -341,7 +341,7 @@ async fn cancel_and_revoke_queued_edits(
 #[cfg(unix)]
 async fn refuses_checkout_control_edits(peer: &mut Peer, root: &Path) {
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = crate::git_test_support::git_command()
             .arg("-C")
             .arg(root)
             .args(args)
