@@ -125,7 +125,9 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
 const TOOL_ENV_FAMILIES: &[&str] = &[
     "GIT_",
     "CARGO_",
-    "RUST",
+    "RUSTC",
+    "RUSTDOC",
+    "RUSTUP_",
     "RSYNC_",
     "RIPGREP_",
     "MAKE",
@@ -165,10 +167,6 @@ const INERT_TOOL_ENV_NAMES: &[&str] = &[
     "CARGO_TERM_COLOR",
     "CARGO_TERM_QUIET",
     "CARGO_TERM_VERBOSE",
-    "RUST_BACKTRACE",
-    "RUST_LIB_BACKTRACE",
-    "RUST_TEST_NOCAPTURE",
-    "RUST_TEST_THREADS",
 ];
 
 // These map overrides can alter AFT's path, repository, sandbox, or worker
@@ -306,7 +304,7 @@ pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
             .iter()
             .any(|name| matches_name(key, name));
     }
-    if matches_any_env_name(key, &[], TOOL_ENV_FAMILIES, case_sensitive) {
+    if matches_any_env_name(key, &["RUSTFLAGS"], TOOL_ENV_FAMILIES, case_sensitive) {
         return !matches_any_env_name(key, INERT_TOOL_ENV_NAMES, &[], case_sensitive);
     }
     preexec_hijack_name(key, case_sensitive)

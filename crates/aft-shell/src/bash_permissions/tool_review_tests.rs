@@ -289,7 +289,11 @@ fn narrow_package_runners_expose_an_inner_resource() {
     );
     assert_verdicts(
         "/bin/bash",
-        &["npx --version", "bun ./fixture.js \"$ARG\""],
+        &[
+            "npx --version",
+            "bun ./fixture.js \"$ARG\"",
+            "bun scripts/fixture.ts \"$ARG\"",
+        ],
         false,
     );
 }
@@ -306,25 +310,45 @@ fn bun_run_and_exec_keep_the_outer_resource_and_scan_the_inner_command() {
         ("bun run --cwd fixture git status", "git status"),
         ("bun exec 'true; git status'", "git status"),
         ("bun --cwd fixture exec 'git status'", "git status"),
-    ].into_iter().filter_map(|(command, inner)| {
-        let asks = scan_with_syntax(command, cwd, cwd, None, shell_syntax(Path::new("/bin/bash")));
-        (asks.iter().any(|ask| ask.unreadable) || [command, inner].into_iter().any(|resource| {
-            !asks.iter().any(|ask| ask.patterns == [resource])
-        })).then_some((command, inner))
-    }).collect();
-    assert!(failed.is_empty(), "outer or inner resource missing: {failed:?}");
+    ]
+    .into_iter()
+    .filter_map(|(command, inner)| {
+        let asks = scan_with_syntax(
+            command,
+            cwd,
+            cwd,
+            None,
+            shell_syntax(Path::new("/bin/bash")),
+        );
+        (asks.iter().any(|ask| ask.unreadable)
+            || [command, inner]
+                .into_iter()
+                .any(|resource| !asks.iter().any(|ask| ask.patterns == [resource])))
+        .then_some((command, inner))
+    })
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "outer or inner resource missing: {failed:?}"
+    );
 }
 
 #[test]
 fn bun_delegation_requires_proven_options_and_an_inspectable_target() {
-    assert_verdicts("/bin/bash", &[
-        "bun --unknown run test",
-        "bun run --cw fixture test",
-        "bun run \"$TARGET\"",
-        "bun run git status --unmodeled",
-        "bun exec \"$SCRIPT\"",
-        "bun exec 'git status --unmodeled'",
-    ], true);
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "bun --unknown run test",
+            "bun run --cw fixture test",
+            "bun run \"$TARGET\"",
+            "bun run git status --unmodeled",
+            "bun exec \"$SCRIPT\"",
+            "bun exec 'git status --unmodeled'",
+            "bun unknown-action",
+            "bun https://example.invalid/fixture.ts",
+        ],
+        true,
+    );
 }
 
 #[test]
@@ -669,19 +693,27 @@ fn modeled_environment_families_require_known_inert_names() {
 
 #[test]
 fn rust_tool_environment_scope_does_not_claim_rust_application_variables() {
-    assert_verdicts("/bin/bash", &[
-        "RUST_TEST_GATE_SCANS_ONLY=1 true",
-        "env RUST_LOG=debug true",
-        "export RUST_BACKTRACE=1; true",
-        "RUST_TEST_THREADS=2 cargo check",
-    ], false);
-    assert_verdicts("/bin/bash", &[
-        "RUSTFLAGS=fixture cargo check",
-        "env RUSTDOCFLAGS=fixture cargo check",
-        "RUSTC_FIXTURE=fixture cargo check",
-        "RUSTDOC_FIXTURE=fixture cargo check",
-        "export RUSTUP_TOOLCHAIN=fixture; cargo check",
-    ], true);
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "RUST_TEST_GATE_SCANS_ONLY=1 true",
+            "env RUST_LOG=debug true",
+            "export RUST_BACKTRACE=1; true",
+            "RUST_TEST_THREADS=2 cargo check",
+        ],
+        false,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "RUSTFLAGS=fixture cargo check",
+            "env RUSTDOCFLAGS=fixture cargo check",
+            "RUSTC_FIXTURE=fixture cargo check",
+            "RUSTDOC_FIXTURE=fixture cargo check",
+            "export RUSTUP_TOOLCHAIN=fixture; cargo check",
+        ],
+        true,
+    );
 }
 
 #[test]

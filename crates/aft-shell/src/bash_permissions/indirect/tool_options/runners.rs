@@ -1,5 +1,6 @@
 use super::super::{
-    allowed_options::Options, has, help, options, word, Delegation, Flags, Known, Words,
+    allowed_options::Options, has, help, options, word, Delegation, Flags, Known, ShellSyntax,
+    Words,
 };
 
 #[derive(Clone, Copy)]
@@ -54,6 +55,8 @@ impl Runner {
                     (Self::Pnpm, "dlx") => (PNPM, Format::Package),
                     (Self::Yarn, "dlx") => (YARN_DLX, Format::Package),
                     (Self::Bun, "x") => (BUNX, Format::Package),
+                    (Self::Bun, "run") => (WITH_CWD, Format::Command),
+                    (Self::Bun, "exec") => (EMPTY, Format::Shell),
                     (Self::Uv, "run") => (UV_RUN, Format::Command),
                     (Self::Uv, "tool") => {
                         let tool_flags = UV_GLOBAL.take(&mut args)?;
@@ -88,6 +91,31 @@ impl Runner {
         if args.is_empty() && (help(&flags) || has(&flags, "h") || has(&flags, "V")) {
             return Ok(());
         }
+        let same_directory = ![
+            "C",
+            "directory",
+            "dir",
+            "cwd",
+            "r",
+            "recursive",
+            "filter",
+            "workspace",
+            "workspaces",
+        ]
+        .iter()
+        .any(|flag| has(&flags, flag));
+        if matches!(format, Format::Shell) {
+            let [script] = args else {
+                return Err(());
+            };
+            result.code_with_tail(
+                script.as_deref().ok_or(())?.to_owned(),
+                same_directory,
+                false,
+                Some(ShellSyntax::Bash),
+            );
+            return Ok(());
+        }
         let target = word(args, 0)?;
         if target.is_empty() || target.starts_with('-') {
             return Err(());
@@ -102,26 +130,12 @@ impl Runner {
             // executable it supplies. Don't invent a command from the spec.
             return Err(());
         }
-        let same_directory = ![
-            "C",
-            "directory",
-            "dir",
-            "cwd",
-            "r",
-            "recursive",
-            "filter",
-            "workspace",
-            "workspaces",
-        ]
-        .iter()
-        .any(|flag| has(&flags, flag));
         result.argv(args, same_directory)
     }
 
     fn check_command(self, command: &str, args: Words<'_>) -> Known<()> {
-        // A declared package script or an explicit source file stays within
-        // the file-based execution boundary. Implicit PATH and shell fallbacks
-        // (including Bun run/exec and Yarn exec) have no such guarantee.
+        // These forms do not supply a separate executable or inline script.
+        // Unknown actions still fail closed, including Yarn's shell form.
         match (self, command) {
             (Self::Npm | Self::Pnpm, "run" | "run-script") => SCRIPT.check(args),
             (Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun, "install") => INSTALL.check(args),
@@ -136,9 +150,10 @@ impl Runner {
             }
             (Self::Bun, "build") => BUN_BUILD.check(args),
             (Self::Bun, "test") => BUN_TEST.check(args),
+            // Model relative source paths with a directory component, not URLs.
             (Self::Bun, path)
-                if path.starts_with(['.', '/'])
-                    && path.contains('/')
+                if path.contains('/')
+                    && (path.starts_with(['.', '/']) || !path.contains(':'))
                     && [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"]
                         .iter()
                         .any(|suffix| path.ends_with(suffix)) =>
@@ -157,10 +172,7 @@ impl Runner {
             },
             Self::Npm => NPM,
             Self::Pnpm | Self::Pnpx => PNPM,
-            Self::Yarn | Self::Bun => Prefix {
-                values: &["cwd"],
-                ..EMPTY
-            },
+            Self::Yarn | Self::Bun => WITH_CWD,
             Self::Bunx => BUNX,
             Self::Uv => UV_GLOBAL,
             Self::Uvx => UVX,
@@ -190,6 +202,7 @@ enum Format {
     Command,
     Package,
     AfterSeparator,
+    Shell,
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +230,11 @@ const EMPTY: Prefix = Prefix {
     short_values: "",
     flags: &["help", "version"],
     values: &[],
+};
+
+const WITH_CWD: Prefix = Prefix {
+    values: &["cwd"],
+    ..EMPTY
 };
 
 const NPM: Prefix = Prefix {
