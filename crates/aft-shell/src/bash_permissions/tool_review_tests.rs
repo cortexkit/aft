@@ -152,27 +152,311 @@ fn git_config_reads_stay_readable_and_writes_check_the_key() {
 
 #[test]
 fn gnu_launcher_spellings_expose_the_same_command() {
-    let cwd = Path::new(".");
-    let missing: Vec<_> = [
+    assert_exposes_status(&[
         "gtimeout 5 git status",
         "gnice -n 5 git status",
         "genv DEMO=1 git status",
         "gxargs -n 1 git status",
         "gstdbuf -o L git status",
         "/opt/bin/gfind . -exec git status \\;",
-    ]
-    .into_iter()
-    .filter(|command| {
-        let asks = scan_with_syntax(
-            command,
-            cwd,
-            cwd,
-            None,
-            shell_syntax(Path::new("/bin/bash")),
-        );
-        !asks.iter().any(|ask| ask.patterns == ["git status"])
-            || asks.iter().any(|ask| ask.unreadable)
-    })
-    .collect();
+    ]);
+}
+
+fn assert_exposes_status(cases: &[&str]) {
+    let cwd = Path::new(".");
+    let missing: Vec<_> = cases
+        .iter()
+        .filter(|command| {
+            let asks = scan_with_syntax(
+                command,
+                cwd,
+                cwd,
+                None,
+                shell_syntax(Path::new("/bin/bash")),
+            );
+            !asks.iter().any(|ask| ask.patterns == ["git status"])
+                || asks.iter().any(|ask| ask.unreadable)
+        })
+        .collect();
     assert!(missing.is_empty(), "did not scan git status: {missing:?}");
+}
+
+#[test]
+fn unmodeled_launchers_require_approval() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "conda run marker",
+            "doas marker",
+            "su -c marker",
+            "runuser marker",
+            "pkexec marker",
+            "unshare marker",
+            "nsenter marker",
+            "ionice marker",
+            "chrt marker",
+            "taskset marker",
+            "prlimit marker",
+            "setpriv marker",
+            "systemd-run marker",
+            "caffeinate marker",
+            "arch marker",
+            "sandbox-exec marker",
+            "strace marker",
+            "ltrace marker",
+            "valgrind marker",
+            "gdb --args marker",
+            "xvfb-run marker",
+            "dbus-run-session marker",
+            "fakeroot marker",
+            "eatmydata marker",
+            "unbuffer marker",
+            "ssh-agent marker",
+            "script -qc marker",
+            "expect -c marker",
+            "tmux new marker",
+            "screen -dm marker",
+            "at -f marker",
+            "entr marker",
+            "hyperfine marker",
+            "direnv exec . marker",
+            "mise exec marker",
+            "nix develop -c marker",
+            "nix-shell --run marker",
+            "docker run fixture marker",
+            "docker --context fixture exec container marker",
+            "docker compose --project-name fixture exec service marker",
+            "kubectl -n fixture exec pod -- marker",
+        ],
+        true,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "npm --version",
+            "pnpm install",
+            "yarn install",
+            "bun build fixture",
+            "uv pip list",
+            "pipx list",
+            "poetry show",
+            "conda list",
+            "direnv status",
+            "mise ls",
+            "nix flake show",
+            "docker images",
+            "docker compose ps",
+            "kubectl get pods",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn narrow_package_runners_expose_an_inner_resource() {
+    assert_exposes_status(&[
+        "npx -y --package git git status",
+        "env /opt/bin/npx -- git status",
+        "npm --silent exec -- git status",
+        "npm exec --package=git -- git status",
+        "pnpm exec git status",
+        "pnpm dlx --package=git git status",
+        "yarn exec git status",
+        "yarn dlx -p git git status",
+        "bunx --bun git status",
+        "bun x --package git git status",
+        "uv run --with git -- git status",
+        "uvx --from git git status",
+        "uv tool run -- git status",
+        "pipx run --spec=git git status",
+        "poetry run git status",
+    ]);
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "npx --unknown marker",
+            "npx \"$OPTIONS\" marker",
+            "npm exec marker",
+            "npm exec --script-shell marker -- git status",
+            "uv \"$SUBCOMMAND\" marker",
+            "uv run",
+            "uv tool run --unknown marker",
+            "bun x \"$TOOL\"",
+            "npx git archive --exec=marker HEAD",
+        ],
+        true,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "npx --version",
+            "bun run fixture \"$ARG\"",
+            "bun ./fixture.js \"$ARG\"",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn tool_option_tables_preserve_dynamic_operands_but_check_visible_code_options() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "cargo check --features \"$FEATURES\"",
+            "cargo check --features $FEATURES",
+            "cargo check \"$OPTION\"",
+            "cargo nextest run -E \"$FILTER\"",
+            "tar -xzf \"$ARCHIVE\" -C fixture",
+            "tar -xzf $ARCHIVE -C fixture",
+            "rg pattern -- $FILE",
+            r#"sed "s/needle/$((2+3))/g" file"#,
+            r#"sed "s/needle/replacement/$((2+3))" file"#,
+            r#"sed "s/needle/$REPLACEMENT/g" file"#,
+            r#"sed "${LINE}p" file"#,
+            r#"sed "s2needle2$((2+3))2g" file"#,
+            "sed -n 1,20p $FILE",
+            "sed -i 's/needle/replacement/' crates/file",
+        ],
+        false,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "tar --to-command=$COMMAND -xf fixture.tar",
+            "tar '--to-command'=\"$COMMAND\" -xf fixture.tar",
+            "rg '--pre'=\"$PROGRAM\" text",
+            "sed -e \"$SCRIPT\" file",
+            "sed \"$SCRIPT\" file",
+            "sed '--expression'=\"$SCRIPT\" file",
+            r#"sed "s/needle/$REPLACEMENT/e" file"#,
+            "sed -i 's/needle/replacement/' 'e marker'",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn dynamic_operands_remain_visible_without_resolution() {
+    let cwd = Path::new(".");
+    let command = "cargo check --features $FEATURES";
+    let asks = scan_with_syntax(
+        command,
+        cwd,
+        cwd,
+        None,
+        shell_syntax(Path::new("/bin/bash")),
+    );
+    assert!(
+        asks.iter()
+            .any(|ask| ask.patterns == [command] && !ask.unreadable),
+        "{asks:?}"
+    );
+}
+
+#[test]
+fn tool_program_options_require_approval() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "tar --to-command=marker -xf fixture.tar",
+            "tar -cIf marker fixture.tar file",
+            "tar -I marker -cf fixture.tar file",
+            "tar --use-compress-program marker -cf fixture.tar file",
+            "tar --checkpoint-action=exec:marker -cf fixture.tar file",
+            "tar -F marker -cf fixture.tar file",
+            "tar --info-script=marker -cf fixture.tar file",
+            "tar --new-volume-script=marker -cf fixture.tar file",
+            "tar --rsh-command=marker -tf fixture.tar",
+            "tar cIf marker fixture.tar file",
+            "tar cf -- -F marker file",
+            "make -E marker",
+            "make --eval=marker",
+            "make all 'CC=marker'",
+            "make 'MODE += value'",
+            "cargo check --config fixture.toml",
+            "cargo --config=fixture.toml check",
+            "npm run fixture --script-shell=marker",
+            "npm --node-options=marker",
+            "pnpm --config.script-shell=marker run fixture",
+            "rsync -ave marker file example.invalid:file",
+            "rsync --rsh=marker file example.invalid:file",
+            "rsync --rsync-path=marker file example.invalid:file",
+            "scp -o ProxyCommand=marker file example.invalid:file",
+            "scp -S marker file example.invalid:file",
+            "scp -Ffixture.conf file example.invalid:file",
+            "sftp -D marker example.invalid",
+            "sftp -oProxyCommand=marker example.invalid",
+            "sftp -S marker example.invalid",
+            "rg --pre marker text",
+            "man -P marker fixture",
+            "man --pager=marker fixture",
+            "man -Hmarker fixture",
+            "man --html=marker fixture",
+            "sed 's/a/marker/e' file",
+            "sed -ne '/a/e marker' file",
+            "sed '1,2!{ e marker; }' file",
+            "sed -e 'p' --expression='s:a:marker:ge' file",
+            "sed -f fixture.sed file",
+            "sed -i '' 'e marker' file",
+            "sed 'e marker' -e 'p' file",
+            "sed \"$SCRIPT\" file",
+            r"sed 's/./\x6darke\x72/e' file",
+        ],
+        true,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "tar -tf fixture.tar",
+            "tar cf fixture.tar file",
+            "make -C project all",
+            "cargo check --locked",
+            "npm install --ignore-scripts",
+            "pnpm --version",
+            "rsync -av file fixture/",
+            "scp -oBatchMode=yes file example.invalid:file",
+            "sftp -o 'ConnectTimeout 1' example.invalid",
+            "rg --pre-glob '*.md' text",
+            "rg -- --pre",
+            "man -f fixture",
+            "sed -n '1,2p' file",
+            "sed 's/needle/replacement/g' file",
+            r"sed '/needle/s|a\|b|e|g' file",
+            "sed -e '/needle/d' -e 's/a/replacement/' file",
+            "sed 's/z//' e-file",
+            "sed -i '' 's/needle/replacement/' file",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn added_tool_environment_names_require_approval() {
+    for key in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+        "CARGO_REGISTRIES_FIXTURE_CREDENTIAL_PROVIDER",
+        "CC",
+        "CXX",
+        "AR",
+        "LD",
+        "MAKEFILES",
+        "GNUMAKEFLAGS",
+        "SUDO_EDITOR",
+        "npm_config_git",
+        "npm_config_shell",
+        "npm_config_editor",
+    ] {
+        assert_verdicts(
+            "/bin/bash",
+            &[
+                &format!("{key}=marker :"),
+                &format!("env {key}=marker true"),
+            ],
+            true,
+        );
+    }
 }

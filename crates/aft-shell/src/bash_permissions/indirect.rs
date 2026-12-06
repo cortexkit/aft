@@ -7,6 +7,7 @@ use super::indirect_word::Word;
 use crate::bash_parse::decode_literal_word;
 
 mod git_options;
+mod tool_options;
 
 pub(super) const MAX_DEPTH: usize = 12;
 
@@ -131,6 +132,7 @@ pub(super) fn inspect(
             | "flock" | "parallel" | "git" | "ssh" | "dash" | "ash" | "ksh" | "ksh93"
             | "mksh" | "pdksh" | "rbash" | "yash" | "posh" | "fish" | "csh" | "tcsh"
             | "busybox") => name,
+            name if tool_options::Model::for_name(name).is_some() => name,
             _ => return result,
         },
     };
@@ -232,7 +234,12 @@ fn inspect_launcher(
             }
         }
         "parallel" => return parallel(args, result),
-        _ => return direct(name, head, args, result),
+        _ => {
+            return match tool_options::Model::for_name(name) {
+                Some(model) => model.check(args, result),
+                None => direct(name, head, args, result),
+            };
+        }
     }
     Ok(())
 }
@@ -963,24 +970,9 @@ fn ssh(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     }
     if has(&flags, "F")
         || has(&flags, "s")
-        || flags.iter().any(|(flag, value)| {
-            *flag == "o"
-                && !value.is_some_and(|value| {
-                    let key = value
-                        .trim_start()
-                        .split([' ', '\t', '='])
-                        .next()
-                        .unwrap_or_default();
-                    [
-                        "BatchMode",
-                        "ConnectTimeout",
-                        "StrictHostKeyChecking",
-                        "UserKnownHostsFile",
-                    ]
-                    .iter()
-                    .any(|safe| key.eq_ignore_ascii_case(safe))
-                })
-        })
+        || flags
+            .iter()
+            .any(|(flag, value)| *flag == "o" && !value.is_some_and(safe_ssh_option))
     {
         return Err(());
     }
@@ -991,6 +983,22 @@ fn ssh(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     result.code(join(args)?, false);
     result.mark_remote();
     Ok(())
+}
+
+fn safe_ssh_option(value: &str) -> bool {
+    let key = value
+        .trim_start()
+        .split([' ', '\t', '='])
+        .next()
+        .unwrap_or_default();
+    [
+        "BatchMode",
+        "ConnectTimeout",
+        "StrictHostKeyChecking",
+        "UserKnownHostsFile",
+    ]
+    .iter()
+    .any(|safe| key.eq_ignore_ascii_case(safe))
 }
 
 fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {

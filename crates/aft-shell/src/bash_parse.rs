@@ -252,16 +252,26 @@ fn read_next_redirect_target(
 }
 
 fn tokenize_word(input: &str) -> Option<(String, usize)> {
-    tokenize_literal_word(input, false, false)
+    tokenize_literal_word(input, false, false, false)
 }
 
 /// Decode one complete shell word, retaining an explicitly empty argument.
 pub(crate) fn decode_literal_word(input: &str) -> Option<String> {
-    let (word, consumed) = tokenize_literal_word(input, true, true)?;
+    let (word, consumed) = tokenize_literal_word(input, true, true, false)?;
     (!input.is_empty() && consumed == input.len()).then_some(word)
 }
 
-fn tokenize_literal_word(input: &str, top_level: bool, ansi_c: bool) -> Option<(String, usize)> {
+/// Decode the fixed beginning of a parsed word, stopping at shell expansion.
+pub(crate) fn decode_literal_prefix(input: &str) -> String {
+    tokenize_literal_word(input, true, true, true).map_or_else(String::new, |(word, _)| word)
+}
+
+fn tokenize_literal_word(
+    input: &str,
+    top_level: bool,
+    ansi_c: bool,
+    prefix: bool,
+) -> Option<(String, usize)> {
     let mut token = String::new();
     let mut quote = Quote::None;
     let mut consumed = 0;
@@ -274,7 +284,7 @@ fn tokenize_literal_word(input: &str, top_level: bool, ansi_c: bool) -> Option<(
                 break;
             }
             if matches!(ch, '(' | ')' | '<') {
-                return None;
+                return prefix.then_some((token, idx));
             }
         }
         consumed = idx + ch.len_utf8();
@@ -288,8 +298,10 @@ fn tokenize_literal_word(input: &str, top_level: bool, ansi_c: bool) -> Option<(
             }
             Quote::Double => match ch {
                 '"' => quote = Quote::None,
-                '`' => return None,
-                ch if !word_character_is_literal(ch, quote) => return None,
+                '`' => return prefix.then_some((token, idx)),
+                ch if !word_character_is_literal(ch, quote) => {
+                    return prefix.then_some((token, idx))
+                }
                 '\\' => match chars.next() {
                     Some((next_idx, escaped)) => {
                         consumed = next_idx + escaped.len_utf8();
@@ -322,9 +334,13 @@ fn tokenize_literal_word(input: &str, top_level: bool, ansi_c: bool) -> Option<(
                     }
                     None => token.push('\\'),
                 },
-                '|' | ';' | '<' | '>' | '`' => return None,
-                '&' if matches!(chars.peek(), Some((_, '&'))) => return None,
-                ch if !word_character_is_literal(ch, quote) => return None,
+                '|' | ';' | '<' | '>' | '`' => return prefix.then_some((token, idx)),
+                '&' if matches!(chars.peek(), Some((_, '&'))) => {
+                    return prefix.then_some((token, idx))
+                }
+                ch if !word_character_is_literal(ch, quote) => {
+                    return prefix.then_some((token, idx))
+                }
                 _ => token.push(ch),
             },
         }
@@ -442,14 +458,14 @@ pub fn parse_top_level(line: &str) -> Option<Vec<Vec<String>>> {
                 tail = &tail[1..];
             }
             tail = tail.trim_start_matches([' ', '\t', '\r']);
-            let (target, consumed) = tokenize_literal_word(tail, true, false)?;
+            let (target, consumed) = tokenize_literal_word(tail, true, false, false)?;
             if target != "/dev/null" {
                 return None;
             }
             rest = &tail[consumed..];
             continue;
         }
-        let (word, consumed) = tokenize_literal_word(rest, true, false)?;
+        let (word, consumed) = tokenize_literal_word(rest, true, false, false)?;
         if consumed == 0 {
             return None;
         }
@@ -507,6 +523,20 @@ pub(super) mod tests {
     use super::parse;
 
     use super::LITERAL_APPEND_CASES;
+
+    #[test]
+    fn literal_prefix_retains_shell_quoting_without_resolving_expansions() {
+        for (raw, prefix) in [
+            (r#"'--pre'="$PROGRAM""#, "--pre="),
+            (r#""--pre=$PROGRAM""#, "--pre="),
+            (r#"--pre\=$PROGRAM"#, "--pre="),
+            (r#""$PROGRAM""#, ""),
+        ] {
+            assert_eq!(super::decode_literal_prefix(raw), prefix);
+            assert_eq!(super::decode_literal_word(raw), None);
+        }
+    }
+
     #[test]
     fn append_shell_control_syntax_declines() {
         for command in [

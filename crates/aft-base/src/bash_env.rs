@@ -78,6 +78,7 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "SSH_ASKPASS",
     "SSH_SK_PROVIDER",
     "SUDO_ASKPASS",
+    "SUDO_EDITOR",
     "GIT_PROXY_COMMAND",
     "PAGER",
     "EDITOR",
@@ -96,16 +97,26 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "PYTHONUSERBASE",
     "TAR_OPTIONS",
     "MAKEFLAGS",
+    "MAKEFILES",
+    "GNUMAKEFLAGS",
     "MFLAGS",
+    "CC",
+    "CXX",
+    "AR",
+    "LD",
     "RUSTC",
     "RUSTDOC",
     "RUSTFMT",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
     "CARGO_BUILD_RUSTC",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_RUSTDOC",
+    "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
 ];
 
 const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
@@ -239,6 +250,7 @@ pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
     preexec_hijack_name(key, case_sensitive)
         || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, case_sensitive)
         || cargo_target_program(key, case_sensitive)
+        || cargo_registry_program(key, case_sensitive)
         || npm_program_option(key)
 }
 
@@ -269,13 +281,30 @@ fn cargo_target_program(key: &str, case_sensitive: bool) -> bool {
         |value: &str, name: &str| value == name || !case_sensitive && matches_name(value, name);
     matches(prefix, PREFIX)
         && tail.rsplit_once('_').is_some_and(|(target, kind)| {
-            !target.is_empty() && (matches(kind, "RUNNER") || matches(kind, "LINKER"))
+            !target.is_empty()
+                && ["RUNNER", "LINKER", "RUSTFLAGS"]
+                    .iter()
+                    .any(|name| matches(kind, name))
         })
+}
+
+fn cargo_registry_program(key: &str, case_sensitive: bool) -> bool {
+    const SUFFIX: &str = "_CREDENTIAL_PROVIDER";
+    let Some((head, tail)) = key.split_at_checked(key.len().saturating_sub(SUFFIX.len())) else {
+        return false;
+    };
+    (tail == SUFFIX || !case_sensitive && matches_name(tail, SUFFIX))
+        && matches_any_env_name(
+            head,
+            &[],
+            &["CARGO_REGISTRY_", "CARGO_REGISTRIES_"],
+            case_sensitive,
+        )
 }
 
 fn npm_program_option(key: &str) -> bool {
     // npm maps the prefix case-insensitively and normalizes underscores to
-    // dashes. Only match the options passed to Node or used to select its shell.
+    // dashes. Match options passed to Node or used to select another executable.
     const PREFIX: &str = "NPM_CONFIG_";
     starts_with_prefix(key, PREFIX)
         && [
@@ -283,6 +312,9 @@ fn npm_program_option(key: &str) -> bool {
             "NODE-OPTIONS",
             "SCRIPT_SHELL",
             "SCRIPT-SHELL",
+            "GIT",
+            "SHELL",
+            "EDITOR",
         ]
         .iter()
         .any(|option| matches_name(&key[PREFIX.len()..], option))
@@ -453,7 +485,14 @@ mod tests {
             "MAKEFLAGS",
             "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "cargo_registries_fixture_credential_provider",
+            "RUSTFLAGS",
+            "CC",
+            "GNUMAKEFLAGS",
+            "SUDO_EDITOR",
             "npm_config_node-options",
+            "NpM_cOnFiG_gIt",
         ] {
             let env = HashMap::from([(key.to_owned(), String::new())]);
             assert!(is_code_bearing_shell_name(key, false), "{key}");
