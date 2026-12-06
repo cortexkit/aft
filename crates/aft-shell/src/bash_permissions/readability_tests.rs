@@ -262,3 +262,124 @@ fn unmodeled_zsh_command_heads_are_opaque() {
     }
     assert_readable(&["zsh -c 'printf %s marker'", "printf '%s' noglob =printf"]);
 }
+
+#[test]
+fn review_2_posix_arithmetic_commands_are_opaque() {
+    let cwd = Path::new(".");
+    for shell in ["sh", "dash", "ash", "posh", "yash", "busybox sh", "busybox ash"] {
+        assert_unreadable(&format!("{shell} -c '((1)); :'"), cwd);
+    }
+    assert_readable(&["bash -c '((1)); :'", "sh -c 'echo $((1+2)); ( : )'"]);
+}
+
+#[test]
+fn review_2_posix_ansi_c_words_are_opaque() {
+    let cwd = Path::new(".");
+    for shell in ["sh", "dash", "ash", "posh", "yash", "busybox sh", "busybox ash"] {
+        assert_unreadable(&format!(r#"{shell} -c "printf %s \$'marker'""#), cwd);
+    }
+    assert_readable(&[
+        r#"bash -c "printf %s \$'marker'""#,
+        r#"sh -c "printf %s \"\$'marker'\"""#,
+    ]);
+}
+
+#[test]
+fn review_2_tool_environment_hooks_are_opaque() {
+    let cwd = Path::new(".");
+    for key in [
+        "TAR_OPTIONS",
+        "MAKEFLAGS",
+        "MFLAGS",
+        "RUSTC",
+        "RUSTDOC",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+        "npm_config_node_options",
+        "NPM_CONFIG_NODE_OPTIONS",
+        "npm_config_script_shell",
+        "PS0",
+        "PROMPT",
+        "PROMPT2",
+        "PROMPT3",
+        "PROMPT4",
+        "RPROMPT",
+        "RPROMPT2",
+        "RPS1",
+        "RPS2",
+        "SPROMPT",
+        "MANOPT",
+        "BROWSER",
+    ] {
+        for launcher in ["", "env ", "sudo "] {
+            assert_unreadable(&format!("{launcher}{key}= printf '%s' marker"), cwd);
+        }
+    }
+    assert_readable(&[
+        "CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo check",
+        "npm_config_loglevel=warn npm_config_fund=false npm --version",
+        "unset TAR_OPTIONS MAKEFLAGS RUSTC",
+    ]);
+}
+
+#[test]
+fn review_2_zsh_launcher_payloads_are_opaque() {
+    let cwd = Path::new(".");
+    for command in ["zsh -c ':'", "env /bin/zsh -fc ':'", "zsh -c ''"] {
+        assert_unreadable(command, cwd);
+    }
+}
+
+#[test]
+fn review_2_jobs_builtin_is_opaque() {
+    assert_unreadable("jobs -x :", Path::new("."));
+}
+
+#[test]
+fn review_2_history_heads_are_opaque_but_pipeline_negation_is_not() {
+    let cwd = Path::new(".");
+    for command in ["!!", "!marker", "!42", "printf %s hi; !-1"] {
+        assert_unreadable(command, cwd);
+    }
+    let asks = scan_with_project_root("! false | true", cwd, cwd);
+    assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+    for head in ["false", "true"] {
+        assert!(asks.iter().any(|ask| ask.patterns == [head]), "{asks:?}");
+    }
+}
+
+#[test]
+fn review_2_git_program_options_are_opaque() {
+    let cwd = Path::new(".");
+    for command in [
+        "git rebase -x : HEAD",
+        "git rebase HEAD --exec=:",
+        "git rebase -ix: HEAD",
+        "git bisect run :",
+        "git submodule foreach --recursive :",
+        "git filter-branch --tree-filter : HEAD",
+        "git filter-branch --index-filter=: HEAD",
+        "git difftool -x: HEAD",
+        "git difftool --extcmd=: HEAD",
+        "git difftool -t vimdiff HEAD",
+        "git mergetool -tvimdiff",
+        "git grep -Oless marker",
+        "git grep --open-files-in-pager=less marker",
+        "git fetch --upload-pack=: origin",
+        "git ls-remote --upload-pack=: origin",
+        "git push --receive-pack=: origin",
+    ] {
+        assert_unreadable(command, cwd);
+    }
+    assert_readable(&[
+        "git rebase --continue",
+        "git bisect log",
+        "git submodule status --recursive",
+        "git difftool --no-prompt HEAD -- -x",
+        "git mergetool --tool-help",
+        "git grep -e -O",
+        "git grep -- marker -O",
+        "git log -t -- --upload-pack",
+    ]);
+}
