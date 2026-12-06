@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "10b0c3b4ad3313d8dcd4addc2bc1edb804b4c35e3bc99de25e7fb5c5ec3d3eb7",
-      "catalog_digest": "10b0c3b4ad3313d8dcd4addc2bc1edb804b4c35e3bc99de25e7fb5c5ec3d3eb7",
+      "generation": "e374d4103be4059b7c4eabdf57d9a3040dbaa462c44998f4150fe4fd6171bf3f",
+      "catalog_digest": "e374d4103be4059b7c4eabdf57d9a3040dbaa462c44998f4150fe4fd6171bf3f",
       "tools": [
         {
           "remote": true,
@@ -361,7 +361,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -785,7 +785,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -855,7 +855,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -891,7 +891,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -923,7 +923,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -1152,8 +1152,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0c2e389f32c74443464adb8bd440246e72f5cdadca2012a969a6ebae028fae7a",
-      "catalog_digest": "0c2e389f32c74443464adb8bd440246e72f5cdadca2012a969a6ebae028fae7a",
+      "generation": "ca73652c292d7b7e0c6adca6dd239dc2014acc315c72965cc7279954bf33ca1a",
+      "catalog_digest": "ca73652c292d7b7e0c6adca6dd239dc2014acc315c72965cc7279954bf33ca1a",
       "tools": [
         {
           "remote": true,
@@ -1497,7 +1497,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -1921,7 +1921,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -1991,7 +1991,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -2027,7 +2027,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -2059,7 +2059,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -2290,8 +2290,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1d6d4cba09ace75e0994066491a77f5cf70bdedf15723c376beafd85c37611d3",
-      "catalog_digest": "1d6d4cba09ace75e0994066491a77f5cf70bdedf15723c376beafd85c37611d3",
+      "generation": "f7ada5c151f3c68ac265d1faaf025b0f0ec0ef11b233e25267f9e8bafd4c1ee0",
+      "catalog_digest": "f7ada5c151f3c68ac265d1faaf025b0f0ec0ef11b233e25267f9e8bafd4c1ee0",
       "tools": [
         {
           "read_only": true,
@@ -2551,7 +2551,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -2975,7 +2975,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -3045,7 +3045,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -3081,7 +3081,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -3113,7 +3113,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -3343,8 +3343,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "18523aad65e28d1e76a36527abe4bf964d801213931f734751c046bc1e63b03f",
-      "catalog_digest": "18523aad65e28d1e76a36527abe4bf964d801213931f734751c046bc1e63b03f",
+      "generation": "aa35f8b51300e08d8bdfbbb817ddf191fc99cbe4d6bd461f5c9ebdfe7b3a317b",
+      "catalog_digest": "aa35f8b51300e08d8bdfbbb817ddf191fc99cbe4d6bd461f5c9ebdfe7b3a317b",
       "tools": [
         {
           "remote": true,
@@ -3688,7 +3688,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -4064,7 +4064,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -4134,7 +4134,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -4170,7 +4170,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -4202,7 +4202,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -4432,8 +4432,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "646f2b22163098016aa91c6833c9c15d950c1a15f4b1bd8e8d013d25c9833bbd",
-      "catalog_digest": "646f2b22163098016aa91c6833c9c15d950c1a15f4b1bd8e8d013d25c9833bbd",
+      "generation": "ce0f5c3020459b24a9635005a8407aeed9a683ea23f9dac2900917b76125357c",
+      "catalog_digest": "ce0f5c3020459b24a9635005a8407aeed9a683ea23f9dac2900917b76125357c",
       "tools": [
         {
           "remote": true,
@@ -4777,7 +4777,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -5150,7 +5150,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -5220,7 +5220,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -5256,7 +5256,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -5288,7 +5288,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -5519,8 +5519,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "124384c0f295f102dde94bf99afa8b288c05569012d3e39c727a23c3a29b04e1",
-      "catalog_digest": "124384c0f295f102dde94bf99afa8b288c05569012d3e39c727a23c3a29b04e1",
+      "generation": "39e80af10ea992faf7ca33149b4cf5ae8a555fb11d9e9cdd735630b2105d9b15",
+      "catalog_digest": "39e80af10ea992faf7ca33149b4cf5ae8a555fb11d9e9cdd735630b2105d9b15",
       "tools": [
         {
           "remote": true,
@@ -5864,7 +5864,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -6180,7 +6180,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -6250,7 +6250,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -6286,7 +6286,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -6318,7 +6318,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -6548,8 +6548,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "aa5f5d61cfc10b61132d4ed01a9cc80bf285d092ad127f6ee9a4b647d04904ab",
-      "catalog_digest": "aa5f5d61cfc10b61132d4ed01a9cc80bf285d092ad127f6ee9a4b647d04904ab",
+      "generation": "7ec7e8f142a2e7dc31b62907d3fe02e5251fc0b2468f4fb93ec271ea0c4f9831",
+      "catalog_digest": "7ec7e8f142a2e7dc31b62907d3fe02e5251fc0b2468f4fb93ec271ea0c4f9831",
       "tools": [
         {
           "remote": true,
@@ -6893,7 +6893,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -7206,7 +7206,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -7276,7 +7276,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -7312,7 +7312,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -7344,7 +7344,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -7574,8 +7574,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "eb56de30839ceaeb33b053864579c2adc72c6c05ff236353fcb9b30fbb252181",
-      "catalog_digest": "eb56de30839ceaeb33b053864579c2adc72c6c05ff236353fcb9b30fbb252181",
+      "generation": "e533d694cc509d170c1e1d45a6e02cfbc3a4a323efc42d46976d85e51fa78956",
+      "catalog_digest": "e533d694cc509d170c1e1d45a6e02cfbc3a4a323efc42d46976d85e51fa78956",
       "tools": [
         {
           "remote": true,
@@ -7919,7 +7919,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -8227,7 +8227,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -8297,7 +8297,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -8333,7 +8333,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -8365,7 +8365,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -8595,8 +8595,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9c66971ed856fac58a6cd43420e823abeb82f0ced4ba3964c17a6bd1da20c14a",
-      "catalog_digest": "9c66971ed856fac58a6cd43420e823abeb82f0ced4ba3964c17a6bd1da20c14a",
+      "generation": "c223ed7337ac12a1e6529e6e2759a7f3b5edc44d20811fa44b539b60644b6ffe",
+      "catalog_digest": "c223ed7337ac12a1e6529e6e2759a7f3b5edc44d20811fa44b539b60644b6ffe",
       "tools": [
         {
           "remote": true,
@@ -8940,7 +8940,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -9245,7 +9245,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -9315,7 +9315,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -9351,7 +9351,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -9383,7 +9383,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -9610,8 +9610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b0a2c60ffd1b587fec5b1cfa0894d41ee0bba44159164fe13f5416880f4c5958",
-      "catalog_digest": "b0a2c60ffd1b587fec5b1cfa0894d41ee0bba44159164fe13f5416880f4c5958",
+      "generation": "848d15e088bd5c23c2bb589a22d5f695dd431eea7a03390ff2bc4b061132887a",
+      "catalog_digest": "848d15e088bd5c23c2bb589a22d5f695dd431eea7a03390ff2bc4b061132887a",
       "tools": [
         {
           "remote": true,
@@ -10029,7 +10029,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -10453,7 +10453,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -10523,7 +10523,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -10559,7 +10559,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -10591,7 +10591,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -10821,8 +10821,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b2903244e74f51f36f50c2935e852b491bda1d68acbd0d24dd422d598473d766",
-      "catalog_digest": "b2903244e74f51f36f50c2935e852b491bda1d68acbd0d24dd422d598473d766",
+      "generation": "e68060b60a696ad01b4516c770e95c3130a19030418d0f46e1c4fbe1d179286c",
+      "catalog_digest": "e68060b60a696ad01b4516c770e95c3130a19030418d0f46e1c4fbe1d179286c",
       "tools": [
         {
           "remote": true,
@@ -11240,7 +11240,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -11664,7 +11664,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -11734,7 +11734,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -11770,7 +11770,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -11802,7 +11802,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -12034,8 +12034,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a4e07627f66ea3b4308e6e5998d06bb6b53ae0e0a53c2c620de846a821e0f36f",
-      "catalog_digest": "a4e07627f66ea3b4308e6e5998d06bb6b53ae0e0a53c2c620de846a821e0f36f",
+      "generation": "28f0d864300bafee8301fa705483be28f1a19aa84cf3090a4aa8af13cecb5d31",
+      "catalog_digest": "28f0d864300bafee8301fa705483be28f1a19aa84cf3090a4aa8af13cecb5d31",
       "tools": [
         {
           "name": "powershell",
@@ -12369,7 +12369,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -12793,7 +12793,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -12863,7 +12863,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -12899,7 +12899,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -12931,7 +12931,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -13162,8 +13162,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "753fd37baf8ac5816c1084faca4377298f24ad8198337fd7591beb4a0c1c7046",
-      "catalog_digest": "753fd37baf8ac5816c1084faca4377298f24ad8198337fd7591beb4a0c1c7046",
+      "generation": "60bd13fca0a29f340cb834e8a1844a3e450ce5883501126daa3eddb6cae626f8",
+      "catalog_digest": "60bd13fca0a29f340cb834e8a1844a3e450ce5883501126daa3eddb6cae626f8",
       "tools": [
         {
           "remote": true,
@@ -13581,7 +13581,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -13957,7 +13957,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -14027,7 +14027,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -14063,7 +14063,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -14095,7 +14095,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -14326,8 +14326,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a782a99720d4f349d140a3766a1682ea1149e17b9c2c02cdfa57ba58db02ba1b",
-      "catalog_digest": "a782a99720d4f349d140a3766a1682ea1149e17b9c2c02cdfa57ba58db02ba1b",
+      "generation": "8198463bce3434518963ad174d779b676a4213773eb7f2882cfd22136fcd3eca",
+      "catalog_digest": "8198463bce3434518963ad174d779b676a4213773eb7f2882cfd22136fcd3eca",
       "tools": [
         {
           "remote": true,
@@ -14745,7 +14745,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -15118,7 +15118,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -15188,7 +15188,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -15224,7 +15224,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -15256,7 +15256,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -15488,8 +15488,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b4f877c5d5a722488aa72ee09ea2a13fafc7c13cc3063ed3763449cae14c9f8d",
-      "catalog_digest": "b4f877c5d5a722488aa72ee09ea2a13fafc7c13cc3063ed3763449cae14c9f8d",
+      "generation": "3aaf98c01d6ee10eef88e19137befb3fa9feeb633b28daba704505f8a1e66c26",
+      "catalog_digest": "3aaf98c01d6ee10eef88e19137befb3fa9feeb633b28daba704505f8a1e66c26",
       "tools": [
         {
           "remote": true,
@@ -15907,7 +15907,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -16223,7 +16223,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -16293,7 +16293,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -16329,7 +16329,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -16361,7 +16361,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -16592,8 +16592,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa557661b753dd1aae6659980145b869ab9757ad3f594cdfe0077caebdef7af8",
-      "catalog_digest": "fa557661b753dd1aae6659980145b869ab9757ad3f594cdfe0077caebdef7af8",
+      "generation": "f10a69b8af50e7ff481b991ef926929cc0cc9f9c09dca00afff4eaa4d9bb89c1",
+      "catalog_digest": "f10a69b8af50e7ff481b991ef926929cc0cc9f9c09dca00afff4eaa4d9bb89c1",
       "tools": [
         {
           "remote": true,
@@ -17011,7 +17011,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -17324,7 +17324,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -17394,7 +17394,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -17430,7 +17430,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -17462,7 +17462,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -17693,8 +17693,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a3d3f69545503ded42e666fe55c2bec647905333beebfc62632be6a477d64b02",
-      "catalog_digest": "a3d3f69545503ded42e666fe55c2bec647905333beebfc62632be6a477d64b02",
+      "generation": "9106d0d62cf9ace8a635908cf09ecad7edc97836f26d776097e820e9a43c4080",
+      "catalog_digest": "9106d0d62cf9ace8a635908cf09ecad7edc97836f26d776097e820e9a43c4080",
       "tools": [
         {
           "remote": true,
@@ -18112,7 +18112,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -18420,7 +18420,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -18490,7 +18490,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -18526,7 +18526,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -18558,7 +18558,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
@@ -18789,8 +18789,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fe4c38808edac73843b74cb32dc3d312f3443351a68d3f2ab279a1df709d6c8d",
-      "catalog_digest": "fe4c38808edac73843b74cb32dc3d312f3443351a68d3f2ab279a1df709d6c8d",
+      "generation": "7b630b2e39d98fcda22c39511cfd0f60c103daf7184c3ec750e19533de74da8f",
+      "catalog_digest": "7b630b2e39d98fcda22c39511cfd0f60c103daf7184c3ec750e19533de74da8f",
       "tools": [
         {
           "remote": true,
@@ -19208,7 +19208,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.search/v1"
+            "code.files/v1"
           ],
           "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -19513,7 +19513,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:code.ast_grep/v1"
+            "code.edit/v1"
           ],
           "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
@@ -19583,7 +19583,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Delete one or more files (or directories).\n\nEach file is backed up before deletion — use safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\nPartial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
           "input_schema": {
@@ -19619,7 +19619,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "code.files/v1"
+            "code.edit/v1"
           ],
           "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
@@ -19651,7 +19651,7 @@
           ],
           "result_format": "tool-result/v1",
           "capabilities": [
-            "aft:safety/v1"
+            "code.edit/v1"
           ],
           "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
