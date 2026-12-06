@@ -79,7 +79,10 @@ function hostWildcardMatches(input: string, pattern: string, platform: NodeJS.Pl
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");
   if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
-  return new RegExp(`^${escaped}$`, platform === "win32" ? "si" : "s").test(normalized);
+  // macOS volumes are case-insensitive by default, so a program runs under
+  // any letter-case spelling of its name.
+  const flags = platform === "win32" || platform === "darwin" ? "si" : "s";
+  return new RegExp(`^${escaped}$`, flags).test(normalized);
 }
 
 interface HostPermissionRule {
