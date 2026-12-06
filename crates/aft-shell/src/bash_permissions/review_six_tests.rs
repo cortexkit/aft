@@ -191,6 +191,10 @@ fn review_six_cargo_output_directory_gets_write_policy() {
         );
     }
     assert!(unreadable("CARGO_TARGET_DIR=\"$dest\" cargo build"));
-    assert!(unreadable("export CARGO_TARGET_DIR=target/fixture; cd ..; cargo build"));
-    assert!(unreadable("env CARGO_TARGET_DIR=target/fixture bash -c 'cargo build'"));
+    assert!(unreadable(
+        "export CARGO_TARGET_DIR=target/fixture; cd ..; cargo build"
+    ));
+    assert!(unreadable(
+        "env CARGO_TARGET_DIR=target/fixture bash -c 'cargo build'"
+    ));
 }

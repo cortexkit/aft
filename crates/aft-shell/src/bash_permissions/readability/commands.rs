@@ -173,17 +173,17 @@ impl Checker<'_> {
     }
 
     fn cargo_target(&mut self, node: Node<'_>, assignment: Assignment, path: String) -> Option<()> {
-        let at = if Path::new(&path).is_relative() && matches!(assignment, Assignment::Inline { .. })
-        {
-            let command = node.parent()?;
-            let head = fixed(command.child_by_field_name("name")?, self.source)?;
-            if basename(&head) != "cargo" || self.functions.contains(head.as_str()) {
-                return None;
-            }
-            Some(command.byte_range())
-        } else {
-            None
-        };
+        let at =
+            if Path::new(&path).is_relative() && matches!(assignment, Assignment::Inline { .. }) {
+                let command = node.parent()?;
+                let head = fixed(command.child_by_field_name("name")?, self.source)?;
+                if basename(&head) != "cargo" || self.functions.contains(head.as_str()) {
+                    return None;
+                }
+                Some(command.byte_range())
+            } else {
+                None
+            };
         self.readable.write_dirs.push((path, at));
         Some(())
     }

@@ -126,6 +126,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     "AFT_GH_WORKER_WRITE_POLICY",
     "GIT_CONFIG_COUNT",
     // Worker test budgets, process scope and sandbox toolchain setup.
+    #[cfg(unix)]
     super::worker_shell::PATH_MARKER,
     NEXT_TEST_THREADS_ENV,
     RUST_TEST_THREADS_ENV,
@@ -141,6 +142,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn review_six_worker_shims_marker_is_in_the_launch_set() {
         let names = bounded_bash_names(Path::new("/bin/bash"), [], &HashMap::new()).unwrap();
@@ -157,7 +159,11 @@ mod tests {
             ([None, Some("C"), Some("zh_TW.Big5")], true),
             ([Some("fr_FR.uTf8"), Some("zh_TW.Big5"), None], true),
         ] {
-            let env = HashMap::from_iter(["LC_ALL", "LC_CTYPE", "LANG"].into_iter().zip(locale));
+            let env = HashMap::from([
+                ("LC_ALL", locale[0]),
+                ("LC_CTYPE", locale[1]),
+                ("LANG", locale[2]),
+            ]);
             assert_eq!(
                 launch_locale_is_safe(|name| env[name].map(OsString::from)),
                 expected

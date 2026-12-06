@@ -8,7 +8,9 @@ pub(crate) fn safe_literal(value: &str) -> bool {
     matches!(value, "C" | "POSIX")
         || value.rsplit_once('.').is_some_and(|(locale, encoding)| {
             !locale.is_empty()
-                && locale.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && locale
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 && (encoding.eq_ignore_ascii_case("UTF-8") || encoding.eq_ignore_ascii_case("utf8"))
         })
 }
