@@ -57,10 +57,47 @@ impl FileStamp {
     }
 }
 
+/// The watchdog's view of one task's output files. Children write to the
+/// capture files directly, so file stamps are the only sign of new output.
+/// The watchdog stamps every task it polls once per pass and advances
+/// `revision` on a change, which lets the shell feed compare a number in
+/// memory instead of stamping those tasks on every collection.
+#[derive(Default)]
+pub(crate) struct ShellOutputWatch {
+    stamps: Option<Vec<Option<FileStamp>>>,
+    revision: u64,
+}
+
+impl ShellOutputWatch {
+    /// `None` until the watchdog has stamped the task at least once.
+    fn revision(&self) -> Option<u64> {
+        self.stamps.as_ref().map(|_| self.revision)
+    }
+}
+
+impl BgTask {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn shell_output_revision(&self) -> Option<u64> {
+        self.shell_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revision()
+    }
+}
+
+/// What a cached live snapshot's output sizes were sampled against.
+#[derive(Clone, PartialEq, Eq)]
+enum OutputKey {
+    /// The watchdog's output revision, for a task the watchdog polls.
+    Watched(u64),
+    /// File stamps the collection took itself, for every other task.
+    Stamped(Vec<Option<FileStamp>>),
+}
+
 #[derive(Clone, Default)]
 #[doc(hidden)]
 pub struct ShellSnapshotCache {
-    live: HashMap<String, (Vec<u8>, Vec<Option<FileStamp>>, ShellSnapshot)>,
+    live: HashMap<String, (Vec<u8>, OutputKey, ShellSnapshot)>,
     saved: HashMap<
         String,
         (
@@ -543,8 +580,17 @@ impl BgTaskRegistry {
             .collect()
     }
 
+    /// Snapshot every task that `retained` keeps, reusing cached snapshots
+    /// of tasks whose metadata and output have not changed. `retained` sees
+    /// the task's metadata before any redaction or file access: finished
+    /// tasks stay in the registry far longer than the shell feed shows them,
+    /// and the ones it no longer shows must cost nothing per collection.
     #[doc(hidden)]
-    pub fn shell_snapshots_cached(&self, cache: &mut ShellSnapshotCache) -> Vec<ShellSnapshot> {
+    pub fn shell_snapshots_cached(
+        &self,
+        cache: &mut ShellSnapshotCache,
+        retained: impl Fn(&PersistedTask) -> bool,
+    ) -> Vec<ShellSnapshot> {
         let tasks: Vec<_> = self
             .inner
             .tasks
@@ -553,10 +599,21 @@ impl BgTaskRegistry {
             .values()
             .cloned()
             .collect();
+        // The watchdog stamps the output of every task in its index on each
+        // pass (`note_shell_output`), so those tasks need no stamps here.
+        let watched: HashSet<*const BgTask> = self
+            .inner
+            .watchdog_tasks
+            .lock()
+            .map(|tasks| tasks.values().map(Arc::as_ptr).collect())
+            .unwrap_or_default();
         tasks
             .into_iter()
             .filter_map(|task| {
                 let state = task.lock_state().ok()?;
+                if !retained(&state.metadata) {
+                    return None;
+                }
                 let mut metadata = state.metadata.clone();
                 let secrets = task
                     .completion_secrets
@@ -580,11 +637,22 @@ impl BgTaskRegistry {
                 metadata.shell_revision = revision;
                 metadata.shell_fingerprint = fingerprint;
                 // Children write directly to capture handles, without updating
-                // task metadata. File stamps are the output part of a task's
+                // task metadata. The output key is the output part of a task's
                 // sampling revision; unchanged tasks need no validated opens.
-                let stamps = output_stamps(&task.paths, &metadata.mode);
-                if let Some((old_key, old_stamps, snapshot)) = cache.live.get(&metadata.task_id) {
-                    if *old_key == key && *old_stamps == stamps {
+                let watched_revision = if watched.contains(&Arc::as_ptr(&task)) {
+                    task.shell_output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .revision()
+                } else {
+                    None
+                };
+                let output = match watched_revision {
+                    Some(revision) => OutputKey::Watched(revision),
+                    None => OutputKey::Stamped(output_stamps(&task.paths, &metadata.mode)),
+                };
+                if let Some((old_key, old_output, snapshot)) = cache.live.get(&metadata.task_id) {
+                    if *old_key == key && *old_output == output {
                         let mut snapshot = snapshot.clone();
                         snapshot.metadata = metadata;
                         return Some(snapshot);
@@ -625,11 +693,37 @@ impl BgTaskRegistry {
                 };
                 cache.live.insert(
                     snapshot.metadata.task_id.clone(),
-                    (key, stamps, snapshot.clone()),
+                    (key, output, snapshot.clone()),
                 );
                 Some(snapshot)
             })
             .collect()
+    }
+
+    /// Stamp a polled task's output files, and wake the shell feed only when
+    /// they changed since the last pass. Metadata changes wake it on their
+    /// own when they are persisted.
+    pub(crate) fn note_shell_output(&self, task: &BgTask) {
+        let Ok(mode) = task.lock_state().map(|state| state.metadata.mode.clone()) else {
+            return;
+        };
+        let stamps = output_stamps(&task.paths, &mode);
+        let mut watch = task
+            .shell_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watch.stamps.as_ref() == Some(&stamps) {
+            return;
+        }
+        watch.stamps = Some(stamps);
+        watch.revision = watch.revision.wrapping_add(1);
+        drop(watch);
+        crate::bash_background::shell_metadata::changed();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn watchdog_started_for_test(&self) -> bool {
+        self.inner.watchdog_started.load(Ordering::SeqCst)
     }
 
     pub(crate) fn shell_revision(&self, task_id: &str, fingerprint: &str) -> Result<u64, String> {
