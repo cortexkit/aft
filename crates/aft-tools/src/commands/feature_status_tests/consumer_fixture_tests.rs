@@ -53,6 +53,8 @@ struct Scenario {
     _build_hold: Option<aft_engine::test_bridge::display_data::data_layer::runtime::BuildHold>,
     _call_graph_hold:
         Option<aft_engine::test_bridge::display_data::data_layer::checkout::CallGraphHold>,
+    // Drop last so the override stays cleared through the consumer call.
+    _storage_env: crate::test_env::StorageOverrideGuard,
 }
 
 impl Scenario {
@@ -69,6 +71,9 @@ impl Scenario {
 /// - `partially_ready`: trigram ready, semantic backend down, callgraph
 ///   building.
 fn scenario(name: &str, files: &[(&str, &str)]) -> Scenario {
+    // AFT_STORAGE_DIR takes precedence over the context's temporary storage.
+    // A parallel test can point it at a folder that disappears mid-build.
+    let storage_env = crate::test_env::without_storage_override();
     let root = tempfile::tempdir().expect("project root");
     for (rel, content) in files {
         let path = root.path().join(rel);
@@ -126,6 +131,7 @@ fn scenario(name: &str, files: &[(&str, &str)]) -> Scenario {
         _search_tx: search_tx,
         _build_hold: build_hold,
         _call_graph_hold: call_graph_hold,
+        _storage_env: storage_env,
     }
 }
 
