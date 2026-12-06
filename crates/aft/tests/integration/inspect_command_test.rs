@@ -129,7 +129,7 @@ impl Drop for EnvVarGuard {
     }
 }
 
-fn configured_context(root: &Path) -> AppContext {
+pub(super) fn configured_context(root: &Path) -> AppContext {
     configured_context_with_callgraph_store(root, false)
 }
 
