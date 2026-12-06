@@ -307,6 +307,58 @@ mod tests {
     }
 
     #[test]
+    fn prepared_search_defaults_differ_from_standalone() {
+        use crate::config::{RerankBackendKind, SemanticBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        let standalone = crate::config_resolve::resolve_config(&[]).config;
+        assert_eq!(standalone.semantic.backend, SemanticBackend::Fastembed);
+        assert_eq!(standalone.semantic.model, "all-MiniLM-L6-v2");
+        assert!(standalone.search.rerank.is_none());
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Synapse);
+        assert!(bind.resolved().semantic.model.is_empty());
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Synapse)
+        );
+    }
+
+    #[test]
+    fn prepared_search_defaults_respect_explicit_settings_and_project_off() {
+        use crate::config::{RerankBackendKind, SemanticBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        put(
+            &user,
+            r#"{"semantic":{"backend":"fastembed"},"search":{"rerank":{"backend":"off"}}}"#,
+        );
+        let bind = PreparedBindConfig::read(Some(&user), dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Fastembed);
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Off)
+        );
+
+        let project = dir.path().join(".cortexkit/aft.jsonc");
+        put(
+            &project,
+            r#"{"semantic":{"backend":"fastembed"},"search":{"rerank":{"backend":"remote"}}}"#,
+        );
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Synapse);
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Synapse)
+        );
+        put(&project, r#"{"search":{"rerank":{"backend":"off"}}}"#);
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Off)
+        );
+    }
+
+    #[test]
     fn prepared_config_bounds_reads_and_distinguishes_missing_from_invalid() {
         let dir = tempfile::tempdir().unwrap();
         assert!(PreparedBindConfig::read(None, dir.path(), &Harness::Pi)

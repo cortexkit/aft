@@ -2705,6 +2705,63 @@ mod tests {
         assert_eq!(selected.recommended_token_budget, 4096);
     }
 
+    #[test]
+    fn synapse_default_embedding_uses_only_the_marked_pin() {
+        use super::pause_test_support::*;
+        with_fake_synapse_model(
+            json!({"model":MODEL,"default_for_task":"embed","fingerprint":"pinned",
+                "table_epoch":1,"dims":2,"recommended_batch":{"rows":100,"token_budget":8192}}),
+            Arc::new(std::sync::atomic::AtomicU64::new(START)),
+            START,
+            |_| unreachable!("ready lane"),
+            |mut config, requests| {
+                config.model.clear();
+                let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                assert_eq!(client.identity().fingerprint, "pinned");
+                client.embed_query("query", Duration::from_secs(2)).unwrap();
+                client.embed_batch(&["document".into()]).unwrap();
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                for (_, request) in &requests[1..] {
+                    let params = &request["params"];
+                    assert!(params.get("model").is_none());
+                    assert_eq!(params["required_fingerprint"], "pinned");
+                    assert_eq!(params["allow_equivalent"], false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn synapse_default_embedding_without_embed_mark_keeps_missing_model_error() {
+        use super::pause_test_support::*;
+        for mark in [json!({}), json!({"default_for_task":"rerank"})] {
+            let mut model = json!({"model":MODEL,"fingerprint":"pinned","table_epoch":1,
+                "dims":2,"recommended_batch":{"rows":100,"token_budget":8192}});
+            model
+                .as_object_mut()
+                .unwrap()
+                .extend(mark.as_object().unwrap().clone());
+            with_fake_synapse_model(
+                model,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("discovery does not embed"),
+                |mut config, requests| {
+                    config.model.clear();
+                    assert!(matches!(
+                        SynapseEmbeddingClient::from_config(&config),
+                        Err(SynapseEmbeddingError::MissingModel)
+                    ));
+                    assert_eq!(
+                        requests.lock().unwrap()[0].1["method"],
+                        MODELS_LIST_OPERATION
+                    );
+                },
+            );
+        }
+    }
+
     fn discover_model_with_fields(
         fields: Value,
     ) -> Result<SynapseModelMetadata, SynapseEmbeddingError> {

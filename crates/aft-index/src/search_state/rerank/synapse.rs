@@ -266,6 +266,52 @@ pub(crate) mod tests {
     use super::synapse_fixture::*;
 
     #[test]
+    fn synapse_default_reranking_uses_only_the_marked_pin() {
+        let (_directory, path, server) = fake_daemon(
+            vec![
+                Some(json!({"result":{"models":[
+                    {"model_id":"embedder","default_for_task":"embed","fingerprint":"embed-fp"},
+                    {"model_id":"other","fingerprint":"other-fp"},
+                    {"model_id":"reranker","default_for_task":"rerank","fingerprint":"rank-fp"}
+                ]}})),
+                Some(json!({"result":{"fingerprint":"rank-fp","scores":[2.0]}})),
+            ],
+            true,
+        );
+        let backend = connect(&config(path), String::new(), None, 100, true).unwrap();
+        assert_eq!(backend.fingerprint().revision, "rank-fp");
+        assert_eq!(
+            backend
+                .score(
+                    "q",
+                    &[RerankDoc { text: "a" }],
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .unwrap(),
+            [2.0]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1]["params"]["required_fingerprint"], "rank-fp");
+        assert!(requests[1]["params"].get("model").is_none());
+    }
+
+    #[test]
+    fn synapse_default_reranking_without_rerank_mark_keeps_missing_model_error() {
+        let (_directory, path, server) = fake_daemon(
+            vec![Some(json!({"result":{"models":[
+                {"model_id":"unmarked","fingerprint":"legacy-fp"},
+                {"model_id":"embedder","default_for_task":"embed","fingerprint":"embed-fp"}
+            ]}}))],
+            true,
+        );
+        assert!(
+            matches!(connect(&config(path), String::new(), None, 100, true),
+            Err(error) if error.skip_reason() == "synapse rerank model is required")
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn synapse_explicit_pin_and_fingerprint_make_zero_transport_calls() {
         let (_directory, path, listener, _, _) = connection_fixture();
         let backend = connect(
