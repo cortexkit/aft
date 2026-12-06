@@ -27,7 +27,6 @@ mod grammar_selection;
 mod navigation_symbols;
 mod parse_deadline;
 mod rust_macro_bodies;
-mod symbol_extraction;
 pub use grammar_selection::grammar_for;
 pub use parse_deadline::parse_with_parser;
 use rust_macro_bodies::{parse_rust_macro_body, rust_token_tree_interior};
@@ -2079,10 +2078,40 @@ impl FileParser {
         }
     }
 
+    /// Extract symbols from a file using language-specific query patterns.
+    /// Results are cached by `(path, mtime)` — subsequent calls for unchanged
+    /// files return the cached symbol table without re-parsing.
+    pub fn extract_symbols(&mut self, path: &Path) -> Result<Vec<Symbol>, AftError> {
+        self.extract_symbols_with_cache_status(path)
+            .map(|(symbols, _)| symbols)
+    }
+
+    pub fn extract_symbols_with_cache_status(
+        &mut self,
+        path: &Path,
+    ) -> Result<(Vec<Symbol>, bool), AftError> {
+        let (symbols, changed, hit) = self.extract_symbols_shared_inner(path)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if hit {
+            work_counters::CACHED_SYMBOL_COPIES.with(|count| count.set(count.get() + 1));
+        }
+        let _ = hit;
+        #[cfg(any(test, feature = "test-support"))]
+        if Arc::strong_count(&symbols) > 1 {
+            work_counters::OWNED_SYMBOL_COPIES.with(|count| count.set(count.get() + 1));
+        }
+        Ok((Arc::unwrap_or_clone(symbols), changed))
+    }
+
+    /// Borrow the immutable cached table without copying every symbol string.
+    pub fn extract_symbols_shared(&mut self, path: &Path) -> Result<Arc<Vec<Symbol>>, AftError> {
+        self.extract_symbols_shared_inner(path)
+            .map(|(symbols, _, _)| symbols)
+    }
+
     fn extract_symbols_shared_inner(
         &mut self,
         path: &Path,
-        read: impl Fn(&Path) -> std::io::Result<String>,
     ) -> Result<(Arc<Vec<Symbol>>, bool, bool), AftError> {
         // Bound contention retries without growing the stack. The last attempt
         // bypasses the symbol-cache snapshot and parses one coherent source read.
@@ -2168,7 +2197,7 @@ impl FileParser {
                 }
             }
 
-            let source = read(path).map_err(|e| AftError::FileNotFound {
+            let source = read_source(path).map_err(|e| AftError::FileNotFound {
                 path: format!("{}: {}", path.display(), e),
             })?;
             let stamp = stamp.and_then(|stamp| stamp.unchanged_after(path));

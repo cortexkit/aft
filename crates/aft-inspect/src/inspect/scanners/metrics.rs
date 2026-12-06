@@ -276,9 +276,8 @@ fn symbol_count(
         }
         FileParser::with_symbol_cache_generation(job.symbol_cache.clone(), Some(generation?))
             .with_dynamic_languages(dynamic)
-            .extract_symbols_shared_with_reader(path, read_symbol_source)
+            .count_symbols_with_reader(path, read_symbol_source)
             .ok()
-            .map(|symbols| symbols.len())
     };
     match deadline {
         Some(deadline) => aft_base::work_deadline::run(deadline, parse).ok().flatten(),
@@ -640,7 +639,7 @@ mod tests {
         fs::write(&warm, "export function alpha() {}\n").unwrap();
         let mut job = metrics_job(root, vec![warm]);
         let memo = Tier1FileMemo::default();
-        let scan = |job, deadline| {
+        let scan = |job: &InspectJob, deadline: Instant| {
             run_metrics_scan_with_memo(job, &memo, Some(deadline))
                 .outcome
                 .unwrap()
@@ -663,6 +662,10 @@ mod tests {
         assert_eq!(expired["symbols_complete"], false);
         assert_eq!(expired["complete"], false);
         assert_eq!(expired["skipped_files"][0]["file"], "cold.ts");
+        assert_eq!(
+            expired["skipped_files"][0]["reason"],
+            "analysis did not finish"
+        );
 
         let retry = scan(&job, time_left());
         assert_eq!(retry["symbols"], 3);
