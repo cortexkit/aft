@@ -44,13 +44,21 @@ macro_rules! shell_oom_priority {
 #[cfg(target_os = "linux")]
 pub(crate) use shell_oom_priority;
 
-/// Bash and zsh capture pipeline statuses in the shell that ran the pipeline,
-/// but that shell also runs the user's command, so it never sees an artifact
-/// path: a command that changed a path variable or a helper could otherwise
-/// steer the status write to any file. The outer POSIX shell keeps every path,
-/// hands the payload shell only a write descriptor, validates what came back
-/// and publishes it. Plain POSIX sh has no per-segment status array and runs
-/// the original command unchanged.
+/// Bash and zsh keep per-segment pipeline statuses only in the shell that ran
+/// the pipeline, which is also the shell running the user's command. So the
+/// command runs as that shell's own `-c` script, byte for byte, after a
+/// one-line prefix on the same line that sets an EXIT trap to report the
+/// statuses. Nothing is added after the command: text appended there could be
+/// absorbed by a trailing backslash or pipe or an unterminated heredoc and
+/// become part of the command.
+///
+/// The payload shell never sees an artifact path, only a descriptor to an
+/// unlinked staging file. The command can rewrite variables or helpers, and
+/// it can make its shell report well-formed but false statuses (the only
+/// effect is a wrong note about a segment), but it cannot choose where the
+/// report is written. The outer POSIX shell keeps every path, validates what
+/// came back and publishes it. Plain POSIX sh has no per-segment status array
+/// and runs the original command unchanged.
 #[cfg(unix)]
 pub(crate) const PAYLOAD_WRAPPER: &[u8] = concat!(
     r#"#!/bin/sh
@@ -72,6 +80,22 @@ pipeline_path_is_safe() {
   [ -d "$pipeline_dir" ] && [ ! -L "$pipeline_dir" ] &&
     [ ! -L "$pipeline_status_path" ] &&
     { [ ! -e "$pipeline_status_path" ] || [ -f "$pipeline_status_path" ]; }
+}
+# Staging files are opened once with <>, which neither truncates nor waits on
+# a FIFO, and checked through the open descriptor before it is used. True when
+# descriptor $2 is a regular file, the same file path $1 names, and $1 is not
+# a symlink, so a file swapped in before the open is refused and one swapped
+# in after it is never written. On macOS, /dev/fd/N reports another device,
+# so -ef fails there and the inode numbers are compared instead.
+fd_is_regular_file_at() {
+  [ ! -L "$1" ] && [ -f "/dev/fd/$2" ] || return
+  [ "$1" -ef "/dev/fd/$2" ] && return
+  fd_inode=$(ls -diL -- "/dev/fd/$2" 2>/dev/null) &&
+    path_inode=$(ls -di -- "$1" 2>/dev/null) || return
+  fd_inode=${fd_inode#"${fd_inode%%[0-9]*}"}
+  path_inode=${path_inode#"${path_inode%%[0-9]*}"}
+  fd_inode=${fd_inode%%[!0-9]*}
+  [ -n "$fd_inode" ] && [ "$fd_inode" = "${path_inode%%[!0-9]*}" ]
 }
 publish_pipeline_status() {
   pipeline_path_is_safe || return
@@ -96,48 +120,55 @@ publish_pipeline_status() {
   done
   [ -n "$text" ] && [ -z "$line" ] || return
   publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
-  if [ ! -L "$publish_tmp" ] && printf '%s' "$text" > "$publish_tmp" && pipeline_path_is_safe; then
+  if { fd_is_regular_file_at "$publish_tmp" 7 && printf '%s' "$text" >&7; } 7<>"$publish_tmp" &&
+    pipeline_path_is_safe; then
     mv -f -- "$publish_tmp" "$pipeline_status_path" && return
   fi
   rm -f -- "$publish_tmp"
 }
 run_captured_pipeline() {
   # The payload shell runs the user's command, which can rewrite any variable
-  # or define functions named like our helpers. So it gets only a write
-  # descriptor to an already-unlinked staging file and never a path: the most
-  # it can do is write bad data, which publish_pipeline_status rejects. The
-  # descriptor is also closed around the command itself; some shells keep a
-  # saved copy the command could reach, but that copy points at the same file.
+  # or define functions named like our helpers, so it gets descriptor 5 on an
+  # already-unlinked staging file and never a path. Its prefix moves that
+  # descriptor to a high number a command is unlikely to use (19 in bash; in
+  # zsh, which cannot name descriptors above 9, the first free one from 10)
+  # and has the EXIT trap write the statuses there. A shell cannot mark the
+  # descriptor close-on-exec, so the command's children inherit it; it is a
+  # regular file, so it cannot hold a wait open the way a pipe would. Junk
+  # written to it fails validation below. A command that sets or clears its
+  # own EXIT trap, or execs another program, simply publishes nothing.
   rm -f -- "$capture_path" || return
   ran_payload=yes
-  # eval keeps the shell's command-by-command parsing (shopt, aliases). Its
-  # last line records the exit code and per-segment statuses as positional
-  # parameters; if eval itself fails, exit with its status and write nothing.
-  "$shell" -c '{
-  eval "$1"
-} 5>&-
-builtin set -- "$?" "$@"
-builtin test "$1" = 0 || builtin exit "$1"
-builtin shift
-builtin printf "%s\n" "${@:2}" 2>/dev/null >&5
-builtin exit "$1"' "$shell" "shift
-$command
-builtin set -- \"\$?\" \"\${${status_array}[@]}\"" 3>&- 4>&- 6<&-
+  "$shell" -c "$capture_prefix$command" "$shell" 3>&- 4>&- 6<&-
   code=$?
   publish_pipeline_status 5>&- 2>/dev/null
 }
+# The trap first saves the status array, since every later command resets it.
+# It writes only while the descriptor is still an empty regular file, so a
+# command that reused the number for its own non-empty file or a pipe gets
+# nothing added, and `|| builtin :` keeps a failed write from tripping set -e.
+# A shell's exit status is not changed by its EXIT trap.
 case "$pipeline_shell" in
-  bash) status_array=PIPESTATUS ;;
-  zsh) status_array=pipestatus ;;
-  *) status_array= ;;
+  bash)
+    capture_prefix='exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; '
+    ;;
+  zsh)
+    capture_prefix='exec {__aft_status_fd}>&5 5>&-; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; '
+    ;;
+  *) capture_prefix= ;;
 esac
 ran_payload=no
-if [ -n "$status_array" ] && [ -n "$pipeline_status_path" ]; then
+if [ -n "$capture_prefix" ] && [ -n "$pipeline_status_path" ]; then
   pipeline_dir=${pipeline_status_path%/*}
   if pipeline_path_is_safe &&
-    capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null) &&
-    [ ! -L "$capture_path" ]; then
-    run_captured_pipeline 5>"$capture_path" 6<"$capture_path"
+    capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null); then
+    # Descriptor 5 is the payload's write end; 6 is a separate open with its
+    # own offset, so the validator reads from the start.
+    {
+      fd_is_regular_file_at "$capture_path" 5 &&
+        fd_is_regular_file_at "$capture_path" 6 &&
+        run_captured_pipeline
+    } 5<>"$capture_path" 6<>"$capture_path"
     if [ "$ran_payload" = no ]; then
       rm -f -- "$capture_path"
     fi
