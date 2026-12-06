@@ -106,7 +106,14 @@ fn scan_with_read_exemption(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
-    scan_at_depth(command, Some(&project_root), Some(cwd), read_exemption, 0)
+    scan_at_depth(
+        command,
+        Some(&project_root),
+        Some(cwd),
+        read_exemption,
+        0,
+        false,
+    )
 }
 
 fn scan_at_depth(
@@ -115,6 +122,7 @@ fn scan_at_depth(
     mut scan_cwd: Option<PathBuf>,
     read_exemption: Option<ReadExemption<'_>>,
     depth: usize,
+    input_tail: bool,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -124,7 +132,7 @@ fn scan_at_depth(
     };
 
     let root = tree.root_node();
-    let Some(readable) = super::readability::check(root, command) else {
+    let Some(readable) = super::readability::check(root, command, input_tail) else {
         return vec![parse_failed_ask(true)];
     };
     let mut command_nodes = Vec::new();
@@ -162,6 +170,18 @@ fn scan_at_depth(
     let mut directory_stack = Vec::new();
     for node in command_nodes {
         let mut parts = command_parts(command, node);
+        // The modeled input word is needed to validate a launcher's arity,
+        // but the user only wrote the command prefix that precedes it.
+        let omitted = if input_tail
+            && node.end_byte() == command.len()
+            && parts
+                .last()
+                .is_some_and(|part| super::indirect::is_input_word(&part.text))
+        {
+            parts.pop()
+        } else {
+            None
+        };
         if parts.is_empty() {
             continue;
         }
@@ -268,6 +288,14 @@ fn scan_at_depth(
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
         let raw = source(command, node);
+        let raw = if let Some(prefix) = omitted
+            .as_ref()
+            .and_then(|part| raw.strip_suffix(&part.text))
+        {
+            prefix.trim_end().to_owned()
+        } else {
+            raw
+        };
         let canonical = super::indirect::normalized_words(&tokens);
         let first = node
             .child_by_field_name("name")
@@ -280,7 +308,14 @@ fn scan_at_depth(
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
             let cwd = script.same_directory.then(|| scan_cwd.clone()).flatten();
-            for ask in scan_at_depth(&script.code, local_project, cwd, read_exemption, depth + 1) {
+            for ask in scan_at_depth(
+                &script.code,
+                local_project,
+                cwd,
+                read_exemption,
+                depth + 1,
+                script.input_tail,
+            ) {
                 if ask.unreadable {
                     return vec![parse_failed_ask(true)];
                 }

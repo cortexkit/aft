@@ -10,10 +10,7 @@ fn assert_scanned(cases: &[&str]) {
             asks.iter().any(|ask| ask.unreadable)
                 || !asks.iter().any(|ask| {
                     ask.kind == PermissionKind::Bash
-                        && ask.patterns.iter().any(|pattern| {
-                            pattern == "git status"
-                                || pattern.starts_with("git status ${AFT_LAUNCHER_ARGUMENTS")
-                        })
+                        && ask.patterns.iter().any(|pattern| pattern == "git status")
                 })
         })
         .collect();
@@ -201,7 +198,7 @@ fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
         (r#"command git status "$data""#, r#"git status "$data""#),
         (
             r#"xargs -n "$count" git status "$data""#,
-            r#"git status "$data" ${AFT_LAUNCHER_ARGUMENTS[@]}"#,
+            r#"git status "$data""#,
         ),
         (r#"watch -x git status "$data""#, r#"git status "$data""#),
     ] {
@@ -337,10 +334,7 @@ fn remote_paths_only_produce_bash_rule_targets() {
     ] {
         let asks = scan_with_project_root(&command, cwd, cwd);
         assert!(
-            asks.iter().any(|ask| ask.patterns.iter().any(|pattern| {
-                pattern == &code
-                    || pattern.starts_with(&format!("{code} ${{AFT_LAUNCHER_ARGUMENTS"))
-            })),
+            asks.iter().any(|ask| ask.patterns == [code.as_str()]),
             "{asks:?}"
         );
         assert!(
@@ -357,6 +351,25 @@ fn remote_paths_only_produce_bash_rule_targets() {
             .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
         "{local:?}"
     );
+}
+
+#[test]
+fn input_placeholder_is_internal_to_launcher_analysis() {
+    let cwd = Path::new(".");
+    let asks = scan_with_project_root("xargs timeout 4 grep foo", cwd, cwd);
+    assert!(
+        asks.iter().any(|ask| ask.patterns == ["grep foo"]),
+        "{asks:?}"
+    );
+    assert!(
+        asks.iter()
+            .flat_map(|ask| &ask.patterns)
+            .all(|pattern| !pattern.contains("AFT_LAUNCHER_ARGUMENT")),
+        "{asks:?}"
+    );
+    let genuine = "grep foo ${AFT_LAUNCHER_ARGUMENTS[@]}";
+    let asks = scan_with_project_root(genuine, cwd, cwd);
+    assert!(asks.iter().any(|ask| ask.patterns == [genuine]), "{asks:?}");
 }
 
 /// Passes when the hidden `git status` reaches the rules as its own pattern, or
@@ -503,7 +516,7 @@ fn review_ssh_print_config_runs_match_exec() {
     assert_unreadable(&["ssh -G -F /dev/stdin example.invalid"]);
 }
 
-/// procps-ng 4 `watch -q` takes a cycle count.
+/// Recent versions of `watch` take a cycle count after `-q`.
 #[test]
 fn review_watch_equexit_takes_a_value() {
     assert_hidden_command_is_not_missed(&["watch -q 1 'git status'"]);

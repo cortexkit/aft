@@ -46,17 +46,19 @@ impl Readable {
 
 struct Checker<'a> {
     source: &'a str,
+    input_tail: bool,
     functions: HashSet<&'a str>,
     unstable: HashSet<String>,
     readable: Readable,
 }
 
-pub(super) fn check(root: Node<'_>, source: &str) -> Option<Readable> {
+pub(super) fn check(root: Node<'_>, source: &str, input_tail: bool) -> Option<Readable> {
     if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
         return None;
     }
     let mut checker = Checker {
         source,
+        input_tail,
         functions: HashSet::new(),
         unstable: HashSet::new(),
         readable: Readable::default(),

@@ -31,8 +31,8 @@ pub(in super::super) fn integer(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() && (!raw.starts_with('0') || b < b'8'))
 }
 
-// These variables are maintained by both supported Bash generations unless
-// unset or shadowed. UID/EUID can retain non-numeric inherited values.
+// Bash 3.2 and 5.2 maintain these variables unless unset or shadowed.
+// UID/EUID can retain non-numeric inherited values in both versions.
 fn shell_integer(var: &str) -> bool {
     matches!(var, "SECONDS" | "RANDOM" | "LINENO" | "PPID")
 }

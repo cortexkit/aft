@@ -6,6 +6,7 @@ pub(super) struct Word {
     pub raw: String,
     literal: Option<String>,
     scalar: bool,
+    pub input_placeholder: bool,
 }
 
 impl Word {
@@ -21,6 +22,7 @@ impl Word {
             raw: raw.to_owned(),
             scalar: scalar || literal.is_some(),
             literal,
+            input_placeholder: false,
         }
     }
 

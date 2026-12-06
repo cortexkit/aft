@@ -215,6 +215,7 @@ impl Checker<'_> {
                         code: action,
                         same_directory: false,
                         remote: false,
+                        input_tail: false,
                     }],
                 );
                 state.values.clear();
@@ -286,7 +287,12 @@ impl Checker<'_> {
             args.iter()
                 .map(|arg| indirect_word::scalar_word(self.source, *arg)),
         );
-        let result = indirect::inspect(&raw, scalar, true);
+        let passes_input_tail = self.input_tail
+            && args.last().is_some_and(|arg| {
+                arg.end_byte() == self.source.len()
+                    && indirect::is_input_word(text(*arg, self.source))
+            });
+        let result = indirect::inspect(&raw, scalar, true, passes_input_tail);
         if result.unreadable {
             return None;
         }

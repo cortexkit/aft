@@ -18,6 +18,7 @@ pub(super) struct Script {
     pub code: String,
     pub same_directory: bool,
     pub remote: bool,
+    pub input_tail: bool,
 }
 
 type Words<'a> = &'a [Word];
@@ -25,12 +26,17 @@ type Known<T> = Result<T, ()>;
 
 impl Delegation {
     fn code(&mut self, code: String, same_directory: bool) {
+        self.code_with_tail(code, same_directory, false);
+    }
+
+    fn code_with_tail(&mut self, code: String, same_directory: bool, input_tail: bool) {
         // Empty actions and empty shell programs execute nothing.
         if !code.trim_matches([' ', '\t', '\n']).is_empty() {
             self.scripts.push(Script {
                 code,
                 same_directory,
                 remote: false,
+                input_tail,
             });
         }
     }
@@ -46,7 +52,11 @@ impl Delegation {
                 .map(|word| word.as_deref().map_or_else(|| word.raw.clone(), quote))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.code(code, same_directory);
+            self.code_with_tail(
+                code,
+                same_directory,
+                args.last().is_some_and(|word| word.input_placeholder),
+            );
         }
         Ok(())
     }
@@ -69,6 +79,7 @@ pub(super) fn inspect(
     raw: &[String],
     scalar: impl Iterator<Item = bool>,
     nested: bool,
+    input_tail: bool,
 ) -> Delegation {
     let mut result = Delegation::default();
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
@@ -88,11 +99,14 @@ pub(super) fn inspect(
             _ => return result,
         },
     };
-    let args: Vec<_> = raw[1..]
+    let mut args: Vec<_> = raw[1..]
         .iter()
         .zip(scalar.skip(1))
         .map(|(raw, scalar)| Word::from_raw(raw, scalar))
         .collect();
+    if let Some(last) = args.last_mut().filter(|_| input_tail) {
+        last.input_placeholder = true;
+    }
     result.unreadable |= inspect_launcher(name, &head, &args, &mut result).is_err();
     result
 }
@@ -736,12 +750,21 @@ fn fixed_prefix<'a>(args: Words<'a>, marker: &str) -> Known<Words<'a>> {
     }
 }
 
+const SPLIT_INPUT: &str = "${AFT_LAUNCHER_ARGUMENTS[@]}";
+const SCALAR_INPUT: &str = "\"$AFT_LAUNCHER_ARGUMENT\"";
+
+pub(super) fn is_input_word(raw: &str) -> bool {
+    matches!(raw, SPLIT_INPUT | SCALAR_INPUT)
+}
+
 fn input_word(multiple: bool) -> Word {
-    if multiple {
-        Word::from_raw("${AFT_LAUNCHER_ARGUMENTS[@]}", false)
+    let mut word = if multiple {
+        Word::from_raw(SPLIT_INPUT, false)
     } else {
-        Word::from_raw("\"$AFT_LAUNCHER_ARGUMENT\"", true)
-    }
+        Word::from_raw(SCALAR_INPUT, true)
+    };
+    word.input_placeholder = true;
+    word
 }
 
 fn replace_tail(args: Words<'_>, marker: &str, multiple: bool) -> Known<Vec<Word>> {
@@ -869,9 +892,10 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
         target.push(input_word(true));
         result.argv(&target, same_directory)?;
     } else {
-        result.code(
-            format!("{} ${{AFT_LAUNCHER_ARGUMENTS[@]}}", join(args)?),
+        result.code_with_tail(
+            format!("{} {SPLIT_INPUT}", join(args)?),
             same_directory,
+            true,
         );
     }
     let mut explicit_hosts = flags
