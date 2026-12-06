@@ -6473,16 +6473,6 @@ mod tests {
         let mut selected = request.clone();
         selected["params"]["tools"] = json!(kept);
         let narrowed = catalog(selected, &[], false).unwrap();
-        let expected: Vec<_> = head["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|tool| kept.contains(&tool["name"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            serde_json::to_vec(&narrowed["tools"]).unwrap(),
-            serde_json::to_vec(&expected).unwrap(),
-        );
 
         let disabled: Vec<_> = names(&head)
             .into_iter()
@@ -6497,6 +6487,10 @@ mod tests {
         assert_eq!(
             names(&restricted).into_iter().collect::<BTreeSet<_>>(),
             kept.map(str::to_owned).into_iter().collect(),
+        );
+        assert_eq!(
+            description(&narrowed, "bash"),
+            description(&restricted, "bash")
         );
         let text = description(&restricted, "bash");
         assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), aft_zoom. When a list is cut,"));
@@ -6587,6 +6581,51 @@ mod tests {
         assert!(description(&reply, "outline").contains(
             "zoom with `callgraph:true` gives one-level forward calls-out; use callgraph only for reverse callers or multi-level traces."
         ));
+    }
+
+    #[test]
+    fn singleton_catalog_descriptions_name_only_the_selected_tool() {
+        let mut unresolved = Vec::new();
+        for mut request in [
+            preset_request("head"),
+            preset_request("worker"),
+            model_request("head", "gpt-5.5"),
+            model_request("head", "claude-opus-5-5"),
+        ] {
+            let full = catalog(request.clone(), &[], true).unwrap();
+            for name in names(&full) {
+                request["params"]["tools"] = json!([name]);
+                let selected = catalog(request.clone(), &[], true).unwrap();
+                assert_eq!(names(&selected), [name.clone()]);
+                unresolved.extend(
+                    unresolved_references(&selected)
+                        .into_iter()
+                        .map(|reference| format!("{} {reference}", request["preset"])),
+                );
+            }
+        }
+        assert!(unresolved.is_empty(), "{}", unresolved.join("\n"));
+    }
+
+    #[test]
+    fn paired_catalog_descriptions_keep_the_other_tool_under_its_served_name() {
+        for (mut request, outline, zoom) in [
+            (preset_request("worker"), "outline", "zoom"),
+            (model_request("head", "gpt-5.5"), "aft_outline", "aft_zoom"),
+        ] {
+            request["params"]["tools"] = json!([outline, zoom]);
+            let paired = catalog(request.clone(), &[], true).unwrap();
+            let text = description(&paired, outline);
+            assert!(
+                text.contains(&format!("specific sections with {zoom}.")),
+                "{text}"
+            );
+            assert_eq!(unresolved_references(&paired), Vec::<String>::new());
+
+            request["params"]["tools"] = json!([outline, zoom, "grep"]);
+            request["params"]["direct"] = json!([outline, zoom]);
+            assert_eq!(catalog(request, &[], true).unwrap(), paired);
+        }
     }
 
     /// Descriptions also name tools by their bare name, in two reference
@@ -7528,6 +7567,51 @@ mod tests {
             let text = serde_json::to_string(&reply).unwrap();
             assert!(!text.contains("hashline"), "{body}");
         }
+    }
+
+    #[test]
+    fn narrowed_hashline_edit_keeps_its_schema_and_names_only_served_tag_sources() {
+        let head = HeadSettings {
+            hashline: true,
+            ..HeadSettings::UNCONFIGURED
+        };
+        let mut body = model_request("head", "claude-opus-5-5");
+        let render = |body| {
+            let (request, preset) = validate_catalog_request(body).unwrap();
+            catalog_for_route(
+                request,
+                preset,
+                &[],
+                true,
+                (false, false),
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
+                head,
+            )
+            .unwrap()
+        };
+        let full = render(body.clone()).answer;
+        body["params"]["tools"] = json!(["edit"]);
+        let only_edit = render(body.clone());
+        assert!(only_edit.registration.unwrap().effective());
+        assert_eq!(
+            tool(&only_edit.answer, "edit")["schema_digest"],
+            tool(&full, "edit")["schema_digest"]
+        );
+        let text = description(&only_edit.answer, "edit");
+        assert!(!text.contains("mint hashline tags"), "{text}");
+        assert!(unresolved_references(&only_edit.answer).is_empty());
+
+        body["params"]["tools"] = json!(["edit", "read"]);
+        let paired = render(body.clone()).answer;
+        let text = description(&paired, "edit");
+        assert!(text.contains("Only `read` mint hashline tags."), "{text}");
+        assert!(!text.contains("`grep`"), "{text}");
+        assert!(unresolved_references(&paired).is_empty());
+
+        body["params"]["tools"] = json!(["edit", "read", "bash", "grep"]);
+        body["params"]["direct"] = json!(["edit", "read"]);
+        assert_eq!(render(body).answer, paired);
     }
 
     #[test]
