@@ -1164,8 +1164,10 @@ async fn a_write_after_a_scope_close_relays_the_daemons_typed_refusal() {
 /// route is closed once, after both.
 #[tokio::test]
 async fn overlapping_writes_for_one_session_keep_their_shared_route_until_both_finish() {
+    let release_first = Arc::new(tokio::sync::Notify::new());
     let daemon = fake_daemon(DaemonScript {
         hold_first_request: true,
+        held_reply_release: Some(release_first.clone()),
         ..DaemonScript::default()
     })
     .await;
@@ -1178,9 +1180,11 @@ async fn overlapping_writes_for_one_session_keep_their_shared_route_until_both_f
         while daemon.requests().is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        transport
+        let result = transport
             .plexus("/p", "ses-overlap", Some(&selector), body())
-            .await
+            .await;
+        release_first.notify_one();
+        result
     };
     let (first, second) = tokio::join!(first, second);
     assert!(second.is_ok(), "{second:?}");
@@ -1204,19 +1208,10 @@ async fn overlapping_writes_for_one_session_keep_their_shared_route_until_both_f
 /// asserted here. The fake daemon delays each refusal by more than the
 /// deadline in real time, so the test also shows that real elapsed time no
 /// longer decides the outcome.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_retried_scope_refusal_that_outlasts_the_deadline_keeps_its_code() {
     const DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
-    // A paused clock still jumps to the next timer whenever the runtime has
-    // nothing to run, which includes waiting on a socket. A running blocking
-    // task stops those jumps (see `tokio::time::pause`), so the clock moves
-    // only through `advance` below. A real-time watchdog releases the clock
-    // even if a missing daemon reply prevents the notice from arriving;
-    // dropping `_release`, also on a panic, releases it sooner.
-    let (_release, held) = std::sync::mpsc::channel::<()>();
-    let _hold_clock = tokio::task::spawn_blocking(move || {
-        let _ = held.recv_timeout(std::time::Duration::from_secs(5));
-    });
+    let mut clock = ManualSocketClock::new();
     for code in ["scope_not_synced", "scope_changed"] {
         let daemon = fake_daemon(DaemonScript {
             refuse_scoped_opens: Some(code.to_string()),
@@ -1225,7 +1220,7 @@ async fn a_retried_scope_refusal_that_outlasts_the_deadline_keeps_its_code() {
             ..DaemonScript::default()
         })
         .await;
-        let consumer = daemon.consumer().await;
+        let consumer = clock.wait(daemon.consumer()).await;
         let mut announced = consumer.control_pushes(8);
         let transport = SubcRelayTransport::with_consumer(consumer, Some(DEADLINE));
         let expire = async {
@@ -1237,14 +1232,14 @@ async fn a_retried_scope_refusal_that_outlasts_the_deadline_keeps_its_code() {
                 tokio::time::advance(DEADLINE).await;
             }
         };
-        let ((reply, _), ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(
-                relay_stamped(&transport, "ses-scope-retried", "nonce-retried"),
-                expire
-            )
-        })
-        .await
-        .expect("the scoped refusal and its notice must both arrive");
+        let ((reply, _), ()) = clock
+            .wait(async {
+                tokio::join!(
+                    relay_stamped(&transport, "ses-scope-retried", "nonce-retried"),
+                    expire
+                )
+            })
+            .await;
         assert!(!reply.ok, "{code}");
         assert_eq!(reply.data["refusal_code"], code, "{:?}", reply.data);
         assert_eq!(reply.data["retryable"], true, "{code}");
@@ -2236,22 +2231,17 @@ pub(crate) async fn fake_daemon_holding_first_request() -> FakeDaemon {
     .await
 }
 
-pub(crate) async fn fake_daemon_with_delayed_read_reply(
+pub(crate) async fn fake_daemon_with_gated_read_reply(
     reply: Value,
-    delay: Duration,
-) -> (FakeDaemon, Arc<tokio::sync::Notify>) {
-    let received = Arc::new(tokio::sync::Notify::new());
-    let notify = received.clone();
+) -> (FakeDaemon, Arc<FirstReplyPause>) {
+    let pause = Arc::new(FirstReplyPause::default());
     let daemon = fake_daemon(DaemonScript {
-        reply: Some(Arc::new(move |_, _| {
-            notify.notify_one();
-            reply.clone()
-        })),
-        request_reply_delay: Some(delay),
+        reply: Some(Arc::new(move |_, _| reply.clone())),
+        first_reply_pause: Some(pause.clone()),
         ..Default::default()
     })
     .await;
-    (daemon, received)
+    (daemon, pause)
 }
 
 #[tokio::test]
@@ -2369,6 +2359,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_the_consumer_slot
         transport: daemon.transport().await,
     };
     let slot = relay.transport.consumer.lock().await;
+    tokio::time::pause();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         relay.reserve_bot(
@@ -2401,6 +2392,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_a_route_lease() {
         transport: daemon.transport().await,
     };
     let holders = relay.transport.leases.holders.lock().await;
+    tokio::time::pause();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         relay.reserve_bot(
@@ -2412,6 +2404,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_a_route_lease() {
         ),
     )
     .await;
+    tokio::time::resume();
     drop(holders);
     let refusal = result
         .expect("the reservation deadline must bound route-lease contention")
@@ -2444,22 +2437,31 @@ async fn published_sdk_reservation_deadline_during_open_retains_cleanup_ownershi
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        relay.reserve_bot(
-            "/project",
-            "open-deadline",
-            &delegating_stamp(),
-            github_call(json!({"op":"bot_request"})),
-            tokio::time::Instant::now() + Duration::from_millis(100),
-        ),
-    )
-    .await;
-    pause.resume.notify_one();
-    let refusal = result
-        .expect("the reservation deadline must bound a successful open still in flight")
+    let mut clock = ManualSocketClock::new();
+    let budget = Duration::from_millis(100);
+    let stamp = delegating_stamp();
+    let result = relay.reserve_bot(
+        "/project",
+        "open-deadline",
+        &stamp,
+        github_call(json!({"op":"bot_request"})),
+        tokio::time::Instant::now() + budget,
+    );
+    tokio::pin!(result);
+    clock.wait(async {
+        tokio::select! {
+            _ = pause.acquired.notified() => {},
+            _ = &mut result => panic!("reservation finished before a route open reached the daemon"),
+        }
+    }).await;
+    tokio::time::advance(budget + Duration::from_millis(1)).await;
+    let refusal = clock
+        .wait(&mut result)
+        .await
         .err()
         .expect("the paused open must not produce a reservation before the deadline");
+    pause.resume.notify_one();
+    drop(clock);
     assert_eq!(refusal.reason, "reservation_timeout");
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -2540,28 +2542,35 @@ async fn never_issued_bot_ticket_is_unknown_before_serving_or_authority() {
 #[tokio::test]
 async fn governed_write_reply_budget_starts_at_send_and_outlasts_preflight() {
     assert_eq!(WRITE_REPLY_TIMEOUT, Duration::from_secs(160));
-    // Scale 160 s to 800 ms: the 450 ms reply represents 90 s and also
-    // outlasts the remaining preparation budget.
+    let pause = Arc::new(FirstReplyPause::default());
     let daemon = fake_daemon(DaemonScript {
-        request_reply_delay: Some(Duration::from_millis(450)),
+        first_reply_pause: Some(pause.clone()),
         ..Default::default()
     })
     .await;
     let mut transport = daemon.transport().await;
+    let mut clock = ManualSocketClock::new();
     transport.write_reply_timeout = Duration::from_millis(800);
-    let slot = transport
-        .reserve_scoped(
+    let slot = clock
+        .wait(transport.reserve_scoped(
             "/project",
             "slow-write",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request", "request_nonce":"slow-once"})),
             tokio::time::Instant::now() + Duration::from_millis(500),
-        )
+        ))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let response = slot.send().unwrap().response().await;
+    tokio::time::advance(Duration::from_millis(400)).await;
+    let queued = slot.send().unwrap();
+    clock.wait(pause.received.notified()).await;
+    // At 850 ms, both preflight and a reply budget started at reservation
+    // would have expired. The write has only waited 450 ms since send.
+    tokio::time::advance(Duration::from_millis(450)).await;
+    pause.release.notify_one();
+    let response = clock.wait(queued.response()).await;
     assert!(response.is_ok(), "{response:?}");
+    drop(clock);
     assert_eq!(
         daemon.requests().len(),
         1,
@@ -2576,29 +2585,39 @@ async fn governed_write_reply_budget_starts_at_send_and_outlasts_preflight() {
 
 #[tokio::test]
 async fn governed_write_reply_after_lease_budget_is_still_unknown_without_resending() {
+    let pause = Arc::new(FirstReplyPause::default());
     let daemon = fake_daemon(DaemonScript {
-        request_reply_delay: Some(Duration::from_millis(900)),
+        first_reply_pause: Some(pause.clone()),
         ..Default::default()
     })
     .await;
     let mut transport = daemon.transport().await;
-    transport.write_reply_timeout = Duration::from_millis(600);
-    let slot = transport
-        .reserve_scoped(
+    let mut clock = ManualSocketClock::new();
+    let reply_budget = Duration::from_millis(600);
+    transport.write_reply_timeout = reply_budget;
+    let slot = clock
+        .wait(transport.reserve_scoped(
             "/project",
             "late-write",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request", "request_nonce":"late-once"})),
             tokio::time::Instant::now() + Duration::from_millis(500),
-        )
+        ))
         .await
         .unwrap();
-    let response = slot.send().unwrap().response().await;
+    let queued = slot.send().unwrap();
+    clock.wait(pause.received.notified()).await;
+    // Expire the reply budget only after the daemon has seen the write, and
+    // make the daemon wait until after the timeout to attempt its reply.
+    tokio::time::advance(reply_budget + Duration::from_millis(1)).await;
+    let response = clock.wait(queued.response()).await;
     assert!(
         matches!(response, Err(crate::gh_shim_speech::partner::QueuedResponseError::Unknown(ref cause)) if cause == "reply_timeout"),
         "{response:?}"
     );
-    assert_eq!(daemon.requests().len(), 1);
+    pause.release.notify_one();
+    clock.wait(pause.attempted.notified()).await;
+    drop(clock);
     tokio::time::timeout(Duration::from_secs(30), async {
         while !transport.leases.holders.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2606,6 +2625,7 @@ async fn governed_write_reply_after_lease_budget_is_still_unknown_without_resend
     })
     .await
     .expect("timeout must release the lease even when its failed connection is closed");
+    assert_eq!(daemon.requests().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2675,22 +2695,38 @@ async fn pre_send_unreachable_retry_is_bounded_and_preserves_refusals() {
 async fn warming_reservation_is_a_retryable_pre_send_outage_not_a_binding_refusal() {
     let daemon = fake_daemon(DaemonScript {
         refuse_scoped_opens: Some("module_warming".into()),
+        announce_scoped_refusals: true,
         ..Default::default()
     })
     .await;
-    let transport = daemon
-        .transport_with_deadline(Some(Duration::from_millis(40)))
+    let mut clock = ManualSocketClock::new();
+    let consumer = clock.wait(daemon.consumer()).await;
+    let mut announced = consumer.control_pushes(8);
+    let open_budget = Duration::from_millis(40);
+    let transport = SubcRelayTransport::with_consumer(consumer, Some(open_budget));
+    let stamp = delegating_stamp();
+    let (result, ()) = clock
+        .wait(async {
+            tokio::join!(
+                transport.reserve_scoped(
+                    "/project",
+                    "warming",
+                    &stamp,
+                    github_call(json!({"op":"bot_request","request_nonce":"not-sent"})),
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                ),
+                async {
+                    let push = announced
+                        .recv()
+                        .await
+                        .expect("daemon must acknowledge the warming refusal");
+                    assert_eq!(push.op, "test.route_open_refused");
+                    tokio::time::advance(open_budget).await;
+                }
+            )
+        })
         .await;
-    let error = match transport
-        .reserve_scoped(
-            "/project",
-            "warming",
-            &delegating_stamp(),
-            github_call(json!({"op":"bot_request","request_nonce":"not-sent"})),
-            tokio::time::Instant::now() + Duration::from_secs(1),
-        )
-        .await
-    {
+    let error = match result {
         Ok(_) => panic!("warming cannot admit a write"),
         Err(error) => error,
     };
@@ -2741,17 +2777,17 @@ async fn pre_send_retry_never_outlives_the_overall_preflight_deadline() {
 async fn a_long_reply_budget_does_not_allow_enqueue_after_preflight_expires() {
     let daemon = fake_daemon(DaemonScript::default()).await;
     let transport = daemon.transport().await;
-    let slot = transport
-        .reserve_scoped(
+    let mut clock = ManualSocketClock::new();
+    let slot = clock
+        .wait(transport.reserve_scoped(
             "/project",
             "expired-before-send",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"never-enqueued"})),
             tokio::time::Instant::now() + Duration::from_secs(1),
-        )
+        ))
         .await
         .unwrap();
-    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(2)).await;
     let error = slot
         .send()
@@ -2769,14 +2805,15 @@ async fn real_route_open_policy_refusal_never_acquires_the_outage_retry_marker()
     })
     .await;
     let transport = daemon.transport().await;
-    let error = transport
-        .reserve_scoped(
+    let mut clock = ManualSocketClock::new();
+    let error = clock
+        .wait(transport.reserve_scoped(
             "/project",
             "policy-refused",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"denied"})),
             tokio::time::Instant::now() + Duration::from_secs(1),
-        )
+        ))
         .await
         .err()
         .unwrap();
