@@ -229,7 +229,9 @@ fn payload_status_trap_keeps_exit_status_and_yields_to_command_traps() {
             // An explicit exit leaves the statuses of the last pipeline that
             // ran; production capture is limited to single pipelines.
             ("false | true\nexit 7", Some("1\n0\n"), true),
-            ("kill -TERM $$", None, true),
+            // The outer /bin/sh (dash) reports a child killed by a signal
+            // ("Terminated") whether or not statuses are captured.
+            ("kill -TERM $$", None, false),
             // Bash reports the killed segment with process ids on stderr.
             ("true | sh -c 'kill -9 $$'", Some("0\n137\n"), false),
             ("false | true\nexec /bin/sh -c 'exit 3'", None, true),
