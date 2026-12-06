@@ -603,12 +603,16 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 &params.env,
             )
         };
-        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_names(
+        let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
+            launch_names.as_ref().map(|_| &params.env),
+        );
+        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
             analysis_command,
             ctx,
             analysis_workdir,
             req.session(),
             launch_names.as_ref(),
+            safe_locale,
         )
     } else {
         Vec::new()

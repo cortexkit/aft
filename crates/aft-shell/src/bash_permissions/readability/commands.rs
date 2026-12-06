@@ -1,8 +1,10 @@
-use super::super::{executable_case::basename, heredoc_args, indirect, indirect_word};
-use super::words::{path_head, simple_name};
+use super::super::{executable_case::basename, heredoc_args, indirect, indirect_word, locale};
+use super::words::{name_operand, path_head, simple_name};
 use super::{
-    children, fields, fixed, integer, name, protected_assignment, text, Checker, State, Value,
+    checked_value, children, fields, fixed, integer, name, protected_assignment,
+    requires_checked_value, text, Checker, State, Value,
 };
+use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Clone, Copy)]
@@ -29,12 +31,19 @@ impl Checker<'_> {
         };
         if target.kind() != "variable_name"
             || !name(var)
-            || protected
+            || (protected && !requires_checked_value(var))
             || !children(node).any(|n| n.kind() == "=")
         {
             return None;
         }
         let value = node.child_by_field_name("value");
+        if requires_checked_value(var) {
+            let literal = fixed(value?, self.source)?;
+            checked_value(var, &literal).then_some(())?;
+            if var == "CARGO_TARGET_DIR" {
+                self.cargo_target(node, assignment, literal)?;
+            }
+        }
         let proven = if let Some(value) = value {
             self.word(value, state, local)?;
             if self.value_is_integer(value, state) {
@@ -113,6 +122,13 @@ impl Checker<'_> {
                 } else {
                     Assignment::Local
                 };
+                if unexport
+                    && arg
+                        .child_by_field_name("name")
+                        .is_some_and(|name| locale::is_locale_name(text(name, self.source)))
+                {
+                    return None;
+                }
                 self.assignment(arg, state, assignment, local)?;
             } else if !(unexport
                 && fixed(arg, self.source)
@@ -131,10 +147,13 @@ impl Checker<'_> {
     ) -> Option<()> {
         for arg in args {
             let arg = fixed(arg, self.source)?;
-            if !name(&arg) {
+            let variable = name_operand(&arg)?;
+            // Removing a higher-priority setting can expose a locale that
+            // was shadowed when the shell was launched.
+            if locale::is_locale_name(variable) {
                 return None;
             }
-            state.values.remove(&arg);
+            state.values.remove(variable);
         }
         Some(())
     }
@@ -151,6 +170,22 @@ impl Checker<'_> {
                     .bytes()
                     .all(|b| !b.is_ascii_whitespace() && !b"*?[".contains(&b))))
         .then(|| value.clone())
+    }
+
+    fn cargo_target(&mut self, node: Node<'_>, assignment: Assignment, path: String) -> Option<()> {
+        let at = if Path::new(&path).is_relative() && matches!(assignment, Assignment::Inline { .. })
+        {
+            let command = node.parent()?;
+            let head = fixed(command.child_by_field_name("name")?, self.source)?;
+            if basename(&head) != "cargo" || self.functions.contains(head.as_str()) {
+                return None;
+            }
+            Some(command.byte_range())
+        } else {
+            None
+        };
+        self.readable.write_dirs.push((path, at));
+        Some(())
     }
 
     pub(super) fn command(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
@@ -204,6 +239,11 @@ impl Checker<'_> {
             args.push(arg);
         }
         self.readable.heads.insert(node.id(), head.clone());
+        self.may_change_cwd |= self.functions.contains(head.as_str())
+            || matches!(
+                head.as_str(),
+                "cd" | "pushd" | "popd" | "source" | "." | "trap" | "command"
+            );
 
         // An explicit path invokes a program, not the similarly named Bash builtin.
         match head.as_str() {
@@ -291,6 +331,9 @@ impl Checker<'_> {
                 }
                 state.values.clear();
             }
+            "wait" => wait_names(&args, self.source, |name| {
+                self.protected_local_write(name, true)
+            })?,
             "printf" => {
                 if let Some(arg) = args.first() {
                     let format = fixed(*arg, self.source);
@@ -345,6 +388,11 @@ impl Checker<'_> {
             .chain(args.iter().map(|arg| {
                 let raw = text(*arg, self.source);
                 self.bound(*arg, state)
+                    .filter(|value| {
+                        value
+                            .split_once('=')
+                            .is_none_or(|(name, _)| !requires_checked_value(name))
+                    })
                     .map_or_else(|| raw.to_owned(), |value| indirect::quote(&value))
             }))
             .collect();
@@ -368,13 +416,21 @@ impl Checker<'_> {
             return None;
         }
         if !result.scripts.is_empty() {
+            self.may_change_cwd = true;
             self.readable.delegated.insert(node.id(), result.scripts);
         }
         if !result.code_files.is_empty() {
+            self.may_change_cwd = true;
             self.readable
                 .code_files
                 .insert(node.id(), result.code_files);
         }
+        self.readable
+            .write_dirs
+            .extend(result.write_dirs.into_iter().map(|path| {
+                let at = Path::new(&path).is_relative().then(|| node.byte_range());
+                (path, at)
+            }));
         Some(())
     }
 
@@ -390,10 +446,14 @@ impl Checker<'_> {
         } else {
             args
         };
+        if args.len() == 2 && fixed(args[0], self.source).is_none() {
+            // A dynamic unary operator could select the variable-name test.
+            name_operand(&fixed(args[1], self.source)?)?;
+        }
         for pair in args.windows(2) {
             if fixed(pair[0], self.source).is_some_and(|arg| arg == "-v" || arg == "-R") {
                 let target = fixed(pair[1], self.source)?;
-                name(&target).then_some(())?;
+                name_operand(&target)?;
             }
         }
         Some(())
@@ -433,7 +493,7 @@ impl Checker<'_> {
                 .is_some_and(|op| matches!(text(op, self.source), "-v" | "-R"))
         {
             let arg = children(node).find(|arg| arg.is_named() && arg.kind() != "test_operator")?;
-            name(&fixed(arg, self.source)?).then_some(())?;
+            name_operand(&fixed(arg, self.source)?)?;
         }
         for child in children(node) {
             match child.kind() {
@@ -505,10 +565,39 @@ fn read_names(args: &[Node<'_>], source: &str, protected: impl Fn(&str) -> bool)
         } else {
             options = false;
             has_destination = true;
-            if !name(&value) || protected(&value) {
+            if protected(name_operand(&value)?) {
                 return None;
             }
         }
     }
     Some(has_destination)
+}
+
+fn wait_names(args: &[Node<'_>], source: &str, protected: impl Fn(&str) -> bool) -> Option<()> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = fixed(*arg, source)?;
+        if value == "--" || !value.starts_with('-') || value == "-" {
+            break;
+        }
+        for (index, flag) in value[1..].char_indices() {
+            match flag {
+                'f' | 'n' => {}
+                'p' => {
+                    let attached = &value[index + 2..];
+                    let target = if attached.is_empty() {
+                        fixed(*args.next()?, source)?
+                    } else {
+                        attached.to_owned()
+                    };
+                    if protected(name_operand(&target)?) {
+                        return None;
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(())
 }

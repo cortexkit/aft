@@ -27,6 +27,17 @@ pub(super) fn name(text: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Builtins can interpret the text inside brackets as Bash arithmetic, even
+/// when the entire argument was shell-quoted. Accept only constant indices.
+pub(super) fn name_operand(text: &str) -> Option<&str> {
+    let variable = match text.split_once('[') {
+        Some((variable, index)) if super::integer(index.strip_suffix(']')?) => variable,
+        Some(_) => return None,
+        None => text,
+    };
+    name(variable).then_some(variable)
+}
+
 pub(super) fn simple_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     let raw = text(node, source);
     let raw = raw

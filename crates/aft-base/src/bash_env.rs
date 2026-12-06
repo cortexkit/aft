@@ -123,11 +123,14 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
 // Shell text can set these without selecting a program, script, library or
 // configuration file. This is separate from the policy for environment maps.
 const INERT_SHELL_ENV_NAMES: &[&str] = &[
+    "AFT_TEST_REQUIRE_RUST_ANALYZER",
     "CI",
+    "COLUMNS",
     "NO_COLOR",
     "FORCE_COLOR",
+    "HUSKY",
+    "PYTHONUNBUFFERED",
     "TERM",
-    "LANG",
     "TZ",
     "RUST_LOG",
     "RUST_BACKTRACE",
@@ -293,7 +296,7 @@ pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
     // Product policy explicitly permits PATH changes in shell text: rules
     // name the command as typed, not the copy found through PATH.
     if matches_name(key, "PATH")
-        || matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &["LC_"], case_sensitive)
+        || matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &[], case_sensitive)
         || ["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
             .iter()
             .any(|name| matches_name(key, name))

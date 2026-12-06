@@ -21,6 +21,8 @@ mod indirect;
 #[cfg(test)]
 mod indirect_tests;
 mod indirect_word;
+pub(crate) mod locale;
+mod path_resolution;
 mod readability;
 #[cfg(test)]
 mod readability_tests;

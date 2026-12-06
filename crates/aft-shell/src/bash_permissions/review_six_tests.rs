@@ -23,6 +23,7 @@ fn review_six_shell_locale_requires_safe_literal_values() {
         "read LANG",
         "unset LC_CTYPE",
         "env -u LC_ALL echo fixture",
+        "export -n LC_ALL=C; echo fixture",
     ] {
         assert!(unreadable(line), "{line}");
     }
@@ -88,6 +89,7 @@ fn review_six_variable_name_subscripts_are_not_arithmetic() {
         "unset 'slot[index]'",
         "[[ -v 'slot[index]' ]]",
         "test -v 'slot[index]'",
+        "test \"$operator\" 'slot[index]'",
         "let 'slot[index]=1'",
         "getopts n 'slot[index]'",
     ] {
@@ -122,9 +124,14 @@ fn review_six_code_files_check_stream_ancestors_before_following_links() {
         "make -f descriptor",
         "bash loop",
     ] {
-        assert!(scan(line, dir.path()).iter().any(|ask| ask.unreadable), "{line}");
+        assert!(
+            scan(line, dir.path()).iter().any(|ask| ask.unreadable),
+            "{line}"
+        );
     }
-    assert!(scan("bash ordinary", dir.path()).iter().all(|ask| !ask.unreadable));
+    assert!(scan("bash ordinary", dir.path())
+        .iter()
+        .all(|ask| !ask.unreadable));
 }
 
 #[test]
@@ -162,7 +169,11 @@ fn review_six_cargo_output_directory_gets_write_policy() {
         "env CARGO_TARGET_DIR=target/fixture cargo build",
     ] {
         let asks = scan(line, cwd);
-        assert!(asks.iter().all(|ask| !ask.unreadable && ask.kind != PermissionKind::ExternalDirectory), "{line}: {asks:?}");
+        assert!(
+            asks.iter()
+                .all(|ask| !ask.unreadable && ask.kind != PermissionKind::ExternalDirectory),
+            "{line}: {asks:?}"
+        );
     }
     for line in [
         "CARGO_TARGET_DIR=../out cargo build",
@@ -173,7 +184,13 @@ fn review_six_cargo_output_directory_gets_write_policy() {
     ] {
         let asks = scan(line, cwd);
         assert!(asks.iter().all(|ask| !ask.unreadable), "{line}: {asks:?}");
-        assert!(asks.iter().any(|ask| ask.kind == PermissionKind::ExternalDirectory), "{line}: {asks:?}");
+        assert!(
+            asks.iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
+            "{line}: {asks:?}"
+        );
     }
     assert!(unreadable("CARGO_TARGET_DIR=\"$dest\" cargo build"));
+    assert!(unreadable("export CARGO_TARGET_DIR=target/fixture; cd ..; cargo build"));
+    assert!(unreadable("env CARGO_TARGET_DIR=target/fixture bash -c 'cargo build'"));
 }

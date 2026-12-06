@@ -1,6 +1,8 @@
 //! Only shell syntax the permission scanner can account for is readable.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::Path;
 
 use tree_sitter::Node;
 
@@ -37,6 +39,7 @@ pub(super) struct Readable {
     code_files: HashMap<usize, Vec<super::indirect::CodeFile>>,
     cwd_effects: HashSet<usize>,
     may_change_exports: bool,
+    write_dirs: Vec<(String, Option<Range<usize>>)>,
 }
 
 impl Readable {
@@ -53,7 +56,11 @@ impl Readable {
     }
 
     pub(super) fn needs_code_cwd(&self) -> bool {
-        !self.code_files.is_empty() || !self.delegated.is_empty()
+        !self.code_files.is_empty() || !self.delegated.is_empty() || !self.write_dirs.is_empty()
+    }
+
+    pub(super) fn write_dirs(&self) -> &[(String, Option<Range<usize>>)] {
+        &self.write_dirs
     }
 
     pub(super) fn unknown_cwd_effect(&self, node: Node<'_>) -> bool {
@@ -68,6 +75,7 @@ struct Checker<'a> {
     launch_names: Option<&'a HashSet<String>>,
     functions: HashSet<&'a str>,
     unstable: HashSet<String>,
+    may_change_cwd: bool,
     readable: Readable,
 }
 
@@ -100,10 +108,23 @@ pub(super) fn check(
             launch_names,
             functions: HashSet::new(),
             unstable: HashSet::new(),
+            may_change_cwd: false,
             readable: Readable::default(),
         };
         checker.gather(root);
         checker.statement(root, &mut State::default(), false)?;
+        // A persistent relative environment path is resolved when Cargo
+        // starts, not when the shell makes the assignment. A delegated
+        // program can use a directory the outer scanner cannot establish.
+        if checker.may_change_cwd
+            && checker
+                .readable
+                .write_dirs
+                .iter()
+                .any(|(path, at)| at.is_none() && Path::new(path).is_relative())
+        {
+            return None;
+        }
         Some(checker.readable)
     };
     let readable = classify(launch_names)?;
@@ -495,8 +516,23 @@ impl<'a> Checker<'a> {
 }
 
 pub(super) fn protected_assignment(name: &str) -> bool {
-    SHELL_CONTROL_NAMES.contains(&name)
+    requires_checked_value(name)
+        || SHELL_CONTROL_NAMES.contains(&name)
         || aft_base::bash_env::is_code_bearing_shell_name(name, false)
+}
+
+pub(super) fn requires_checked_value(name: &str) -> bool {
+    super::locale::is_locale_name(name)
+        || matches!(name, "GIT_PAGER" | "GIT_EDITOR" | "CARGO_TARGET_DIR")
+}
+
+pub(super) fn checked_value(name: &str, value: &str) -> bool {
+    match name {
+        "GIT_PAGER" => value == "cat",
+        "GIT_EDITOR" => matches!(value, "true" | ":"),
+        "CARGO_TARGET_DIR" => !value.is_empty() && !value.contains('\0'),
+        _ => super::locale::safe_literal(value),
+    }
 }
 
 // These variables can change shell behavior or expansion without being exported.
@@ -556,7 +592,8 @@ const SHELL_CONTROL_NAMES: &[&str] = &[
 
 impl Checker<'_> {
     fn protected_local_write(&self, name: &str, case_sensitive: bool) -> bool {
-        SHELL_CONTROL_NAMES.contains(&name)
+        requires_checked_value(name)
+            || SHELL_CONTROL_NAMES.contains(&name)
             || self.launch_names.is_none_or(|names| names.contains(name))
                 && aft_base::bash_env::is_code_bearing_shell_name(name, case_sensitive)
     }

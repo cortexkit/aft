@@ -20,6 +20,7 @@ pub(super) const MAX_DEPTH: usize = 12;
 pub(super) struct Delegation {
     pub scripts: Vec<Script>,
     pub code_files: Vec<CodeFile>,
+    pub write_dirs: Vec<String>,
     pub unreadable: bool,
 }
 
@@ -48,11 +49,7 @@ impl CodeFile {
         } else {
             return false;
         };
-        // Check before resolving symlinks: a descriptor under /dev or /proc
-        // may resolve to an ordinary file during inspection, but not at launch.
-        let stream = |path: &Path| path.starts_with("/dev") || path.starts_with("/proc");
-        !stream(&super::normalize_path(&absolute))
-            && !std::fs::canonicalize(&absolute).is_ok_and(|path| stream(&path))
+        super::path_resolution::resolve(&absolute, true).is_some()
     }
 }
 
@@ -614,7 +611,7 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
                     .or_else(|| arg.scalar_prefix())
                     .is_some_and(|value| value.contains('='))
             }) {
-                environment_assignment(args.first().ok_or(())?)?;
+                environment_assignment(args.first().ok_or(())?, result, false)?;
                 if !args.first().is_some_and(scalar_assignment) {
                     return Err(());
                 }
@@ -653,14 +650,28 @@ fn scalar_assignment(arg: &Word) -> bool {
         .is_some_and(assignment)
 }
 
-fn environment_assignment(arg: &Word) -> Known<()> {
+fn environment_assignment(arg: &Word, result: &mut Delegation, relative: bool) -> Known<()> {
     let (name, _) = arg
         .as_deref()
         .or_else(|| arg.scalar_prefix())
         .ok_or(())?
         .split_once('=')
         .ok_or(())?;
-    if super::readability::protected_assignment(name) {
+    if super::readability::requires_checked_value(name) {
+        let (_, value) = arg
+            .as_deref()
+            .and_then(|literal| literal.split_once('='))
+            .ok_or(())?;
+        if !super::readability::checked_value(name, value) {
+            return Err(());
+        }
+        if name == "CARGO_TARGET_DIR" {
+            if !relative && !Path::new(value).is_absolute() {
+                return Err(());
+            }
+            result.write_dirs.push(value.to_owned());
+        }
+    } else if super::readability::protected_assignment(name) {
         return Err(());
     }
     Ok(())
@@ -688,6 +699,11 @@ fn env(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     )?;
     if help(&flags) {
         return Ok(());
+    }
+    if flags.iter().any(|(flag, name)| {
+        matches!(*flag, "u" | "unset") && name.is_none_or(super::locale::is_locale_name)
+    }) {
+        return Err(());
     }
     let mut injected = Vec::new();
     for (flag, value) in &flags {
@@ -719,15 +735,21 @@ fn env(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     if args.first().and_then(Word::as_deref) == Some("-") {
         args = &args[1..];
     }
-    while args
-        .first()
-        .and_then(|arg| arg.as_deref().or_else(|| arg.scalar_prefix()))
-        .is_some_and(|arg| arg.contains('='))
-    {
-        environment_assignment(args.first().ok_or(())?)?;
-        args = &args[1..];
+    let assignments = args
+        .iter()
+        .take_while(|arg| {
+            arg.as_deref()
+                .or_else(|| arg.scalar_prefix())
+                .is_some_and(|arg| arg.contains('='))
+        })
+        .count();
+    let (assignments, args) = args.split_at(assignments);
+    let same_directory = !has(&flags, "C") && !has(&flags, "chdir");
+    let relative = same_directory && word(args, 0).is_ok_and(|head| basename(head) == "cargo");
+    for arg in assignments {
+        environment_assignment(arg, result, relative)?;
     }
-    result.argv(args, !has(&flags, "C") && !has(&flags, "chdir"))
+    result.argv(args, same_directory)
 }
 
 fn find(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {

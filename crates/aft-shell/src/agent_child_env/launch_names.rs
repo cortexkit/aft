@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::Path;
 
 use super::{
@@ -75,6 +76,29 @@ pub(crate) fn bounded_bash_names(
     Some(names)
 }
 
+/// Determine whether the initial shell locale can change ASCII tokenization.
+/// An override replaces the inherited value even when the override is empty.
+pub fn bash_launch_locale_is_safe(overrides: Option<&HashMap<String, String>>) -> bool {
+    launch_locale_is_safe(|name| {
+        overrides
+            .and_then(|env| env.get(name))
+            .map(OsString::from)
+            .or_else(|| std::env::var_os(name))
+    })
+}
+
+fn launch_locale_is_safe(mut value: impl FnMut(&str) -> Option<OsString>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(|name| value(name))
+        .find(|value| !value.is_empty())
+        .is_none_or(|value| {
+            value
+                .to_str()
+                .is_some_and(crate::bash_permissions::locale::safe_literal)
+        })
+}
+
 const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     // Shell/PTY defaults and sandboxed_child_environment's path and temp pins.
     "HOME",
@@ -102,6 +126,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     "AFT_GH_WORKER_WRITE_POLICY",
     "GIT_CONFIG_COUNT",
     // Worker test budgets, process scope and sandbox toolchain setup.
+    super::worker_shell::PATH_MARKER,
     NEXT_TEST_THREADS_ENV,
     RUST_TEST_THREADS_ENV,
     crate::bash_background::registry::LINUX_SCOPE_ENV,
@@ -120,6 +145,24 @@ mod tests {
     fn review_six_worker_shims_marker_is_in_the_launch_set() {
         let names = bounded_bash_names(Path::new("/bin/bash"), [], &HashMap::new()).unwrap();
         assert!(names.contains("AFT_WORKER_SHIMS_DIR"));
+    }
+
+    #[test]
+    fn launch_env_locale_uses_nonempty_values_in_shell_precedence() {
+        for (locale, expected) in [
+            ([None, None, None], true),
+            ([Some(""), Some(""), None], true),
+            ([None, Some(""), Some("zh_TW.Big5")], false),
+            ([Some(""), Some("ja_JP.SJIS"), Some("en_US.UTF-8")], false),
+            ([None, Some("C"), Some("zh_TW.Big5")], true),
+            ([Some("fr_FR.uTf8"), Some("zh_TW.Big5"), None], true),
+        ] {
+            let env = HashMap::from_iter(["LC_ALL", "LC_CTYPE", "LANG"].into_iter().zip(locale));
+            assert_eq!(
+                launch_locale_is_safe(|name| env[name].map(OsString::from)),
+                expected
+            );
+        }
     }
 
     #[test]

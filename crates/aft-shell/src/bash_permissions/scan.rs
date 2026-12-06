@@ -83,21 +83,33 @@ pub fn scan_with_cwd_for_session(
     cwd: &Path,
     session_id: &str,
 ) -> Vec<PermissionAsk> {
-    scan_with_cwd_for_session_and_launch_names(command, ctx, cwd, session_id, None)
+    scan_with_cwd_for_session_and_launch_env(
+        command,
+        ctx,
+        cwd,
+        session_id,
+        None,
+        crate::agent_child_env::bash_launch_locale_is_safe(None),
+    )
 }
 
 /// Also classify local assignments using a set that includes every name the
-/// launched shell may inherit. Pass `None` if the environment is unknown.
-pub fn scan_with_cwd_for_session_and_launch_names(
+/// launched shell may inherit. Pass `None` if the names are unknown. An
+/// unsafe launch encoding makes the line unreadable without parsing it.
+pub fn scan_with_cwd_for_session_and_launch_env(
     command: &str,
     ctx: &dyn PermissionScanHost,
     cwd: &Path,
     session_id: &str,
     launch_names: Option<&HashSet<String>>,
+    safe_locale: bool,
 ) -> Vec<PermissionAsk> {
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
+    if !safe_locale {
+        return vec![parse_failed_ask(true)];
+    }
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
     scan_with_syntax_and_case(
@@ -116,6 +128,9 @@ pub fn scan_with_project_root(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
+    if !crate::agent_child_env::bash_launch_locale_is_safe(None) {
+        return vec![parse_failed_ask(true)];
+    }
     scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
 }
 
@@ -249,6 +264,30 @@ fn scan_at_depth(
         );
     }
 
+    let mut asks = Vec::new();
+    let mut seen = HashSet::new();
+    for (path, at) in readable.write_dirs() {
+        let path = Path::new(path);
+        let absolute = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            let cwd = match at {
+                Some(at) => code_cwds.get(at).and_then(|cwd| cwd.as_deref()),
+                None => scan_cwd.as_deref(),
+            };
+            let Some(cwd) = cwd else {
+                return vec![parse_failed_ask(true)];
+            };
+            cwd.join(path)
+        };
+        let Some(resolved) = super::path_resolution::resolve(&absolute, false) else {
+            return vec![parse_failed_ask(true)];
+        };
+        if let Some(project_root) = local_project {
+            push_external_path(&mut asks, &mut seen, project_root, &resolved, None);
+        }
+    }
+
     // Fail-closed: tree-sitter parsed successfully but found NO `command`
     // nodes, yet the input has visible content. This happens for shapes
     // that have side effects without invoking a command word, e.g.:
@@ -265,11 +304,10 @@ fn scan_at_depth(
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
-        return vec![parse_failed_ask(false)];
+        asks.push(parse_failed_ask(false));
+        return asks;
     }
 
-    let mut asks = Vec::new();
-    let mut seen = HashSet::new();
     // Unknown directory changes must not resolve later paths against a stale base.
     let initially_known_cwd = scan_cwd.is_some();
     let mut unknown_cwd = false;
