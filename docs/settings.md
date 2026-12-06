@@ -392,7 +392,7 @@ Most project files to embed for semantic search (default 20000): a limit on embe
 
 ## search.rerank
 
-Optional cross-encoder reranking of aft_search results. Default off.
+Reranking of the top aft_search results. The default is Local AI Engine ('synapse') under CortexKit and 'off' in standalone mode.
 
 ## search.rerank.backend
 

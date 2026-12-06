@@ -1421,6 +1421,9 @@ impl SynapseState {
         let mut last_error = None;
         for attempt in 0..MAX_CALL_ATTEMPTS {
             match self.ensure_route().await {
+                // A successful catalog read already answered whether Synapse
+                // can serve this call. Retrying would delay keyword fallback.
+                Err(error @ SynapseEmbeddingError::CapabilityUnavailable(_)) => return Err(error),
                 Err(error) => last_error = Some(error),
                 Ok(connection) => {
                     // Do not hold the connection-slot lock across a request. The
