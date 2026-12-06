@@ -4061,7 +4061,11 @@ mod deferred_semantic_search_tests {
             "tool_call",
             serde_json::json!({"name": "edit", "arguments": {}}),
         );
-        let prefixed_tool = request("t", "tool_call");
+        let prefixed_tool = request(
+            "t",
+            "tool_call",
+            serde_json::json!({"name": "aft_edit", "arguments": {}}),
+        );
         let outline_tool = request(
             "t",
             "tool_call",
