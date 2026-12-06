@@ -59,6 +59,35 @@ fn modeled_assignments_and_builtins() {
 }
 
 #[test]
+fn unsetting_protected_names_remains_readable() {
+    assert_readable(&["unset RUSTC_WRAPPER; printf '%s' marker", "unset ENV"]);
+}
+
+#[test]
+fn read_destinations_use_shell_name_case() {
+    assert_readable(&["read -r env <<< marker"]);
+    assert_unreadable("read -r ENV <<< marker", Path::new("."));
+}
+
+#[test]
+fn child_environment_names_fold_only_on_windows() {
+    let commands = [
+        "env=marker printf '%s' marker",
+        "env env=marker printf '%s' marker",
+        "sudo env=marker printf '%s' marker",
+        "export env=marker; printf '%s' marker",
+    ];
+    if cfg!(windows) {
+        for command in commands {
+            assert_unreadable(command, Path::new("."));
+        }
+    } else {
+        assert_readable(&commands);
+    }
+    assert_readable(&["env=marker; printf '%s' \"$env\""]);
+}
+
+#[test]
 fn modeled_integer_sources_and_expressions() {
     assert_readable(&[
         "n=2; echo \"$((n+1))\"; ((n > 0)); [[ n -ne 3 ]]",
