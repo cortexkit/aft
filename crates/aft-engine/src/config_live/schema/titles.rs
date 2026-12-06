@@ -149,6 +149,11 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "storage.cache_dir: default" => Some("Default location"),
         "storage.cache_dir: main_disk" => Some("Storage folder"),
         "storage.cache_dir: dir" => Some("Separate folder"),
+        "edit_mode: default" => Some("Find and replace"),
+        "edit_mode: hashline" => Some("Tagged lines"),
+        "configure_warnings_delivery: toast" => Some("Pop-up notice"),
+        "configure_warnings_delivery: log" => Some("Log file only"),
+        "configure_warnings_delivery: chat" => Some("Message in the chat"),
         "storage.cache_dir: dir.path" => Some("Folder"),
         _ => None,
     }

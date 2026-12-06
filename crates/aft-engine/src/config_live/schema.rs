@@ -31,6 +31,7 @@ pub fn settings_declaration() -> Value {
     }
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
     declare(&mut schema, "", Some(&defaults::values()), "", false);
+    annotate_string_choices(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.
     schema
@@ -75,6 +76,41 @@ fn annotate_cache_dir(cache_dir: &mut Value) {
             path["title"] = json!(titles::title("storage.cache_dir: dir.path").unwrap());
             path["description"] =
                 json!("Absolute path of an existing folder. ~ means your home folder.");
+        }
+    }
+}
+
+fn annotate_string_choices(schema: &mut Value) {
+    // Titled string choices use the fleet shape: a string node whose `oneOf`
+    // branches are each exactly `{const, title}`. The accepted values,
+    // defaults and descriptions stay unchanged; the branches only name them.
+    for (name, consts) in [
+        ("edit_mode", &["default", "hashline"][..]),
+        ("configure_warnings_delivery", &["toast", "log", "chat"][..]),
+    ] {
+        let title_key = |value: &str| format!("{name}: {value}");
+        let branches = Value::Array(
+            consts
+                .iter()
+                .map(|value| {
+                    json!({
+                        "const": value,
+                        "title": titles::title(&title_key(value))
+                            .expect("string choice title"),
+                    })
+                })
+                .collect(),
+        );
+        let top = schema["properties"][name]
+            .as_object_mut()
+            .expect("string choice setting");
+        top.insert("oneOf".into(), branches.clone());
+        top.remove("enum");
+        let harness = &mut schema["properties"]["harnesses"]["patternProperties"][MAP_KEY]
+            ["properties"][name];
+        if let Some(harness) = harness.as_object_mut() {
+            harness.insert("oneOf".into(), branches);
+            harness.remove("enum");
         }
     }
 }
