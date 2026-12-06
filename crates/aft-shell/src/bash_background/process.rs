@@ -44,8 +44,13 @@ macro_rules! shell_oom_priority {
 #[cfg(target_os = "linux")]
 pub(crate) use shell_oom_priority;
 
-/// Bash and zsh capture pipeline statuses in the shell that ran the pipeline.
-/// Only the outer POSIX shell owns the artifact paths and publishes markers.
+/// Bash and zsh capture pipeline statuses in the shell that ran the pipeline,
+/// but that shell also runs the user's command, so it never sees an artifact
+/// path: a command that changed a path variable or a helper could otherwise
+/// steer the status write to any file. The outer POSIX shell keeps every path,
+/// hands the payload shell only a write descriptor, validates what came back
+/// and publishes it. Plain POSIX sh has no per-segment status array and runs
+/// the original command unchanged.
 #[cfg(unix)]
 pub(crate) const PAYLOAD_WRAPPER: &[u8] = concat!(
     r#"#!/bin/sh
@@ -72,7 +77,7 @@ publish_pipeline_status() {
   pipeline_path_is_safe || return
   # Read bytes so command substitution cannot silently strip untrusted NULs.
   # One extra byte lets us detect an oversized snapshot without reading it all.
-  octets=$(command -p od -An -v -tu1 -N 4097 <&6) || return
+  octets=$(od -An -v -tu1 -N 4097 <&6) || return
   bytes=0
   text= line=
   for octet in $octets; do
@@ -90,23 +95,32 @@ publish_pipeline_status() {
     esac
   done
   [ -n "$text" ] && [ -z "$line" ] || return
-  publish_tmp=$(command -p mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
+  publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
   if [ ! -L "$publish_tmp" ] && printf '%s' "$text" > "$publish_tmp" && pipeline_path_is_safe; then
-    command -p mv -f -- "$publish_tmp" "$pipeline_status_path" && return
+    mv -f -- "$publish_tmp" "$pipeline_status_path" && return
   fi
-  command -p rm -f -- "$publish_tmp"
+  rm -f -- "$publish_tmp"
 }
 run_captured_pipeline() {
-  # Give the child only a write descriptor to an unlinked file, never a path.
-  # Some shells expose saved copies of a closed descriptor to pipeline children.
-  # Even then, writes cannot redirect publication or change the file we publish.
-  command -p rm -f -- "$capture_path" || return
+  # The payload shell runs the user's command, which can rewrite any variable
+  # or define functions named like our helpers. So it gets only a write
+  # descriptor to an already-unlinked staging file and never a path: the most
+  # it can do is write bad data, which publish_pipeline_status rejects. The
+  # descriptor is also closed around the command itself; some shells keep a
+  # saved copy the command could reach, but that copy points at the same file.
+  rm -f -- "$capture_path" || return
   ran_payload=yes
+  # eval keeps the shell's command-by-command parsing (shopt, aliases). Its
+  # last line records the exit code and per-segment statuses as positional
+  # parameters; if eval itself fails, exit with its status and write nothing.
   "$shell" -c '{
   eval "$1"
 } 5>&-
+builtin set -- "$?" "$@"
+builtin test "$1" = 0 || builtin exit "$1"
+builtin shift
 builtin printf "%s\n" "${@:2}" 2>/dev/null >&5
-exit "$1"' "$shell" "shift
+builtin exit "$1"' "$shell" "shift
 $command
 builtin set -- \"\$?\" \"\${${status_array}[@]}\"" 3>&- 4>&- 6<&-
   code=$?
@@ -121,11 +135,11 @@ ran_payload=no
 if [ -n "$status_array" ] && [ -n "$pipeline_status_path" ]; then
   pipeline_dir=${pipeline_status_path%/*}
   if pipeline_path_is_safe &&
-    capture_path=$(command -p mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null) &&
+    capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null) &&
     [ ! -L "$capture_path" ]; then
     run_captured_pipeline 5>"$capture_path" 6<"$capture_path"
     if [ "$ran_payload" = no ]; then
-      command -p rm -f -- "$capture_path"
+      rm -f -- "$capture_path"
     fi
   fi
 fi
@@ -387,20 +401,44 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
     #[test]
     fn payload_status_ignores_shell_state() {
+        // The command shares the shell that captures pipeline statuses, so any
+        // variable or helper it can reach must not choose where the status is
+        // written. The victim file must stay untouched and no stray files appear.
         for (shell, kind) in pipeline_shells() {
-            for setup in [
-                "__aft_pipeline_status=''",
-                "unset __aft_pipeline_status",
-                "readonly __aft_status_tmp=''",
-                "unset __aft_status_tmp",
-                "readonly __aft_code=0 __aft_ps=''",
-                "mv() { return 1; }; rm() { return 1; }",
-            ] {
-                let temp = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let victim = temp.path().join("victim");
+            let v = victim.to_str().unwrap();
+            let setups = [
+                format!("__aft_pipeline_status='{v}'"),
+                format!("export __aft_pipeline_status='{v}'"),
+                format!("readonly __aft_pipeline_status='{v}'"),
+                format!("typeset -g __aft_pipeline_status='{v}'"),
+                format!("eval \"__aft_pipeline_status='{v}'\""),
+                "__aft_pipeline_status=''".to_string(),
+                "unset __aft_pipeline_status".to_string(),
+                format!("__aft_status_tmp='{v}'"),
+                format!("readonly __aft_status_tmp='{v}'"),
+                "readonly __aft_status_tmp=''".to_string(),
+                "unset __aft_status_tmp".to_string(),
+                "readonly __aft_code=0 __aft_ps=''".to_string(),
+                "mv() { return 1; }; rm() { return 1; }; printf() { return 1; }".to_string(),
+            ];
+            for setup in setups {
                 let status = temp.path().join("pipeline");
                 std::fs::write(&status, b"").unwrap();
+                std::fs::write(&victim, b"keep").unwrap();
                 let payload = format!("{setup}\nfalse | true");
                 let result = run_pipeline_payload(shell, kind, &payload, &status, temp.path());
                 assert!(result.status.success(), "{kind}: {setup}: {result:?}");
@@ -409,7 +447,85 @@ mod tests {
                     "1\n0\n",
                     "{kind}: {setup}"
                 );
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "{kind}: {setup}");
+                assert_eq!(
+                    dir_entries(temp.path()),
+                    ["exit", "failure", "pipeline", "victim"],
+                    "{kind}: {setup}"
+                );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_rejects_malformed_or_missing_snapshot() {
+        // A command can corrupt or skip the snapshot (here by shadowing the
+        // `builtin` helper, or by replacing the shell). Nothing is published
+        // then and the exit status stays authoritative.
+        for (shell, kind) in pipeline_shells() {
+            for (payload, code) in [
+                ("builtin() { command printf 'evil\\n'; }\nfalse | true", 0),
+                ("false | true\nexec /bin/sh -c 'exit 3'", 3),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let status = temp.path().join("pipeline");
+                std::fs::write(&status, b"").unwrap();
+                let result = run_pipeline_payload(shell, kind, payload, &status, temp.path());
+                assert_eq!(
+                    result.status.code(),
+                    Some(code),
+                    "{kind}: {payload}: {result:?}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join("exit")).unwrap(),
+                    code.to_string()
+                );
+                assert!(
+                    std::fs::read(&status).unwrap().is_empty(),
+                    "{kind}: {payload}"
+                );
+                assert_eq!(
+                    dir_entries(temp.path()),
+                    ["exit", "failure", "pipeline"],
+                    "{kind}: {payload}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_refuses_symlinked_status_paths() {
+        for (shell, kind) in pipeline_shells() {
+            // A status file that is a symlink is never written through or replaced.
+            let temp = tempfile::tempdir().unwrap();
+            let victim = temp.path().join("victim");
+            std::fs::write(&victim, b"keep").unwrap();
+            let status = temp.path().join("pipeline");
+            std::os::unix::fs::symlink(&victim, &status).unwrap();
+            let result = run_pipeline_payload(shell, kind, "false | true", &status, temp.path());
+            assert!(result.status.success(), "{kind}: {result:?}");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "{kind}");
+            assert!(std::fs::symlink_metadata(&status)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // Nor is anything staged inside an io folder reached through a symlink.
+            let real_dir = temp.path().join("real");
+            std::fs::create_dir(&real_dir).unwrap();
+            let linked_dir = temp.path().join("linked");
+            std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
+            let result = run_pipeline_payload(
+                shell,
+                kind,
+                "false | true",
+                &linked_dir.join("pipeline"),
+                temp.path(),
+            );
+            assert!(result.status.success(), "{kind}: {result:?}");
+            assert!(dir_entries(&real_dir).is_empty(), "{kind}");
         }
     }
 
