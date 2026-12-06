@@ -302,7 +302,7 @@ fn cut_below_floor_stops_without_retrying_error_floor() {
 #[test]
 fn door_stream_refusal_table_matches_published_contract() {
     let doc = include_str!(
-        "../../../aft/tests/fixtures/agent_data/session-door-stream-refusals-bbeca1a9.md"
+        "../../../aft/tests/fixtures/agent_data/session-door-stream-refusals-0adc0194.md"
     );
     let mut expected = Vec::new();
     for line in doc.lines().filter(|line| line.starts_with("| `")) {
@@ -319,7 +319,7 @@ fn door_stream_refusal_table_matches_published_contract() {
         };
         expected.push((code, methods, next));
     }
-    assert_eq!(expected.len(), 21);
+    assert_eq!(expected.len(), 20);
     let actual = STREAM_REFUSALS
         .iter()
         .map(|row| {
@@ -387,6 +387,112 @@ fn session_read_hub_and_legacy_refusals_survive_normalization() {
         assert_eq!(
             EngramDoor(Refusing(code)).cover("one").unwrap_err().code,
             "unavailable"
+        );
+    }
+}
+
+#[test]
+fn door_shared_refusal_table_matches_published_contract() {
+    let doc = include_str!(
+        "../../../aft/tests/fixtures/agent_data/session-door-shared-refusals-0adc0194.md"
+    );
+    let mut expected = Vec::new();
+    for line in doc.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<_> = line.split('|').map(str::trim).collect();
+        let code = cells[1].trim_matches('`').to_owned();
+        let next = if cells[3].starts_with("Retry") {
+            FailureClass::Retry
+        } else if cells[3].starts_with("Stop") {
+            FailureClass::Stop
+        } else {
+            panic!("unknown shared caller action {}", cells[3]);
+        };
+        expected.push((code, next));
+    }
+    assert_eq!(expected.len(), 2);
+    let actual = SHARED_REFUSALS
+        .iter()
+        .map(|row| (row.code.to_owned(), row.next))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    for row in SHARED_REFUSALS {
+        for method in [
+            "session.admit",
+            "session.cover",
+            "session.read",
+            "session.offsets",
+            "session.offsets_watch",
+        ] {
+            assert_eq!(
+                classify(method, row.code),
+                row.next,
+                "{method} / {}",
+                row.code
+            );
+        }
+    }
+}
+
+#[test]
+fn door_shared_refusals_apply_before_dispatch_on_every_session_method() {
+    struct Refusing(&'static str);
+    impl JsonDoorTransport for Refusing {
+        fn call(&self, _: &str, _: Value, _: std::time::Duration) -> Result<Value, DoorError> {
+            Err(DoorError {
+                code: self.0.into(),
+                detail: Value::Null,
+            })
+        }
+    }
+    for method in [
+        "session.admit",
+        "session.cover",
+        "session.read",
+        "session.offsets",
+        "session.offsets_watch",
+    ] {
+        assert_eq!(classify(method, "busy"), FailureClass::Retry, "{method}");
+        assert_eq!(
+            classify(method, "restore_recovery_pending"),
+            FailureClass::Stop,
+            "{method}"
+        );
+    }
+    // Shared pre-dispatch refusals ignore the method: cut calls stop or retry
+    // the same way instead of falling back to a retryable unknown code.
+    for method in ["cut.read", "cut.abort"] {
+        assert_eq!(classify(method, "busy"), FailureClass::Retry, "{method}");
+        assert_eq!(
+            classify(method, "restore_recovery_pending"),
+            FailureClass::Stop,
+            "{method}"
+        );
+    }
+    // Shared codes survive normalization on the session methods AFT calls
+    // rather than collapsing into `unavailable`.
+    for (code, expected) in [
+        ("busy", FailureClass::Retry),
+        ("restore_recovery_pending", FailureClass::Stop),
+    ] {
+        assert_eq!(classify("session.read", code), expected, "{code}");
+        assert_eq!(
+            EngramDoor(Refusing(code))
+                .read("one", 0, 1, Some("cut"))
+                .unwrap_err()
+                .code,
+            code
+        );
+        assert_eq!(classify("session.cover", code), expected, "{code}");
+        assert_eq!(
+            EngramDoor(Refusing(code)).cover("one").unwrap_err().code,
+            code
+        );
+        assert_eq!(
+            EngramDoor(Refusing(code))
+                .offsets("one")
+                .unwrap_err()
+                .code,
+            code
         );
     }
 }

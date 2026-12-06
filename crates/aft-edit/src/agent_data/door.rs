@@ -34,12 +34,13 @@ const ALL: &[&str] = &[
     "session.offsets_watch",
 ];
 const ADMIT: &[&str] = &["session.admit"];
+const ADMIT_COVER: &[&str] = &["session.admit", "session.cover"];
 const ADMIT_WATCH: &[&str] = &["session.admit", "session.offsets_watch"];
 const READ: &[&str] = &["session.read"];
 const ADMIT_READ: &[&str] = &["session.admit", "session.read"];
 const CLOUD: &[&str] = &["session.admit", "session.cover", "session.read"];
 
-/// The stream-method rows of engram's SESSION_WRITER_CONTRACT at bbeca1a9.
+/// The stream-method rows of engram's SESSION_WRITER_CONTRACT at 0adc0194.
 pub const STREAM_REFUSALS: &[StreamRefusal] = &[
     StreamRefusal {
         code: "invalid_request",
@@ -78,7 +79,7 @@ pub const STREAM_REFUSALS: &[StreamRefusal] = &[
     },
     StreamRefusal {
         code: "lease_acquiring",
-        methods: ADMIT,
+        methods: ADMIT_COVER,
         next: FailureClass::Retry,
     },
     StreamRefusal {
@@ -137,13 +138,32 @@ pub const STREAM_REFUSALS: &[StreamRefusal] = &[
         next: FailureClass::Stop,
     },
     StreamRefusal {
-        code: "verify_failed",
+        code: "cut_item_missing",
         methods: READ,
         next: FailureClass::Stop,
     },
-    StreamRefusal {
-        code: "cut_item_missing",
-        methods: READ,
+];
+
+/// Shared pre-dispatch refusals from engram's shared table at 0adc0194.
+/// Either code can arrive on any participant-door call before dispatch,
+/// including cut methods and the opening of `session.offsets_watch`, so the
+/// table carries no per-method list and `classify` consults it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedRefusal {
+    pub code: &'static str,
+    pub next: FailureClass,
+}
+
+/// Pre-dispatch rows that apply to every door method: `busy` retries after
+/// boot recovery, `restore_recovery_pending` stops until the operator
+/// repairs the restore and restarts Engram.
+pub const SHARED_REFUSALS: &[SharedRefusal] = &[
+    SharedRefusal {
+        code: "busy",
+        next: FailureClass::Retry,
+    },
+    SharedRefusal {
+        code: "restore_recovery_pending",
         next: FailureClass::Stop,
     },
 ];
@@ -153,10 +173,14 @@ fn legacy_read_refusal(method: &str, code: &str) -> bool {
     method == "session.read" && code == "not_found"
 }
 
-/// Unknown codes, including known codes on another method, are unavailable and
-/// retryable rather than an invented terminal refusal. Legacy read refusals are
-/// preserved separately from the current contract table.
+/// Unknown codes, including known stream codes on another method, are
+/// unavailable and retryable rather than an invented terminal refusal.
+/// Shared pre-dispatch refusals apply to every method; legacy read refusals
+/// are preserved separately from the current contract tables.
 pub fn classify(method: &str, code: &str) -> FailureClass {
+    if let Some(row) = SHARED_REFUSALS.iter().find(|row| row.code == code) {
+        return row.next;
+    }
     if legacy_read_refusal(method, code) {
         return FailureClass::Stop;
     }
@@ -168,7 +192,10 @@ pub fn classify(method: &str, code: &str) -> FailureClass {
 }
 
 fn normalize(method: &str, mut error: DoorError) -> DoorError {
-    if !legacy_read_refusal(method, &error.code)
+    if !SHARED_REFUSALS
+        .iter()
+        .any(|row| row.code == error.code)
+        && !legacy_read_refusal(method, &error.code)
         && !STREAM_REFUSALS
             .iter()
             .any(|row| row.code == error.code && row.methods.contains(&method))
