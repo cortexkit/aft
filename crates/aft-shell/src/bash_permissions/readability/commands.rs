@@ -1,0 +1,434 @@
+use super::super::{indirect, indirect_word};
+use super::words::{path_head, simple_name};
+use super::{
+    children, fields, fixed, integer, name, protected_assignment, text, Checker, State, Value,
+};
+use tree_sitter::Node;
+
+impl Checker<'_> {
+    pub(super) fn assignment(
+        &mut self,
+        node: Node<'_>,
+        state: &mut State,
+        ifs_read: bool,
+        persists: bool,
+        local: bool,
+    ) -> Option<()> {
+        let target = node.child_by_field_name("name")?;
+        let var = text(target, self.source);
+        if target.kind() != "variable_name"
+            || !name(var)
+            || protected_assignment(var) && !(ifs_read && var == "IFS")
+            || !children(node).any(|n| n.kind() == "=")
+        {
+            return None;
+        }
+        let value = node.child_by_field_name("value");
+        let proven = if let Some(value) = value {
+            self.word(value, state, local)?;
+            if self.value_is_integer(value, state) {
+                Some(Value::Integer)
+            } else {
+                fixed(value, self.source).map(Value::Literal)
+            }
+        } else {
+            Some(Value::Literal(String::new()))
+        };
+        if matches!(var, "RANDOM" | "SRANDOM")
+            && !match &proven {
+                Some(Value::Integer) => true,
+                Some(Value::Literal(value)) => integer(value),
+                None => false,
+            }
+        {
+            return None;
+        }
+        if persists {
+            state.values.remove(var);
+            if let Some(proven) = proven.filter(|_| {
+                !matches!(
+                    var,
+                    "SECONDS"
+                        | "RANDOM"
+                        | "SRANDOM"
+                        | "LINENO"
+                        | "PPID"
+                        | "UID"
+                        | "EUID"
+                        | "EPOCHSECONDS"
+                        | "BASHPID"
+                        | "FUNCNAME"
+                )
+            }) {
+                state.values.insert(var.to_owned(), proven);
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn declaration(
+        &mut self,
+        node: Node<'_>,
+        state: &mut State,
+        local: bool,
+    ) -> Option<()> {
+        let command = node.child(0)?.kind();
+        match command {
+            "export" => {}
+            "local" if local => {}
+            _ => return None,
+        }
+        let mut args = children(node).filter(Node::is_named).peekable();
+        let unexport = command == "export"
+            && args
+                .peek()
+                .is_some_and(|node| fixed(*node, self.source).as_deref() == Some("-n"));
+        if unexport {
+            args.next();
+        }
+        args.peek()?;
+        for arg in args {
+            if arg.kind() == "variable_assignment" {
+                if command == "local"
+                    && arg
+                        .child_by_field_name("value")
+                        .and_then(|n| fixed(n, self.source))
+                        .is_some_and(|value| value.starts_with('(') && value.ends_with(')'))
+                {
+                    return None;
+                }
+                self.assignment(arg, state, false, true, local)?;
+            } else if !(unexport
+                && fixed(arg, self.source)
+                    .is_some_and(|arg| name(&arg) && !protected_assignment(&arg)))
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn unset<'tree>(
+        &mut self,
+        args: impl Iterator<Item = Node<'tree>>,
+        state: &mut State,
+    ) -> Option<()> {
+        for arg in args {
+            let arg = fixed(arg, self.source)?;
+            if !name(&arg) || protected_assignment(&arg) {
+                return None;
+            }
+            state.values.remove(&arg);
+        }
+        Some(())
+    }
+
+    fn bound(&self, node: Node<'_>, state: &State) -> Option<String> {
+        let var = simple_name(node, self.source)?;
+        let Value::Literal(value) = state.values.get(var)? else {
+            return None;
+        };
+        let quoted = text(node, self.source).starts_with('"');
+        (!value.is_empty()
+            && (quoted
+                || value
+                    .bytes()
+                    .all(|b| !b.is_ascii_whitespace() && !b"*?[".contains(&b))))
+        .then(|| value.clone())
+    }
+
+    pub(super) fn command(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+        let head_node = node.child_by_field_name("name")?;
+        let raw_head = text(head_node, self.source);
+        let head = fixed(head_node, self.source)
+            .or_else(|| path_head(raw_head))
+            .or_else(|| self.bound(head_node, state))?;
+        if head.is_empty() {
+            return None;
+        }
+        let args = fields(node, "argument");
+        let mut redirected = false;
+        for child in children(node) {
+            match child.kind() {
+                "command_name" if child == head_node => self.word(child, state, local)?,
+                "variable_assignment" if !args.contains(&child) => {
+                    self.assignment(child, state, head == "read", false, local)?;
+                }
+                "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
+                    redirected = true;
+                    self.redirect(child, state, local)?;
+                }
+                _ if args.contains(&child) => self.word(child, state, local)?,
+                _ => return None,
+            }
+        }
+        self.readable.heads.insert(node.id(), head.clone());
+
+        // An explicit path invokes a program, not the similarly named Bash builtin.
+        match head.as_str() {
+            "set" => set_options(&args, self.source)?,
+            "exec" => {
+                if !args.is_empty()
+                    || !(redirected
+                        || node.parent().is_some_and(|p| {
+                            p.kind() == "redirected_statement"
+                                && p.child_by_field_name("body") == Some(node)
+                        }))
+                {
+                    return None;
+                }
+            }
+            "source" | "." => {
+                let mut args = args.iter();
+                let mut path = fixed(*args.next()?, self.source)?;
+                if path == "--" {
+                    path = fixed(*args.next()?, self.source)?;
+                }
+                if path.is_empty() || path.starts_with('-') || indirect::stream_path(&path) {
+                    return None;
+                }
+                state.values.clear();
+            }
+            "trap" => {
+                let mut args = args.iter();
+                let mut action = fixed(*args.next()?, self.source)?;
+                if action == "--" {
+                    action = fixed(*args.next()?, self.source)?;
+                }
+                if action.starts_with('-')
+                    || args.len() == 0
+                    || !args.all(|arg| {
+                        fixed(*arg, self.source).is_some_and(|sig| {
+                            !matches!(
+                                sig.strip_prefix("SIG").unwrap_or(&sig),
+                                "DEBUG" | "ERR" | "RETURN"
+                            ) && sig.bytes().all(|b| b.is_ascii_alphanumeric())
+                                && !sig.is_empty()
+                        })
+                    })
+                {
+                    return None;
+                }
+                self.readable.delegated.insert(
+                    node.id(),
+                    vec![indirect::Script {
+                        code: action,
+                        same_directory: false,
+                        remote: false,
+                    }],
+                );
+                state.values.clear();
+            }
+            "command" => {
+                let target = args.first().and_then(|node| {
+                    fixed(*node, self.source).or_else(|| self.bound(*node, state))
+                })?;
+                if target != "-v" && (target.is_empty() || target.starts_with('-')) {
+                    return None;
+                }
+                if target != "-v" {
+                    self.launcher(node, &head, &args, state)?;
+                    state.values.clear();
+                }
+            }
+            "test" | "[" => self.test_words(&args, head == "[")?,
+            "unset" => self.unset(args.into_iter(), state)?,
+            "read" => {
+                read_names(&args, self.source)?;
+                state.values.clear();
+            }
+            "printf" => {
+                if let Some(arg) = args.first() {
+                    let format = fixed(*arg, self.source);
+                    if format
+                        .as_deref()
+                        .is_some_and(|value| value.starts_with("-v"))
+                        || format.is_none() && args.len() > 1
+                    {
+                        return None;
+                    }
+                }
+            }
+            // These Bash builtins do not have a model for the shell state or
+            // code they consume. An executable with an explicit path is different.
+            "alias" | "unalias" | "eval" | "coproc" | "builtin" | "let" | "declare" | "local"
+            | "export" | "typeset" | "readonly" | "mapfile" | "readarray" | "getopts" | "fc"
+            | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt" | "select" => {
+                return None
+            }
+            _ => self.launcher(node, &head, &args, state)?,
+        }
+
+        if self.functions.contains(head.as_str())
+            || matches!(head.as_str(), "return" | "break" | "continue" | "exit")
+        {
+            state.values.clear();
+        }
+        Some(())
+    }
+
+    fn launcher(
+        &mut self,
+        node: Node<'_>,
+        head: &str,
+        args: &[Node<'_>],
+        state: &State,
+    ) -> Option<()> {
+        let head = indirect::quote(head);
+        let raw: Vec<_> = std::iter::once(head)
+            .chain(args.iter().map(|arg| {
+                let raw = text(*arg, self.source);
+                self.bound(*arg, state)
+                    .or_else(|| raw.starts_with("~/").then(|| path_head(raw)).flatten())
+                    .map_or_else(|| raw.to_owned(), |value| indirect::quote(&value))
+            }))
+            .collect();
+        let scalar = std::iter::once(true).chain(
+            args.iter()
+                .map(|arg| indirect_word::scalar_word(self.source, *arg)),
+        );
+        let result = indirect::inspect(&raw, scalar, true);
+        if result.unreadable {
+            return None;
+        }
+        if !result.scripts.is_empty() {
+            self.readable.delegated.insert(node.id(), result.scripts);
+        }
+        Some(())
+    }
+
+    fn test_words(&self, args: &[Node<'_>], bracket: bool) -> Option<()> {
+        let args = if bracket
+            && args
+                .last()
+                .and_then(|arg| fixed(*arg, self.source))
+                .as_deref()
+                == Some("]")
+        {
+            &args[..args.len() - 1]
+        } else {
+            args
+        };
+        for pair in args.windows(2) {
+            if fixed(pair[0], self.source).is_some_and(|arg| arg == "-v" || arg == "-R") {
+                let target = fixed(pair[1], self.source)?;
+                name(&target).then_some(())?;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn test(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+        let double = match node.child(0)?.kind() {
+            "[[" => true,
+            "[" => false,
+            _ => return None,
+        };
+        self.test_expression(node, state, local, double)
+    }
+
+    fn test_expression(
+        &mut self,
+        node: Node<'_>,
+        state: &mut State,
+        local: bool,
+        double: bool,
+    ) -> Option<()> {
+        if node.kind() == "binary_expression"
+            && double
+            && node.child_by_field_name("operator").is_some_and(|op| {
+                matches!(
+                    text(op, self.source),
+                    "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le"
+                )
+            })
+        {
+            self.number(node.child_by_field_name("left")?, state, local)?;
+            return self.number(node.child_by_field_name("right")?, state, local);
+        }
+        if node.kind() == "unary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(text(op, self.source), "-v" | "-R"))
+        {
+            let arg = children(node).find(|arg| arg.is_named() && arg.kind() != "test_operator")?;
+            name(&fixed(arg, self.source)?).then_some(())?;
+        }
+        for child in children(node) {
+            match child.kind() {
+                "[" | "]" | "[[" | "]]" | "(" | ")" | "!" | "&&" | "||" | "=" | "==" | "!="
+                | "<" | ">" | "=~" | "test_operator" => {}
+                "binary_expression" | "unary_expression" | "parenthesized_expression" => {
+                    self.test_expression(child, state, local, double)?;
+                }
+                _ if child.is_named() => self.word(child, state, local)?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+fn set_options(args: &[Node<'_>], source: &str) -> Option<()> {
+    let mut args = args.iter().peekable();
+    args.peek()?;
+    while let Some(node) = args.next() {
+        let option = fixed(*node, source)?;
+        if option == "--" {
+            return Some(());
+        }
+        let sign = option.as_bytes().first()?;
+        let flags = option.get(1..)?.as_bytes();
+        if !matches!(sign, b'-' | b'+') || flags.is_empty() {
+            return None;
+        }
+        for (index, flag) in flags.iter().enumerate() {
+            match flag {
+                b'e' | b'u' | b'x' => {}
+                b'o' if *sign == b'-' && index + 1 == flags.len() => {
+                    let option = fixed(*args.next()?, source)?;
+                    if !matches!(option.as_str(), "pipefail" | "errexit" | "nounset") {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(())
+}
+
+fn read_names(args: &[Node<'_>], source: &str) -> Option<()> {
+    let mut args = args.iter();
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        let value = fixed(*arg, source)?;
+        if options && value == "--" {
+            options = false;
+        } else if options && value.starts_with('-') {
+            let mut flags = value[1..].chars().peekable();
+            flags.peek()?;
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'r' | 's' | 'e' | 'E' => {}
+                    'p' | 'd' | 'u' | 't' | 'n' | 'N' | 'i' => {
+                        if flags.peek().is_none() {
+                            args.next()?;
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        } else {
+            options = false;
+            if !name(&value)
+                || protected_assignment(&value)
+                || matches!(value.as_str(), "RANDOM" | "SRANDOM")
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}

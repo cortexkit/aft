@@ -106,13 +106,27 @@ fn scan_with_read_exemption(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
+    scan_at_depth(command, Some(&project_root), Some(cwd), read_exemption, 0)
+}
 
+fn scan_at_depth(
+    command: &str,
+    local_project: Option<&Path>,
+    mut scan_cwd: Option<PathBuf>,
+    read_exemption: Option<ReadExemption<'_>>,
+    depth: usize,
+) -> Vec<PermissionAsk> {
+    if depth > super::indirect::MAX_DEPTH {
+        return vec![parse_failed_ask(true)];
+    }
     let Some(tree) = parse_tree(command) else {
-        // Permission scanning fails closed when syntax cannot be understood.
         return vec![parse_failed_ask(true)];
     };
 
     let root = tree.root_node();
+    let Some(readable) = super::readability::check(root, command) else {
+        return vec![parse_failed_ask(true)];
+    };
     let mut command_nodes = Vec::new();
     collect_commands(root, &mut command_nodes);
 
@@ -138,22 +152,29 @@ fn scan_with_read_exemption(
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
     // Unknown directory changes must not resolve later paths against a stale base.
-    let mut scan_cwd = Some(cwd.clone());
+    let initially_known_cwd = scan_cwd.is_some();
     let mut unknown_cwd = false;
     // Directories pushed by `pushd` earlier in this command line. The shell's
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
     for node in command_nodes {
-        let parts = command_parts(command, node);
+        let mut parts = command_parts(command, node);
         if parts.is_empty() {
             continue;
         }
 
+        let Some(decoded) = readable.head(node) else {
+            return vec![parse_failed_ask(true)];
+        };
+        let head = decoded.rsplit('/').next().unwrap_or(decoded);
+        parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
-        let head = tokens[0].as_str();
 
-        if CWD_COMMANDS.contains(&head) {
+        if CWD_COMMANDS.contains(&decoded) {
+            let Some(project_root) = local_project else {
+                continue;
+            };
             collect_redirection_targets(
                 command,
                 node,
@@ -161,7 +182,7 @@ fn scan_with_read_exemption(
                 |target| match target {
                     RedirectTarget::Path { path, input_only } => {
                         let exemption = if input_only { read_exemption } else { None };
-                        push_external_path(&mut asks, &mut seen, &project_root, &path, exemption);
+                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
                     }
                     RedirectTarget::RelativeToUnknown => {
                         unknown_cwd = true;
@@ -180,50 +201,62 @@ fn scan_with_read_exemption(
             continue;
         }
 
-        unknown_cwd |= scan_cwd.is_none();
-        if FILE_COMMANDS.contains(&head) {
-            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
-                read_exemption
-            } else {
-                None
-            };
-            for arg in path_args(&parts) {
-                match path_arg_target(arg, scan_cwd.as_deref()) {
-                    PathArgTarget::Path(path) => {
-                        push_external_path(&mut asks, &mut seen, &project_root, &path, exemption);
+        unknown_cwd |= initially_known_cwd && scan_cwd.is_none();
+        if let Some(project_root) = local_project {
+            if FILE_COMMANDS.contains(&head) {
+                let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
+                    read_exemption
+                } else {
+                    None
+                };
+                for arg in path_args(&parts) {
+                    match path_arg_target(arg, scan_cwd.as_deref()) {
+                        PathArgTarget::Path(path) => {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                &path,
+                                exemption,
+                            );
+                        }
+                        PathArgTarget::RelativeToUnknown => {
+                            unknown_cwd = true;
+                        }
+                        // A dynamic target (e.g. `rm "$DEST/file"`) can't be
+                        // resolved to a concrete directory. Matching native
+                        // OpenCode — which skips dynamic path args entirely — we
+                        // emit NO external_directory ask: the bash command approval
+                        // below already gates the command, and the old wildcard ask
+                        // (`patterns/always: ["*"]`) both rendered as a confusing
+                        // "Access external directory ." and, if "always"-approved,
+                            // granted blanket external-directory access.
+                        PathArgTarget::Dynamic | PathArgTarget::None => {}
                     }
-                    PathArgTarget::RelativeToUnknown => {
-                        unknown_cwd = true;
-                    }
-                    // A dynamic target (e.g. `rm "$DEST/file"`) can't be
-                    // resolved to a concrete directory. Matching native
-                    // OpenCode — which skips dynamic path args entirely — we
-                    // emit NO external_directory ask: the bash command approval
-                    // below already gates the command, and the old wildcard ask
-                    // (`patterns/always: ["*"]`) both rendered as a confusing
-                    // "Access external directory ." and, if "always"-approved,
-                    // granted blanket external-directory access. See issue #135.
-                    PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
             }
-        }
 
-        collect_redirection_targets(command, node, scan_cwd.as_deref(), |target| match target {
-            RedirectTarget::Path { path, input_only } => {
-                // Only a plain `<` input redirect reads its target; `>`, `>>`,
-                // `&>`, `<>` and friends can create or truncate it.
-                let exemption = if input_only { read_exemption } else { None };
-                push_external_path(&mut asks, &mut seen, &project_root, &path, exemption);
-            }
-            RedirectTarget::RelativeToUnknown => {
-                unknown_cwd = true;
-            }
-            // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
-            // external_directory ask, same rationale as dynamic path args
-            // above — match native OpenCode and rely on the bash approval.
-            // See issue #135.
-            RedirectTarget::Dynamic => {}
-        });
+            collect_redirection_targets(
+                command,
+                node,
+                scan_cwd.as_deref(),
+                |target| match target {
+                    RedirectTarget::Path { path, input_only } => {
+                        // Only a plain `<` input redirect reads its target; `>`, `>>`,
+                        // `&>`, `<>` and friends can create or truncate it.
+                        let exemption = if input_only { read_exemption } else { None };
+                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                    }
+                    RedirectTarget::RelativeToUnknown => {
+                        unknown_cwd = true;
+                    }
+                    // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
+                    // external_directory ask, same rationale as dynamic path args
+                    // above — match native OpenCode and rely on the bash approval.
+                    RedirectTarget::Dynamic => {}
+                },
+            );
+        }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
         // skip `cd`/`pushd`/`popd` (they have no externally visible effect
@@ -232,10 +265,25 @@ fn scan_with_read_exemption(
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
-        if !CWD_COMMANDS.contains(&head) {
-            push_bash_ask(&mut asks, &mut seen, source(command, node), &tokens);
-            if head == "xargs" {
-                push_xargs_ask(&mut asks, &mut seen, &tokens);
+        let raw = source(command, node);
+        let canonical =
+            super::indirect::normalized_words(&tokens).unwrap_or_else(|| tokens.clone());
+        let first = node
+            .child_by_field_name("name")
+            .map(|name| node_text(command, name));
+        if first != Some(head) || depth != 0 || !raw.starts_with(head) {
+            push_bash_ask(&mut asks, &mut seen, canonical.join(" "), &tokens);
+        }
+        push_bash_ask(&mut asks, &mut seen, raw, &tokens);
+
+        for script in readable.delegated(node) {
+            let local_project = local_project.filter(|_| !script.remote);
+            let cwd = script.same_directory.then(|| scan_cwd.clone()).flatten();
+            for ask in scan_at_depth(&script.code, local_project, cwd, read_exemption, depth + 1) {
+                if ask.unreadable {
+                    return vec![parse_failed_ask(true)];
+                }
+                push_ask(&mut asks, &mut seen, ask);
             }
         }
     }
@@ -1658,17 +1706,6 @@ fn push_bash_ask(
             targets: Vec::new(),
         },
     );
-}
-
-fn push_xargs_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, tokens: &[String]) {
-    let mut index = 1;
-    while index < tokens.len() && tokens[index].starts_with('-') {
-        index += 1;
-    }
-    if index >= tokens.len() {
-        return;
-    }
-    push_bash_ask(asks, seen, tokens[index..].join(" "), &tokens[index..]);
 }
 
 /// Match POSIX device-file paths on the RAW string the agent typed (not a

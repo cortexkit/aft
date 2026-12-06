@@ -1,0 +1,1106 @@
+//! Commands that interpret words as code or use them to launch another command.
+//!
+//! Only recognized command shapes are peeled. Unknown options or words at the
+//! point where a launcher selects its command must not hide that command.
+
+use super::indirect_word::Word;
+use crate::bash_parse::decode_literal_word;
+
+pub(super) const MAX_DEPTH: usize = 12;
+
+#[derive(Default)]
+pub(super) struct Delegation {
+    pub scripts: Vec<Script>,
+    pub unreadable: bool,
+}
+
+pub(super) struct Script {
+    pub code: String,
+    pub same_directory: bool,
+    pub remote: bool,
+}
+
+type Words<'a> = &'a [Word];
+type Known<T> = Result<T, ()>;
+
+impl Delegation {
+    fn code(&mut self, code: String, same_directory: bool) {
+        // Empty actions and empty shell programs execute nothing.
+        if !code.trim_matches([' ', '\t', '\n']).is_empty() {
+            self.scripts.push(Script {
+                code,
+                same_directory,
+                remote: false,
+            });
+        }
+    }
+
+    fn argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        if !args.is_empty() {
+            // The executable must be known. Its arguments can keep their
+            // shell spelling as input to the scanner, which applies the
+            // target's own rules (including checks for code-bearing flags).
+            word(args, 0)?;
+            let code = args
+                .iter()
+                .map(|word| word.as_deref().map_or_else(|| word.raw.clone(), quote))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.code(code, same_directory);
+        }
+        Ok(())
+    }
+
+    fn literal_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        if args.iter().any(|arg| arg.as_deref().is_none()) {
+            return Err(());
+        }
+        self.argv(args, same_directory)
+    }
+
+    fn mark_remote(&mut self) {
+        if let Some(script) = self.scripts.last_mut() {
+            script.remote = true;
+        }
+    }
+}
+
+pub(super) fn inspect(
+    raw: &[String],
+    scalar: impl Iterator<Item = bool>,
+    nested: bool,
+) -> Delegation {
+    let mut result = Delegation::default();
+    let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
+        result.unreadable = nested;
+        return result;
+    };
+    // Builtins are recognized by their shell name, external launchers also by
+    // an explicit path. Avoid decoding every operand of ordinary commands.
+    let name = match head.as_str() {
+        "command" => head.as_str(),
+        head => match head.rsplit('/').next().unwrap_or(head) {
+            name @ ("bash" | "sh" | "zsh" | "env" | "nohup" | "xargs" | "find" | "timeout"
+            | "nice" | "sudo" | "watch" | "time" | "stdbuf" | "setsid" | "chroot"
+            | "flock" | "parallel" | "git" | "ssh" | "dash" | "ash" | "ksh" | "ksh93"
+            | "mksh" | "pdksh" | "rbash" | "yash" | "posh" | "fish" | "csh" | "tcsh"
+            | "busybox") => name,
+            _ => return result,
+        },
+    };
+    let args: Vec<_> = raw[1..]
+        .iter()
+        .zip(scalar.skip(1))
+        .map(|(raw, scalar)| Word::from_raw(raw, scalar))
+        .collect();
+    result.unreadable |= inspect_launcher(name, &head, &args, &mut result).is_err();
+    result
+}
+
+fn inspect_launcher(
+    name: &str,
+    head: &str,
+    mut args: Words<'_>,
+    result: &mut Delegation,
+) -> Known<()> {
+    match name {
+        "fish" | "csh" | "tcsh" => return Err(()),
+        "busybox" => match word(args, 0)? {
+            shell @ ("sh" | "ash") => return inspect_launcher(shell, shell, &args[1..], result),
+            _ => return Err(()),
+        },
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash"
+        | "yash" | "posh" => {
+            if args
+                .iter()
+                .any(|arg| arg.as_deref().is_some_and(|arg| arg.starts_with('+')))
+            {
+                // A plus option can consume the word the minus-option parser sees as code.
+                return Err(());
+            }
+            let flags = literal_options(
+                &mut args,
+                "abcefhiklmnprstuvxBCHP",
+                "oO",
+                &[
+                    "help",
+                    "version",
+                    "login",
+                    "noprofile",
+                    "norc",
+                    "posix",
+                    "restricted",
+                ],
+                &[],
+            )?;
+            if !help(&flags) {
+                if has(&flags, "c") {
+                    result.code(word(args, 0)?.to_owned(), true);
+                } else if has(&flags, "s") || word(args, 0)? == "-" || stream_path(word(args, 0)?) {
+                    // Stdin can provide code that isn't visible in the command.
+                    return Err(());
+                }
+            }
+        }
+        "find" => return find(args, result),
+        "git" => return git(args, result),
+        "env" => return env(args, result),
+        "flock" => return flock(args, result),
+        "ssh" => return ssh(args, result),
+        "watch" => {
+            let flags = options(
+                &mut args,
+                "bcdDergptxhv",
+                "nq",
+                &[
+                    "beep",
+                    "color",
+                    "differences",
+                    "errexit",
+                    "exec",
+                    "no-title",
+                    "precise",
+                    "help",
+                    "version",
+                ],
+                &["interval", "equexit"],
+            )?;
+            if !help(&flags) && !has(&flags, "h") && !has(&flags, "v") {
+                if has(&flags, "x") || has(&flags, "exec") {
+                    result.argv(args, true)?;
+                } else {
+                    result.code(join(args)?, true);
+                }
+            }
+        }
+        "parallel" => return parallel(args, result),
+        _ => return direct(name, head, args, result),
+    }
+    Ok(())
+}
+
+fn word(args: Words<'_>, index: usize) -> Known<&str> {
+    args.get(index).and_then(Word::as_deref).ok_or(())
+}
+
+fn scalar(args: Words<'_>, index: usize) -> Known<&Word> {
+    args.get(index).filter(|word| word.is_scalar()).ok_or(())
+}
+
+fn join(args: Words<'_>) -> Known<String> {
+    Ok(args
+        .iter()
+        .map(|arg| arg.as_deref().ok_or(()))
+        .collect::<Known<Vec<_>>>()?
+        .join(" "))
+}
+
+fn bare(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-+:,@%".contains(&b))
+}
+
+pub(super) fn quote(word: &str) -> String {
+    // Leave ordinary executable and subcommand names in the form deny rules
+    // already see on direct invocations. All other words must stay single args.
+    if bare(word) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+pub(super) fn stream_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    matches!(
+        parts.as_slice(),
+        ["dev", "stdin" | "tty"] | ["dev", "fd", _, ..] | ["proc", _, "fd", _, ..]
+    )
+}
+
+pub(super) fn normalized_words(raw: &[String]) -> Option<Vec<String>> {
+    raw.iter()
+        .map(|word| Some(quote(&decode_literal_word(word)?)))
+        .collect()
+}
+
+type Flags<'a> = Vec<(&'a str, Option<&'a str>)>;
+
+fn has(flags: &Flags<'_>, key: &str) -> bool {
+    flags.iter().any(|(flag, _)| *flag == key)
+}
+
+fn help(flags: &Flags<'_>) -> bool {
+    has(flags, "help") || has(flags, "version")
+}
+
+fn options<'a>(
+    args: &mut Words<'a>,
+    short: &str,
+    values: &str,
+    long: &[&str],
+    long_values: &[&str],
+) -> Known<Flags<'a>> {
+    options_with_scalar_values(args, short, values, long, long_values, true)
+}
+
+fn literal_options<'a>(
+    args: &mut Words<'a>,
+    short: &str,
+    values: &str,
+    long: &[&str],
+    long_values: &[&str],
+) -> Known<Flags<'a>> {
+    options_with_scalar_values(args, short, values, long, long_values, false)
+}
+
+fn options_with_scalar_values<'a>(
+    args: &mut Words<'a>,
+    short: &str,
+    values: &str,
+    long: &[&str],
+    long_values: &[&str],
+    allow_scalar: bool,
+) -> Known<Flags<'a>> {
+    let mut flags = Vec::new();
+    while let Some(item) = args.first() {
+        let literal = item.as_deref();
+        let next = literal
+            .or_else(|| allow_scalar.then(|| item.scalar_prefix()).flatten())
+            .ok_or(())?;
+        if next == "--" {
+            if literal.is_none() {
+                return Err(());
+            }
+            *args = &args[1..];
+            flags.push(("--", None));
+            break;
+        }
+        if !next.starts_with('-') || next == "-" {
+            if literal.is_none() && (next.is_empty() || next == "-") {
+                return Err(());
+            }
+            break;
+        }
+        *args = &args[1..];
+        if let Some(long_flag) = next.strip_prefix("--") {
+            let (flag, attached) = long_flag
+                .split_once('=')
+                .map_or((long_flag, None), |(flag, value)| (flag, Some(value)));
+            let value = if long_values.contains(&flag) {
+                if literal.is_none() {
+                    // A fixed `--option=` prefix reserves its one scalar value.
+                    attached.ok_or(())?;
+                    None
+                } else {
+                    option_value(args, attached, allow_scalar)?
+                }
+            } else if long.contains(&flag) && attached.is_none() && literal.is_some() {
+                None
+            } else {
+                return Err(());
+            };
+            flags.push((flag, value));
+        } else {
+            let cluster = &next[1..];
+            let mut value_flag = false;
+            for (index, ch) in cluster.char_indices() {
+                let end = index + ch.len_utf8();
+                let flag = &cluster[index..end];
+                if values.contains(ch) {
+                    value_flag = true;
+                    let tail = &cluster[end..];
+                    flags.push((
+                        flag,
+                        if literal.is_some() {
+                            option_value(args, (!tail.is_empty()).then_some(tail), allow_scalar)?
+                        } else if tail.is_empty() {
+                            return Err(());
+                        } else {
+                            None
+                        },
+                    ));
+                    break;
+                }
+                if !short.contains(ch) {
+                    return Err(());
+                }
+                flags.push((flag, None));
+            }
+            if literal.is_none() && !value_flag {
+                return Err(());
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn option_value<'a>(
+    args: &mut Words<'a>,
+    attached: Option<&'a str>,
+    allow_scalar: bool,
+) -> Known<Option<&'a str>> {
+    if let Some(value) = attached {
+        return Ok(Some(value));
+    }
+    let value = scalar(args, 0)?.as_deref();
+    if !allow_scalar && value.is_none() {
+        return Err(());
+    }
+    *args = &args[1..];
+    Ok(value)
+}
+
+fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let flags = match name {
+        "command" => options(&mut args, "pvV", "", &[], &[])?,
+        "nohup" => options(&mut args, "", "", &["help", "version"], &[])?,
+        "timeout" => options(
+            &mut args,
+            "v",
+            "sk",
+            &[
+                "foreground",
+                "preserve-status",
+                "verbose",
+                "help",
+                "version",
+            ],
+            &["signal", "kill-after"],
+        )?,
+        "nice" => {
+            // nice accepts the traditional -N or --N adjustment as well as -n.
+            if let Some(adjustment) = args.first().and_then(Word::as_deref) {
+                if adjustment.starts_with('-') && adjustment[1..].parse::<i64>().is_ok() {
+                    args = &args[1..];
+                }
+            }
+            options(&mut args, "", "n", &["help", "version"], &["adjustment"])?
+        }
+        "sudo" => options(
+            &mut args,
+            "AbEHikKlnPSsVv",
+            "CDghpRrTtuU",
+            &[
+                "background",
+                "help",
+                "login",
+                "non-interactive",
+                "preserve-env",
+                "shell",
+                "version",
+            ],
+            &["chdir", "chroot", "group", "host", "prompt", "user"],
+        )?,
+        "time" if head == "time" => options(&mut args, "p", "", &[], &[])?,
+        "time" => options(
+            &mut args,
+            "apvqlV",
+            "fo",
+            &[
+                "append",
+                "help",
+                "portability",
+                "quiet",
+                "verbose",
+                "version",
+            ],
+            &["format", "output"],
+        )?,
+        "stdbuf" => options(
+            &mut args,
+            "",
+            "ioe",
+            &["help", "version"],
+            &["input", "output", "error"],
+        )?,
+        "setsid" => options(
+            &mut args,
+            "cfwVh",
+            "",
+            &["ctty", "fork", "wait", "help", "version"],
+            &[],
+        )?,
+        "chroot" => literal_options(
+            &mut args,
+            "",
+            "",
+            &["skip-chdir", "help", "version"],
+            &["groups", "userspec"],
+        )?,
+        "xargs" => options(
+            &mut args,
+            "0oprtx",
+            "adEIJLnPs",
+            &[
+                "null",
+                "open-tty",
+                "interactive",
+                "no-run-if-empty",
+                "verbose",
+                "exit",
+                "help",
+                "version",
+            ],
+            &[
+                "arg-file",
+                "delimiter",
+                "eof",
+                "replace",
+                "max-lines",
+                "max-args",
+                "max-procs",
+                "max-chars",
+            ],
+        )?,
+        _ => return Err(()),
+    };
+    if help(&flags)
+        || (name == "command" && (has(&flags, "v") || has(&flags, "V")))
+        || (name == "setsid" && (has(&flags, "h") || has(&flags, "V")))
+    {
+        return Ok(());
+    }
+    let mut same_directory = true;
+    match name {
+        "timeout" => {
+            fixed_before_options(scalar(args, 0)?, &flags)?;
+            args = &args[1..];
+        }
+        "chroot" => {
+            word(args, 0)?;
+            args = &args[1..];
+            // chroot with no command opens an interactive shell.
+            word(args, 0)?;
+            return result.literal_argv(args, false);
+        }
+        "sudo" => {
+            if ["s", "i", "shell", "login"]
+                .iter()
+                .any(|flag| has(&flags, flag))
+            {
+                return Err(());
+            }
+            if ["l", "v", "V", "K"].iter().any(|flag| has(&flags, flag)) {
+                return Ok(());
+            }
+            while args.first().is_some_and(|arg| {
+                arg.as_deref()
+                    .or_else(|| arg.scalar_prefix())
+                    .is_some_and(|value| value.contains('='))
+            }) {
+                environment_assignment(args.first().ok_or(())?)?;
+                if !args.first().is_some_and(scalar_assignment) {
+                    return Err(());
+                }
+                args = &args[1..];
+            }
+            same_directory = !["D", "R", "chdir", "chroot"]
+                .iter()
+                .any(|flag| has(&flags, flag));
+        }
+        "xargs" => {
+            if let Some((_, marker)) = flags
+                .iter()
+                .find(|(flag, _)| matches!(*flag, "I" | "J" | "replace"))
+            {
+                return result.argv(&replace_tail(args, marker.ok_or(())?, false)?, true);
+            } else if !args.is_empty() {
+                let mut target = args.to_vec();
+                target.push(input_word(true));
+                return result.argv(&target, true);
+            }
+        }
+        _ => {}
+    }
+    result.argv(args, same_directory)
+}
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn scalar_assignment(arg: &Word) -> bool {
+    arg.as_deref()
+        .or_else(|| arg.scalar_prefix())
+        .is_some_and(assignment)
+}
+
+fn environment_assignment(arg: &Word) -> Known<()> {
+    let (name, _) = arg
+        .as_deref()
+        .or_else(|| arg.scalar_prefix())
+        .ok_or(())?
+        .split_once('=')
+        .ok_or(())?;
+    if name.starts_with("BASH_FUNC_")
+        || matches!(name, "BASH_ENV" | "ENV")
+        || git_configuration_environment(name)
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+pub(super) fn git_configuration_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "GIT_CONFIG"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CONFIG_GLOBAL"
+    ) || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
+fn fixed_before_options(word: &Word, flags: &Flags<'_>) -> Known<()> {
+    if !has(flags, "--")
+        && word.as_deref().is_none()
+        && word
+            .scalar_prefix()
+            .is_none_or(|prefix| prefix.is_empty() || prefix.starts_with('-'))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn env(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let flags = options(
+        &mut args,
+        "i0v",
+        "uCS",
+        &["ignore-environment", "null", "debug", "help", "version"],
+        &["unset", "chdir", "split-string", "argv0"],
+    )?;
+    if help(&flags) {
+        return Ok(());
+    }
+    let mut injected = Vec::new();
+    for (flag, value) in &flags {
+        if !matches!(*flag, "S" | "split-string") {
+            continue;
+        }
+        if !injected.is_empty() {
+            return Err(());
+        }
+        // env -S does not implement shell quoting. Only peel whitespace
+        // splitting when no escape, expansion, or option can change the split.
+        for word in value
+            .ok_or(())?
+            .split([' ', '\t', '\n'])
+            .filter(|word| !word.is_empty())
+        {
+            if !bare(word) || word.starts_with('-') {
+                return Err(());
+            }
+            injected.push(Word::from_raw(word, true));
+        }
+    }
+    let mut args = if !injected.is_empty() {
+        injected.extend_from_slice(args);
+        &injected[..]
+    } else {
+        args
+    };
+    if args.first().and_then(Word::as_deref) == Some("-") {
+        args = &args[1..];
+    }
+    while args
+        .first()
+        .and_then(|arg| arg.as_deref().or_else(|| arg.scalar_prefix()))
+        .is_some_and(|arg| arg.contains('='))
+    {
+        environment_assignment(args.first().ok_or(())?)?;
+        args = &args[1..];
+    }
+    result.argv(args, !has(&flags, "C") && !has(&flags, "chdir"))
+}
+
+fn find(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let mut unknown = false;
+    while let Some((arg, rest)) = args.split_first() {
+        args = rest;
+        match arg.as_deref() {
+            Some(action @ ("-exec" | "-execdir" | "-ok" | "-okdir")) => {
+                let end = args
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, arg)| {
+                        arg.as_deref() == Some(";")
+                            || (arg.as_deref() == Some("+")
+                                && idx > 0
+                                && args[idx - 1].as_deref() == Some("{}"))
+                    })
+                    .ok_or(())?;
+                let target = &args[..end];
+                if target.iter().any(|arg| {
+                    arg.as_deref().is_none()
+                        && arg.scalar_prefix().is_none_or(|prefix| {
+                            prefix.is_empty() || prefix.starts_with([';', '+'])
+                        })
+                }) {
+                    return Err(());
+                }
+                let action_result = word(target, 0)
+                    .and_then(|head| {
+                        if head.starts_with('-') {
+                            Err(())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|_| replace_tail(target, "{}", args[end].as_deref() == Some("+")))
+                    .and_then(|target| result.argv(&target, matches!(action, "-exec" | "-ok")));
+                unknown |= action_result.is_err() || target.iter().any(|arg| !arg.is_scalar());
+                args = &args[end + 1..];
+            }
+            // These predicates take one operand rather than an expression.
+            Some(
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+                | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-maxdepth" | "-mindepth"
+                | "-size" | "-user" | "-group" | "-newer" | "-mmin" | "-mtime" | "-perm"
+                | "-printf" | "-fprint" | "-fprint0",
+            ) => {
+                unknown |= scalar(args, 0).is_err();
+                args = args.get(1..).ok_or(())?;
+            }
+            Some("-fprintf" | "-fls") => {
+                let count = if arg.as_deref() == Some("-fprintf") {
+                    2
+                } else {
+                    1
+                };
+                unknown |= args
+                    .get(..count)
+                    .is_none_or(|args| args.iter().any(|arg| !arg.is_scalar()));
+                args = args.get(count..).ok_or(())?;
+            }
+            None => {
+                unknown |= arg
+                    .scalar_prefix()
+                    .is_none_or(|prefix| prefix.is_empty() || prefix.starts_with(['-', '(', '!']))
+            }
+            Some(
+                "-print" | "-print0" | "-ls" | "-prune" | "-delete" | "-quit" | "-empty" | "-true"
+                | "-false" | "-readable" | "-writable" | "-executable" | "-xdev" | "-mount"
+                | "-depth" | "-daystart" | "-L" | "-H" | "-P" | "-a" | "-and" | "-o" | "-or"
+                | "-not" | "!" | "(" | ")" | "," | "--",
+            ) => {}
+            Some(value) => unknown |= value.starts_with('-'),
+        }
+    }
+    if unknown {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn fixed_prefix<'a>(args: Words<'a>, marker: &str) -> Known<Words<'a>> {
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg.as_deref().is_some_and(|arg| arg.contains(marker)))
+    {
+        // Only a separate, trailing placeholder leaves the command prefix
+        // intact. A replacement in the executable or a word is not static.
+        if index == 0 || index + 1 != args.len() || word(args, index)? != marker {
+            return Err(());
+        }
+        Ok(&args[..index])
+    } else {
+        Ok(args)
+    }
+}
+
+fn input_word(multiple: bool) -> Word {
+    if multiple {
+        Word::from_raw("${AFT_LAUNCHER_ARGUMENTS[@]}", false)
+    } else {
+        Word::from_raw("\"$AFT_LAUNCHER_ARGUMENT\"", true)
+    }
+}
+
+fn replace_tail(args: Words<'_>, marker: &str, multiple: bool) -> Known<Vec<Word>> {
+    let prefix = fixed_prefix(args, marker)?;
+    let mut target = prefix.to_vec();
+    if prefix.len() != args.len() {
+        target.push(input_word(multiple));
+    }
+    Ok(target)
+}
+
+fn flock(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let flags = options(
+        &mut args,
+        "snxuoFhvV",
+        "Ewc",
+        &[
+            "shared",
+            "exclusive",
+            "unlock",
+            "nonblock",
+            "close",
+            "no-fork",
+            "verbose",
+            "help",
+            "version",
+            "fcntl",
+        ],
+        &[
+            "conflict-exit-code",
+            "timeout",
+            "command",
+            "start",
+            "length",
+        ],
+    )?;
+    if help(&flags) || has(&flags, "h") || has(&flags, "V") {
+        return Ok(());
+    }
+    fixed_before_options(scalar(args, 0)?, &flags)?;
+    let args = &args[1..];
+    if let Some((_, code)) = flags
+        .iter()
+        .find(|(flag, _)| matches!(*flag, "c" | "command"))
+    {
+        result.code(code.ok_or(())?.to_owned(), true);
+    } else if matches!(
+        args.first().and_then(Word::as_deref),
+        Some("-c" | "--command")
+    ) {
+        result.code(word(args, 1)?.to_owned(), true);
+    } else if let Some(code) = args
+        .first()
+        .and_then(Word::as_deref)
+        .and_then(|arg| arg.strip_prefix("--command="))
+    {
+        result.code(code.to_owned(), true);
+    } else {
+        result.argv(args, true)?;
+    }
+    Ok(())
+}
+
+fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let flags = literal_options(
+        &mut args,
+        "0kquvX",
+        "aIdjLnNS",
+        &[
+            "dry-run",
+            "group",
+            "ungroup",
+            "line-buffer",
+            "keep-order",
+            "quote",
+            "lb",
+            "null",
+            "help",
+            "version",
+        ],
+        &[
+            "arg-file",
+            "colsep",
+            "delay",
+            "delimiter",
+            "halt",
+            "joblog",
+            "jobs",
+            "max-args",
+            "max-lines",
+            "replace",
+            "results",
+            "sshlogin",
+            "sshloginfile",
+            "timeout",
+            "workdir",
+        ],
+    )?;
+    if help(&flags) {
+        return Ok(());
+    }
+    if let Some(end) = args
+        .iter()
+        .position(|arg| matches!(arg.as_deref(), Some(":::" | "::::" | ":::+" | "::::+")))
+    {
+        args = &args[..end];
+    }
+    word(args, 0)?;
+    let marker = flags
+        .iter()
+        .find_map(|(flag, value)| matches!(*flag, "I" | "replace").then_some(*value).flatten())
+        .unwrap_or("{}");
+    let args = fixed_prefix(args, marker)?;
+    if args
+        .iter()
+        .any(|arg| arg.as_deref().is_some_and(|arg| arg.contains(['{', '}'])))
+    {
+        return Err(());
+    }
+    let same_directory = !["S", "sshlogin", "sshloginfile", "workdir"]
+        .iter()
+        .any(|flag| has(&flags, flag));
+    if has(&flags, "q") || has(&flags, "quote") {
+        let mut target = args.to_vec();
+        target.push(input_word(true));
+        result.argv(&target, same_directory)?;
+    } else {
+        result.code(
+            format!("{} ${{AFT_LAUNCHER_ARGUMENTS[@]}}", join(args)?),
+            same_directory,
+        );
+    }
+    let mut explicit_hosts = flags
+        .iter()
+        .filter_map(|(flag, value)| {
+            matches!(*flag, "S" | "sshlogin")
+                .then_some(*value)
+                .flatten()
+        })
+        .flat_map(|value| value.split(','));
+    if explicit_hosts.clone().next().is_some()
+        && explicit_hosts.all(|host| bare(host) && !host.contains(':') && !host.starts_with('-'))
+        && !has(&flags, "sshloginfile")
+    {
+        result.mark_remote();
+    }
+    Ok(())
+}
+
+fn ssh(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    const SWITCHES: &str = "46AaCfGgKkMNnqsTtVvXxYy";
+    const VALUES: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut flags = literal_options(&mut args, SWITCHES, VALUES, &[], &[])?;
+    if ["V", "Q"].iter().any(|flag| has(&flags, flag)) {
+        return Ok(());
+    }
+    word(args, 0)?; // Destination (not part of the remote command).
+    args = &args[1..];
+    if !has(&flags, "--") {
+        // OpenSSH also parses switches immediately after the destination.
+        flags.extend(literal_options(&mut args, SWITCHES, VALUES, &[], &[])?);
+    }
+    if ["V", "Q"].iter().any(|flag| has(&flags, flag)) {
+        return Ok(());
+    }
+    if has(&flags, "F")
+        || has(&flags, "s")
+        || flags.iter().any(|(flag, value)| {
+            *flag == "o"
+                && !value.is_some_and(|value| {
+                    let key = value
+                        .trim_start()
+                        .split([' ', '\t', '='])
+                        .next()
+                        .unwrap_or_default();
+                    [
+                        "BatchMode",
+                        "ConnectTimeout",
+                        "StrictHostKeyChecking",
+                        "UserKnownHostsFile",
+                    ]
+                    .iter()
+                    .any(|safe| key.eq_ignore_ascii_case(safe))
+                })
+        })
+    {
+        return Err(());
+    }
+    if has(&flags, "G") || has(&flags, "N") || has(&flags, "W") || has(&flags, "O") {
+        return Ok(());
+    }
+    word(args, 0)?; // No explicit remote command means a login shell.
+    result.code(join(args)?, false);
+    result.mark_remote();
+    Ok(())
+}
+
+fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let mut aliases = Vec::new();
+    while let Some(item) = args.first() {
+        let literal = item.as_deref().is_some();
+        let next = item.as_deref().or_else(|| item.scalar_prefix()).ok_or(())?;
+        if next.starts_with("--exec-path=") {
+            return Err(());
+        }
+        if !next.starts_with('-') || next == "-" {
+            // Only option operands can be opaque; the subcommand must be known.
+            word(args, 0)?;
+            break;
+        }
+        args = &args[1..];
+        if let Some(attached) = next.strip_prefix("-c") {
+            let attached = (!attached.is_empty() || !literal).then_some((attached, literal));
+            let (pair, literal) = git_config_value(&mut args, attached)?;
+            git_inert_or_alias(pair)?;
+            inspect_git_alias(pair, literal, false, &mut aliases, result)?;
+        } else if next == "--config-env" || next.starts_with("--config-env=") {
+            let attached = next.strip_prefix("--config-env=");
+            if !literal && attached.is_none() {
+                return Err(());
+            }
+            let (pair, literal) =
+                git_config_value(&mut args, attached.map(|value| (value, literal)))?;
+            git_inert_or_alias(pair)?;
+            inspect_git_alias(pair, literal, true, &mut aliases, result)?;
+        } else if literal
+            && (next == "-C"
+                || ["--git-dir", "--work-tree", "--namespace", "--super-prefix"].contains(&next))
+        {
+            option_value(&mut args, None, true)?;
+        } else if !(literal
+            && [
+                "--help",
+                "--version",
+                "-v",
+                "-p",
+                "-P",
+                "--paginate",
+                "--no-pager",
+                "--bare",
+                "--no-replace-objects",
+                "--no-optional-locks",
+                "--no-advice",
+                "--literal-pathspecs",
+                "--glob-pathspecs",
+                "--noglob-pathspecs",
+                "--icase-pathspecs",
+            ]
+            .contains(&next))
+            && ![
+                "--git-dir=",
+                "--work-tree=",
+                "--namespace=",
+                "--super-prefix=",
+                "--exec-path=",
+            ]
+            .iter()
+            .any(|prefix| next.starts_with(prefix))
+        {
+            // These are informational Git invocations, not subcommands.
+            if literal
+                && ["--exec-path", "--html-path", "--man-path", "--info-path"].contains(&next)
+            {
+                return Ok(());
+            }
+            return Err(());
+        }
+    }
+    if let Some(subcommand) = args.first().and_then(Word::as_deref) {
+        if let Some((_, value)) = aliases
+            .iter()
+            .rev()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(subcommand))
+        {
+            let value = value.ok_or(())?;
+            if let Some(code) = value.strip_prefix('!') {
+                result.code(code.to_owned(), false);
+            } else {
+                // A normal Git alias uses a separate word grammar. Only
+                // whitespace-separated plain words have an unambiguous parse.
+                let words: Vec<_> = value.split_ascii_whitespace().collect();
+                if words.is_empty()
+                    || words
+                        .iter()
+                        .any(|word| !bare(word) || word.starts_with('-'))
+                    || aliases
+                        .iter()
+                        .any(|(alias, _)| alias.eq_ignore_ascii_case(words[0]))
+                {
+                    return Err(());
+                }
+                let mut target = vec![Word::from_raw("git", true)];
+                target.extend(words.into_iter().map(|word| Word::from_raw(word, true)));
+                target.extend_from_slice(&args[1..]);
+                result.literal_argv(&target, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn git_config_value<'a>(
+    args: &mut Words<'a>,
+    attached: Option<(&'a str, bool)>,
+) -> Known<(&'a str, bool)> {
+    if let Some(value) = attached {
+        return Ok(value);
+    }
+    let arg = scalar(args, 0)?;
+    *args = &args[1..];
+    if let Some(value) = arg.as_deref() {
+        Ok((value, true))
+    } else {
+        Ok((arg.scalar_prefix().ok_or(())?, false))
+    }
+}
+
+fn git_inert_or_alias(pair: &str) -> Known<()> {
+    let (key, _) = pair.split_once('=').ok_or(())?;
+    let key = key.to_ascii_lowercase();
+    if ["color.", "advice.", "alias."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        || matches!(
+            key.as_str(),
+            "user.name"
+                | "user.email"
+                | "core.quotepath"
+                | "init.defaultbranch"
+                | "safe.directory"
+                | "log.date"
+                | "log.decorate"
+                | "log.abbrevcommit"
+                | "diff.wserrorhighlight"
+        )
+    {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn inspect_git_alias<'a>(
+    pair: &'a str,
+    literal: bool,
+    from_env: bool,
+    aliases: &mut Vec<(&'a str, Option<&'a str>)>,
+    result: &mut Delegation,
+) -> Known<()> {
+    if let Some((key, value)) = pair.split_once('=') {
+        if key
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("alias."))
+        {
+            let value = (literal && !from_env).then_some(value);
+            // A configured shell alias stays unreadable. A literal action can
+            // still reach deny rules when its alias is invoked below.
+            result.unreadable |= value.is_none_or(|value| value.starts_with('!'));
+            aliases.push((&key[6..], value));
+        } else if !literal && key.is_empty() {
+            return Err(());
+        }
+    } else if !literal {
+        // A whole dynamic pair can name a code-bearing key.
+        return Err(());
+    }
+    Ok(())
+}

@@ -1,0 +1,227 @@
+use super::{Checker, State};
+use crate::bash_parse::decode_literal_word;
+use tree_sitter::Node;
+
+pub(super) fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    (0..node.child_count()).filter_map(move |index| node.child(index as u32))
+}
+
+pub(super) fn fields<'tree>(node: Node<'tree>, field: &str) -> Vec<Node<'tree>> {
+    node.children_by_field_name(field, &mut node.walk())
+        .collect()
+}
+
+pub(super) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    source[node.byte_range()].trim_start_matches([' ', '\t'])
+}
+
+pub(super) fn fixed(node: Node<'_>, source: &str) -> Option<String> {
+    decode_literal_word(text(node, source))
+}
+
+pub(super) fn name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn simple_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let raw = text(node, source);
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|raw| raw.strip_suffix('"'))
+        .unwrap_or(raw);
+    let var = raw
+        .strip_prefix("${")
+        .and_then(|raw| raw.strip_suffix('}'))
+        .or_else(|| raw.strip_prefix('$'))?;
+    name(var).then_some(var)
+}
+
+pub(super) fn path_head(raw: &str) -> Option<String> {
+    let quoted = raw.strip_prefix('"').and_then(|raw| raw.strip_suffix('"'));
+    let suffix = raw
+        .strip_prefix("~/")
+        .or_else(|| quoted.unwrap_or(raw).strip_prefix("$HOME/"))
+        .or_else(|| quoted.unwrap_or(raw).strip_prefix("${HOME}/"))?;
+    (!suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b)))
+    .then(|| format!("/{suffix}"))
+}
+
+// Some grammar tokens (notably regexes and heredoc fragments) are opaque.
+// Do not accept a token that might hide an expansion which can execute code.
+fn no_hidden_expansions(text: &str) -> bool {
+    let mut rest = text.as_bytes().iter();
+    while let Some(&next) = rest.next() {
+        match next {
+            b'\\' => {
+                rest.next();
+            }
+            b'`' => return false,
+            b'$' if matches!(rest.as_slice().first(), Some(b'(' | b'[' | b'{')) => return false,
+            b'<' | b'>' if rest.as_slice().first() == Some(&b'(') => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn parameter(raw: &str) -> bool {
+    name(raw)
+        || !raw.is_empty()
+            && (raw.bytes().all(|b| b.is_ascii_digit())
+                || matches!(raw, "@" | "*" | "#" | "?" | "-" | "$" | "!"))
+}
+
+impl Checker<'_> {
+    pub(super) fn word(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+        if node.is_error() || node.is_missing() {
+            return None;
+        }
+        match node.kind() {
+            "word" | "number" | "variable_name" | "regex" | "extglob_pattern"
+            | "string_content" => no_hidden_expansions(text(node, self.source)).then_some(()),
+            "raw_string" | "ansi_c_string" => Some(()),
+            "string" | "concatenation" | "command_name" => {
+                for child in children(node) {
+                    match child.kind() {
+                        "\"" | "$" => {}
+                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            "simple_expansion" => {
+                let raw = text(node, self.source).strip_prefix('$')?;
+                parameter(raw).then_some(())
+            }
+            "expansion" => self.parameter_expansion(node, state, local),
+            "command_substitution" | "process_substitution" => self.statement(node, state, local),
+            "arithmetic_expansion" => self.arithmetic(node, state, local),
+            _ => None,
+        }
+    }
+
+    fn parameter_expansion(
+        &mut self,
+        node: Node<'_>,
+        state: &mut State,
+        local: bool,
+    ) -> Option<()> {
+        let mut expanded = false;
+        for child in children(node) {
+            match child.kind() {
+                "${" | "}" | ":-" | "-" | ":+" | "+" | "#" | "##" | "%" | "%%" | "/" | "//"
+                | "^^" | ",," => {}
+                "subscript" if !expanded => {
+                    let array = child.child_by_field_name("name")?;
+                    let index = child.child_by_field_name("index")?;
+                    let index = text(index, self.source);
+                    if !name(text(array, self.source))
+                        || !(matches!(index, "@" | "*") || super::integer(index))
+                    {
+                        return None;
+                    }
+                    expanded = true;
+                }
+                "variable_name" | "special_variable_name" | "number" if !expanded => {
+                    parameter(text(child, self.source)).then_some(())?;
+                    expanded = true;
+                }
+                _ if child.is_named() && expanded => self.word(child, state, local)?,
+                _ => return None,
+            }
+        }
+        expanded.then_some(())
+    }
+
+    pub(super) fn redirect(
+        &mut self,
+        node: Node<'_>,
+        state: &mut State,
+        local: bool,
+    ) -> Option<()> {
+        match node.kind() {
+            "file_redirect" => {
+                // The grammar can put a descriptor allocation in the preceding word.
+                // Bash evaluates its variable name; do not treat it as an ordinary file redirect.
+                if self.source[..node.start_byte()].ends_with('}') {
+                    let prefix = self.source[..node.start_byte()].strip_suffix('}')?;
+                    if prefix.rsplit_once('{').is_some_and(|(before, _)| {
+                        before
+                            .bytes()
+                            .last()
+                            .is_none_or(|b| b" \t\n;|&(<>".contains(&b))
+                    }) {
+                        return None;
+                    }
+                }
+                for child in children(node) {
+                    match child.kind() {
+                        "<" | ">" | ">>" | "<>" | ">&" | "<&" | ">&-" | "<&-" | "&>" | "&>>"
+                        | ">|" => {}
+                        "file_descriptor" => {
+                            text(child, self.source)
+                                .bytes()
+                                .all(|b| b.is_ascii_digit())
+                                .then_some(())?;
+                        }
+                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            "herestring_redirect" => {
+                for child in children(node) {
+                    match child.kind() {
+                        "<<<" | "file_descriptor" => {}
+                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            "heredoc_redirect" => {
+                let mut quoted = false;
+                for child in children(node) {
+                    match child.kind() {
+                        "<<" | "<<-" | "file_descriptor" | "heredoc_end" | "&&" | "||" => {}
+                        "heredoc_start" => {
+                            quoted = text(child, self.source).contains(['\'', '"', '\\']);
+                        }
+                        "heredoc_body" if quoted => {}
+                        "heredoc_body" => {
+                            let mut end = child.start_byte();
+                            for part in children(child).filter(Node::is_named) {
+                                no_hidden_expansions(&self.source[end..part.start_byte()])
+                                    .then_some(())?;
+                                if part.kind() == "heredoc_content" {
+                                    no_hidden_expansions(text(part, self.source)).then_some(())?;
+                                } else {
+                                    self.word(part, state, local)?;
+                                }
+                                end = part.end_byte();
+                            }
+                            no_hidden_expansions(&self.source[end..child.end_byte()])
+                                .then_some(())?;
+                        }
+                        "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
+                            self.redirect(child, state, local)?
+                        }
+                        _ if child.is_named() => self.statement(child, state, local)?,
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}

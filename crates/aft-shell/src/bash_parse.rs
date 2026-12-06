@@ -252,10 +252,16 @@ fn read_next_redirect_target(
 }
 
 fn tokenize_word(input: &str) -> Option<(String, usize)> {
-    tokenize_literal_word(input, false)
+    tokenize_literal_word(input, false, false)
 }
 
-fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)> {
+/// Decode one complete shell word, retaining an explicitly empty argument.
+pub(crate) fn decode_literal_word(input: &str) -> Option<String> {
+    let (word, consumed) = tokenize_literal_word(input, true, true)?;
+    (!input.is_empty() && consumed == input.len()).then_some(word)
+}
+
+fn tokenize_literal_word(input: &str, top_level: bool, ansi_c: bool) -> Option<(String, usize)> {
     let mut token = String::new();
     let mut quote = Quote::None;
     let mut consumed = 0;
@@ -300,6 +306,11 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
                 }
                 '\'' => quote = Quote::Single,
                 '"' => quote = Quote::Double,
+                '$' if ansi_c && chars.next_if(|&(_, ch)| ch == '\'').is_some() => {
+                    let (quoted, end) = ansi_c_quote(&mut chars)?;
+                    token.push_str(&quoted);
+                    consumed = end;
+                }
                 '\\' => match chars.next() {
                     Some((next_idx, escaped)) => {
                         consumed = next_idx + escaped.len_utf8();
@@ -324,6 +335,59 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
     } else {
         None
     }
+}
+
+fn ansi_c_quote(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Option<(String, usize)> {
+    let mut bytes = Vec::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\'' => return Some((String::from_utf8(bytes).ok()?, index + 1)),
+            '\\' => {
+                let (_, escape) = chars.next()?;
+                let byte = match escape {
+                    'a' => 7,
+                    'b' => 8,
+                    'e' | 'E' => 27,
+                    'f' => 12,
+                    'n' => b'\n',
+                    'r' => b'\r',
+                    't' => b'\t',
+                    'v' => 11,
+                    '\\' | '\'' | '"' | '?' => escape as u8,
+                    'x' => {
+                        let (_, first) = chars.next_if(|&(_, ch)| ch.is_ascii_hexdigit())?;
+                        let first = first.to_digit(16)?;
+                        if let Some((_, second)) = chars.next_if(|&(_, ch)| ch.is_ascii_hexdigit())
+                        {
+                            (first * 16 + second.to_digit(16)?) as u8
+                        } else {
+                            first as u8
+                        }
+                    }
+                    '0'..='7' => {
+                        let mut value = escape.to_digit(8)?;
+                        for _ in 0..2 {
+                            let Some((_, digit)) = chars.next_if(|&(_, ch)| ch.is_digit(8)) else {
+                                break;
+                            };
+                            value = value * 8 + digit.to_digit(8)?;
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    _ => return None,
+                };
+                // Do not guess how a shell version handles a decoded NUL.
+                if byte == 0 {
+                    return None;
+                }
+                bytes.push(byte);
+            }
+            ch => bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    None
 }
 
 /// Literal top-level commands for the legacy prefix policy. Unsupported
@@ -378,14 +442,14 @@ pub fn parse_top_level(line: &str) -> Option<Vec<Vec<String>>> {
                 tail = &tail[1..];
             }
             tail = tail.trim_start_matches([' ', '\t', '\r']);
-            let (target, consumed) = tokenize_literal_word(tail, true)?;
+            let (target, consumed) = tokenize_literal_word(tail, true, false)?;
             if target != "/dev/null" {
                 return None;
             }
             rest = &tail[consumed..];
             continue;
         }
-        let (word, consumed) = tokenize_literal_word(rest, true)?;
+        let (word, consumed) = tokenize_literal_word(rest, true, false)?;
         if consumed == 0 {
             return None;
         }
