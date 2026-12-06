@@ -11977,9 +11977,11 @@ mod tests {
         std::fs::create_dir(&storage).unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn health_fixture() {}\n").unwrap();
         let git = |args: &[&str]| {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(&root));
-            let output = command.args(args).output().unwrap();
+            let output = crate::git_test_support::git_command()
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "health fixture git: {}",

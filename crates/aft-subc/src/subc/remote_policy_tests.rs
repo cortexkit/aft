@@ -2781,8 +2781,8 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
 fn init_remote_git_fixture(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
     let git = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        let output = crate::test_env::apply_hermetic_git_env(command.current_dir(root))
+        let output = crate::git_test_support::git_command()
+            .current_dir(root)
             .args(args)
             .output()
             .expect("run git fixture command");
