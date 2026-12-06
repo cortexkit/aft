@@ -486,3 +486,59 @@ fn shells_v1_watched_task_is_resampled_only_after_the_watchdog_sees_output() {
     assert_eq!(artifact_opens, 2);
     assert_eq!(fresh.rows[0].output_bytes.stdout, 13);
 }
+
+/// `facts.saved` is reloaded only when the store changes. A DB-only task that
+/// was in the window when its row was loaded and expires afterwards must drop
+/// out without its files being opened on every later collection.
+#[test]
+fn shells_v1_saved_row_expiring_after_priming_opens_nothing() {
+    use aft_engine::test_bridge::bash_remote::work_counts;
+    let (dir, _ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let (_, _, task) = captured(dir.path(), b"output\n", false, true);
+    let metadata = read_task_at(&task).unwrap();
+    crate::db::bash_tasks::upsert_bash_task(
+        &db.lock().unwrap(),
+        &metadata.to_bash_task_row("test", &task.paths).unwrap(),
+    )
+    .unwrap();
+    let primed = collect_at_revision(&executor, Some(&db), true, DbFacts::default(), 0);
+    assert_eq!(primed.rows.len(), 1);
+    // Age the row past the window without the store reporting a change, as
+    // the passing of time does: the loaded copy, and the stored row through
+    // this same connection, whose writes neither `data_version` nor the task
+    // store's write generation sees. Another test's write can still bump that
+    // process-wide generation and force a reload; the stored row is aged too,
+    // so a reload finds nothing to show either.
+    let expired = (now() - RETENTION_MS - 60_000) as i64;
+    // The task's own file ages with it, so only the guard before sampling can
+    // keep this collection from opening the task's files.
+    let mut aged = metadata.clone();
+    aged.finished_at = Some(expired as u64);
+    crate::bash_background::persistence::write_task_at(&task, &aged).unwrap();
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bash_tasks SET completed_at = ?1 WHERE task_id = ?2",
+            rusqlite::params![expired, metadata.task_id],
+        )
+        .unwrap();
+    let mut facts = primed.db;
+    assert_eq!(facts.saved.len(), 1);
+    facts.saved[0].completed_at = Some(expired);
+    for _ in 0..2 {
+        with_artifact_opens(|count| count.set(0));
+        work_counts::reset();
+        let collected = collect_at_revision(&executor, Some(&db), true, facts, 0);
+        assert!(collected.rows.is_empty(), "an expired saved row was shown");
+        assert_eq!(
+            (
+                with_artifact_opens(|count| count.get()),
+                work_counts::get().opens
+            ),
+            (0, 0),
+            "an expired saved row was sampled"
+        );
+        facts = collected.db;
+    }
+}
