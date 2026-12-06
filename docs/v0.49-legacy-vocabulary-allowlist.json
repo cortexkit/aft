@@ -3310,34 +3310,12 @@
     },
     {
       "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 144,
-      "column": 20,
-      "token": "filePath",
-      "text": "\"legacy\": \"filePath\",",
-      "location": "line 144, column 20",
-      "ordinal": 7,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 146,
-      "column": 31,
-      "token": "filePath",
-      "text": "\"baseline_property\": \"filePath\"",
-      "location": "line 146, column 31",
-      "ordinal": 6,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
       "line": 156,
       "column": 20,
       "token": "filePath",
       "text": "\"legacy\": \"filePath\",",
       "location": "line 156, column 20",
-      "ordinal": 8,
+      "ordinal": 7,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
@@ -3348,7 +3326,7 @@
       "token": "filePath",
       "text": "\"baseline_property\": \"filePath\"",
       "location": "line 158, column 31",
-      "ordinal": 7,
+      "ordinal": 6,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
