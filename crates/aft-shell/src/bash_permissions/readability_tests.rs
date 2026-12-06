@@ -409,6 +409,7 @@ fn review_2_git_program_options_are_opaque() {
         "git ls-remote --upload-pack=: origin",
         "git push --receive-pack=: origin",
         "git push -q origin $REF",
+        "git push \"-$OPT\" origin",
         "git send-pack --exec=: origin",
     ] {
         assert_unreadable(command, cwd);
@@ -422,6 +423,7 @@ fn review_2_git_program_options_are_opaque() {
         "git grep -e -O",
         "git grep -- marker -O",
         "git push -q -- origin \"$REF\"",
+        "git push \"origin-$SUFFIX\"",
         "git log -t -- --upload-pack",
     ]);
 }

@@ -116,11 +116,17 @@ impl Options {
             args = rest;
             let literal = arg.as_deref();
             let value = literal.or_else(|| arg.scalar_prefix()).ok_or(())?;
+            // A scalar can still supply all or part of an option name.
+            if literal.is_none() && matches!(value, "" | "-") {
+                return Err(());
+            }
             if value == "--" && literal.is_some() {
                 break;
             }
             let consumes_next = if let Some(long) = value.strip_prefix("--") {
-                let (name, attached) = long.split_once('=').unwrap_or((long, ""));
+                let (name, attached) = long
+                    .split_once('=')
+                    .map_or((long, false), |(name, _)| (name, true));
                 if self.code_long.iter().any(|flag| {
                     name == *flag || (!self.exact || literal.is_none()) && flag.starts_with(name)
                 }) {
@@ -128,16 +134,10 @@ impl Options {
                 }
                 // Skip only documented operand boundaries. An abbreviation of
                 // a value option can be ambiguous, so don't skip on that basis.
-                literal.is_some()
-                    && attached.is_empty()
-                    && !long.contains('=')
-                    && self.value_long.contains(&name)
+                literal.is_some() && !attached && self.value_long.contains(&name)
             } else if let Some(short) = value.strip_prefix('-').filter(|short| !short.is_empty()) {
                 self.check_short(short, literal.is_some())?
             } else {
-                if value.is_empty() && literal.is_none() {
-                    return Err(());
-                }
                 if self.stop_at_operand {
                     break;
                 }
@@ -155,9 +155,9 @@ impl Options {
 
     fn check_short(&self, short: &str, literal: bool) -> Known<bool> {
         if self.exact {
-            return if short.len() == 1 && self.code_short.contains(short) {
-                Err(())
-            } else if !literal && !self.code_short.is_empty() {
+            return if !self.code_short.is_empty()
+                && (!literal || short.len() == 1 && self.code_short.contains(short))
+            {
                 Err(())
             } else {
                 Ok(false)
