@@ -192,9 +192,7 @@ pub fn classify(method: &str, code: &str) -> FailureClass {
 }
 
 fn normalize(method: &str, mut error: DoorError) -> DoorError {
-    if !SHARED_REFUSALS
-        .iter()
-        .any(|row| row.code == error.code)
+    if !SHARED_REFUSALS.iter().any(|row| row.code == error.code)
         && !legacy_read_refusal(method, &error.code)
         && !STREAM_REFUSALS
             .iter()

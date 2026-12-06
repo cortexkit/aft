@@ -488,10 +488,7 @@ fn door_shared_refusals_apply_before_dispatch_on_every_session_method() {
             code
         );
         assert_eq!(
-            EngramDoor(Refusing(code))
-                .offsets("one")
-                .unwrap_err()
-                .code,
+            EngramDoor(Refusing(code)).offsets("one").unwrap_err().code,
             code
         );
     }
