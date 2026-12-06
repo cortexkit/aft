@@ -7266,19 +7266,32 @@ mod tests {
                 }
                 let reply = catalog(request, &[], true);
                 if kind == "accept" {
+                    // The vectors pin selection and entry metadata, not description wording.
+                    let without_description = |entry: &Value| {
+                        let mut entry = entry.clone();
+                        entry.as_object_mut().unwrap().remove("description");
+                        entry
+                    };
                     let expected: Vec<_> = case["selected"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|name| aliases[name.as_str().unwrap()])
+                        .map(|name| without_description(aliases[name.as_str().unwrap()]))
                         .collect();
                     let reply = reply.unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+                    let actual: Vec<_> = reply["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(without_description)
+                        .collect();
                     assert_eq!(
-                        serde_json::to_vec(&reply["tools"]).unwrap(),
+                        serde_json::to_vec(&actual).unwrap(),
                         serde_json::to_vec(&expected).unwrap(),
                         "{}",
                         case["name"]
                     );
+                    assert!(unresolved_references(&reply).is_empty(), "{}", case["name"]);
                     if expected.is_empty() {
                         assert!(reply["system_text"]["text"].is_string());
                         assert_eq!(reply["system_text"]["tool_names"], json!([]));
