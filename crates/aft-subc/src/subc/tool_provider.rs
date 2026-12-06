@@ -13,8 +13,9 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        check_model_param, composition_digest, schema_digest, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
+        check_direct_param, check_model_param, composition_digest, schema_digest, select_direct,
+        select_tools, session_capabilities, system_text_digest, CatalogAnswer, CatalogRequest,
+        CatalogTool, Reply, SystemTextAnswer,
     },
     describe::{Major, RoleDescribe},
     errors, SystemTextFacts,
@@ -232,6 +233,7 @@ pub(super) fn describe() -> Value {
             "tool-catalog-confine/v1".into(),
             cortexkit_role_tool_provider::CATALOG_MODEL.into(),
             cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
+            cortexkit_role_tool_provider::CATALOG_DIRECT.into(),
             "tool-views/v1".into(),
             cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
             SESSION_NOTICES.into(),
@@ -808,13 +810,14 @@ pub(super) fn validate_catalog_request_with_default(
     if let Some(key) = request
         .params
         .keys()
-        .find(|key| !matches!(key.as_str(), "model" | "tools"))
+        .find(|key| !matches!(key.as_str(), "model" | "tools" | "direct"))
     {
         return Err(errors::invalid_request(
             &format!("params.{key}"),
             "unsupported catalog parameter",
         ));
     }
+    check_direct_param(&request.params)?;
     if let Some(item) = &request.system_text {
         // Checked above: a system-text item without a preset never gets here.
         let text_preset = item.preset.as_deref().unwrap_or_default();
@@ -1544,6 +1547,11 @@ fn render_catalog_answer(
     let mut text_hashline_tags = hashline_tags.as_deref();
     if request.params.contains_key("tools") {
         let selected = select_tools(&request.params, &answer.tools)?;
+        let selected = if request.params.contains_key("direct") {
+            select_direct(&request.params, &selected)?
+        } else {
+            selected
+        };
         if selected.len() != answer.tools.len() {
             // The full catalog's guidance for editing with hashline tags can
             // refer to tools omitted from this reply.
@@ -7128,6 +7136,101 @@ mod tests {
         assert_eq!(
             errors::invalid_request_field(&error),
             Some("params.tools[0]")
+        );
+    }
+
+    #[test]
+    fn catalog_direct_matches_published_vectors() {
+        let vectors: Value =
+            serde_json::from_str(cortexkit_role_tool_provider::vectors::CATALOG_DIRECT_JSON)
+                .unwrap();
+        let request = model_request("head", "gpt-5.5");
+        let full = catalog(request.clone(), &[], true).unwrap();
+        let served = vectors["served"].as_array().unwrap();
+        let entries = full["tools"].as_array().unwrap();
+        let aliases: HashMap<_, _> = served
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .zip(entries)
+            .collect();
+        assert_eq!(aliases.len(), served.len());
+        let translate = |value: &mut Value| {
+            if let Some(entry) = value.as_str().and_then(|name| aliases.get(name)) {
+                *value = entry["name"].clone();
+            }
+        };
+        for kind in ["accept", "refuse"] {
+            for case in vectors[kind].as_array().unwrap() {
+                let mut request = request.clone();
+                for (key, value) in case["params"].as_object().unwrap() {
+                    let mut value = value.clone();
+                    if let Some(list) = value.as_array_mut() {
+                        list.iter_mut().for_each(translate);
+                    } else {
+                        translate(&mut value);
+                    }
+                    request["params"][key] = value;
+                }
+                let reply = catalog(request, &[], true);
+                if kind == "accept" {
+                    let expected: Vec<_> = case["selected"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|name| aliases[name.as_str().unwrap()])
+                        .collect();
+                    let reply = reply.unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+                    assert_eq!(
+                        serde_json::to_vec(&reply["tools"]).unwrap(),
+                        serde_json::to_vec(&expected).unwrap(),
+                        "{}",
+                        case["name"]
+                    );
+                    if expected.is_empty() {
+                        assert!(reply["system_text"]["text"].is_string());
+                        assert_eq!(reply["system_text"]["tool_names"], json!([]));
+                    }
+                } else {
+                    let error = reply.unwrap_err();
+                    assert_eq!(error.code, case["error"]["code"], "{}", case["name"]);
+                    assert_eq!(
+                        errors::invalid_request_field(&error),
+                        case["error"]["detail"]["field"].as_str(),
+                        "{}",
+                        case["name"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_direct_guidance_names_only_direct_tools() {
+        let mut request = model_request("head", "gpt-5.5");
+        request["params"]["tools"] = json!(["aft_inspect", "aft_search", "aft_callgraph"]);
+        let checked = catalog(request.clone(), &[], true).unwrap();
+        let checked_text = checked["system_text"]["text"].as_str().unwrap();
+        request["params"]["direct"] = json!(["aft_search"]);
+        let direct = catalog(request.clone(), &[], true).unwrap();
+        let text = direct["system_text"]["text"].as_str().unwrap();
+        assert!(text.contains("aft_search"));
+        for name in ["aft_inspect", "aft_callgraph"] {
+            assert!(checked_text.contains(name), "{checked_text}");
+            assert!(!text.contains(name), "{text}");
+        }
+        assert_eq!(direct["system_text"]["tool_names"], json!(["aft_search"]));
+        assert_ne!(direct["catalog_digest"], checked["catalog_digest"]);
+
+        let mut only_search = model_request("head", "gpt-5.5");
+        only_search["params"]["tools"] = json!(["aft_search"]);
+        assert_eq!(direct, catalog(only_search, &[], true).unwrap());
+        request["digest_only"] = json!(true);
+        assert_eq!(
+            catalog(request, &[], true).unwrap(),
+            json!({
+                "generation": direct["generation"],
+                "catalog_digest": direct["catalog_digest"],
+            })
         );
     }
 
