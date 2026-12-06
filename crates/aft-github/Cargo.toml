@@ -51,6 +51,7 @@ which = "7"
 aft-base = { path = "../aft-base", version = "0.70.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.70.0", features = ["test-support"] }
 graphql-parser = "0.4.1"
+serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
