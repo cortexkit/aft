@@ -117,6 +117,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_six_worker_shims_marker_is_in_the_launch_set() {
+        let names = bounded_bash_names(Path::new("/bin/bash"), [], &HashMap::new()).unwrap();
+        assert!(names.contains("AFT_WORKER_SHIMS_DIR"));
+    }
+
+    #[test]
     fn launch_env_bounds_inherited_request_and_added_names() {
         let names = bounded_bash_names(
             Path::new("/bin/bash"),

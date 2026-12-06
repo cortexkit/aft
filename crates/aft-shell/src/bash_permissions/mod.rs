@@ -26,6 +26,8 @@ mod readability;
 mod readability_tests;
 #[cfg(test)]
 mod review_five_tests;
+#[cfg(all(test, unix))]
+mod review_six_tests;
 #[cfg(test)]
 mod tool_review_tests;
 pub use host::PermissionScanHost;
