@@ -1374,6 +1374,8 @@ fn pull_patch_operator_bypass_refuses_before_discovery_or_delegation() {
     for key in [
         "HOME",
         "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
         "XDG_CONFIG_HOME",
         "AFT_GH_SHIM_STATE_DIR",
     ] {
@@ -1399,6 +1401,10 @@ fn pull_patch_operator_bypass_refuses_before_discovery_or_delegation() {
     let connection_file = home.path().join("connection.json");
     fs::write(&connection_file, b"{}").unwrap();
     let config_file = crate::subc_config::cortexkit_user_config_path().unwrap();
+    assert!(
+        config_file.starts_with(home.path()),
+        "configuration escaped the test home"
+    );
     fs::create_dir_all(config_file.parent().unwrap()).unwrap();
     fs::write(
         config_file,
