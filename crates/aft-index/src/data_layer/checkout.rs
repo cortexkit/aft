@@ -3807,14 +3807,12 @@ impl CheckoutView {
             })
     }
 
-    // `dead_code::stream`'s fixture snapshot calls this under `test-hooks`
-    // too, so a build that enables only `test-hooks` must still see it.
     #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
     /// The dead-code snapshot `aft_inspect` analyses: the call graph's
     /// files, exports and entry points, carrying this view's call graph for
     /// the rollup to read one file at a time. The parts it holds are built
     /// once per call graph: every view of the same publication and refresh
-    /// shares them.
+    /// shares them. `test-hooks` builds include it for the dead-code stream fixture.
     ///
     /// # Errors
     ///
