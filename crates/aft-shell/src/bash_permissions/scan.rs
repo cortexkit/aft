@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
@@ -112,9 +112,9 @@ fn scan_with_read_exemption(
         return vec![parse_failed_ask(true)];
     };
 
-    let root = tree.root_node();
-    let mut command_nodes = Vec::new();
-    collect_commands(root, &mut command_nodes);
+    let Some((command_nodes, mut heredoc_words)) = permission_commands(tree.root_node()) else {
+        return vec![parse_failed_ask(true)];
+    };
 
     // Fail-closed: tree-sitter parsed successfully but found NO `command`
     // nodes, yet the input has visible content. This happens for shapes
@@ -145,7 +145,17 @@ fn scan_with_read_exemption(
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
     for node in command_nodes {
-        let parts = command_parts(command, node);
+        let recovered = heredoc_words.remove(&node);
+        let parts = if let Some(words) = &recovered {
+            words
+                .iter()
+                .map(|word| Part {
+                    text: node_text(command, *word).to_string(),
+                })
+                .collect()
+        } else {
+            command_parts(command, node)
+        };
         if parts.is_empty() {
             continue;
         }
@@ -233,7 +243,14 @@ fn scan_with_read_exemption(
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
         if !CWD_COMMANDS.contains(&head) {
-            push_bash_ask(&mut asks, &mut seen, source(command, node), &tokens);
+            // A heredoc opener between words is not part of argv. Rules must
+            // see the recovered command words, not the opener or body.
+            let pattern = if recovered.is_some() {
+                tokens.join(" ")
+            } else {
+                source(command, node)
+            };
+            push_bash_ask(&mut asks, &mut seen, pattern, &tokens);
             if head == "xargs" {
                 push_xargs_ask(&mut asks, &mut seen, &tokens);
             }
@@ -297,6 +314,73 @@ pub(super) fn collect_commands<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tre
     for child in node.children(&mut cursor) {
         collect_commands(child, out);
     }
+}
+
+type HeredocWords<'tree> = HashMap<Node<'tree>, Vec<Node<'tree>>>;
+
+fn permission_commands(root: Node<'_>) -> Option<(Vec<Node<'_>>, HeredocWords<'_>)> {
+    let mut commands = Vec::new();
+    let mut heredoc_words = HashMap::new();
+    for node in super::heredoc::preorder(root) {
+        match node.kind() {
+            "command" => commands.push(node),
+            "heredoc_redirect" => recover_heredoc_words(node, &mut heredoc_words)?,
+            _ => {}
+        }
+    }
+    Some((commands, heredoc_words))
+}
+
+fn recover_heredoc_words<'tree>(node: Node<'tree>, out: &mut HeredocWords<'tree>) -> Option<()> {
+    let mut cursor = node.walk();
+    for redirect in node.children_by_field_name("redirect", &mut cursor) {
+        // The grammar can put command arguments in the same file redirect
+        // as its destination. Do not silently drop those words from argv.
+        let mut cursor = redirect.walk();
+        if redirect.kind() == "file_redirect"
+            && redirect
+                .children_by_field_name("destination", &mut cursor)
+                .nth(1)
+                .is_some()
+        {
+            return None;
+        }
+    }
+
+    let tail: Vec<_> = node
+        .children_by_field_name("argument", &mut cursor)
+        .collect();
+    if tail.is_empty() {
+        return Some(());
+    }
+
+    // The grammar stores words after a heredoc opener on the redirect, not
+    // the command. Only reconstruct argv when that redirect follows a single
+    // simple command and no other redirects can obscure the word boundaries.
+    let statement = node
+        .parent()
+        .filter(|parent| parent.kind() == "redirected_statement")?;
+    let owner = statement
+        .child_by_field_name("body")
+        .filter(|body| body.kind() == "command")?;
+    let mut cursor = statement.walk();
+    if statement
+        .children_by_field_name("redirect", &mut cursor)
+        .nth(1)
+        .is_some()
+        || owner.child_by_field_name("redirect").is_some()
+        || statement
+            .parent()
+            .is_some_and(|parent| parent.kind() == "redirected_statement")
+    {
+        return None;
+    }
+    let mut cursor = owner.walk();
+    let words = std::iter::once(owner.child_by_field_name("name")?)
+        .chain(owner.children_by_field_name("argument", &mut cursor))
+        .chain(tail)
+        .collect();
+    out.insert(owner, words).is_none().then_some(())
 }
 
 #[cfg(any(unix, test))]
@@ -1403,22 +1487,29 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
-    // tree-sitter-bash 0.25.x emits `file_redirect` and `heredoc_redirect`
-    // (and `redirection` in some shapes). All three carry a redirect target
-    // as a child `word`/`file`/`raw_string`/`string`/`concatenation`/
-    // `simple_expansion`/`expansion`/`command_substitution`.
+    if node.kind() == "heredoc_redirect" {
+        // A file redirect after the opener belongs to this command. Pipeline
+        // stages and right-hand `&&`/`||` statements have their own commands.
+        let mut cursor = node.walk();
+        for redirect in node.children_by_field_name("redirect", &mut cursor) {
+            if redirect.kind() == "file_redirect" {
+                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
+            }
+        }
+    }
+
     if matches!(
         node.kind(),
         "file_redirect" | "heredoc_redirect" | "herestring_redirect" | "redirection"
     ) {
-        let input_only = node.kind() == "file_redirect" && {
-            let mut cursor = node.walk();
-            let is_plain_input = node
-                .children(&mut cursor)
-                .any(|child| !child.is_named() && child.kind() == "<");
-            is_plain_input
-        };
         let mut cursor = node.walk();
+        let file_redirect = node.kind() == "file_redirect";
+        let input_only =
+            file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
+        let number_is_path = file_redirect
+            && !node
+                .children(&mut cursor)
+                .any(|child| matches!(child.kind(), ">&" | "<&" | ">&-" | "<&-"));
         for child in node.children(&mut cursor) {
             if is_dynamic_node(child) {
                 on_target(RedirectTarget::Dynamic);
@@ -1427,7 +1518,8 @@ fn collect_redirection_targets_from_node(
             if matches!(
                 child.kind(),
                 "word" | "file" | "raw_string" | "string" | "concatenation"
-            ) {
+            ) || (number_is_path && child.kind() == "number")
+            {
                 let text = node_text(source, child);
                 match path_arg_target(text, cwd) {
                     PathArgTarget::Path(path) => {
