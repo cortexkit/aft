@@ -6,6 +6,8 @@
 use super::indirect_word::Word;
 use crate::bash_parse::decode_literal_word;
 
+mod git_options;
+
 pub(super) const MAX_DEPTH: usize = 12;
 
 #[derive(Default)]
@@ -19,6 +21,22 @@ pub(super) struct Script {
     pub same_directory: bool,
     pub remote: bool,
     pub input_tail: bool,
+    pub syntax: Option<ShellSyntax>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellSyntax {
+    Bash,
+    Posix,
+}
+
+impl ShellSyntax {
+    pub(super) fn for_shell_name(name: &str) -> Self {
+        match name {
+            "sh" | "dash" | "ash" | "posh" | "yash" => Self::Posix,
+            _ => Self::Bash,
+        }
+    }
 }
 
 type Words<'a> = &'a [Word];
@@ -26,10 +44,17 @@ type Known<T> = Result<T, ()>;
 
 impl Delegation {
     fn code(&mut self, code: String, same_directory: bool) {
-        self.code_with_tail(code, same_directory, false);
+        // An implicit launcher shell may be /bin/sh, irrespective of the host's shell.
+        self.code_with_tail(code, same_directory, false, Some(ShellSyntax::Posix));
     }
 
-    fn code_with_tail(&mut self, code: String, same_directory: bool, input_tail: bool) {
+    fn code_with_tail(
+        &mut self,
+        code: String,
+        same_directory: bool,
+        input_tail: bool,
+        syntax: Option<ShellSyntax>,
+    ) {
         // Empty actions and empty shell programs execute nothing.
         if !code.trim_matches([' ', '\t', '\n']).is_empty() {
             self.scripts.push(Script {
@@ -37,6 +62,7 @@ impl Delegation {
                 same_directory,
                 remote: false,
                 input_tail,
+                syntax,
             });
         }
     }
@@ -56,6 +82,7 @@ impl Delegation {
                 code,
                 same_directory,
                 args.last().is_some_and(|word| word.input_placeholder),
+                None,
             );
         }
         Ok(())
@@ -118,13 +145,13 @@ fn inspect_launcher(
     result: &mut Delegation,
 ) -> Known<()> {
     match name {
-        "fish" | "csh" | "tcsh" => return Err(()),
+        "zsh" | "fish" | "csh" | "tcsh" => return Err(()),
         "busybox" => match word(args, 0)? {
             shell @ ("sh" | "ash") => return inspect_launcher(shell, shell, &args[1..], result),
             _ => return Err(()),
         },
-        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash"
-        | "yash" | "posh" => {
+        "bash" | "sh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash" | "yash"
+        | "posh" => {
             if args
                 .iter()
                 .any(|arg| arg.as_deref().is_some_and(|arg| arg.starts_with('+')))
@@ -149,7 +176,12 @@ fn inspect_launcher(
             )?;
             if !help(&flags) {
                 if has(&flags, "c") {
-                    result.code(word(args, 0)?.to_owned(), true);
+                    result.code_with_tail(
+                        word(args, 0)?.to_owned(),
+                        true,
+                        false,
+                        Some(ShellSyntax::for_shell_name(name)),
+                    );
                 } else if has(&flags, "s") || word(args, 0)? == "-" || stream_path(word(args, 0)?) {
                     // Stdin can provide code that isn't visible in the command.
                     return Err(());
@@ -881,6 +913,7 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
             format!("{} {SPLIT_INPUT}", join(args)?),
             same_directory,
             true,
+            Some(ShellSyntax::Posix),
         );
     }
     let mut explicit_hosts = flags
@@ -1020,6 +1053,7 @@ fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
         }
     }
     if let Some(subcommand) = args.first().and_then(Word::as_deref) {
+        git_options::check(subcommand, &args[1..])?;
         if let Some((_, value)) = aliases
             .iter()
             .rev()

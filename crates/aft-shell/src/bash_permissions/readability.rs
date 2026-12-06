@@ -7,6 +7,7 @@ use tree_sitter::Node;
 mod commands;
 mod numbers;
 mod words;
+use super::indirect::ShellSyntax;
 pub(super) use numbers::integer;
 use words::{children, fields, fixed, name, text};
 
@@ -52,8 +53,16 @@ struct Checker<'a> {
     readable: Readable,
 }
 
-pub(super) fn check(root: Node<'_>, source: &str, input_tail: bool) -> Option<Readable> {
+pub(super) fn check(
+    root: Node<'_>,
+    source: &str,
+    input_tail: bool,
+    syntax: ShellSyntax,
+) -> Option<Readable> {
     if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
+        return None;
+    }
+    if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
         return None;
     }
     let mut checker = Checker {
@@ -66,6 +75,16 @@ pub(super) fn check(root: Node<'_>, source: &str, input_tail: bool) -> Option<Re
     checker.gather(root);
     checker.statement(root, &mut State::default(), false)?;
     Some(checker.readable)
+}
+
+fn has_posix_divergence(node: Node<'_>) -> bool {
+    // POSIX shells may read (( as nested subshells, and may tokenize $'…'
+    // with ordinary single-quote rules. Neither follows the Bash parse.
+    matches!(node.kind(), "ansi_c_string" | "c_style_for_statement")
+        || (node.kind() == "compound_statement" && node.child(0).is_some_and(|n| n.kind() == "(("))
+        || children(node)
+            .filter(Node::is_named)
+            .any(has_posix_divergence)
 }
 
 impl<'a> Checker<'a> {
@@ -417,72 +436,10 @@ impl<'a> Checker<'a> {
 }
 
 pub(super) fn protected_assignment(name: &str) -> bool {
-    protected_name(name, false)
+    aft_base::bash_env::is_code_bearing_shell_name(name, false)
 }
 
 fn protected_read_destination(name: &str) -> bool {
     // The read builtin uses Bash's variable names and doesn't export them.
-    protected_name(name, true)
-}
-
-fn protected_name(name: &str, case_sensitive: bool) -> bool {
-    // Reuse the loader and interpreter hooks blocked in tool-call environment maps.
-    // Shell text may still set PATH to select which copy of a command to use.
-    let preexec = if case_sensitive {
-        aft_base::bash_env::is_preexec_hijack_shell_name(name)
-    } else {
-        aft_base::bash_env::is_preexec_hijack_env_key(name)
-    };
-    let matches = |value: &str, blocked: &str| {
-        value == blocked || !case_sensitive && value.eq_ignore_ascii_case(blocked)
-    };
-    preexec
-        || ["GIT_CONFIG", "GIT_SSH"].into_iter().any(|prefix| {
-            name.get(..prefix.len())
-                .is_some_and(|start| matches(start, prefix))
-        })
-        || [
-            // Shell state, startup files, and interpreter selection.
-            "PS1",
-            "PS2",
-            "PS3",
-            "BASH_ALIASES",
-            "BASH_CMDS",
-            "GLOBIGNORE",
-            "ZDOTDIR",
-            "SHELL",
-            "COMSPEC",
-            // Git configuration and helper programs, plus common pager,
-            // editor, and credential hooks used outside Git as well.
-            "GIT_DIR",
-            "GIT_COMMON_DIR",
-            "GIT_EXEC_PATH",
-            "GIT_EXTERNAL_DIFF",
-            "GIT_EDITOR",
-            "GIT_SEQUENCE_EDITOR",
-            "GIT_PAGER",
-            "GIT_ASKPASS",
-            "SSH_ASKPASS",
-            "SSH_SK_PROVIDER",
-            "SUDO_ASKPASS",
-            "GIT_PROXY_COMMAND",
-            "PAGER",
-            "EDITOR",
-            "VISUAL",
-            "MANPAGER",
-            "SYSTEMD_PAGER",
-            "LESSOPEN",
-            "LESSCLOSE",
-            // Startup hooks and wrappers used by developer tooling.
-            "NODE_PATH",
-            "PYTHONUSERBASE",
-            "JAVA_TOOL_OPTIONS",
-            "_JAVA_OPTIONS",
-            "JDK_JAVA_OPTIONS",
-            "RUSTC_WRAPPER",
-            "CARGO_BUILD_RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-        ]
-        .into_iter()
-        .any(|blocked| matches(name, blocked))
+    aft_base::bash_env::is_code_bearing_shell_name(name, true)
 }

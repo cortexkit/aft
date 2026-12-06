@@ -260,13 +260,21 @@ fn unmodeled_zsh_command_heads_are_opaque() {
     ] {
         assert_unreadable(command, cwd);
     }
-    assert_readable(&["zsh -c 'printf %s marker'", "printf '%s' noglob =printf"]);
+    assert_readable(&["printf '%s' noglob =printf"]);
 }
 
 #[test]
 fn review_2_posix_arithmetic_commands_are_opaque() {
     let cwd = Path::new(".");
-    for shell in ["sh", "dash", "ash", "posh", "yash", "busybox sh", "busybox ash"] {
+    for shell in [
+        "sh",
+        "dash",
+        "ash",
+        "posh",
+        "yash",
+        "busybox sh",
+        "busybox ash",
+    ] {
         assert_unreadable(&format!("{shell} -c '((1)); :'"), cwd);
     }
     assert_readable(&["bash -c '((1)); :'", "sh -c 'echo $((1+2)); ( : )'"]);
@@ -275,13 +283,39 @@ fn review_2_posix_arithmetic_commands_are_opaque() {
 #[test]
 fn review_2_posix_ansi_c_words_are_opaque() {
     let cwd = Path::new(".");
-    for shell in ["sh", "dash", "ash", "posh", "yash", "busybox sh", "busybox ash"] {
+    for shell in [
+        "sh",
+        "dash",
+        "ash",
+        "posh",
+        "yash",
+        "busybox sh",
+        "busybox ash",
+    ] {
         assert_unreadable(&format!(r#"{shell} -c "printf %s \$'marker'""#), cwd);
     }
     assert_readable(&[
         r#"bash -c "printf %s \$'marker'""#,
         r#"sh -c "printf %s \"\$'marker'\"""#,
+        r#"sh -c 'bash -c "((1)); :"'"#,
     ]);
+}
+
+#[test]
+fn posix_host_fallback_uses_posix_readability() {
+    use super::scan::{scan_with_syntax, shell_syntax};
+
+    let cwd = Path::new(".");
+    for (path, unreadable) in [("/bin/sh", true), ("/bin/bash", false)] {
+        for command in ["((1)); :", "printf %s $'marker'"] {
+            let asks = scan_with_syntax(command, cwd, cwd, None, shell_syntax(Path::new(path)));
+            assert_eq!(
+                asks.iter().any(|ask| ask.unreadable),
+                unreadable,
+                "{path}: {command}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -301,6 +335,7 @@ fn review_2_tool_environment_hooks_are_opaque() {
         "npm_config_script_shell",
         "PS0",
         "PROMPT",
+        "PROMPT1",
         "PROMPT2",
         "PROMPT3",
         "PROMPT4",
@@ -355,20 +390,25 @@ fn review_2_git_program_options_are_opaque() {
     for command in [
         "git rebase -x : HEAD",
         "git rebase HEAD --exec=:",
+        "git rebase --exe=:",
         "git rebase -ix: HEAD",
+        "git -c alias.rebase=status rebase -x : HEAD",
         "git bisect run :",
-        "git submodule foreach --recursive :",
+        "git submodule --quiet foreach --recursive :",
         "git filter-branch --tree-filter : HEAD",
-        "git filter-branch --index-filter=: HEAD",
+        "git filter-branch --index-filter : HEAD",
         "git difftool -x: HEAD",
         "git difftool --extcmd=: HEAD",
         "git difftool -t vimdiff HEAD",
-        "git mergetool -tvimdiff",
+        "git mergetool -t vimdiff",
         "git grep -Oless marker",
         "git grep --open-files-in-pager=less marker",
+        "git clone -u: origin",
+        "git fetch-pack --exec=: origin",
         "git fetch --upload-pack=: origin",
         "git ls-remote --upload-pack=: origin",
         "git push --receive-pack=: origin",
+        "git send-pack --exec=: origin",
     ] {
         assert_unreadable(command, cwd);
     }

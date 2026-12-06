@@ -145,10 +145,11 @@ impl Checker<'_> {
             .or_else(|| path_head(raw_head))
             .or_else(|| self.bound(head_node, state))?;
         // The host may use zsh, whose modifiers and equals expansion can
-        // select an executable that the Bash parse does not show.
+        // select an executable that the Bash parse does not show. History can
+        // also rewrite !-prefixed words, unlike the parsed `!` pipeline operator.
         if head.is_empty()
             || matches!(head.as_str(), "noglob" | "nocorrect" | "-")
-            || head.starts_with('=')
+            || head.starts_with(['=', '!'])
         {
             return None;
         }
@@ -225,6 +226,7 @@ impl Checker<'_> {
                         same_directory: false,
                         remote: false,
                         input_tail: false,
+                        syntax: None,
                     }],
                 );
                 state.values.clear();
@@ -263,9 +265,8 @@ impl Checker<'_> {
             // code they consume. An executable with an explicit path is different.
             "alias" | "unalias" | "eval" | "coproc" | "builtin" | "let" | "declare" | "local"
             | "export" | "typeset" | "readonly" | "mapfile" | "readarray" | "getopts" | "fc"
-            | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt" | "select" => {
-                return None
-            }
+            | "jobs" | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt"
+            | "select" => return None,
             _ => self.launcher(node, &head, &args, state)?,
         }
 

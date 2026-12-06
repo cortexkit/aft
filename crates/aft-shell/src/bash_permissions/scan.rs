@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
-use super::PermissionScanHost;
+use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
@@ -104,6 +104,27 @@ fn scan_with_read_exemption(
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
 ) -> Vec<PermissionAsk> {
+    let shell_path =
+        crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash);
+    let syntax = shell_path
+        .as_deref()
+        .map_or(ShellSyntax::Posix, shell_syntax);
+    scan_with_syntax(command, project_root, cwd, read_exemption, syntax)
+}
+
+pub(super) fn shell_syntax(path: &Path) -> ShellSyntax {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map_or(ShellSyntax::Posix, ShellSyntax::for_shell_name)
+}
+
+pub(super) fn scan_with_syntax(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+    read_exemption: Option<ReadExemption<'_>>,
+    syntax: ShellSyntax,
+) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
     scan_at_depth(
@@ -113,6 +134,7 @@ fn scan_with_read_exemption(
         read_exemption,
         0,
         false,
+        syntax,
     )
 }
 
@@ -123,6 +145,7 @@ fn scan_at_depth(
     read_exemption: Option<ReadExemption<'_>>,
     depth: usize,
     input_tail: bool,
+    syntax: ShellSyntax,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -132,7 +155,7 @@ fn scan_at_depth(
     };
 
     let root = tree.root_node();
-    let Some(readable) = super::readability::check(root, command, input_tail) else {
+    let Some(readable) = super::readability::check(root, command, input_tail, syntax) else {
         return vec![parse_failed_ask(true)];
     };
     let mut command_nodes = Vec::new();
@@ -315,6 +338,7 @@ fn scan_at_depth(
                 read_exemption,
                 depth + 1,
                 script.input_tail,
+                script.syntax.unwrap_or(syntax),
             ) {
                 if ask.unreadable {
                     return vec![parse_failed_ask(true)];
