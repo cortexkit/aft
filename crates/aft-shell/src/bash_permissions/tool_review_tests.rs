@@ -643,7 +643,7 @@ fn git_config_cannot_reclassify_a_write_after_its_first_operand() {
 }
 
 #[test]
-fn modeled_environment_families_require_known_inert_names() {
+fn shell_environment_assignments_require_inert_names() {
     let lines: Vec<_> = [
         "GIT_ALLOW_PROTOCOL",
         "GIT_FUTURE_OPTION",
@@ -685,7 +685,7 @@ fn modeled_environment_families_require_known_inert_names() {
             "GIT_TERMINAL_PROMPT=0 git status",
             "CARGO_BUILD_JOBS=2 cargo check",
             "npm_config_loglevel=warn npm --version",
-            "APP_FIXTURE=1 true",
+            "app_fixture=1 true",
         ],
         false,
     );
