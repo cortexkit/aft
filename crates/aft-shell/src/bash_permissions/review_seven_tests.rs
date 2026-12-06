@@ -102,6 +102,8 @@ fn review_seven_expanded_test_and_printf_operators_are_refused() {
         "command printf \"$@\"",
         "printf \"$format\"",
         "printf \"$format\" fixture",
+        // An assigned format is an unknown value too.
+        "format='%s\\n'; printf \"$format\" fixture",
         "printf \"${args[@]}\"",
     ] {
         assert!(unreadable(line), "{line}");
@@ -116,7 +118,6 @@ fn review_seven_expanded_test_and_printf_operators_are_refused() {
         "test \"$count\" -ge 2",
         "printf '%s\\n' \"$@\"",
         "printf -- \"$@\"",
-        "format='%s\\n'; printf \"$format\" fixture",
     ] {
         assert!(!unreadable(line), "{line}");
     }

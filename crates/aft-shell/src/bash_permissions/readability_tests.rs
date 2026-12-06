@@ -93,13 +93,22 @@ fn child_environment_names_reject_lowercase_configuration_prefixes() {
 #[test]
 fn modeled_integer_sources_and_expressions() {
     assert_readable(&[
-        "n=2; echo \"$((n+1))\"; ((n > 0)); [[ n -ne 3 ]]",
         "echo \"$(( $? + $$ + $# + ${#NAME} ))\"",
+        "((2 > 0)); [[ 2 -ne 3 ]]",
+    ]);
+    // A variable's value and a command's output are never known integers.
+    for command in [
+        "n=2; echo \"$((n+1))\"",
+        "n=2; ((n > 0))",
+        "n=2; [[ n -ne 3 ]]",
         "n=$(date +%s); m=$(wc -l < file); p=$(nproc); echo \"$((n+m+p))\"",
+        "echo \"$(( $(nproc) + 1 ))\"",
         "start=$SECONDS; echo \"$((SECONDS-start))\"",
         "for n in 2 3; do echo \"$((n-1))\"; done",
         "for ((i=0;i<2;i++)); do echo \"$((i+1))\"; done",
-    ]);
+    ] {
+        assert_unreadable(command, Path::new("."));
+    }
 }
 
 #[test]
@@ -109,7 +118,6 @@ fn modeled_heads_expose_the_command_basename() {
         "./git status",
         "~/bin/git status",
         "\"$HOME/bin/git\" status",
-        "cmd=git; \"$cmd\" status",
         "PATH=/bin git status",
         "export PATH=/bin; git status",
     ] {
@@ -154,6 +162,8 @@ fn unknown_syntax_uses_only_the_unreadable_approval() {
         "echo \"$((SECONDS+1))\"; unset 'SECONDS'",
         "cmd=1; ((cmd++)); \"$cmd\"",
         "cmd=1; for n in 2; do ((cmd++)); done; \"$cmd\"",
+        // An assigned command head is an unknown value.
+        "cmd=git; \"$cmd\" status",
     ] {
         assert_unreadable(command, cwd);
     }

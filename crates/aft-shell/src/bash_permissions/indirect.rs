@@ -257,8 +257,10 @@ fn inspect_launcher(
             }
             if !help(&flags) {
                 if has(&flags, "c") {
-                    // Even an empty zsh payload has no Bash grammar model.
-                    if name == "zsh" {
+                    // Even an empty zsh or ksh-family payload has no Bash
+                    // grammar model: ksh's `nameref` and `integer`, for
+                    // example, write or evaluate values in ways Bash does not.
+                    if matches!(name, "zsh" | "ksh" | "ksh93" | "mksh" | "pdksh") {
                         return Err(());
                     }
                     result.code_with_tail(

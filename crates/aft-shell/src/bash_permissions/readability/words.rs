@@ -1,4 +1,4 @@
-use super::{Checker, State};
+use super::Checker;
 use crate::bash_parse::decode_literal_word;
 use tree_sitter::Node;
 
@@ -36,19 +36,6 @@ pub(super) fn name_operand(text: &str) -> Option<&str> {
         None => text,
     };
     name(variable).then_some(variable)
-}
-
-pub(super) fn simple_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let raw = text(node, source);
-    let raw = raw
-        .strip_prefix('"')
-        .and_then(|raw| raw.strip_suffix('"'))
-        .unwrap_or(raw);
-    let var = raw
-        .strip_prefix("${")
-        .and_then(|raw| raw.strip_suffix('}'))
-        .or_else(|| raw.strip_prefix('$'))?;
-    name(var).then_some(var)
 }
 
 pub(super) fn path_head(raw: &str) -> Option<String> {
@@ -141,7 +128,7 @@ fn parameter(raw: &str) -> bool {
 }
 
 impl Checker<'_> {
-    pub(super) fn word(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+    pub(super) fn word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if matches!(node.kind(), "command_name" | "word" | "concatenation") {
             let raw = text(node, self.source);
             if raw.contains('{') {
@@ -157,10 +144,10 @@ impl Checker<'_> {
                 }
             }
         }
-        self.word_parts(node, state, local)
+        self.word_parts(node, local)
     }
 
-    fn word_parts(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+    fn word_parts(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if node.is_error() || node.is_missing() {
             return None;
         }
@@ -172,7 +159,7 @@ impl Checker<'_> {
                 for child in children(node) {
                     match child.kind() {
                         "\"" | "$" => {}
-                        _ if child.is_named() => self.word_parts(child, state, local)?,
+                        _ if child.is_named() => self.word_parts(child, local)?,
                         _ => return None,
                     }
                 }
@@ -182,19 +169,14 @@ impl Checker<'_> {
                 let raw = text(node, self.source).strip_prefix('$')?;
                 parameter(raw).then_some(())
             }
-            "expansion" => self.parameter_expansion(node, state, local),
-            "command_substitution" | "process_substitution" => self.statement(node, state, local),
-            "arithmetic_expansion" => self.arithmetic(node, state, local),
+            "expansion" => self.parameter_expansion(node, local),
+            "command_substitution" | "process_substitution" => self.statement(node, local),
+            "arithmetic_expansion" => self.arithmetic(node, local),
             _ => None,
         }
     }
 
-    fn parameter_expansion(
-        &mut self,
-        node: Node<'_>,
-        state: &mut State,
-        local: bool,
-    ) -> Option<()> {
+    fn parameter_expansion(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         let raw = text(node, self.source)
             .strip_prefix("${")?
             .strip_suffix('}')?;
@@ -223,19 +205,14 @@ impl Checker<'_> {
                     parameter(text(child, self.source)).then_some(())?;
                     expanded = true;
                 }
-                _ if child.is_named() && expanded => self.word_parts(child, state, local)?,
+                _ if child.is_named() && expanded => self.word_parts(child, local)?,
                 _ => return None,
             }
         }
         expanded.then_some(())
     }
 
-    pub(super) fn redirect(
-        &mut self,
-        node: Node<'_>,
-        state: &mut State,
-        local: bool,
-    ) -> Option<()> {
+    pub(super) fn redirect(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         match node.kind() {
             "file_redirect" => {
                 // The grammar can put a descriptor allocation in the preceding word.
@@ -261,7 +238,7 @@ impl Checker<'_> {
                                 .all(|b| b.is_ascii_digit())
                                 .then_some(())?;
                         }
-                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ if child.is_named() => self.word(child, local)?,
                         _ => return None,
                     }
                 }
@@ -271,7 +248,7 @@ impl Checker<'_> {
                 for child in children(node) {
                     match child.kind() {
                         "<<<" | "file_descriptor" => {}
-                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ if child.is_named() => self.word(child, local)?,
                         _ => return None,
                     }
                 }
@@ -295,7 +272,7 @@ impl Checker<'_> {
                                 if part.kind() == "heredoc_content" {
                                     no_hidden_expansions(text(part, self.source)).then_some(())?;
                                 } else {
-                                    self.word(part, state, local)?;
+                                    self.word(part, local)?;
                                 }
                                 end = part.end_byte();
                             }
@@ -303,11 +280,11 @@ impl Checker<'_> {
                                 .then_some(())?;
                         }
                         "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
-                            self.redirect(child, state, local)?
+                            self.redirect(child, local)?
                         }
                         // The owning command checks these as ordinary argv words.
                         _ if args.contains(&child) => {}
-                        _ if child.is_named() => self.statement(child, state, local)?,
+                        _ if child.is_named() => self.statement(child, local)?,
                         _ => return None,
                     }
                 }

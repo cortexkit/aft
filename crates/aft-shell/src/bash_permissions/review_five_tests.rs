@@ -29,14 +29,21 @@ fn unreadable_with_launch_names(line: &str, launch_names: &[&str]) -> bool {
 fn launch_env_distinguishes_shell_locals_from_exports() {
     let names = ["HOME", "PATH", "LANG"];
     for line in [
-        "SHA=abc; git show \"$SHA\"",
+        "SHA=abc; echo \"$SHA\"",
         "read -r SHA; true",
         "for SHA in abc; do echo \"$SHA\"; done",
-        "SHA=0; (( SHA += 1 )); echo \"$SHA\"",
         "SECONDS=0; echo \"$SECONDS\"",
     ] {
         assert!(!unreadable_with_launch_names(line, &names), "{line}");
         assert!(unreadable(line), "an older caller stays strict: {line}");
+    }
+    // A local's value is unknown, so it cannot be a git argument that might
+    // be an option, or an arithmetic operand.
+    for line in [
+        "SHA=abc; git show \"$SHA\"",
+        "SHA=0; (( SHA += 1 )); echo \"$SHA\"",
+    ] {
+        assert!(unreadable_with_launch_names(line, &names), "{line}");
     }
 }
 
@@ -76,7 +83,7 @@ fn launch_env_accepts_local_names_with_the_production_snapshot() {
     )
     .unwrap();
     let asks = scan_with_syntax_and_case(
-        "SHA=abc; git show \"$SHA\"",
+        "SHA=abc; echo \"$SHA\"",
         cwd,
         cwd,
         None,
@@ -87,7 +94,7 @@ fn launch_env_accepts_local_names_with_the_production_snapshot() {
     assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
     assert!(asks
         .iter()
-        .any(|ask| ask.patterns.iter().any(|part| part.starts_with("git show"))));
+        .any(|ask| ask.patterns.iter().any(|part| part.starts_with("echo"))));
 }
 
 #[test]

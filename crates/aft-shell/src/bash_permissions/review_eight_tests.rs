@@ -1,8 +1,12 @@
-//! A value the scanner tracks must not be one the shell can rewrite with no
-//! assignment in the line: a signal trap, a persisting POSIX prefix, a
-//! parameter the shell maintains itself, or a builtin run by `time`.
+//! The shell can rewrite a value with no assignment in the
+//! line: a signal trap, a persisting POSIX prefix, a parameter the shell
+//! maintains itself, or a builtin run by `time`. The scanner no longer tracks
+//! variable values, so every such input is unreadable because it expands a
+//! variable where a known value is needed. A signal trap still makes the
+//! working directory unknown, and `time` before a command that changes other
+//! shell state is still refused.
 
-use super::{indirect::ShellSyntax, scan::scan_with_syntax_and_case, PermissionKind};
+use super::{indirect::ShellSyntax, scan::scan_with_syntax_and_case};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -35,7 +39,7 @@ fn readable(line: &str) -> bool {
 }
 
 #[test]
-fn review_eight_signal_traps_distrust_tracked_values_and_paths() {
+fn review_eight_signal_traps_distrust_variables_and_paths() {
     for line in [
         "trap 'c=git' USR1; c=echo; kill -USR1 $$; \"$c\" push",
         "trap 'c=git' CHLD; c=echo; /bin/true; \"$c\" push",
@@ -52,6 +56,12 @@ fn review_eight_signal_traps_distrust_tracked_values_and_paths() {
         "for i in 1 2; do c=echo; \"$c\" push; trap 'c=git' USR1; kill -USR1 $$; done",
         "trap 'echo bye' INT TERM; c=echo; \"$c\" push",
         "trap 'echo bye' INT; started=$SECONDS; echo $((SECONDS - started))",
+        // An EXIT handler cannot run before the use, but the value of a
+        // variable is never known, so these are refused too.
+        "trap 'c=git' EXIT; c=echo; \"$c\" push",
+        "trap 'c=git' exit; c=echo; \"$c\" push",
+        "trap 'c=git' 0; c=echo; \"$c\" push",
+        "trap '' INT; c=echo; \"$c\" push",
         // The handler can change directory between any two commands.
         "trap 'cd /' USR1; kill -USR1 $$; rm -rf x",
         "trap 'cd /' USR1; cd /workspace; kill -USR1 $$; rm -rf x",
@@ -60,11 +70,13 @@ fn review_eight_signal_traps_distrust_tracked_values_and_paths() {
         assert!(unreadable(line), "{line}");
     }
     for line in [
-        "trap 'c=git' EXIT; c=echo; \"$c\" push",
-        "trap 'c=git' exit; c=echo; \"$c\" push",
-        "trap 'c=git' 0; c=echo; \"$c\" push",
+        // An EXIT handler runs only after every command, and an empty action
+        // ignores the signal, so the working directory stays known.
+        "trap 'cd /' EXIT; rm -rf x",
+        "trap 'cd /' exit; rm -rf x",
+        "trap 'cd /' 0; rm -rf x",
+        "trap '' INT; rm -rf x",
         "log=target/x.log; trap 'rm -f \"$log\"' EXIT; : > \"$log\"; tail -n 3 \"$log\"",
-        "trap '' INT; c=echo; \"$c\" push",
         "trap 'echo bye' INT; cargo test",
         "trap 'echo bye' INT TERM; cargo test 2>/dev/null",
     ] {
@@ -87,17 +99,10 @@ fn review_eight_implicit_traps_match_without_case() {
     }
 }
 
-/// Readable, with a command resource that is exactly `pattern`.
-fn emits(line: &str, syntax: ShellSyntax, bounded: bool, pattern: &str) -> bool {
-    let asks = scan(line, syntax, bounded);
-    !asks.iter().any(|ask| ask.unreadable)
-        && asks
-            .iter()
-            .any(|ask| ask.kind == PermissionKind::Bash && ask.patterns[0] == pattern)
-}
-
 #[test]
-fn review_eight_posix_special_builtin_prefixes_persist() {
+fn review_eight_posix_special_builtin_prefixes_never_name_a_command() {
+    // POSIX mode keeps a prefix on a special built-in after it runs, so the
+    // variable could be `git` or `echo`; either way its value is unknown.
     for line in [
         "x=echo; x=git :; \"$x\" push",
         "x=echo; x=git set -e; \"$x\" push",
@@ -105,62 +110,30 @@ fn review_eight_posix_special_builtin_prefixes_persist() {
         "x=echo; x=git times; \"$x\" push",
         "x=echo; x=git unset y; \"$x\" push",
         "x=echo; x=git exec 3>/dev/null; \"$x\" push",
-    ] {
-        // POSIX mode keeps the prefix, so `git push` runs.
-        assert!(emits(line, ShellSyntax::Posix, false, "git push"), "{line}");
-        // Without a known launch environment, Bash may have inherited POSIX mode.
-        assert!(unreadable_in(line, ShellSyntax::Bash, false), "{line}");
-        // Bash outside POSIX mode keeps it for that one command only.
-        assert!(emits(line, ShellSyntax::Bash, true, "echo push"), "{line}");
-    }
-    for line in [
         "x=0; x='a[$(git push)]' :; echo $((x))",
         "op=-n; op=-v :; test \"$op\" 'a[$(git push)]'",
-    ] {
-        assert!(unreadable_in(line, ShellSyntax::Posix, false), "{line}");
-        assert!(unreadable_in(line, ShellSyntax::Bash, false), "{line}");
-        assert!(!unreadable_in(line, ShellSyntax::Bash, true), "{line}");
-    }
-    for line in [
         "sh -c 'x=echo; x=git :; \"$x\" push'",
         "dash -c 'x=echo; x=git :; \"$x\" push'",
         "busybox sh -c 'x=echo; x=git :; \"$x\" push'",
-    ] {
-        assert!(emits(line, ShellSyntax::Bash, true, "git push"), "{line}");
-    }
-    assert!(emits(
         "x=echo; x=cat :; \"$x\" README.md",
-        ShellSyntax::Posix,
-        false,
-        "cat README.md"
-    ));
-    // An ordinary builtin's prefix is temporary in every mode, and `x=1 unset x`
-    // leaves the name unset.
+        "x=echo; x=git true; \"$x\" push",
+        "x=echo; x=git unset x; \"$x\" push",
+    ] {
+        assert!(unreadable_in(line, ShellSyntax::Posix, false), "{line}");
+        assert!(unreadable_in(line, ShellSyntax::Bash, false), "{line}");
+        assert!(unreadable_in(line, ShellSyntax::Bash, true), "{line}");
+    }
     for syntax in [ShellSyntax::Posix, ShellSyntax::Bash] {
-        assert!(!unreadable_in(
-            "x=echo; x=git true; \"$x\" push",
-            syntax,
-            false
-        ));
-        assert!(unreadable_in(
-            "x=echo; x=git unset x; \"$x\" push",
-            syntax,
-            true
-        ));
+        assert!(!unreadable_in("x=git :; git status", syntax, false));
     }
 }
 
 #[test]
-fn review_eight_shell_written_parameters_are_never_proven() {
+fn review_eight_shell_written_parameters_are_unknown() {
     for line in [
         "for _ in 1; do : 'a[$(git push)]'; echo $((_)); done",
         "for REPLY in 1; do read < /dev/null; echo $((REPLY)); done",
         "for LINES in 1; do /bin/true; echo $((LINES)); done",
-    ] {
-        assert!(unreadable(line), "{line}");
-    }
-    // Shells rewrite or ignore these after a plain assignment.
-    for line in [
         "REPLY=echo; \"$REPLY\" push",
         "GROUPS=echo; \"$GROUPS\" push",
         "COLUMNS=echo; \"$COLUMNS\" push",
@@ -169,25 +142,21 @@ fn review_eight_shell_written_parameters_are_never_proven() {
         "MAPFILE=echo; \"$MAPFILE\" push",
         "COPROC=echo; \"$COPROC\" push",
         "COLUMNS=-v; test \"$COLUMNS\" 'a[$(git push)]'",
-        // `command unset` is scanned as a separate script, so SECONDS may no
-        // longer be the shell's counter.
         "command unset SECONDS; read SECONDS <<< 'a[$(git push)]'; echo $((SECONDS))",
         "f() { echo $((SECONDS)); }; command unset SECONDS; read SECONDS <<< 'a[$(git push)]'; f",
-    ] {
-        assert!(unreadable_in(line, ShellSyntax::Bash, true), "{line}");
-    }
-    for line in [
+        // Elapsed-time arithmetic and integer loop variables are unknown
+        // values too.
         "started=$SECONDS; sleep 1; echo $((SECONDS - started))",
         "printf '%s\\n' \"$((SECONDS + 1))\"",
-        "COLUMNS=200 cargo test",
         "for i in 1 2; do echo $((i)); done",
     ] {
-        assert!(readable(line), "{line}");
+        assert!(unreadable(line), "{line}");
     }
+    assert!(readable("COLUMNS=200 cargo test"));
 }
 
 #[test]
-fn review_eight_time_keyword_builtins_are_refused() {
+fn review_eight_time_keyword_state_changes_are_refused() {
     for line in [
         "x=echo; time x=git; \"$x\" push",
         "x=echo; time -p x=git; \"$x\" push",
@@ -197,13 +166,18 @@ fn review_eight_time_keyword_builtins_are_refused() {
         "time unset SECONDS; read SECONDS <<< 'a[$(git push)]'; echo $((SECONDS))",
         "f() { c=git; }; c=echo; time f; \"$c\" push",
         "time . ./x.sh",
+        "time PATH=/tmp; git status",
+        "time -p cargo test; c=echo; \"$c\" push",
     ] {
         assert!(unreadable(line), "{line}");
     }
+    // A builtin that only writes an ordinary variable is checked by the
+    // separate scan of the timed command.
     for line in [
         "time cargo test",
-        "time -p cargo test; c=echo; \"$c\" push",
         "\\time x=git",
+        "time read -r line < /dev/null",
+        "time set -e",
     ] {
         assert!(readable(line), "{line}");
     }
