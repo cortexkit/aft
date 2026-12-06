@@ -10,6 +10,7 @@ fn in_rust_home(test: &str, overrides: bool) -> bool {
     }
     let dir = fixture_dir();
     let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
     let cargo = if overrides {
         dir.path().join("cargo-real")
     } else {
