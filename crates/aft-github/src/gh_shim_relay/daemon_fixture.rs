@@ -111,6 +111,8 @@ pub struct FakeDaemon {
     pub(super) log: Arc<Mutex<DaemonLog>>,
     pub(super) connection_file: std::path::PathBuf,
     pub(super) _dir: tempfile::TempDir,
+    #[cfg(test)]
+    route_closed: Arc<tokio::sync::Notify>,
 }
 
 impl FakeDaemon {
@@ -124,7 +126,7 @@ impl FakeDaemon {
     pub(super) async fn closes(&self, expected: usize) -> Vec<Value> {
         let _ = tokio::time::timeout(Duration::from_secs(30), async {
             while self.log.lock().unwrap().closes.len() < expected {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.route_closed.notified().await;
             }
         })
         .await;
@@ -171,6 +173,10 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
     let daemon_id = [0x24; subc_transport::DAEMON_ID_LEN];
     let log = Arc::new(Mutex::new(DaemonLog::default()));
     let server_log = Arc::clone(&log);
+    #[cfg(test)]
+    let route_closed = Arc::new(tokio::sync::Notify::new());
+    #[cfg(test)]
+    let server_route_closed = route_closed.clone();
     let server_key = key.clone();
     tokio::spawn(async move {
         let flags = Flags::new(false, Priority::Passive, false);
@@ -178,6 +184,8 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
             let key = server_key.clone();
             let log = Arc::clone(&server_log);
             let script = script.clone();
+            #[cfg(test)]
+            let route_closed = server_route_closed.clone();
             tokio::spawn(async move {
                 let _connection = DaemonConnection(log.clone());
                 if subc_transport::authenticate_server(
@@ -369,6 +377,8 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                 .unwrap()
                                 .closes
                                 .push(json!({"channel": header.channel}));
+                            #[cfg(test)]
+                            route_closed.notify_one();
                         }
                         _ => {}
                     }
@@ -433,6 +443,8 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
         log,
         connection_file,
         _dir: dir,
+        #[cfg(test)]
+        route_closed,
     }
 }
 

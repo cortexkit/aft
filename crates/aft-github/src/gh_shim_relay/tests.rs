@@ -1229,7 +1229,7 @@ async fn a_retried_scope_refusal_that_outlasts_the_deadline_keeps_its_code() {
             // reply below then name the failure.
             if let Some(push) = announced.recv().await {
                 assert_eq!(push.op, "test.route_open_refused", "{code}");
-                tokio::time::advance(DEADLINE).await;
+                tokio::time::advance(DEADLINE + Duration::from_millis(1)).await;
             }
         };
         let ((reply, _), ()) = clock
@@ -2126,14 +2126,14 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
     let body = github_call(
         json!({"op":"bot_request","request_nonce":"reserved-before-send","request":{"action":"issue comment"}}),
     );
-    let reservation = relay
-        .reserve_bot(
+    let reservation = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "reserved-session",
             &delegating_stamp(),
             body,
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .expect("published SUBC 0.32.7 must reserve rather than return guard_unsupported");
     assert!(
@@ -2144,14 +2144,14 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
     drop(reservation);
     assert_eq!(daemon.closes(1).await.len(), 1);
     assert!(daemon.requests().is_empty());
-    let sent = relay
-        .reserve_bot(
+    let sent = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "reserved-session",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"reserved-committed"})),
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .unwrap();
     assert!(daemon.requests().is_empty());
@@ -2176,14 +2176,14 @@ async fn published_sdk_reservation_names_scoped_route_end_before_any_send() {
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
-    let error = relay
-        .reserve_bot(
+    let error = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "reserved-ended",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"reserved-ended"})),
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .err()
         .expect("an ended epoch-pinned route cannot reserve a mutation");
@@ -2219,14 +2219,6 @@ pub(crate) async fn fake_daemon_with_read_reply(reply: Value, bulk: bool) -> Fak
             }
         })),
         ..DaemonScript::default()
-    })
-    .await
-}
-
-pub(crate) async fn fake_daemon_holding_first_request() -> FakeDaemon {
-    fake_daemon(DaemonScript {
-        hold_first_request: true,
-        ..Default::default()
     })
     .await
 }
@@ -2277,14 +2269,14 @@ async fn published_sdk_reservation_reply_drop_releases_its_scoped_lease_after_en
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
-    let slot = relay
-        .reserve_bot(
+    let slot = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "reserved-cancel",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"cancel-after-send"})),
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .unwrap();
     let queued = slot.send().unwrap();
@@ -2310,14 +2302,14 @@ async fn published_sdk_reservation_old_connection_cleanup_cannot_close_a_replace
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
-    let old = relay
-        .reserve_bot(
+    let old = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "same-session",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"old-unsent"})),
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .unwrap();
     // Keep the old socket alive so its GOODBYE proves lease cleanup rather
@@ -2326,14 +2318,14 @@ async fn published_sdk_reservation_old_connection_cleanup_cannot_close_a_replace
     let replacement = daemon.transport().await;
     let consumer = replacement.consumer.lock().await.clone().unwrap();
     *relay.transport.consumer.lock().await = Some(consumer);
-    let current = relay
-        .reserve_bot(
+    let current = ManualSocketClock::new()
+        .wait(relay.reserve_bot(
             "/project",
             "same-session",
             &delegating_stamp(),
             github_call(json!({"op":"bot_request","request_nonce":"new-send"})),
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
-        )
+        ))
         .await
         .unwrap();
     drop(old);
@@ -2491,6 +2483,7 @@ async fn published_sdk_reservation_canceled_open_registers_and_releases_without_
     let relay = Arc::new(GhRelay {
         transport: daemon.transport().await,
     });
+    let mut clock = ManualSocketClock::new();
     let owner = relay.clone();
     let request = tokio::spawn(async move {
         owner
@@ -2503,13 +2496,13 @@ async fn published_sdk_reservation_canceled_open_registers_and_releases_without_
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(30), pause.acquired.notified())
-        .await
-        .unwrap();
+    clock.wait(pause.acquired.notified()).await;
     request.abort();
     assert!(request.await.err().unwrap().is_cancelled());
     pause.resume.notify_one();
-    assert_eq!(daemon.closes(1).await.len(), 1);
+    // Let the late open finish under the same frozen deadline before checking
+    // the GOODBYE. Otherwise the SDK could time out before the owner can close it.
+    assert_eq!(clock.wait(daemon.closes(1)).await.len(), 1);
     assert!(daemon.requests().is_empty());
 }
 
@@ -2721,7 +2714,7 @@ async fn warming_reservation_is_a_retryable_pre_send_outage_not_a_binding_refusa
                         .await
                         .expect("daemon must acknowledge the warming refusal");
                     assert_eq!(push.op, "test.route_open_refused");
-                    tokio::time::advance(open_budget).await;
+                    tokio::time::advance(open_budget + Duration::from_millis(1)).await;
                 }
             )
         })
