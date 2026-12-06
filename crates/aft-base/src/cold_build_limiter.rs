@@ -739,11 +739,24 @@ impl ColdBuildLimiter {
         now_ms: u64,
         bound_ms: u64,
     ) -> Result<(u64, u64), &'static str> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
+        self.try_overdue_waits_until(now_ms, bound_ms, deadline)
+    }
+
+    /// The scan behind [`Self::try_overdue_waits`], stopping at `deadline` so a
+    /// health read never stalls on a long queue. Tests pass their own deadline:
+    /// a descheduled thread can overrun 5 ms on a busy machine even for a
+    /// three-entry queue.
+    fn try_overdue_waits_until(
+        &self,
+        now_ms: u64,
+        bound_ms: u64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, u64), &'static str> {
         let state = self
             .admission_state
             .try_lock()
             .map_err(|_| "limiter_busy_or_poisoned")?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
         let mut count = 0u64;
         let mut first = now_ms;
         for entry in state.queued.values() {
@@ -1649,7 +1662,15 @@ mod census_tests {
                 Err("limiter_busy_or_poisoned")
             );
         }
-        assert_eq!(limiter.try_overdue_waits(100_000, 60_000), Ok((2, 1)));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(
+            limiter.try_overdue_waits_until(100_000, 60_000, later),
+            Ok((2, 1))
+        );
+        assert_eq!(
+            limiter.try_overdue_waits_until(100_000, 60_000, std::time::Instant::now()),
+            Err("limiter_scan_deadline")
+        );
     }
 
     #[test]
