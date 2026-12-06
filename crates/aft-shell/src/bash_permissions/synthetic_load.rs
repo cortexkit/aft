@@ -18,7 +18,7 @@ pub fn is_synthetic_load(source: &str) -> bool {
     collect_commands(tree.root_node(), &mut commands);
     commands.into_iter().any(|node| {
         let words = command_words(source, node);
-        let Some((words, indirect)) = executable_words(&words) else {
+        let Some((words, indirect)) = executable_words(&words, false) else {
             return false;
         };
         match command_name(&words) {
@@ -103,7 +103,7 @@ fn command_name(words: &Words) -> Option<&str> {
 
 /// Peel only known execution wrappers and launcher options. In particular,
 /// `command -v yes` is a lookup, and `xargs -Iyes echo yes` executes echo.
-fn executable_words(words: &Words) -> Option<(Vec<Option<String>>, bool)> {
+fn executable_words(words: &Words, _fold_executable_case: bool) -> Option<(Vec<Option<String>>, bool)> {
     let mut words = words.to_vec();
     let mut indirect = false;
     'wrappers: loop {
@@ -378,7 +378,7 @@ fn pipes_to_device_reader(source: &str, node: Node<'_>) -> bool {
         return false;
     };
     let words = command_words(source, next);
-    executable_words(&words)
+    executable_words(&words, false)
         .is_some_and(|(words, _)| matches!(command_name(&words), Some("cat" | "dd" | "pv")))
 }
 
@@ -445,7 +445,7 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
         return false;
     }
     let words = command_words(source, head);
-    let Some((words, indirect)) = executable_words(&words) else {
+    let Some((words, indirect)) = executable_words(&words, false) else {
         return false;
     };
     if indirect || command_name(&words) != Some("head") {
@@ -486,7 +486,17 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_synthetic_load;
+    use super::{executable_words, is_synthetic_load};
+
+    #[test]
+    fn executable_case_peels_mixed_case_load_guard_launchers() {
+        let words = ["/Tools/Env", "MODE=UP", "XARGS", "printf", "UP"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[3..].to_vec(), true)),
+        );
+        assert_eq!(executable_words(&words, false), Some((words.to_vec(), false)));
+    }
 
     #[test]
     fn synthetic_load_refuses_obvious_load_forms() {

@@ -245,7 +245,6 @@ test.each([
   ["printf .+^${}()|[]$&", "printf .+^${}()|[]$&", true],
   ["echo axb", "echo a.b", false],
   ["git show HEAD extra", "git show HEAD", false],
-  ["Git show HEAD", "git *", process.platform === "win32"],
 ])("permission loop matches OpenCode wildcard %p against %p (%p)", async (part, pattern, matches) => {
   const parts = ["mkdir -p x", part];
   const cause = Object.assign(new Error("Permission denied: shell"), {
@@ -255,6 +254,36 @@ test.each([
     rules: [{ action: "sh?ll", resource: pattern, effect: "deny" }],
   });
   const error = await withBashPermissionLoop({
+    request: async () => ({ ...required, asks: [{ kind: "bash", patterns: parts }] }),
+    approve: async () => {
+      throw cause;
+    },
+  }).catch((error) => error);
+  expect(error.message).toBe(
+    (matches ? SHELL_REFUSAL_KNOWN : SHELL_REFUSAL_UNKNOWN).replace(
+      "git ls-tree HEAD src",
+      () => part,
+    ),
+  );
+});
+
+test.each([
+  ["darwin", "Git push --force", "git push*", true],
+  ["linux", "Git push --force", "git push*", false],
+  ["win32", "Git push --force", "git push*", true],
+  ["darwin", "/Tools/Git push --force", "/tools/git push*", true],
+  ["linux", "/Tools/Git push --force", "/tools/git push*", false],
+  ["win32", "C:\\Tools\\Git push --force", "c:/tools/git push*", true],
+] as const)("permission loop attributes denials on %s for %s against %s", async (platform, part, resource, matches) => {
+  const parts = ["mkdir -p x", part];
+  const cause = Object.assign(new Error("Permission denied: shell"), {
+    _tag: "Permission.BlockedError",
+    permission: "shell",
+    resources: parts,
+    rules: [{ action: "shell", resource, effect: "deny" }],
+  });
+  const error = await withBashPermissionLoop({
+    platform,
     request: async () => ({ ...required, asks: [{ kind: "bash", patterns: parts }] }),
     approve: async () => {
       throw cause;
