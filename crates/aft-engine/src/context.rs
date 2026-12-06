@@ -12052,11 +12052,15 @@ mod status_emitter_tests {
         // stretched ten signals past 1 s and read the second, legitimate push
         // as a debounce failure (train 117). Measure the burst and retry it
         // until it fits; only then does the single-push assertion mean anything.
+        // The snapshot is built once: building it reads index state and took
+        // most of each burst on a stalled Windows runner, while the debounce
+        // under test only sees the signals.
+        let snapshot = ctx.build_status_snapshot();
         let mut attempts = 0;
         loop {
             let started = Instant::now();
             for _ in 0..10 {
-                ctx.status_emitter().signal(ctx.build_status_snapshot());
+                ctx.status_emitter().signal(snapshot.clone());
             }
             if started.elapsed() < Duration::from_millis(STATUS_DEBOUNCE_MS / 2) {
                 break;
