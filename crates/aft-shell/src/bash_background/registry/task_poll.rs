@@ -4,8 +4,9 @@ use super::*;
 impl BgTaskRegistry {
     pub(crate) fn poll_task(&self, task: &Arc<BgTask>) -> Result<(), String> {
         // Terminal tasks can stay in the watchdog index until their surviving
-        // process group releases scratch. Only cleanup needs retrying; reading
-        // their written marker again cannot change the observed outcome.
+        // process group has exited and their scratch directory (the command's
+        // own temporary directory) is cleaned up. Only cleanup needs retrying;
+        // reading their written marker again cannot change the observed outcome.
         if task.is_terminal() {
             super::super::watchdog::record_terminal_marker_skip();
             return Ok(());
@@ -41,8 +42,9 @@ impl BgTaskRegistry {
         }
         #[cfg(unix)]
         {
-            // A live child handle is authoritative. Reap it before considering
-            // the marker so long-running commands do not resolve artifacts.
+            // A live child handle is authoritative. Reap it before reading the
+            // exit marker, so a long-running command is not finalized (its
+            // output files read and closed) while its child still runs.
             let live_child = task
                 .lock_state()
                 .is_ok_and(|state| matches!(state.runtime, TaskRuntime::Piped(Some(_))));
