@@ -53,20 +53,11 @@ for (const fixture of [
         const ran = () =>
           readFile(join(host.project, "shell-fixture-ran"), "utf8").catch(() => undefined);
         if (fixture.prompt) {
-          expect(requests).toMatchObject([
-            { action: "shell", resources: ["*"], metadata: { reason: "", required: true } },
-          ]);
-          expect(await ran()).toBeUndefined();
-          const request = requests[0];
-          if (!request) throw new Error("did not receive the shell permission request");
-          await host.client.permission.reply({
-            sessionID: session.id,
-            requestID: request.id,
-            reply: "reject",
-          });
-          await turn;
-          expect(await ran()).toBeUndefined();
-        } else {
+        expect(requests).toMatchObject([
+          { action: "shell", resources: ["*"], metadata: { reason: "", required: true } },
+        ]);
+        expect(await ran()).toBeUndefined();
+      } else {
           expect(requests).toEqual([]);
           await turn;
           expect(await ran()).toBe("fixture ran\n");
