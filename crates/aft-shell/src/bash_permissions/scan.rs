@@ -3603,7 +3603,7 @@ mod tests {
         let command = concat!(
             "cd ~/Work/Projects/CortexKit/aft || exit 1; ",
             "w=~/Work/Projects/CortexKit-scratch/aft-drop-stale-lock; ",
-            "[ -d $w ] && git worktree remove --force -- \"$w\"; ",
+            "[ -d \"$w\" ] && git worktree remove --force -- \"$w\"; ",
             "git worktree add -q -b land/drop-stale-plugin-lockfile -- \"$w\" origin/main ",
             "&& cd $w || exit 1; git rm -q packages/opencode-plugin/bun.lock; ",
             "cp benchmarks/aft-search/slice-descriptors/a.json ",

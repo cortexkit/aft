@@ -1,4 +1,7 @@
-use super::super::{executable_case::basename, heredoc_args, indirect, indirect_word, locale};
+use super::super::{
+    executable_case::{basename, fold_basename},
+    heredoc_args, indirect, indirect_word, locale,
+};
 use super::words::{name_operand, path_head, simple_name};
 use super::{
     checked_value, children, fields, fixed, integer, name, protected_assignment,
@@ -317,7 +320,7 @@ impl Checker<'_> {
                 self.launcher(node, &head, &args, state)?;
                 state.values.clear();
             }
-            "test" | "[" => self.test_words(&args, head == "[")?,
+            "test" | "[" => self.test_words(&args, head == "[", state)?,
             "unset" => self.unset(args.iter().copied(), state)?,
             "read" => {
                 let has_destination = read_names(&args, self.source, |name| {
@@ -336,12 +339,10 @@ impl Checker<'_> {
             })?,
             "printf" => {
                 if let Some(arg) = args.first() {
-                    let format = fixed(*arg, self.source);
-                    if format
-                        .as_deref()
-                        .is_some_and(|value| value.starts_with("-v"))
-                        || format.is_none() && args.len() > 1
-                    {
+                    // A first word that is not a known literal could expand to
+                    // `-v NAME`, and Bash evaluates an array subscript in NAME.
+                    let format = fixed(*arg, self.source).or_else(|| self.bound(*arg, state));
+                    if format.is_none_or(|value| value.starts_with("-v")) {
                         return None;
                     }
                 }
@@ -353,7 +354,20 @@ impl Checker<'_> {
             | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt" | "select" => {
                 return None
             }
-            _ => self.launcher(node, &head, &args, state)?,
+            _ => {
+                // macOS and some Linux distributions ship `read` and `wait`
+                // executables that run the builtin of the same name, so their
+                // name operands are evaluated just as the builtin's are. The
+                // wrapper runs in a child shell, so no name is written here.
+                match fold_basename(basename(&head), self.fold_executable_case).as_ref() {
+                    "read" => {
+                        read_names(&args, self.source, |_| false)?;
+                    }
+                    "wait" => wait_names(&args, self.source, |_| false)?,
+                    _ => {}
+                }
+                self.launcher(node, &head, &args, state)?
+            }
         }
 
         if self.functions.contains(head.as_str())
@@ -434,7 +448,11 @@ impl Checker<'_> {
         Some(())
     }
 
-    fn test_words(&self, args: &[Node<'_>], bracket: bool) -> Option<()> {
+    /// The `test` builtin decides which words are operators only after
+    /// expansion. Bash 4.2 and later evaluate an array subscript in the name
+    /// operand of `-v` and `-R`, so every word that could be read as one of
+    /// those operators must be known, along with the name that follows it.
+    fn test_words(&self, args: &[Node<'_>], bracket: bool, state: &State) -> Option<()> {
         let args = if bracket
             && args
                 .last()
@@ -446,14 +464,44 @@ impl Checker<'_> {
         } else {
             args
         };
-        if args.len() == 2 && fixed(args[0], self.source).is_none() {
-            // A dynamic unary operator could select the variable-name test.
-            name_operand(&fixed(args[1], self.source)?)?;
-        }
-        for pair in args.windows(2) {
-            if fixed(pair[0], self.source).is_some_and(|arg| arg == "-v" || arg == "-R") {
-                let target = fixed(pair[1], self.source)?;
-                name_operand(&target)?;
+        let known = |arg: Node<'_>| {
+            if arg.is_named() {
+                fixed(arg, self.source).or_else(|| self.bound(arg, state))
+            } else {
+                // Operator tokens of a parsed `[ ... ]` expression.
+                Some(text(arg, self.source).to_owned())
+            }
+        };
+        for (index, arg) in args.iter().enumerate() {
+            let next = args.get(index + 1);
+            if let Some(word) = known(*arg) {
+                if word == "-v" || word == "-R" {
+                    if let Some(next) = next {
+                        name_operand(&known(*next)?)?;
+                    }
+                }
+                continue;
+            }
+            if self.value_is_integer(*arg, state) {
+                // An integer is never an operator.
+                continue;
+            }
+            // A word that can expand to no field or to several fields moves
+            // every later word, so no position is known.
+            if !indirect_word::scalar_word(self.source, *arg) {
+                return None;
+            }
+            // Bash reads a word as an operand when the next word is a binary
+            // operator with a right operand, joins or closes an expression,
+            // or is absent. Anywhere else it may be read as a unary operator.
+            let operand = next.is_none_or(|next| {
+                known(*next).is_some_and(|next| {
+                    matches!(next.as_str(), "-a" | "-o" | ")")
+                        || (index + 2 < args.len() && binary_test_operator(&next))
+                })
+            });
+            if !operand {
+                return None;
             }
         }
         Some(())
@@ -465,6 +513,13 @@ impl Checker<'_> {
             "[" => false,
             _ => return None,
         };
+        if !double {
+            // `[` is the test builtin, which sees the words only after
+            // expansion, whatever structure the grammar gives them.
+            let mut words = Vec::new();
+            test_leaves(node, &mut words);
+            self.test_words(&words, false, state)?;
+        }
         self.test_expression(node, state, local, double)
     }
 
@@ -508,6 +563,37 @@ impl Checker<'_> {
         }
         Some(())
     }
+}
+
+fn test_leaves<'tree>(node: Node<'tree>, words: &mut Vec<Node<'tree>>) {
+    for child in children(node) {
+        match child.kind() {
+            "[" | "]" => {}
+            "binary_expression" | "unary_expression" | "parenthesized_expression" => {
+                test_leaves(child, words);
+            }
+            _ => words.push(child),
+        }
+    }
+}
+
+fn binary_test_operator(word: &str) -> bool {
+    matches!(
+        word,
+        "=" | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "-nt"
+            | "-ot"
+            | "-ef"
+            | "-eq"
+            | "-ne"
+            | "-lt"
+            | "-le"
+            | "-gt"
+            | "-ge"
+    )
 }
 
 fn set_options(args: &[Node<'_>], source: &str) -> Option<()> {

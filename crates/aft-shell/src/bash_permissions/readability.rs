@@ -523,13 +523,16 @@ pub(super) fn protected_assignment(name: &str) -> bool {
 
 pub(super) fn requires_checked_value(name: &str) -> bool {
     super::locale::is_locale_name(name)
-        || matches!(name, "GIT_PAGER" | "GIT_EDITOR" | "CARGO_TARGET_DIR")
+        || matches!(
+            name,
+            "GIT_PAGER" | "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "CARGO_TARGET_DIR"
+        )
 }
 
 pub(super) fn checked_value(name: &str, value: &str) -> bool {
     match name {
         "GIT_PAGER" => value == "cat",
-        "GIT_EDITOR" => matches!(value, "true" | ":"),
+        "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" => matches!(value, "true" | ":"),
         "CARGO_TARGET_DIR" => !value.is_empty() && !value.contains('\0'),
         _ => super::locale::safe_literal(value),
     }

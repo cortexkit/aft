@@ -129,6 +129,9 @@ const INERT_SHELL_ENV_NAMES: &[&str] = &[
     "NO_COLOR",
     "FORCE_COLOR",
     "HUSKY",
+    // GNU gettext message-language priority. It selects translated messages
+    // only; character encoding still comes from LC_ALL, LC_CTYPE and LANG.
+    "LANGUAGE",
     "PYTHONUNBUFFERED",
     "TERM",
     "TZ",

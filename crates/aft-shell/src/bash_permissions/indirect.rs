@@ -228,21 +228,33 @@ fn inspect_launcher(
                 // A plus option can consume the word the minus-option parser sees as code.
                 return Err(());
             }
+            // Options that change how the payload is read or what its words
+            // do are absent here, so the payload of a shell started with them
+            // is unreadable:
+            // -k places every NAME=value word in the environment, -a exports
+            // every assignment, -i and -H enable alias and history expansion,
+            // and -P changes where `cd` lands. `--posix` and every `-O` shell
+            // option are refused for the same reason.
             let flags = literal_options(
                 &mut args,
-                "abcefhiklmnprstuvxBCHP",
-                "oO",
+                "bcefhlmnprstuvxBC",
+                "o",
                 &[
                     "help",
                     "version",
                     "login",
                     "noprofile",
                     "norc",
-                    "posix",
                     "restricted",
                 ],
                 &[],
             )?;
+            if flags
+                .iter()
+                .any(|(flag, value)| *flag == "o" && !value.is_some_and(inert_shell_option))
+            {
+                return Err(());
+            }
             if !help(&flags) {
                 if has(&flags, "c") {
                     // Even an empty zsh payload has no Bash grammar model.
@@ -304,6 +316,33 @@ fn inspect_launcher(
         }
     }
     Ok(())
+}
+
+/// `-o` names that leave parsing, assignments and directory changes as the
+/// scanner models them. Their short forms are the letters the launcher accepts.
+fn inert_shell_option(name: &str) -> bool {
+    matches!(
+        name,
+        "braceexpand"
+            | "errexit"
+            | "errtrace"
+            | "functrace"
+            | "hashall"
+            | "ignoreeof"
+            | "interactive-comments"
+            | "monitor"
+            | "noclobber"
+            | "noexec"
+            | "noglob"
+            | "nolog"
+            | "notify"
+            | "nounset"
+            | "onecmd"
+            | "pipefail"
+            | "privileged"
+            | "verbose"
+            | "xtrace"
+    )
 }
 
 fn word(args: Words<'_>, index: usize) -> Known<&str> {
