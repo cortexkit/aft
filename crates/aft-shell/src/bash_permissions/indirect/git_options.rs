@@ -20,6 +20,8 @@ pub(super) fn check(subcommand: &str, mut args: Words<'_>, known_alias: bool) ->
         "stash" => return nested(args, STASH, Some(STASH_PUSH)),
         "worktree" => return nested(args, WORKTREE, None),
         "hook" => return nested(args, HOOK, None),
+        "reflog" => return nested(args, REFLOG, Some(REFLOG_SHOW)),
+        "remote" => return check_remote(args),
         _ => {}
     }
     if let Some((_, options)) = TABLE.iter().find(|(names, _)| names.contains(&subcommand)) {
@@ -38,6 +40,22 @@ pub(super) fn check(subcommand: &str, mut args: Words<'_>, known_alias: bool) ->
         Err(())
     }
 }
+
+fn check_remote(args: Words<'_>) -> Known<()> {
+    match args.first().and_then(Word::as_deref) {
+        None if args.is_empty() => Ok(()),
+        Some("-v" | "--verbose" | "-h" | "--help") if args.len() == 1 => Ok(()),
+        Some("get-url") => Options::new("", "", &["push", "all"], &[]).check(&args[1..]),
+        // Without -n, show can contact a remote. The cached form is local.
+        Some("show") if args.get(1).and_then(Word::as_deref) == Some("-n") => {
+            Options::EMPTY.check(&args[2..])
+        }
+        _ => Err(()),
+    }
+}
+
+const REFLOG_SHOW: Options = Options::new("", "n", &["date-order"], &[]);
+const REFLOG: &[(&str, Options)] = &[("show", REFLOG_SHOW), ("list", Options::EMPTY)];
 
 fn check_transport_operand(word: &Word) -> Known<()> {
     if word
@@ -283,6 +301,10 @@ const TABLE: &[(&[&str], Options)] = &[
         ),
     ),
     (
+        &["blame"],
+        Options::new("bclsw", "L", &["porcelain", "line-porcelain"], &[]),
+    ),
+    (
         &["apply"],
         Options::new(
             "Rv",
@@ -359,27 +381,47 @@ const TABLE: &[(&[&str], Options)] = &[
             &["mainline", "strategy", "strategy-option"],
         ),
     ),
+    (
+        &["clean"],
+        Options::new("fdxXnq", "e", &["force", "dry-run", "quiet"], &["exclude"]),
+    ),
     (&["clone"], CLONE),
     (
         &["commit"],
+        Options {
+            terminal_scalar_short: "m",
+            ..Options::new(
+                "aqsvn",
+                "mFC",
+                &[
+                    "all",
+                    "amend",
+                    "no-edit",
+                    "no-verify",
+                    "quiet",
+                    "verbose",
+                    "signoff",
+                    "allow-empty",
+                    "dry-run",
+                ],
+                &["message", "file", "reuse-message", "author", "date"],
+            )
+        },
+    ),
+    (
+        &["describe"],
         Options::new(
-            "aqsvn",
-            "mFC",
-            &[
-                "all",
-                "amend",
-                "no-edit",
-                "no-verify",
-                "quiet",
-                "verbose",
-                "signoff",
-                "allow-empty",
-                "dry-run",
-            ],
-            &["message", "file", "reuse-message", "author", "date"],
+            "",
+            "",
+            &["tags", "all", "contains", "always", "long", "exact-match"],
+            &["match", "exclude", "abbrev"],
         ),
     ),
     (&["diff"], DIFF),
+    (
+        &["shortlog"],
+        Options::new("sne", "", &["summary", "numbered", "email"], &[]),
+    ),
     (
         &["difftool"],
         Options::new(

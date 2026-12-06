@@ -109,6 +109,14 @@ const FMT: Options = Options::new(
     &["package", "manifest-path"],
 );
 
+const TREE: Options = Options {
+    values: "pie",
+    long_values: &[
+        "color", "package", "invert", "edges", "depth", "prefix", "format",
+    ],
+    ..GLOBAL
+};
+
 pub(super) fn check(mut args: Words<'_>) -> Known<()> {
     if matches!(
         args.first().and_then(|arg| arg.as_deref()),
@@ -163,7 +171,8 @@ pub(super) fn check(mut args: Words<'_>) -> Known<()> {
             ),
             args,
         ),
-        "tree" | "version" => no_passthrough(GLOBAL, args),
+        "tree" => no_passthrough(TREE, args),
+        "version" => no_passthrough(GLOBAL, args),
         _ => Err(()),
     }
 }

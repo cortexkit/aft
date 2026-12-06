@@ -108,11 +108,15 @@ impl Runner {
             let [script] = args else {
                 return Err(());
             };
+            let script = script.as_deref().ok_or(())?;
+            if script.contains("<<") {
+                return Err(());
+            }
             result.code_with_tail(
-                script.as_deref().ok_or(())?.to_owned(),
+                script.to_owned(),
                 same_directory,
                 false,
-                Some(ShellSyntax::Bash),
+                Some(ShellSyntax::Bun),
             );
             return Ok(());
         }
@@ -137,12 +141,14 @@ impl Runner {
         // These forms do not supply a separate executable or inline script.
         // Unknown actions still fail closed, including Yarn's shell form.
         match (self, command) {
-            (Self::Npm | Self::Pnpm, "run" | "run-script") => SCRIPT.check(args),
-            (Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun, "install") => INSTALL.check(args),
-            (Self::Npm, "pack") => PACK.check(args),
-            (Self::Npm, "list" | "ls" | "view" | "outdated") => INFO.check(args),
+            (Self::Npm, "run" | "run-script" | "test" | "t") => npm_options(SCRIPT).check(args),
+            (Self::Npm, "install" | "ci" | "i") => npm_options(INSTALL).check(args),
+            (Self::Pnpm, "run" | "run-script") => SCRIPT.check(args),
+            (Self::Pnpm | Self::Yarn | Self::Bun, "install") => INSTALL.check(args),
+            (Self::Npm, "pack") => npm_options(PACK).check(args),
+            (Self::Npm, "list" | "ls" | "view" | "outdated") => npm_options(INFO).check(args),
             (Self::Npm, "config") if matches!(word(args, 0)?, "get" | "list") => {
-                INFO.check(&args[1..])
+                npm_options(INFO).check(&args[1..])
             }
             (Self::Pnpm | Self::Pipx, "list") | (Self::Poetry, "show") => INFO.check(args),
             (Self::Uv, "pip") if matches!(word(args, 0)?, "list" | "show" | "freeze") => {
@@ -195,6 +201,13 @@ impl Runner {
                 values: &["directory", "project"],
             },
         }
+    }
+}
+
+fn npm_options(options: Options) -> Options {
+    Options {
+        refuse_boolean_values: true,
+        ..options
     }
 }
 

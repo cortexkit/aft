@@ -46,6 +46,9 @@ fn review_five_code_file_operands_use_the_known_directory() {
         "cd /dev && bash ./null",
         "cd \"$dest\" && make -f local.mk",
         "cd \"$dest\" && . ./init.sh",
+        "(cd /); bash ../../dev/null",
+        "command cd /dev; bash ./null",
+        "make -C /dev -f ./null",
     ] {
         assert!(unreadable(line), "{line}");
     }
@@ -62,6 +65,7 @@ fn review_five_code_file_operands_use_the_known_directory() {
 #[test]
 fn review_five_bun_exec_does_not_accept_bash_heredocs() {
     assert!(unreadable("bun exec 'cat <<EOF\nordinary text\nEOF'"));
+    assert!(unreadable("bun exec 'f() { echo hello; }'"));
     assert!(!unreadable("bun exec 'echo hello && echo world'"));
 }
 
@@ -114,6 +118,7 @@ fn review_five_false_refusals() {
         "git blame f",
         "git describe --tags",
         "git remote -v",
+        "git remote show -n origin",
         "git shortlog -sn",
         "git reflog",
         "git clean -fd",
@@ -126,6 +131,7 @@ fn review_five_false_refusals() {
         "git reflog expire",
         "git clean -i",
         "git commit -m$message",
+        "git commit -m\"$message\" -- file",
     ] {
         assert!(unreadable(line), "{line}");
     }

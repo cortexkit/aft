@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
@@ -202,6 +202,21 @@ fn scan_at_depth(
     };
     let mut builtins = Vec::new();
     collect_rule_builtins(root, &mut builtins);
+    // Code-file checks need the cwd of every reachable path, not the last
+    // textual cd: that cd may fail, or belong to a different shell or branch.
+    let mut code_cwds = HashMap::<_, Option<PathBuf>>::new();
+    if let Some(cwd) = scan_cwd.as_deref().filter(|_| readable.needs_code_cwd()) {
+        walk_shell_commands(command, cwd, &Path::is_dir, &mut |node, cwd| {
+            code_cwds
+                .entry(node.byte_range())
+                .and_modify(|previous| {
+                    if previous.as_deref() != cwd {
+                        *previous = None;
+                    }
+                })
+                .or_insert_with(|| cwd.map(Path::to_owned));
+        });
+    }
 
     // Fail-closed: tree-sitter parsed successfully but found NO `command`
     // nodes, yet the input has visible content. This happens for shapes
@@ -258,6 +273,16 @@ fn scan_at_depth(
         let Some(decoded) = readable.head(node) else {
             return vec![parse_failed_ask(true)];
         };
+        let code_cwd = code_cwds
+            .get(&node.byte_range())
+            .and_then(|cwd| cwd.as_deref());
+        if readable
+            .code_files(node)
+            .iter()
+            .any(|file| !file.is_ordinary(code_cwd))
+        {
+            return vec![parse_failed_ask(true)];
+        }
         let head = fold_basename(basename(decoded), fold_executable_case);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
@@ -398,7 +423,9 @@ fn scan_at_depth(
 
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
-            let cwd = script.same_directory.then(|| scan_cwd.clone()).flatten();
+            let cwd = code_cwd
+                .filter(|_| script.same_directory)
+                .map(Path::to_owned);
             for ask in scan_at_depth(
                 &script.code,
                 local_project,
@@ -500,7 +527,6 @@ fn collect_rule_builtins<'tree>(node: Node<'tree>, out: &mut Vec<(Node<'tree>, &
     }
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DirectoryTarget {
     pub path: PathBuf,
@@ -537,11 +563,22 @@ pub(super) fn walk_shell_commands(
     known_directory: &dyn Fn(&Path) -> bool,
     on_command: &mut dyn FnMut(Node<'_>, Option<&Path>),
 ) -> Vec<DirectoryTarget> {
+    walk_shell_commands_with_effects(command, cwd, known_directory, &|_| false, on_command)
+}
+
+fn walk_shell_commands_with_effects(
+    command: &str,
+    cwd: &Path,
+    known_directory: &dyn Fn(&Path) -> bool,
+    unknown_cwd_effect: &dyn Fn(Node<'_>) -> bool,
+    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>),
+) -> Vec<DirectoryTarget> {
     const MAX_CWD_PATHS: usize = 8;
 
     struct Targets<'a> {
         directories: Vec<DirectoryTarget>,
         on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>),
+        unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
         inherited_home: Option<PathBuf>,
     }
     impl std::ops::Deref for Targets<'_> {
@@ -1340,6 +1377,9 @@ pub(super) fn walk_shell_commands(
                 } else {
                     incoming.invalidate_snapshot()
                 };
+                if (targets.unknown_cwd_effect)(node) {
+                    return Flow::either(Paths::Unknown(ShellOptions::default()));
+                }
                 return match head.as_deref() {
                     Some(head @ ("cd" | "pushd")) => {
                         directory_change(head, &parts, incoming, targets, known_directory)
@@ -1470,6 +1510,7 @@ pub(super) fn walk_shell_commands(
     let mut targets = Targets {
         directories: Vec::new(),
         on_command,
+        unknown_cwd_effect,
         // Match local shell path interpretation. A bash request cannot
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),

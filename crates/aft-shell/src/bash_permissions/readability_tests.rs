@@ -46,13 +46,14 @@ fn modeled_control_flow_and_io() {
 #[test]
 fn modeled_assignments_and_builtins() {
     assert_readable(&[
-        "NAME=value; LANG=C printf '%s' \"$NAME\"; unset NAME",
+        "name=value; LANG=C printf '%s' \"$name\"; unset name",
         "PATH=/bin printf '%s' yes",
         "export PATH=/bin; export -n PATH",
         "IFS=: read -r item; cd ./folder",
         "set -eux; set +e +u +x; set -o pipefail; set -o errexit; set -o nounset; set -- one two",
         "command -v git; command git status",
-        "source ./script.sh; . ./other.sh",
+        "source ./script.sh",
+        ". ./other.sh",
         "trap 'printf %s done' EXIT",
         "test \"$VALUE\" -eq 1; [ \"$VALUE\" -gt 3 ]; [[ \"$VALUE\" == ok ]]",
     ]);
@@ -61,32 +62,29 @@ fn modeled_assignments_and_builtins() {
 #[test]
 fn unsetting_protected_names_remains_readable() {
     assert_readable(&["unset RUSTC_WRAPPER; printf '%s' marker", "unset ENV"]);
-    assert_unreadable("CMD=printf; unset CMD; \"$CMD\" marker", Path::new("."));
+    assert_unreadable("cmd=printf; unset cmd; \"$cmd\" marker", Path::new("."));
 }
 
 #[test]
 fn read_destinations_use_shell_name_case() {
-    assert_readable(&[
-        "read -r env <<< marker",
-        "read -r ld_marker <<< marker",
-        "read -r git_ssh_marker <<< marker",
-    ]);
+    assert_readable(&["read -r env <<< marker", "read -r ld_marker <<< marker"]);
     for command in [
         "read -r ENV <<< marker",
         "read -r LD_marker <<< marker",
         "read -r GIT_SSH_marker <<< marker",
+        "read -r git_ssh_marker <<< marker",
     ] {
         assert_unreadable(command, Path::new("."));
     }
 }
 
 #[test]
-fn child_environment_names_still_fold_case() {
+fn child_environment_names_reject_lowercase_configuration_prefixes() {
     for command in [
-        "env=marker printf '%s' marker",
-        "env env=marker printf '%s' marker",
-        "sudo env=marker printf '%s' marker",
-        "export env=marker; printf '%s' marker",
+        "npm_config_fixture=marker printf '%s' marker",
+        "env npm_config_fixture=marker printf '%s' marker",
+        "sudo npm_config_fixture=marker printf '%s' marker",
+        "export npm_config_fixture=marker; printf '%s' marker",
     ] {
         assert_unreadable(command, Path::new("."));
     }
@@ -111,7 +109,7 @@ fn modeled_heads_expose_the_command_basename() {
         "./git status",
         "~/bin/git status",
         "\"$HOME/bin/git\" status",
-        "CMD=git; \"$CMD\" status",
+        "cmd=git; \"$cmd\" status",
         "PATH=/bin git status",
         "export PATH=/bin; git status",
     ] {
@@ -154,8 +152,8 @@ fn unknown_syntax_uses_only_the_unreadable_approval() {
         "if true; then",
         "source /proc/self/fd/0",
         "echo \"$((SECONDS+1))\"; unset 'SECONDS'",
-        "CMD=1; ((CMD++)); \"$CMD\"",
-        "CMD=1; for n in 2; do ((CMD++)); done; \"$CMD\"",
+        "cmd=1; ((cmd++)); \"$cmd\"",
+        "cmd=1; for n in 2; do ((cmd++)); done; \"$cmd\"",
     ] {
         assert_unreadable(command, cwd);
     }

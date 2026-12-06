@@ -8,6 +8,7 @@ use super::{
     indirect_word::Word,
 };
 use crate::bash_parse::decode_literal_word;
+use std::path::Path;
 
 mod allowed_options;
 mod git_options;
@@ -18,7 +19,41 @@ pub(super) const MAX_DEPTH: usize = 12;
 #[derive(Default)]
 pub(super) struct Delegation {
     pub scripts: Vec<Script>,
+    pub code_files: Vec<CodeFile>,
     pub unreadable: bool,
+}
+
+pub(super) struct CodeFile {
+    path: String,
+    same_directory: bool,
+}
+
+impl CodeFile {
+    pub(super) fn new(path: String, same_directory: bool) -> Known<Self> {
+        if path.is_empty() || path == "-" {
+            return Err(());
+        }
+        Ok(Self {
+            path,
+            same_directory,
+        })
+    }
+
+    pub(super) fn is_ordinary(&self, cwd: Option<&Path>) -> bool {
+        let path = Path::new(&self.path);
+        let absolute = if path.is_absolute() {
+            path.to_owned()
+        } else if let Some(cwd) = cwd.filter(|_| self.same_directory) {
+            cwd.join(path)
+        } else {
+            return false;
+        };
+        // Check before resolving symlinks: a descriptor under /dev or /proc
+        // may resolve to an ordinary file during inspection, but not at launch.
+        let stream = |path: &Path| path.starts_with("/dev") || path.starts_with("/proc");
+        !stream(&super::normalize_path(&absolute))
+            && !std::fs::canonicalize(&absolute).is_ok_and(|path| stream(&path))
+    }
 }
 
 pub(super) struct Script {
@@ -32,6 +67,7 @@ pub(super) struct Script {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellSyntax {
     Bash,
+    Bun,
     Posix,
     Zsh,
 }
@@ -120,7 +156,7 @@ fn launcher_name(name: &str) -> Option<&str> {
         "bash" | "sh" | "zsh" | "env" | "nohup" | "xargs" | "find" | "timeout" | "nice"
         | "sudo" | "watch" | "time" | "stdbuf" | "setsid" | "chroot" | "flock" | "parallel"
         | "git" | "ssh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash"
-        | "yash" | "posh" | "fish" | "csh" | "tcsh" | "busybox" => name,
+        | "yash" | "posh" | "fish" | "csh" | "tcsh" | "busybox" | "command" | "jobs" | "fc" => name,
         name if tool_options::Model::for_name(name).is_some() => name,
         _ => return None,
     })
@@ -138,14 +174,10 @@ pub(super) fn inspect(
         result.unreadable = nested;
         return result;
     };
-    // Builtins are recognized by their shell name, external launchers also by
-    // an explicit path. Avoid decoding every operand of ordinary commands.
+    // macOS ships executable wrappers for some shell builtins. Match those
+    // by basename too, so using an explicit path does not change the model.
     let basename = fold_basename(basename(&head), fold_executable_case);
-    let name = if head == "command" {
-        "command"
-    } else if let Some(name) = launcher_name(&basename) {
-        name
-    } else {
+    let Some(name) = launcher_name(&basename) else {
         return result;
     };
     let mut args: Vec<_> = raw[1..]
@@ -167,6 +199,24 @@ fn inspect_launcher(
     result: &mut Delegation,
 ) -> Known<()> {
     match name {
+        "command" => {
+            let target = word(args, 0)?;
+            return if target == "-v" {
+                Ok(())
+            } else if target.is_empty() || target.starts_with('-') {
+                Err(())
+            } else {
+                result.argv(args, true)
+            };
+        }
+        "jobs" => return allowed_options::Options::new("lnprs", "", &[], &[]).check(args),
+        "fc" => {
+            // Listing is read-only. Without -l, fc may edit and replay history.
+            let flags = literal_options(&mut args, "lnr", "", &[], &[])?;
+            if !has(&flags, "l") || args.iter().any(|arg| arg.as_deref().is_none()) {
+                return Err(());
+            }
+        }
         "fish" | "csh" | "tcsh" => return Err(()),
         "busybox" => match word(args, 0)? {
             shell @ ("sh" | "ash") => return inspect_launcher(shell, shell, &args[1..], result),
@@ -208,9 +258,12 @@ fn inspect_launcher(
                         false,
                         Some(ShellSyntax::for_shell_name(name)),
                     );
-                } else if has(&flags, "s") || word(args, 0)? == "-" || stream_path(word(args, 0)?) {
-                    // Stdin can provide code that isn't visible in the command.
+                } else if has(&flags, "s") {
                     return Err(());
+                } else {
+                    result
+                        .code_files
+                        .push(CodeFile::new(word(args, 0)?.to_owned(), true)?);
                 }
             }
         }
@@ -287,26 +340,6 @@ pub(super) fn quote(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
-}
-
-pub(super) fn stream_path(path: &str) -> bool {
-    if !path.starts_with('/') {
-        return false;
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    matches!(
-        parts.as_slice(),
-        ["dev", "stdin" | "tty"] | ["dev", "fd", _, ..] | ["proc", _, "fd", _, ..]
-    )
 }
 
 pub(super) fn normalized_words(raw: &[String]) -> Vec<String> {
@@ -444,7 +477,6 @@ fn option_value<'a>(
 
 fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     let flags = match name {
-        "command" => options(&mut args, "pvV", "", &[], &[])?,
         "nohup" => options(&mut args, "", "", &["help", "version"], &[])?,
         "timeout" => options(
             &mut args,
@@ -546,10 +578,7 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
         )?,
         _ => return Err(()),
     };
-    if help(&flags)
-        || (name == "command" && (has(&flags, "v") || has(&flags, "V")))
-        || (name == "setsid" && (has(&flags, "h") || has(&flags, "V")))
-    {
+    if help(&flags) || (name == "setsid" && (has(&flags, "h") || has(&flags, "V"))) {
         return Ok(());
     }
     let mut same_directory = true;

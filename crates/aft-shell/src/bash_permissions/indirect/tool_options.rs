@@ -1,5 +1,5 @@
 use super::{
-    allowed_options::Options, safe_ssh_option, scalar, stream_path, word, Delegation, Known, Words,
+    allowed_options::Options, safe_ssh_option, scalar, word, CodeFile, Delegation, Known, Words,
 };
 
 mod cargo;
@@ -53,11 +53,7 @@ impl Model {
             Self::Runner(runner) => runner.check(args, result),
             Self::Cargo => cargo::check(args),
             Self::Tar => check_tar(args),
-            Self::Make => MAKE.check_operands(args, |arg| {
-                // Make interprets a variable assignment as configuration even after `--`.
-                let operand = arg.as_deref().ok_or(())?;
-                (!operand.contains('=')).then_some(()).ok_or(())
-            }),
+            Self::Make => check_make(args, result),
             Self::Sed => sed::check(args),
         }
     }
@@ -120,17 +116,13 @@ fn check_tar(mut args: Words<'_>) -> Known<()> {
 }
 
 const MAKE: Options = Options {
-    checked_short: "f",
-    checked_long: &["file", "makefile"],
-    validate: |path| {
-        (!path.is_empty() && path != "-" && !stream_path(path))
-            .then_some(())
-            .ok_or(())
-    },
+    checked_short: "fC",
+    checked_long: &["file", "makefile", "directory"],
     optional_long: &["jobs"],
+    optional_numeric_short: "j",
     ..Options::new(
         "snBkw",
-        "CI",
+        "I",
         &[
             "silent",
             "just-print",
@@ -140,9 +132,37 @@ const MAKE: Options = Options {
             "help",
             "version",
         ],
-        &["directory", "include-dir"],
+        &["include-dir"],
     )
 };
+
+fn check_make(args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    let mut files = Vec::new();
+    let mut changes_directory = false;
+    MAKE.check_operands_and_values(
+        args,
+        |arg| {
+            // Make interprets a variable assignment even after `--`.
+            (!arg.as_deref().ok_or(())?.contains('='))
+                .then_some(())
+                .ok_or(())
+        },
+        |option, value| {
+            if matches!(option, "C" | "directory") {
+                changes_directory = true;
+            } else {
+                files.push(value.to_owned());
+            }
+            Ok(())
+        },
+    )?;
+    for path in files {
+        result
+            .code_files
+            .push(CodeFile::new(path, !changes_directory)?);
+    }
+    Ok(())
+}
 
 const RSYNC: Options = Options::new(
     "avzrnPqhtlpcuH",

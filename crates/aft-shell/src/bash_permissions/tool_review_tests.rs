@@ -154,7 +154,7 @@ fn gnu_launcher_spellings_expose_the_same_command() {
     assert_exposes_status(&[
         "gtimeout 5 git status",
         "gnice -n 5 git status",
-        "genv DEMO=1 git status",
+        "genv demo=1 git status",
         "gxargs -n 1 git status --",
         "gstdbuf -o L git status",
         "/opt/bin/gfind . -exec git status \\;",

@@ -33,6 +33,8 @@ impl State {
 pub(super) struct Readable {
     heads: HashMap<usize, String>,
     delegated: HashMap<usize, Vec<super::indirect::Script>>,
+    code_files: HashMap<usize, Vec<super::indirect::CodeFile>>,
+    cwd_effects: HashSet<usize>,
 }
 
 impl Readable {
@@ -42,6 +44,18 @@ impl Readable {
 
     pub(super) fn delegated(&self, node: Node<'_>) -> &[super::indirect::Script] {
         self.delegated.get(&node.id()).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn code_files(&self, node: Node<'_>) -> &[super::indirect::CodeFile] {
+        self.code_files.get(&node.id()).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn needs_code_cwd(&self) -> bool {
+        !self.code_files.is_empty() || !self.delegated.is_empty()
+    }
+
+    pub(super) fn unknown_cwd_effect(&self, node: Node<'_>) -> bool {
+        self.cwd_effects.contains(&node.start_byte())
     }
 }
 
@@ -71,6 +85,9 @@ pub(super) fn check(
     if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
         return None;
     }
+    if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
+        return None;
+    }
     let mut checker = Checker {
         source,
         input_tail,
@@ -82,6 +99,26 @@ pub(super) fn check(
     checker.gather(root);
     checker.statement(root, &mut State::default(), false)?;
     Some(checker.readable)
+}
+
+fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {
+    // Bun Shell isn't Bash. Only compare the part of its grammar that uses
+    // simple, literal argv and ordinary pipeline and list operators.
+    match node.kind() {
+        "program" | "list" | "pipeline" => children(node).all(|child| {
+            matches!(child.kind(), ";" | "&&" | "||" | "|") || bun_simple_commands(child, source)
+        }),
+        "command" => {
+            let head = node.child_by_field_name("name");
+            let args = fields(node, "argument");
+            children(node).all(|child| {
+                (Some(child) == head || args.contains(&child))
+                    && !text(child, source).contains(['\\', '`', '$'])
+                    && fixed(child, source).is_some()
+            })
+        }
+        _ => false,
+    }
 }
 
 fn has_posix_divergence(node: Node<'_>) -> bool {
@@ -448,6 +485,6 @@ pub(super) fn protected_assignment(name: &str) -> bool {
 }
 
 fn protected_read_destination(name: &str) -> bool {
-    // The read builtin uses Bash's variable names and doesn't export them.
+    // Bash read uses exact variable names, including when a name was already exported.
     aft_base::bash_env::is_code_bearing_shell_name(name, true)
 }

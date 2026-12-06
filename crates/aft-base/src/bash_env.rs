@@ -120,40 +120,19 @@ const BLOCKED_ENV_VARS: &[&str] = &[
 
 const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
 
-// Some tools give entire prefixes meaning, including config not yet modeled by
-// AFT. Permit only names known to affect output, identity, or build scheduling.
-const TOOL_ENV_FAMILIES: &[&str] = &[
-    "GIT_",
-    "CARGO_",
-    "RUSTC",
-    "RUSTDOC",
-    "RUSTUP_",
-    "RSYNC_",
-    "RIPGREP_",
-    "MAKE",
-    "CC_",
-    "CXX_",
-    "AR_",
-    "CFLAGS",
-    "CPPFLAGS",
-    "CXXFLAGS",
-    "ARFLAGS",
-    "LDFLAGS",
-    "HOST_CC",
-    "HOST_CXX",
-    "HOST_AR",
-    "HOST_CFLAGS",
-    "HOST_CPPFLAGS",
-    "HOST_LDFLAGS",
-    "TARGET_CC",
-    "TARGET_CXX",
-    "TARGET_AR",
-    "TARGET_CFLAGS",
-    "TARGET_CPPFLAGS",
-    "TARGET_LDFLAGS",
-];
-
-const INERT_TOOL_ENV_NAMES: &[&str] = &[
+// Shell text can set these without selecting a program, script, library or
+// configuration file. This is separate from the policy for environment maps.
+const INERT_SHELL_ENV_NAMES: &[&str] = &[
+    "CI",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "TERM",
+    "LANG",
+    "TZ",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "NODE_ENV",
+    "DEBUG",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_AUTHOR_DATE",
@@ -167,11 +146,27 @@ const INERT_TOOL_ENV_NAMES: &[&str] = &[
     "CARGO_TERM_COLOR",
     "CARGO_TERM_QUIET",
     "CARGO_TERM_VERBOSE",
+    "RUST_TEST_GATE_SCANS_ONLY",
+    "RUST_TEST_THREADS",
+    "NEXTEST_TEST_THREADS",
+    "ARCHS",
+    "ONLY_ACTIVE_ARCH",
 ];
 
-// These map overrides can alter AFT's path, repository, sandbox, or worker
-// setup. They don't select an unmodeled command in shell text. In particular,
-// shell text may set PATH to select which copy of a command to use.
+// Lowercase names are ordinarily shell variables rather than program settings.
+// These programs also interpret lowercase-prefixed environment as configuration.
+const LOWERCASE_CONFIG_PREFIXES: &[&str] = &[
+    "npm_config_",
+    "pnpm_config_",
+    "yarn_",
+    "bun_",
+    "pip_",
+    "uv_",
+    "git_",
+    "cargo_",
+];
+
+// These map overrides can alter AFT's path, repository, sandbox, or worker setup.
 const MAP_ONLY_BLOCKED_ENV_VARS: &[&str] = &[
     "PATH",
     // Lookup roots: where tools and AFT's own nested processes find config and
@@ -295,20 +290,23 @@ pub(crate) fn is_blocked_env_key(key: &str) -> bool {
 /// Whether a name makes shell text unreadable. Assignments fold case; Bash
 /// `read` destinations usually do not.
 pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
-    // Unknown names in tool families need review when embedded in command
-    // text. The separate validators for explicit environment maps keep their
-    // own policy; they do not classify a line as readable or unreadable.
-    if starts_with_prefix(key, "NPM_CONFIG_") {
-        // `fund` controls the install summary, not the `npm fund` subcommand.
-        return !["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
+    // Product policy explicitly permits PATH changes in shell text: rules
+    // name the command as typed, not the copy found through PATH.
+    if matches_name(key, "PATH")
+        || matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &["LC_"], case_sensitive)
+        || ["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
             .iter()
-            .any(|name| matches_name(key, name));
+            .any(|name| matches_name(key, name))
+    {
+        return false;
     }
-    if matches_any_env_name(key, &["RUSTFLAGS"], TOOL_ENV_FAMILIES, case_sensitive) {
-        return !matches_any_env_name(key, INERT_TOOL_ENV_NAMES, &[], case_sensitive);
-    }
-    preexec_hijack_name(key, case_sensitive)
-        || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, case_sensitive)
+    key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || LOWERCASE_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 fn matches_any_env_name(
@@ -542,10 +540,12 @@ mod tests {
             assert!(!is_code_bearing_shell_name(key, false), "{key}");
             assert!(!is_blocked_request_env_key(key), "{key}");
         }
-        for key in ["HOME", "PATH", "TMPDIR"] {
-            assert!(!is_code_bearing_shell_name(key, false), "{key}");
+        assert!(!is_code_bearing_shell_name("PATH", false));
+        for key in ["HOME", "TMPDIR"] {
+            assert!(is_code_bearing_shell_name(key, false), "{key}");
             assert!(is_blocked_request_env_key(key), "{key}");
         }
+        assert!(is_blocked_request_env_key("PATH"));
     }
 
     #[test]
@@ -570,12 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn shell_tool_families_do_not_change_environment_map_validation() {
+    fn shell_allowlist_does_not_change_environment_map_validation() {
         for key in [
             "GIT_ALLOW_PROTOCOL",
             "RUSTDOCFLAGS",
             "RSYNC_RSH",
             "npm_config_userconfig",
+            "pnpm_config_example",
+            "UNKNOWN_SETTING",
         ] {
             assert!(is_code_bearing_shell_name(key, false), "{key}");
             assert!(!is_blocked_request_env_key(key), "{key}");

@@ -125,7 +125,7 @@ fn literal_launcher_targets_reach_command_rules() {
         "/bin/bash -lc 'git status'",
         "sh -c 'git status'",
         "command git status",
-        "env -u NAME DEMO=1 git status",
+        "env -u NAME demo=1 git status",
         "nohup git status",
         "xargs -n 1 git status --",
         "find . -exec git status \\;",
@@ -166,11 +166,11 @@ fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
             r#"python3 ~/scripts/probe.py "$data""#,
         ),
         (
-            r#"env -u "$name" FOO="$value" git status -- "$data""#,
+            r#"env -u "$name" demo="$value" git status -- "$data""#,
             r#"git status -- "$data""#,
         ),
         (
-            r#"env "FOO=$value" git status -- "$data""#,
+            r#"env "demo=$value" git status -- "$data""#,
             r#"git status -- "$data""#,
         ),
         (
@@ -238,8 +238,8 @@ fn launchers_need_a_static_command_word_at_a_stable_position() {
         r#"timeout "${limits[@]}" git status"#,
         r#"timeout "$limit" "$@""#,
         "timeout 5 $B status",
-        r#"env FOO="$x" "$PS" status"#,
-        "env FOO=$x git status",
+        r#"env demo="$x" "$PS" status"#,
+        "env demo=$x git status",
         "nice -n $adjustment git status",
         "stdbuf -o $buffer git status",
         "flock $lock git status",

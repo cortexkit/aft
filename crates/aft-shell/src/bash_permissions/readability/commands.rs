@@ -203,9 +203,11 @@ impl Checker<'_> {
                 if path == "--" {
                     path = fixed(*args.next()?, self.source)?;
                 }
-                if path.is_empty() || path.starts_with('-') || indirect::stream_path(&path) {
+                if path.starts_with('-') {
                     return None;
                 }
+                let file = indirect::CodeFile::new(path, true).ok()?;
+                self.readable.code_files.insert(node.id(), vec![file]);
                 state.values.clear();
             }
             "trap" => {
@@ -241,19 +243,11 @@ impl Checker<'_> {
                 state.values.clear();
             }
             "command" => {
-                let target = args.first().and_then(|node| {
-                    fixed(*node, self.source).or_else(|| self.bound(*node, state))
-                })?;
-                if target != "-v" && (target.is_empty() || target.starts_with('-')) {
-                    return None;
-                }
-                if target != "-v" {
-                    self.launcher(node, &head, &args, state)?;
-                    state.values.clear();
-                }
+                self.launcher(node, &head, &args, state)?;
+                state.values.clear();
             }
             "test" | "[" => self.test_words(&args, head == "[")?,
-            "unset" => self.unset(args.into_iter(), state)?,
+            "unset" => self.unset(args.iter().copied(), state)?,
             "read" => {
                 read_names(&args, self.source)?;
                 state.values.clear();
@@ -273,9 +267,10 @@ impl Checker<'_> {
             // These Bash builtins do not have a model for the shell state or
             // code they consume. An executable with an explicit path is different.
             "alias" | "unalias" | "eval" | "coproc" | "builtin" | "let" | "declare" | "local"
-            | "export" | "typeset" | "readonly" | "mapfile" | "readarray" | "getopts" | "fc"
-            | "jobs" | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt"
-            | "select" => return None,
+            | "export" | "typeset" | "readonly" | "mapfile" | "readarray" | "getopts"
+            | "enable" | "hash" | "shopt" | "complete" | "compgen" | "compopt" | "select" => {
+                return None
+            }
             _ => self.launcher(node, &head, &args, state)?,
         }
 
@@ -283,6 +278,15 @@ impl Checker<'_> {
             || matches!(head.as_str(), "return" | "break" | "continue" | "exit")
         {
             state.values.clear();
+        }
+        if self.functions.contains(head.as_str())
+            || head == "trap"
+            || head == "command"
+                && !args
+                    .first()
+                    .is_some_and(|arg| fixed(*arg, self.source).as_deref() == Some("-v"))
+        {
+            self.readable.cwd_effects.insert(node.start_byte());
         }
         Some(())
     }
@@ -323,6 +327,11 @@ impl Checker<'_> {
         }
         if !result.scripts.is_empty() {
             self.readable.delegated.insert(node.id(), result.scripts);
+        }
+        if !result.code_files.is_empty() {
+            self.readable
+                .code_files
+                .insert(node.id(), result.code_files);
         }
         Some(())
     }
