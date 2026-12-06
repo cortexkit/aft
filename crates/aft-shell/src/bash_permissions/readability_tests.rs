@@ -123,10 +123,106 @@ fn unknown_syntax_uses_only_the_unreadable_approval() {
         "CMD=1; ((CMD++)); \"$CMD\"",
         "CMD=1; for n in 2; do ((CMD++)); done; \"$CMD\"",
     ] {
-        let asks = scan_with_project_root(command, cwd, cwd);
-        assert!(
-            matches!(asks.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"] && ask.always.is_empty()),
-            "{command}: {asks:?}"
-        );
+        assert_unreadable(command, cwd);
     }
+}
+
+fn assert_unreadable(command: &str, cwd: &Path) {
+    let asks = scan_with_project_root(command, cwd, cwd);
+    assert!(
+        matches!(asks.as_slice(), [ask] if ask.kind == PermissionKind::Bash && ask.unreadable && ask.patterns == ["*"] && ask.always.is_empty()),
+        "{command}: {asks:?}"
+    );
+}
+
+#[test]
+fn unmodeled_launcher_assignments_share_shell_protections() {
+    let cwd = Path::new(".");
+    for command in [
+        "PS4=marker bash -xc :",
+        "env PS4=marker bash -xc :",
+        "env SHELLOPTS=xtrace PS4=marker bash -c :",
+        "sudo PS4=marker bash -xc :",
+        "env BASHOPTS=checkwinsize bash -c :",
+        "sudo PROMPT_COMMAND= bash -c :",
+    ] {
+        assert_unreadable(command, cwd);
+    }
+    assert_readable(&[
+        "PATH=/bin printf '%s' yes",
+        "env PATH=/bin printf '%s' yes",
+        "sudo PATH=/bin printf '%s' yes",
+    ]);
+}
+
+#[test]
+fn unmodeled_environment_hooks_are_opaque_in_both_positions() {
+    let cwd = Path::new(".");
+    for key in [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_PAGER",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "NODE_OPTIONS",
+        "RUSTC_WRAPPER",
+        "ZDOTDIR",
+    ] {
+        for launcher in ["", "env ", "sudo "] {
+            assert_unreadable(&format!("{launcher}{key}= printf '%s' marker"), cwd);
+        }
+    }
+}
+
+#[test]
+fn unmodeled_brace_expansions_are_opaque_in_arguments() {
+    let cwd = Path::new(".");
+    for command in [
+        "printf '%s' item{one,two}",
+        "printf '%s' item{1..3}",
+        "printf '%s' item{one,'two three'}",
+        "printf '%s' item{${VALUE},two}",
+        "printf '%s' item{outer{one,two}}",
+        "printf '%s' item{1.\\\n.3}",
+        "bash -c 'printf %s item{one,two}'",
+    ] {
+        assert_unreadable(command, cwd);
+    }
+    assert_readable(&[
+        r#"printf '%s' '{}' {literal} 'quoted{one,two}' "{1..3}""#,
+        r"printf '%s' item\{one,two\} item{one\,two}",
+        r#"printf '%s' item{"one,two"} item{1".."3}"#,
+        r#"printf '%s' "${VALUE:-{one,two}}""#,
+    ]);
+}
+
+#[test]
+fn unmodeled_zsh_command_heads_are_opaque() {
+    let cwd = Path::new(".");
+    for command in [
+        "zsh -c 'noglob printf %s marker'",
+        "zsh -c 'nocorrect printf %s marker'",
+        "zsh -c '=printf %s marker'",
+        "zsh -c '- printf %s marker'",
+        "true && noglob printf %s marker",
+        "zsh -c 'true; (nocorrect printf %s marker)'",
+    ] {
+        assert_unreadable(command, cwd);
+    }
+    assert_readable(&["zsh -c 'printf %s marker'", "printf '%s' noglob =printf"]);
 }
