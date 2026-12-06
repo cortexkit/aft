@@ -936,8 +936,8 @@ mod startup_storage_tests {
         if std::env::var_os("AFT_TEST_STANDING_GIT_LOG").is_some() {
             let project = storage.path().join("recorder-control");
             std::fs::create_dir(&project).unwrap();
-            assert!(crate::effective_path::new_command("git")
-                .build()
+            let mut git = crate::effective_path::new_command("git").build();
+            assert!(crate::git_test_support::isolate_git_config(&mut git)
                 .arg("init")
                 .arg("-q")
                 .arg(&project)
