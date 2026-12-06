@@ -166,9 +166,12 @@ jobs:
     name: Publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # v0.62.0: 4 min; v0.63.3 reached crates.io's size refusal at 6.1 min.
-    # Allow over twice the latter duration for packaging and upload.
-    timeout-minutes: 15
+    # Since the crate split, every release publishes 15 crates in order and
+    # cargo verifies each one with a full build. v0.70.0 had published 14 of
+    # them when it hit the old 15-minute limit while verifying the last one.
+    # The script skips crates already at the target version, so a rerun
+    # resumes, but the job itself should finish in one run.
+    timeout-minutes: 45
     needs:
       - gate
       - build-js-packages
