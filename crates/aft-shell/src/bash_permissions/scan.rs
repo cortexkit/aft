@@ -357,6 +357,9 @@ fn recover_heredoc_words<'tree>(node: Node<'tree>, out: &mut HeredocWords<'tree>
     // The grammar stores words after a heredoc opener on the redirect, not
     // the command. Only reconstruct argv when that redirect follows a single
     // simple command and no other redirects can obscure the word boundaries.
+    // A leading assignment such as `PATH=/tmp/bin` changes what runs but is not
+    // part of argv, so a rebuilt `cat input` pattern would let a `cat *` rule
+    // approve another program. Those commands stay unreadable instead.
     let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")?;
@@ -364,11 +367,15 @@ fn recover_heredoc_words<'tree>(node: Node<'tree>, out: &mut HeredocWords<'tree>
         .child_by_field_name("body")
         .filter(|body| body.kind() == "command")?;
     let mut cursor = statement.walk();
+    let mut owner_cursor = owner.walk();
     if statement
         .children_by_field_name("redirect", &mut cursor)
         .nth(1)
         .is_some()
         || owner.child_by_field_name("redirect").is_some()
+        || owner
+            .named_children(&mut owner_cursor)
+            .any(|child| child.kind() == "variable_assignment")
         || statement
             .parent()
             .is_some_and(|parent| parent.kind() == "redirected_statement")

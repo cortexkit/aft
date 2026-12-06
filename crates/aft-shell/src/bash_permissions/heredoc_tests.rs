@@ -112,6 +112,21 @@ fn heredoc_arguments_preserve_order_in_bash_and_saved_allow_patterns() {
 }
 
 #[test]
+fn heredoc_arguments_with_a_leading_assignment_are_unreadable() {
+    // The assignment changes which program runs, so a rebuilt `cat input`
+    // pattern must not let a `cat *` allow rule approve it.
+    for command in [
+        "PATH=/tmp/bin cat <<EOF input\nbody\nEOF\n",
+        "LD_PRELOAD=x.so rm <<EOF -rf src\nbody\nEOF\n",
+    ] {
+        let asks = asks(command);
+        assert_eq!(asks.len(), 1, "{command:?}: {asks:?}");
+        assert_eq!(asks[0].kind, PermissionKind::Bash);
+        assert!(asks[0].unreadable, "{command:?}: {asks:?}");
+    }
+}
+
+#[test]
 fn ambiguous_arguments_on_the_heredoc_opener_line_are_unreadable() {
     let asks = asks("printf <<EOF >out word\nbody\nEOF\n");
     assert_eq!(asks.len(), 1, "{asks:?}");
