@@ -199,6 +199,7 @@ fn unmodeled_brace_expansions_are_opaque_in_arguments() {
         "printf '%s' item{${VALUE},two}",
         "printf '%s' item{outer{one,two}}",
         "printf '%s' item{1.\\\n.3}",
+        "printf '%s' item{one,\\\ntwo}",
         "bash -c 'printf %s item{one,two}'",
     ] {
         assert_unreadable(command, cwd);
@@ -208,6 +209,7 @@ fn unmodeled_brace_expansions_are_opaque_in_arguments() {
         r"printf '%s' item\{one,two\} item{one\,two}",
         r#"printf '%s' item{"one,two"} item{1".."3}"#,
         r#"printf '%s' "${VALUE:-{one,two}}""#,
+        "printf '%s' lit\\\neral",
     ]);
 }
 

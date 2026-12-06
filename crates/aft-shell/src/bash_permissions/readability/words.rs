@@ -133,13 +133,17 @@ impl Checker<'_> {
     pub(super) fn word(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
         if matches!(node.kind(), "command_name" | "word" | "concatenation") {
             let raw = text(node, self.source);
-            if raw.contains('{')
-                && raw.contains('}')
-                && BraceExpansion::default().in_word(node, self.source)
-            {
-                // The resource would show the original word, not the arguments
-                // produced by the shell. Mark the command unreadable instead.
-                return None;
+            if raw.contains('{') {
+                let joins_next = self.source[node.end_byte()..].starts_with("\\\n");
+                let mut braces = BraceExpansion::default();
+                // The grammar can split a word at a continuation. Bash joins
+                // the pieces, so a group open at that boundary can still expand.
+                if (raw.contains('}') || joins_next)
+                    && (braces.in_word(node, self.source)
+                        || joins_next && !braces.groups.is_empty())
+                {
+                    return None;
+                }
             }
         }
         self.word_parts(node, state, local)

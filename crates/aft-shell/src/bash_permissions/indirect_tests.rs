@@ -89,7 +89,7 @@ fn non_executing_forms_remain_readable() {
         "bash ./script.sh",
         "sh ./script.sh \"$arg\"",
         "zsh -- ./script.sh",
-        "GIT_SSH_COMMAND='git status' git fetch",
+        "GIT_TERMINAL_PROMPT=0 git --version",
     ] {
         let asks = scan_with_project_root(form, cwd, cwd);
         assert!(asks.iter().all(|ask| !ask.unreadable), "{form}: {asks:?}");
