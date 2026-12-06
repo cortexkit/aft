@@ -11,6 +11,7 @@ pub mod synthetic_load;
 #[cfg(unix)]
 pub(crate) mod writes;
 
+mod executable_case;
 mod heredoc;
 mod host;
 pub use host::PermissionScanHost;

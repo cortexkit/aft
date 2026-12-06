@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use super::executable_case::{basename, fold_basename, host_patterns, FOLD_EXECUTABLE_CASE};
 use super::PermissionScanHost;
 
 use super::{arity, PermissionAsk, PermissionKind};
@@ -87,7 +88,13 @@ pub fn scan_with_cwd_for_session(
     };
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_read_exemption(command, &project_root, cwd, Some(&owned_artifact))
+    scan_with_read_exemption(
+        command,
+        &project_root,
+        cwd,
+        Some(&owned_artifact),
+        FOLD_EXECUTABLE_CASE,
+    )
 }
 
 pub fn scan_with_project_root(
@@ -95,7 +102,7 @@ pub fn scan_with_project_root(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    scan_with_read_exemption(command, project_root, cwd, None)
+    scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
 }
 
 fn scan_with_read_exemption(
@@ -103,6 +110,7 @@ fn scan_with_read_exemption(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
+    fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
@@ -144,6 +152,7 @@ fn scan_with_read_exemption(
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
+    let mut unreadable_head = false;
     for node in command_nodes {
         let recovered = heredoc_words.remove(&node);
         let parts = if let Some(words) = &recovered {
@@ -191,8 +200,17 @@ fn scan_with_read_exemption(
         }
 
         unknown_cwd |= scan_cwd.is_none();
-        if FILE_COMMANDS.contains(&head) {
-            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
+        // macOS and Windows match names with Unicode case folding, so a
+        // non-ASCII name such as `ſh` can run `sh`. Which program it runs
+        // can't be told from the spelling, so the line is unreadable. The
+        // command's redirects and the line's other commands keep their own
+        // asks, so folder and deny rules still match them.
+        let non_ascii_head = fold_executable_case && !basename(head).is_ascii();
+        unreadable_head |= non_ascii_head;
+        let file_head = fold_basename(head, fold_executable_case);
+        let file_head = file_head.as_ref();
+        if FILE_COMMANDS.contains(&file_head) {
+            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&file_head) {
                 read_exemption
             } else {
                 None
@@ -242,21 +260,26 @@ fn scan_with_read_exemption(
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
-        if !CWD_COMMANDS.contains(&head) {
+        if !CWD_COMMANDS.contains(&head) && !non_ascii_head {
             // A heredoc opener between words is not part of argv. Rules must
             // see the recovered command words, not the opener or body.
-            let pattern = if recovered.is_some() {
-                tokens.join(" ")
+            let patterns = if recovered.is_some() {
+                host_patterns(&tokens.join(" "), Some(0..head.len()), fold_executable_case)
             } else {
-                source(command, node)
+                command_patterns(command, node, fold_executable_case)
             };
-            push_bash_ask(&mut asks, &mut seen, pattern, &tokens);
-            if head == "xargs" {
-                push_xargs_ask(&mut asks, &mut seen, &tokens);
+            push_bash_ask(&mut asks, &mut seen, patterns, &tokens);
+            if head == "xargs"
+                || (fold_executable_case && basename(head).eq_ignore_ascii_case("xargs"))
+            {
+                push_xargs_ask(&mut asks, &mut seen, &tokens, fold_executable_case);
             }
         }
     }
 
+    if unreadable_head {
+        asks.push(parse_failed_ask(true));
+    }
     if unknown_cwd {
         // A relative folder approval has no stable identity after a dynamic cd.
         // Add exact-command approval without replacing the individual command
@@ -1417,12 +1440,16 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     out
 }
 
-fn source(command: &str, node: Node<'_>) -> String {
-    let node = node
+fn command_patterns(command: &str, node: Node<'_>, fold_executable_case: bool) -> Vec<String> {
+    let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")
         .unwrap_or(node);
-    node_text(command, node).trim().to_string()
+    let offset = statement.start_byte();
+    let head = node
+        .child_by_field_name("name")
+        .map(|head| head.start_byte() - offset..head.end_byte() - offset);
+    host_patterns(node_text(command, statement), head, fold_executable_case)
 }
 
 fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
@@ -1738,7 +1765,7 @@ fn display_path(path: &Path) -> String {
 fn push_bash_ask(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
-    pattern: String,
+    patterns: Vec<String>,
     tokens: &[String],
 ) {
     let stable = arity::prefix(tokens).join(" ");
@@ -1750,7 +1777,7 @@ fn push_bash_ask(
         seen,
         PermissionAsk {
             kind: PermissionKind::Bash,
-            patterns: vec![pattern],
+            patterns,
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
@@ -1759,7 +1786,12 @@ fn push_bash_ask(
     );
 }
 
-fn push_xargs_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, tokens: &[String]) {
+fn push_xargs_ask(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    tokens: &[String],
+    fold_executable_case: bool,
+) {
     let mut index = 1;
     while index < tokens.len() && tokens[index].starts_with('-') {
         index += 1;
@@ -1767,7 +1799,12 @@ fn push_xargs_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, tok
     if index >= tokens.len() {
         return;
     }
-    push_bash_ask(asks, seen, tokens[index..].join(" "), &tokens[index..]);
+    let patterns = host_patterns(
+        &tokens[index..].join(" "),
+        Some(0..tokens[index].len()),
+        fold_executable_case,
+    );
+    push_bash_ask(asks, seen, patterns, &tokens[index..]);
 }
 
 /// Match POSIX device-file paths on the RAW string the agent typed (not a
@@ -1900,6 +1937,99 @@ mod tests {
             .filter(|ask| matches!(ask.kind, PermissionKind::ExternalDirectory))
             .map(|ask| (ask.patterns, ask.always))
             .collect()
+    }
+
+    #[test]
+    fn executable_case_marks_non_ascii_heads_unreadable_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for command in [
+            "\u{17f}h -c 'git push'",
+            "ba\u{17f}h -c 'git push'",
+            "ma\u{212a}e --eval=x x",
+        ] {
+            let asks = scan_with_read_exemption(command, root, root, None, true);
+            assert_eq!(asks.len(), 1, "{command}");
+            assert!(asks[0].unreadable, "{command}");
+            let asks = scan_with_read_exemption(command, root, root, None, false);
+            assert!(asks.iter().all(|ask| !ask.unreadable), "{command}");
+        }
+        // Readable commands on the same line keep their asks, so a deny rule
+        // such as `git push*` still applies to them.
+        let asks = scan_with_read_exemption("git push --force; \u{e9}", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks.iter().any(|ask| ask
+            .patterns
+            .iter()
+            .any(|pattern| pattern == "git push --force")));
+        // Its redirects are still checked, so a folder rule applies to them.
+        let asks =
+            scan_with_read_exemption("\u{e9} > /etc/aft-case-fold-probe", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks
+            .iter()
+            .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
+    }
+
+    #[test]
+    fn executable_case_checks_file_command_targets_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        // The system temp folder is exempt from these asks, so aim outside it.
+        let command = "Touch /etc/aft-case-fold-probe";
+        let external = |fold| {
+            scan_with_read_exemption(command, project.path(), project.path(), None, fold)
+                .iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        };
+        assert!(external(true));
+        assert!(!external(false));
+    }
+
+    #[test]
+    fn executable_case_checks_both_spellings_against_host_denies() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for fold in [true, false] {
+            let asks = scan_with_read_exemption("Git push --force", root, root, None, fold);
+            assert_eq!(asks.len(), 1);
+            let patterns = &asks[0].patterns;
+            let matches_prefix =
+                |prefix| patterns.iter().any(|pattern| pattern.starts_with(prefix));
+            assert_eq!(matches_prefix("git push"), fold, "deny `git push*`");
+            assert!(matches_prefix("Git push"), "deny `Git push*`");
+            assert_eq!(
+                patterns[0],
+                if fold {
+                    "git push --force"
+                } else {
+                    "Git push --force"
+                }
+            );
+            assert_eq!(patterns.len(), if fold { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn executable_case_preserves_the_path_prefix_and_rest_of_the_line() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "FLAG=UP ./Tools/Git  show Git";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        assert_eq!(asks[0].patterns, ["FLAG=UP ./Tools/git  show Git", command]);
+    }
+
+    #[test]
+    fn executable_case_checks_the_xargs_target_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "XARGS Git push --force";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[0].patterns, ["xargs Git push --force", command]);
+        assert_eq!(asks[1].patterns, ["git push --force", "Git push --force"]);
+        let asks = scan_with_read_exemption(command, root, root, None, false);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].patterns, [command]);
     }
 
     #[test]
