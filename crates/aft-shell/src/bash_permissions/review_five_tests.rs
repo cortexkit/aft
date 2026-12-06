@@ -10,6 +10,44 @@ fn unreadable(line: &str) -> bool {
     scan(line).iter().any(|ask| ask.unreadable)
 }
 
+fn unreadable_with_launch_names(line: &str, _launch_names: &[&str]) -> bool {
+    unreadable(line)
+}
+
+#[test]
+fn launch_env_distinguishes_shell_locals_from_exports() {
+    let names = ["HOME", "PATH", "LANG"];
+    for line in [
+        "SHA=abc; git show \"$SHA\"",
+        "read -r SHA; true",
+        "for SHA in abc; do echo \"$SHA\"; done",
+        "SHA=0; (( SHA += 1 )); echo \"$SHA\"",
+    ] {
+        assert!(!unreadable_with_launch_names(line, &names), "{line}");
+        assert!(unreadable(line), "an older caller stays strict: {line}");
+    }
+}
+
+#[test]
+fn launch_env_refuses_inherited_or_exported_names() {
+    for line in [
+        "HOME=/x; git status",
+        "read -r HOME; true",
+        "X=1; export X; cargo build",
+        "X=1; declare -x X; true",
+        "X=1; typeset -x X; true",
+        "X=1; readonly -x X; true",
+        "set -a; X=1; true",
+        "set -o allexport; X=1; true",
+        "X=1 true",
+        "env X=1 true",
+        "export X=1; true",
+        "CDPATH=/x; true",
+    ] {
+        assert!(unreadable_with_launch_names(line, &["HOME"]), "{line}");
+    }
+}
+
 #[test]
 fn review_five_command_wrapper_exposes_target() {
     let asks = scan("/usr/bin/command echo hello");
