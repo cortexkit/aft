@@ -6927,10 +6927,13 @@ mod fresh_payload_tests {
             build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
 
         assert_eq!(payload["complete"], false, "{payload:#}");
-        assert!(payload["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("PARTIAL — metrics:"));
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "PARTIAL — metrics incomplete: 1 file skipped (analysis did not finish)"
+            ),
+            "{text}"
+        );
         for shape in ["summary", "details"] {
             let metrics = &payload[shape]["metrics"];
             assert_eq!(metrics["loc"], 2);
