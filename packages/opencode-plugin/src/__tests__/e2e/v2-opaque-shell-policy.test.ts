@@ -6,7 +6,7 @@ import { bootV2Host, toolResult, until } from "./v2-host.js";
 
 const binary = process.env.AFT_V2_HOST_BINARY;
 const version = binary && spawnSync(binary, ["--version"], { encoding: "utf8" }).stdout?.trim();
-const release = /^2\.(\d+)\.(\d+)$/.exec(version || "");
+const release = /^(?:opencode v)?2\.(\d+)\.(\d+)$/.exec(version || "");
 const supported =
   release && (Number(release[1]) > 4 || (Number(release[1]) === 4 && Number(release[2]) >= 4));
 

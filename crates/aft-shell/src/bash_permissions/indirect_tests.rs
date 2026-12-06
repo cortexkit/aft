@@ -190,7 +190,7 @@ fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
         ),
         (r#"setsid git status "$data""#, r#"git status "$data""#),
         (
-            r#"flock ~/lock git status "$data""#,
+            r#"flock -- ~/lock git status "$data""#,
             r#"git status "$data""#,
         ),
         (r#"flock -- "$lock" -c 'git status'"#, "git status"),
@@ -232,6 +232,7 @@ fn launchers_need_a_static_command_word_at_a_stable_position() {
         "nice -n $adjustment git status",
         "stdbuf -o $buffer git status",
         "flock $lock git status",
+        "flock ~/lock git status",
         "xargs -n $count git status",
         r#"watch -x "$program" status"#,
         r#"watch git status "$data""#,
