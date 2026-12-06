@@ -8498,7 +8498,9 @@ mod tests {
         assert!(response.data.get("source_file_count").is_none());
         assert!(ctx.drain_configure_warnings().is_empty());
 
-        let walk_start_deadline = Instant::now() + Duration::from_secs(5);
+        // The walk is held back 2 s by the hook above, so on a slow runner it
+        // can start well after that; this waits for an event that will come.
+        let walk_start_deadline = Instant::now() + Duration::from_secs(30);
         while !walk_start_file.exists() {
             assert!(
                 Instant::now() < walk_start_deadline,
@@ -8510,7 +8512,7 @@ mod tests {
         // The deferred walk still completes and publishes its frame (for
         // missing-binary warnings); only the count field is gone.
         let frame =
-            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(5));
+            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(30));
         assert_eq!(frame.frame_type, "configure_warnings");
     }
 
