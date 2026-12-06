@@ -295,7 +295,6 @@ fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
         "cat <<EOF\n$(git stash show)\nEOF\n",
         "cat <<EOF\nx: $(git stash show)\nEOF\n",
         "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
-        "cat <<EOF\n$(( $(git stash show) ))\nEOF\n",
         "cat <<EOF\n$(\ngit stash show\n)\nEOF\n",
         "cat <<EOF\n\"$(git stash show)\"\nEOF\n",
     ] {
@@ -305,6 +304,13 @@ fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
             patterns(command)
         );
     }
+}
+
+#[test]
+fn unknown_arithmetic_in_an_unquoted_body_asks() {
+    let command = "cat <<EOF\n$(( $(git stash show) ))\nEOF\n";
+    assert!(super::parse_checked(command).is_some());
+    assert!(asks(command).iter().any(|ask| ask.unreadable));
 }
 
 #[test]
@@ -840,8 +846,8 @@ fn depth_far_past_cap_never_overflows_the_stack() {
     });
 }
 
-/// Ordinary arithmetic in subscripts, offsets and replacements: bash runs no
-/// command for a `$((` that closes as `))`, so no substitution node is needed.
+/// A checked parse distinguishes arithmetic from command substitutions.
+/// The permission allowlist separately checks what the arithmetic evaluates.
 const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
     "echo \"${arr[$((i+1))]}\"; git stash show",
     "echo \"${@:$((OPTIND))}\"; git stash show",
@@ -854,10 +860,10 @@ const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
 #[test]
 fn arithmetic_inside_an_expansion_needs_no_substitution_node() {
     for command in ARITHMETIC_IN_EXPANSIONS {
+        assert!(super::parse_checked(command).is_some(), "{command:?}");
         assert!(
-            reaches(command, "git stash show"),
-            "{command:?}: {:?}",
-            patterns(command)
+            asks(command).iter().any(|ask| ask.unreadable),
+            "{command:?}"
         );
     }
 }

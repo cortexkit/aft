@@ -232,9 +232,9 @@ pub(super) fn stream_path(path: &str) -> bool {
     )
 }
 
-pub(super) fn normalized_words(raw: &[String]) -> Option<Vec<String>> {
+pub(super) fn normalized_words(raw: &[String]) -> Vec<String> {
     raw.iter()
-        .map(|word| Some(quote(&decode_literal_word(word)?)))
+        .map(|word| decode_literal_word(word).map_or_else(|| word.clone(), |value| quote(&value)))
         .collect()
 }
 
@@ -477,6 +477,11 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
     }
     let mut same_directory = true;
     match name {
+        "time" if head == "time" && args.first().is_some_and(|arg| arg.raw == "!") => {
+            // A bare `!` after the shell keyword negates the following
+            // pipeline; it is not an executable name.
+            return result.argv(&args[1..], true);
+        }
         "timeout" => {
             fixed_before_options(scalar(args, 0)?, &flags)?;
             args = &args[1..];
@@ -693,6 +698,7 @@ fn find(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
                     .is_none_or(|args| args.iter().any(|arg| !arg.is_scalar()));
                 args = args.get(count..).ok_or(())?;
             }
+            None if arg.raw.starts_with("~/") && arg.is_scalar() => {}
             None => {
                 unknown |= arg
                     .scalar_prefix()

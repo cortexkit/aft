@@ -358,6 +358,33 @@ impl<'a> Checker<'a> {
                 state.values.remove(text(target, self.source));
             }
         }
+        if matches!(
+            node.kind(),
+            "binary_expression" | "unary_expression" | "postfix_expression"
+        ) && children(node).any(|child| {
+            matches!(
+                child.kind(),
+                "=" | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "<<="
+                    | ">>="
+                    | "&="
+                    | "^="
+                    | "|="
+                    | "++"
+                    | "--"
+            )
+        }) {
+            if let Some(target) = node
+                .child_by_field_name("left")
+                .or_else(|| node.named_child(0))
+            {
+                state.values.remove(text(target, self.source));
+            }
+        }
         if node.kind() == "command" {
             let head = node
                 .child_by_field_name("name")

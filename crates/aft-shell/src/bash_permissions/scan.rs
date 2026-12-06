@@ -129,6 +129,8 @@ fn scan_at_depth(
     };
     let mut command_nodes = Vec::new();
     collect_commands(root, &mut command_nodes);
+    let mut builtins = Vec::new();
+    collect_rule_builtins(root, &mut builtins);
 
     // Fail-closed: tree-sitter parsed successfully but found NO `command`
     // nodes, yet the input has visible content. This happens for shapes
@@ -145,7 +147,7 @@ fn scan_at_depth(
     // chooses not to push an ask for that node, which matches OpenCode
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
-    if command_nodes.is_empty() && !command.trim().is_empty() {
+    if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
         return vec![parse_failed_ask(false)];
     }
 
@@ -230,7 +232,7 @@ fn scan_at_depth(
                         // below already gates the command, and the old wildcard ask
                         // (`patterns/always: ["*"]`) both rendered as a confusing
                         // "Access external directory ." and, if "always"-approved,
-                            // granted blanket external-directory access.
+                        // granted blanket external-directory access.
                         PathArgTarget::Dynamic | PathArgTarget::None => {}
                     }
                 }
@@ -266,15 +268,14 @@ fn scan_at_depth(
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
         let raw = source(command, node);
-        let canonical =
-            super::indirect::normalized_words(&tokens).unwrap_or_else(|| tokens.clone());
+        let canonical = super::indirect::normalized_words(&tokens);
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(command, name));
-        if first != Some(head) || depth != 0 || !raw.starts_with(head) {
-            push_bash_ask(&mut asks, &mut seen, canonical.join(" "), &tokens);
+        if first != Some(head) || depth != 0 || !raw.starts_with(head) || canonical != tokens {
+            push_bash_ask(&mut asks, &mut seen, canonical.join(" "), &canonical);
         }
-        push_bash_ask(&mut asks, &mut seen, raw, &tokens);
+        push_bash_ask(&mut asks, &mut seen, raw, &canonical);
 
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
@@ -286,6 +287,15 @@ fn scan_at_depth(
                 push_ask(&mut asks, &mut seen, ask);
             }
         }
+    }
+
+    for (node, head) in builtins {
+        push_bash_ask(
+            &mut asks,
+            &mut seen,
+            source(command, node),
+            &[head.to_owned()],
+        );
     }
 
     if unknown_cwd {
@@ -344,6 +354,21 @@ pub(super) fn collect_commands<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tre
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_commands(child, out);
+    }
+}
+
+fn collect_rule_builtins<'tree>(node: Node<'tree>, out: &mut Vec<(Node<'tree>, &'static str)>) {
+    if matches!(
+        node.kind(),
+        "declaration_command" | "unset_command" | "test_command"
+    ) {
+        if let Some(head) = node.child(0) {
+            out.push((node, head.kind()));
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_rule_builtins(child, out);
     }
 }
 

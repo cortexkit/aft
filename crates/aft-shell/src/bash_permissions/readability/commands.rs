@@ -279,7 +279,6 @@ impl Checker<'_> {
             .chain(args.iter().map(|arg| {
                 let raw = text(*arg, self.source);
                 self.bound(*arg, state)
-                    .or_else(|| raw.starts_with("~/").then(|| path_head(raw)).flatten())
                     .map_or_else(|| raw.to_owned(), |value| indirect::quote(&value))
             }))
             .collect();

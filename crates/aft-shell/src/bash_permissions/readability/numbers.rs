@@ -109,11 +109,23 @@ impl Checker<'_> {
             | "postfix_expression"
             | "ternary_expression"
             | "parenthesized_expression" => {
+                let mut written = None;
                 for child in children(node) {
                     match child.kind() {
                         "$((" | "((" | "))" | "(" | ")" | "+" | "-" | "*" | "/" | "%" | "**"
                         | "<<" | ">>" | "<" | "<=" | ">" | ">=" | "==" | "!=" | "&" | "^" | "|"
-                        | "&&" | "||" | "!" | "~" | "++" | "--" | "?" | ":" | "," => {}
+                        | "&&" | "||" | "!" | "~" | "?" | ":" | "," => {}
+                        "++" | "--" => {
+                            let lhs = node.named_child(0)?;
+                            let name = text(lhs, self.source);
+                            if !super::name(name)
+                                || protected_assignment(name)
+                                || shell_integer(name)
+                            {
+                                return None;
+                            }
+                            written = Some(name);
+                        }
                         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^="
                         | "|=" => {
                             let lhs = node.child_by_field_name("left")?;
@@ -124,10 +136,16 @@ impl Checker<'_> {
                             {
                                 return None;
                             }
+                            written = Some(name);
                         }
                         _ if child.is_named() => self.number(child, state, local)?,
                         _ => return None,
                     }
+                }
+                if let Some(name) = written {
+                    // The computed value is still an integer, but is no longer
+                    // the earlier literal that could identify a command head.
+                    state.values.insert(name.to_owned(), Value::Integer);
                 }
                 Some(())
             }

@@ -56,6 +56,11 @@ pub(super) fn path_head(raw: &str) -> Option<String> {
 // Some grammar tokens (notably regexes and heredoc fragments) are opaque.
 // Do not accept a token that might hide an expansion which can execute code.
 fn no_hidden_expansions(text: &str) -> bool {
+    if text.contains("\\\n") {
+        // Bash removes continuations before recognizing expansion starters.
+        let joined = text.replace("\\\n", "");
+        return !joined.contains("\\\n") && no_hidden_expansions(&joined);
+    }
     let mut rest = text.as_bytes().iter();
     while let Some(&next) = rest.next() {
         match next {
@@ -114,6 +119,14 @@ impl Checker<'_> {
         state: &mut State,
         local: bool,
     ) -> Option<()> {
+        let raw = text(node, self.source)
+            .strip_prefix("${")?
+            .strip_suffix('}')?;
+        // The grammar uses the same token for a prefix operator and a bare
+        // special parameter in forms such as `${#}` and `${!}`.
+        if parameter(raw) {
+            return Some(());
+        }
         let mut expanded = false;
         for child in children(node) {
             match child.kind() {

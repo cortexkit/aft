@@ -95,6 +95,19 @@ fn modeled_heads_expose_the_command_basename() {
 }
 
 #[test]
+fn grammar_builtins_expose_their_permission_resources() {
+    let cwd = Path::new(".");
+    let asks = scan_with_project_root("export PATH=/bin; unset NAME; [ n -eq 1 ]", cwd, cwd);
+    for resource in ["export PATH=/bin", "unset NAME", "[ n -eq 1 ]"] {
+        assert!(
+            asks.iter()
+                .any(|ask| ask.patterns == [resource] && !ask.unreadable),
+            "{asks:?}"
+        );
+    }
+}
+
+#[test]
 fn unknown_syntax_uses_only_the_unreadable_approval() {
     let cwd = Path::new(".");
     for command in [
@@ -107,6 +120,8 @@ fn unknown_syntax_uses_only_the_unreadable_approval() {
         "if true; then",
         "source /proc/self/fd/0",
         "echo \"$((SECONDS+1))\"; unset 'SECONDS'",
+        "CMD=1; ((CMD++)); \"$CMD\"",
+        "CMD=1; for n in 2; do ((CMD++)); done; \"$CMD\"",
     ] {
         let asks = scan_with_project_root(command, cwd, cwd);
         assert!(
