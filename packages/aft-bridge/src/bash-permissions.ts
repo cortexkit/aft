@@ -69,7 +69,7 @@ function permissionAskPath(ask: BashPermissionAsk): string {
   return permissionAskParts(ask).join(", ");
 }
 
-function hostWildcardMatches(input: string, pattern: string): boolean {
+function hostWildcardMatches(input: string, pattern: string, platform: NodeJS.Platform): boolean {
   // OpenCode @opencode/core 2.1.0, dist/util/wildcard.js:1-7 re-exports this
   // matcher from dist/chunks/shell-y1fvbwt7.js:11-16 (src/util/wildcard.ts).
   const normalized = input.replaceAll("\\", "/");
@@ -79,7 +79,7 @@ function hostWildcardMatches(input: string, pattern: string): boolean {
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");
   if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
-  return new RegExp(`^${escaped}$`, process.platform === "win32" ? "si" : "s").test(normalized);
+  return new RegExp(`^${escaped}$`, platform === "win32" ? "si" : "s").test(normalized);
 }
 
 interface HostPermissionRule {
@@ -101,7 +101,11 @@ function isHostPermissionRule(rule: unknown): rule is HostPermissionRule {
   );
 }
 
-function hostDeniedParts(error: unknown, parts: readonly string[]): Set<string> {
+function hostDeniedParts(
+  error: unknown,
+  parts: readonly string[],
+  platform: NodeJS.Platform,
+): Set<string> {
   const denied = new Set<string>();
   if (typeof error !== "object" || error === null || !("_tag" in error)) return denied;
   const blocked = error._tag === "Tool.Error" && "error" in error ? error.error : error;
@@ -128,8 +132,8 @@ function hostDeniedParts(error: unknown, parts: readonly string[]): Set<string> 
       const rule = blocked.rules[index];
       if (
         !rule ||
-        !hostWildcardMatches(blocked.permission, rule.action) ||
-        !hostWildcardMatches(part, rule.resource)
+        !hostWildcardMatches(blocked.permission, rule.action, platform) ||
+        !hostWildcardMatches(part, rule.resource, platform)
       ) {
         continue;
       }
@@ -145,6 +149,7 @@ export async function withBashPermissionLoop(options: {
   request: (granted: readonly string[]) => Promise<Record<string, unknown>>;
   approve: (asks: readonly BashPermissionAsk[]) => Promise<void>;
   operation?: string;
+  platform?: NodeJS.Platform;
 }): Promise<Record<string, unknown>> {
   const granted = new Set<string>();
   const alreadyGranted = (ask: BashPermissionAsk) => {
@@ -183,7 +188,7 @@ export async function withBashPermissionLoop(options: {
       await options.approve(pendingAsks);
     } catch (error) {
       const parts = pendingAsks.flatMap(permissionAskParts);
-      const denied = hostDeniedParts(error, parts);
+      const denied = hostDeniedParts(error, parts, options.platform ?? process.platform);
       const quotedParts = (parts: readonly string[]) =>
         parts.map((part) => `\`${part}\``).join(", ");
       const notDenied = parts.filter((part) => !denied.has(part));

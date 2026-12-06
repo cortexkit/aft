@@ -87,7 +87,7 @@ pub fn scan_with_cwd_for_session(
     };
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_read_exemption(command, &project_root, cwd, Some(&owned_artifact))
+    scan_with_read_exemption(command, &project_root, cwd, Some(&owned_artifact), false)
 }
 
 pub fn scan_with_project_root(
@@ -95,7 +95,7 @@ pub fn scan_with_project_root(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    scan_with_read_exemption(command, project_root, cwd, None)
+    scan_with_read_exemption(command, project_root, cwd, None, false)
 }
 
 fn scan_with_read_exemption(
@@ -103,6 +103,7 @@ fn scan_with_read_exemption(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
+    _fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
@@ -1900,6 +1901,45 @@ mod tests {
             .filter(|ask| matches!(ask.kind, PermissionKind::ExternalDirectory))
             .map(|ask| (ask.patterns, ask.always))
             .collect()
+    }
+
+    #[test]
+    fn executable_case_checks_both_spellings_against_host_denies() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for fold in [true, false] {
+            let asks = scan_with_read_exemption("Git push --force", root, root, None, fold);
+            assert_eq!(asks.len(), 1);
+            let patterns = &asks[0].patterns;
+            let matches_prefix = |prefix| patterns.iter().any(|pattern| pattern.starts_with(prefix));
+            assert_eq!(matches_prefix("git push"), fold, "deny `git push*`");
+            assert!(matches_prefix("Git push"), "deny `Git push*`");
+            assert_eq!(patterns[0], if fold { "git push --force" } else { "Git push --force" });
+            assert_eq!(patterns.len(), if fold { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn executable_case_preserves_the_path_prefix_and_rest_of_the_line() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "FLAG=UP ./Tools/Git  show Git";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        assert_eq!(asks[0].patterns, ["FLAG=UP ./Tools/git  show Git", command]);
+    }
+
+    #[test]
+    fn executable_case_checks_the_xargs_target_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "XARGS Git push --force";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[0].patterns, ["xargs Git push --force", command]);
+        assert_eq!(asks[1].patterns, ["git push --force", "Git push --force"]);
+        let asks = scan_with_read_exemption(command, root, root, None, false);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].patterns, [command]);
     }
 
     #[test]
