@@ -557,7 +557,7 @@ fn shells_v1_status_refresh_skips_busy_lsp_and_releases_database_before_probes()
             .send(collect(
                 &executor,
                 Some(&db_for_refresh),
-                true,
+                SampleRows::Requested,
                 DbFacts::default()
             ))
             .is_ok());
@@ -610,7 +610,12 @@ fn shells_v1_status_refresh_does_not_wait_for_a_busy_database() {
     let (result_tx, result_rx) = mpsc::channel();
     let refresh = std::thread::spawn(move || {
         assert!(result_tx
-            .send(collect(&executor, Some(&db), true, DbFacts::default()))
+            .send(collect(
+                &executor,
+                Some(&db),
+                SampleRows::Requested,
+                DbFacts::default(),
+            ))
             .is_ok())
     });
     let result = result_rx.recv_timeout(Duration::from_secs(30));

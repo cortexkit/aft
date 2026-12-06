@@ -96,6 +96,21 @@ enum OutputKey {
     Stamped(Vec<Option<FileStamp>>),
 }
 
+impl BgTask {
+    fn shell_output_key(&self, watched: &HashSet<*const BgTask>, mode: &BgMode) -> OutputKey {
+        if watched.contains(&(self as *const BgTask)) {
+            let watch = self
+                .shell_output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(revision) = watch.revision() {
+                return OutputKey::Watched(revision);
+            }
+        }
+        OutputKey::Stamped(output_stamps(&self.paths, mode))
+    }
+}
+
 #[derive(Clone, Default)]
 #[doc(hidden)]
 pub struct ShellSnapshotCache {
@@ -582,6 +597,40 @@ impl BgTaskRegistry {
             .collect()
     }
 
+    fn shell_watched_tasks(&self) -> HashSet<*const BgTask> {
+        self.inner
+            .watchdog_tasks
+            .lock()
+            .map(|tasks| tasks.values().map(Arc::as_ptr).collect())
+            .unwrap_or_default()
+    }
+
+    /// Check the output of retained live rows without opening their capture
+    /// or metadata files. Reuse the watchdog's revision for tasks it polls.
+    #[doc(hidden)]
+    pub fn shell_outputs_changed(
+        &self,
+        cache: &ShellSnapshotCache,
+        retained: impl Fn(&PersistedTask) -> bool,
+    ) -> bool {
+        let cached: Vec<_> = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|task| {
+                let (_, output, snapshot) = cache.live.get(&task.task_id)?;
+                retained(&snapshot.metadata)
+                    .then(|| (task.clone(), output, &snapshot.metadata.mode))
+            })
+            .collect();
+        let watched = self.shell_watched_tasks();
+        cached
+            .into_iter()
+            .any(|(task, output, mode)| task.shell_output_key(&watched, mode) != *output)
+    }
+
     /// Snapshot every task that `retained` keeps, reusing cached snapshots
     /// of tasks whose metadata and output have not changed. `retained` sees
     /// the task's metadata before any redaction or file access: finished
@@ -603,12 +652,7 @@ impl BgTaskRegistry {
             .collect();
         // The watchdog stamps the output of every task in its index on each
         // pass (`note_shell_output`), so those tasks need no stamps here.
-        let watched: HashSet<*const BgTask> = self
-            .inner
-            .watchdog_tasks
-            .lock()
-            .map(|tasks| tasks.values().map(Arc::as_ptr).collect())
-            .unwrap_or_default();
+        let watched = self.shell_watched_tasks();
         tasks
             .into_iter()
             .filter_map(|task| {
@@ -641,18 +685,7 @@ impl BgTaskRegistry {
                 // Children write directly to capture handles, without updating
                 // task metadata. The output key is the output part of a task's
                 // sampling revision; unchanged tasks need no validated opens.
-                let watched_revision = if watched.contains(&Arc::as_ptr(&task)) {
-                    task.shell_output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .revision()
-                } else {
-                    None
-                };
-                let output = match watched_revision {
-                    Some(revision) => OutputKey::Watched(revision),
-                    None => OutputKey::Stamped(output_stamps(&task.paths, &metadata.mode)),
-                };
+                let output = task.shell_output_key(&watched, &metadata.mode);
                 if let Some((old_key, old_output, snapshot)) = cache.live.get(&metadata.task_id) {
                     if *old_key == key && *old_output == output {
                         let mut snapshot = snapshot.clone();

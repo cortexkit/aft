@@ -86,21 +86,15 @@ async fn shells_v1_watch_ticks_sample_retired_and_running_output_without_a_wake(
     registry
         .insert_shell_fixture(retired_metadata, retired.paths.clone())
         .unwrap();
-    let mut running_metadata = read_task_at(&running).unwrap();
-    // Keep the running fixture independent of any actual child process.
-    running_metadata.remote = Some(
-        serde_json::from_value(json!({
-            "harness":"test", "session":"plain-session",
-            "job_id":"0b816da2-78cb-4fef-8abc-000000000001",
-            "stdout_len":8, "stderr_len":0, "cancel_requested":false
-        }))
-        .unwrap(),
-    );
-    write_task_at(&running, &running_metadata).unwrap();
+    let running_metadata = read_task_at(&running).unwrap();
     registry
         .insert_shell_fixture(running_metadata, running.paths.clone())
         .unwrap();
     assert!(!registry.watchdog_started_for_test());
+    let indexed = registry.running_tasks();
+    assert_eq!(indexed.len(), 1);
+    let live_running = registry.task_for_test(&running.paths.task_id).unwrap();
+    assert!(Arc::ptr_eq(&indexed[0], &live_running));
 
     // Only timer ticks may refresh these rows. Unrelated tests can publish
     // process-wide metadata and store revisions, so isolate both signals.
@@ -118,7 +112,10 @@ async fn shells_v1_watch_ticks_sample_retired_and_running_output_without_a_wake(
     let first = receive(&mut output, 1, FrameType::StreamData).await;
     assert_eq!(first["type"], "resync");
     let mut pending = BTreeMap::new();
-    for (task, extra) in [(&retired, &b"late\n"[..]), (&running, &b"progress\n"[..])] {
+    for (task, state, extra) in [
+        (&retired, "ended", &b"late\n"[..]),
+        (&running, "running", &b"progress\n"[..]),
+    ] {
         let id = &task.paths.task_id;
         let row = first["rows"]
             .as_array()
@@ -127,6 +124,7 @@ async fn shells_v1_watch_ticks_sample_retired_and_running_output_without_a_wake(
             .find(|row| row["task_id"] == *id)
             .expect("task is listed on the first frame");
         assert_eq!(row["output_bytes"]["stdout"], 8);
+        assert_eq!(row["state"], state);
         assert!(!service.sources.read().await[id].is_persisted());
         pending.insert(id.as_str(), 8 + extra.len() as u64);
         // A descendant can still hold stdout open after its shell has exited.
@@ -188,7 +186,11 @@ async fn shells_v1_last_watch_stops_collection_and_reopens_with_current_first_fr
     let gate = service.refresh_gate.lock().await;
     let before_close = service.collect_calls.load(Ordering::Relaxed);
     let queued_service = service.clone();
-    let queued = tokio::spawn(async move { queued_service.refresh_if_subscribed(true).await });
+    let queued = tokio::spawn(async move {
+        queued_service
+            .refresh_if_subscribed(SampleRows::Requested)
+            .await
+    });
     tokio::task::yield_now().await;
     assert!(service.cancel(route_key(41, 1), 1).await);
     drop(gate);

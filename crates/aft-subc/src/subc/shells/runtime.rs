@@ -19,6 +19,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+const LIVE_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+enum SampleRows {
+    OnFactsChange,
+    ProbeLiveOutput,
+    Requested,
+}
+
+impl SampleRows {
+    fn requested(include_rows: bool) -> Self {
+        if include_rows {
+            Self::Requested
+        } else {
+            Self::OnFactsChange
+        }
+    }
+}
+
 struct Subscription {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
@@ -156,6 +175,7 @@ impl Service {
             #[cfg(test)]
             let _driver_done = driver_done.drop_guard();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut next_live_probe = tokio::time::Instant::now();
             loop {
                 let rows = tokio::select! {
                     _ = stop.cancelled() => break,
@@ -175,7 +195,20 @@ impl Service {
                         .await
                         .values()
                         .any(ShellReader::is_persisted);
-                service.refresh_if_subscribed(rows).await;
+                let at = tokio::time::Instant::now();
+                let sampling = if rows {
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::Requested
+                } else if at >= next_live_probe {
+                    // A descendant can keep writing after its task leaves the
+                    // watchdog. Check for late output without rebuilding rows
+                    // on every timer tick.
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::ProbeLiveOutput
+                } else {
+                    SampleRows::OnFactsChange
+                };
+                service.refresh_if_subscribed(sampling).await;
                 if rows {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -184,15 +217,16 @@ impl Service {
         service
     }
 
-    async fn refresh(&self, rows: bool) {
-        self.refresh_inner(rows, false).await;
+    async fn refresh(&self, include_rows: bool) {
+        self.refresh_inner(SampleRows::requested(include_rows), false)
+            .await;
     }
 
-    async fn refresh_if_subscribed(&self, rows: bool) {
-        self.refresh_inner(rows, true).await;
+    async fn refresh_if_subscribed(&self, sampling: SampleRows) {
+        self.refresh_inner(sampling, true).await;
     }
 
-    async fn refresh_inner(&self, rows: bool, require_subscription: bool) {
+    async fn refresh_inner(&self, sampling: SampleRows, require_subscription: bool) {
         let _refresh = self.refresh_gate.lock().await;
         // A viewer may leave while a background refresh waits for a direct
         // request's refresh. Recheck after acquiring the collection gate so
@@ -210,16 +244,16 @@ impl Service {
         let collected = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some((revision, generation)) = fixed_revisions {
-                return collect_at_store_revision(
+                return collect_with_revisions(
                     &executor,
                     db.as_deref(),
-                    rows,
+                    sampling,
                     previous,
                     revision,
                     generation,
                 );
             }
-            collect(&executor, db.as_deref(), rows, previous)
+            collect(&executor, db.as_deref(), sampling, previous)
         })
         .await;
         let Ok(mut collected) = collected else {
@@ -1019,18 +1053,20 @@ fn read_db_facts(
 fn collect(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
-    include_rows: bool,
+    sampling: SampleRows,
     previous: DbFacts,
 ) -> Collected {
-    collect_at_revision(
+    collect_with_revisions(
         executor,
         db,
-        include_rows,
+        sampling,
         previous,
         crate::bash_background::shell_metadata::facts_revision(),
+        crate::db::bash_tasks::store_revision(),
     )
 }
 
+#[cfg(test)]
 fn collect_at_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
@@ -1048,10 +1084,29 @@ fn collect_at_revision(
     )
 }
 
+#[cfg(test)]
 fn collect_at_store_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
+    previous: DbFacts,
+    revision: u64,
+    generation: u64,
+) -> Collected {
+    collect_with_revisions(
+        executor,
+        db,
+        SampleRows::requested(include_rows),
+        previous,
+        revision,
+        generation,
+    )
+}
+
+fn collect_with_revisions(
+    executor: &Executor,
+    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    sampling: SampleRows,
     previous: DbFacts,
     revision: u64,
     generation: u64,
@@ -1102,18 +1157,27 @@ fn collect_at_store_revision(
             db_available = false;
         }
     }
-    let observe = db_available && (include_rows || dirty);
+    let observed_at = now();
+    // Registries keep finished tasks much longer than the feed shows
+    // them; skip expired ones before they are redacted or sampled.
+    let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+        state::ended_retained(metadata.finished_at, observed_at)
+    };
+    let observe = db_available
+        && (dirty
+            || match sampling {
+                SampleRows::OnFactsChange => false,
+                SampleRows::ProbeLiveOutput => contexts.iter().any(|ctx| {
+                    ctx.bash_background()
+                        .shell_outputs_changed(&facts.samples, in_window)
+                }),
+                SampleRows::Requested => true,
+            });
     let mut observations = Vec::new();
     let mut sources = HashMap::new();
     for ctx in &contexts {
         if observe {
             let registry = ctx.bash_background();
-            let observed_at = now();
-            // Registries keep finished tasks much longer than the feed shows
-            // them; skip expired ones before they are redacted or sampled.
-            let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
-                state::ended_retained(metadata.finished_at, observed_at)
-            };
             for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
                 if !state::retained(&project_row(&snapshot, None), now()) {
                     continue;

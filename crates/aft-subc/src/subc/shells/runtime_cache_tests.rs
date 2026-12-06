@@ -418,7 +418,27 @@ fn shells_v1_idle_collection_opens_nothing_and_new_output_reopens_one_task() {
     );
     assert!(!tick.rows_refreshed);
     assert_eq!((counts.opens, counts.stats), (0, 0));
-    let (idle, artifact_opens, file_opens, elapsed) = measured(&executor, &db, tick.db);
+
+    with_artifact_opens(|count| count.set(0));
+    work_counts::reset();
+    let probe = collect_with_revisions(
+        &executor,
+        Some(&db),
+        SampleRows::ProbeLiveOutput,
+        tick.db,
+        0,
+        0,
+    );
+    let counts = work_counts::get();
+    let artifact_opens = with_artifact_opens(|count| count.get());
+    println!(
+        "throttled idle probe collection: {artifact_opens} artifact opens, {} persistence opens, {} stats",
+        counts.opens, counts.stats
+    );
+    assert!(!probe.rows_refreshed, "an unchanged probe rebuilt the rows");
+    assert_eq!((artifact_opens, counts.opens, counts.stats), (0, 0, 400));
+
+    let (idle, artifact_opens, file_opens, elapsed) = measured(&executor, &db, probe.db);
     let stats = work_counts::get().stats;
     println!(
         "explicit idle row collection, 200 retained + 200 expired live tasks: {:.3} ms, {artifact_opens} artifact opens, {file_opens} persistence opens, {stats} stats",
