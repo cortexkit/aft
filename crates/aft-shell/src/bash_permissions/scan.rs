@@ -206,16 +206,22 @@ fn scan_at_depth(
     // textual cd: that cd may fail, or belong to a different shell or branch.
     let mut code_cwds = HashMap::<_, Option<PathBuf>>::new();
     if let Some(cwd) = scan_cwd.as_deref().filter(|_| readable.needs_code_cwd()) {
-        walk_shell_commands(command, cwd, &Path::is_dir, &mut |node, cwd| {
-            code_cwds
-                .entry(node.byte_range())
-                .and_modify(|previous| {
-                    if previous.as_deref() != cwd {
-                        *previous = None;
-                    }
-                })
-                .or_insert_with(|| cwd.map(Path::to_owned));
-        });
+        walk_shell_commands_with_effects(
+            command,
+            cwd,
+            &Path::is_dir,
+            &|node| readable.unknown_cwd_effect(node),
+            &mut |node, cwd| {
+                code_cwds
+                    .entry(node.byte_range())
+                    .and_modify(|previous| {
+                        if previous.as_deref() != cwd {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert_with(|| cwd.map(Path::to_owned));
+            },
+        );
     }
 
     // Fail-closed: tree-sitter parsed successfully but found NO `command`
@@ -2118,14 +2124,26 @@ mod tests {
     fn executable_case_checks_the_xargs_target_on_case_insensitive_hosts() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
-        let command = "XARGS Git push --force";
+        let command = "XARGS Git status --";
         let asks = scan_with_read_exemption(command, root, root, None, true);
         assert_eq!(asks.len(), 2);
-        assert_eq!(asks[0].patterns, ["xargs Git push --force", command]);
-        assert_eq!(asks[1].patterns, ["git push --force", "Git push --force"]);
+        assert_eq!(asks[0].patterns, ["xargs Git status --", command]);
+        assert_eq!(asks[1].patterns, ["git status --", "Git status --"]);
         let asks = scan_with_read_exemption(command, root, root, None, false);
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].patterns, [command]);
+    }
+
+    #[test]
+    fn executable_case_uses_builtin_wrapper_models_after_folding() {
+        let root = Path::new(".");
+        let scan = |command| scan_with_read_exemption(command, root, root, None, true);
+        for line in ["Command echo hello", "/usr/bin/COMMAND echo hello"] {
+            assert!(scan(line).iter().any(|ask| ask.patterns == ["echo hello"]));
+        }
+        for line in ["Jobs -x :", "/usr/bin/FC -s"] {
+            assert!(scan(line).iter().any(|ask| ask.unreadable));
+        }
     }
 
     #[test]
@@ -3379,9 +3397,9 @@ mod tests {
         let mut actual = Vec::new();
         let mut expected = Vec::new();
         for command in [
-            "W=~/x/y; cd $W || exit 1; cp rel/a rel/b",
-            r#"W=~/x/y; cd "$W" || exit 1; cp rel/a rel/b"#,
-            "W=~/x/y; cd ${W} || exit 1; cp rel/a rel/b",
+            "w=~/x/y; cd $w || exit 1; cp rel/a rel/b",
+            r#"w=~/x/y; cd "$w" || exit 1; cp rel/a rel/b"#,
+            "w=~/x/y; cd ${w} || exit 1; cp rel/a rel/b",
         ] {
             let asks = scan_with_project_root(command, project.path(), project.path());
             let unknown = asks
@@ -3402,10 +3420,10 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let command = concat!(
             "cd ~/Work/Projects/CortexKit/aft || exit 1; ",
-            "W=~/Work/Projects/CortexKit-scratch/aft-drop-stale-lock; ",
-            "[ -d $W ] && git worktree remove --force -- \"$W\"; ",
-            "git worktree add -q -b land/drop-stale-plugin-lockfile -- \"$W\" origin/main ",
-            "&& cd $W || exit 1; git rm -q packages/opencode-plugin/bun.lock; ",
+            "w=~/Work/Projects/CortexKit-scratch/aft-drop-stale-lock; ",
+            "[ -d $w ] && git worktree remove --force -- \"$w\"; ",
+            "git worktree add -q -b land/drop-stale-plugin-lockfile -- \"$w\" origin/main ",
+            "&& cd $w || exit 1; git rm -q packages/opencode-plugin/bun.lock; ",
             "cp benchmarks/aft-search/slice-descriptors/a.json ",
             "benchmarks/aft-search/slice-descriptors/b.json"
         );
@@ -3421,7 +3439,7 @@ mod tests {
     #[test]
     fn variable_directory_change_cannot_inherit_home_project_exemption() {
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set for shell tests"));
-        assert_unknown_cwd_ask("W=/usr; cd $W || exit 1; cp rel/a rel/b", &home);
+        assert_unknown_cwd_ask("w=/usr; cd $w || exit 1; cp rel/a rel/b", &home);
     }
 
     #[test]
