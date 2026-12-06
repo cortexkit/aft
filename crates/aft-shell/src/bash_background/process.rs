@@ -10,15 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The Unix payload wrapper runs the user's command in the same shell that
-/// owns the pipeline. Bash exposes per-segment statuses as `PIPESTATUS`, while
-/// zsh exposes them as `pipestatus`; plain POSIX sh has neither and therefore
-/// receives the original command without a capture suffix. The status stream
-/// is published in the task's already-writable io directory only after the
-/// pipeline finishes. Temporarily closing an inherited capture descriptor is
-/// insufficient: some shells pass their saved redirection copy to pipeline
-/// children. Exit/failure markers belong only to the outer wrapper. Windows
-/// shells have no portable per-segment status equivalent.
 #[cfg(unix)]
 // POSIX command exits cannot produce this signed marker. Windows uses the full
 // 32-bit exit range, so neither this gate nor its marker interpretation is used there.
@@ -53,6 +44,8 @@ macro_rules! shell_oom_priority {
 #[cfg(target_os = "linux")]
 pub(crate) use shell_oom_priority;
 
+/// Bash and zsh capture pipeline statuses in the shell that ran the pipeline.
+/// Only the outer POSIX shell owns the artifact paths and publishes markers.
 #[cfg(unix)]
 pub(crate) const PAYLOAD_WRAPPER: &[u8] = concat!(
     r#"#!/bin/sh
@@ -70,36 +63,76 @@ pipeline_shell=$5
   fi
   exec </dev/null
 fi
-case "$pipeline_status_path:$pipeline_shell" in
-  ?*:bash)
-    "$shell" -c "__aft_pipeline_status=\$1
-shift
+pipeline_path_is_safe() {
+  [ -d "$pipeline_dir" ] && [ ! -L "$pipeline_dir" ] &&
+    [ ! -L "$pipeline_status_path" ] &&
+    { [ ! -e "$pipeline_status_path" ] || [ -f "$pipeline_status_path" ]; }
+}
+publish_pipeline_status() {
+  pipeline_path_is_safe || return
+  # Read bytes so command substitution cannot silently strip untrusted NULs.
+  # One extra byte lets us detect an oversized snapshot without reading it all.
+  octets=$(command -p od -An -v -tu1 -N 4097 <&6) || return
+  bytes=0
+  text= line=
+  for octet in $octets; do
+    bytes=$((bytes + 1))
+    [ "$bytes" -le 4096 ] || return
+    case "$octet" in
+      10)
+        [ -n "$line" ] || return
+        text="$text$line
+"
+        line=
+        ;;
+      4[89]|5[0-7]) line=$line$((octet - 48)) ;;
+      *) return ;;
+    esac
+  done
+  [ -n "$text" ] && [ -z "$line" ] || return
+  publish_tmp=$(command -p mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
+  if [ ! -L "$publish_tmp" ] && printf '%s' "$text" > "$publish_tmp" && pipeline_path_is_safe; then
+    command -p mv -f -- "$publish_tmp" "$pipeline_status_path" && return
+  fi
+  command -p rm -f -- "$publish_tmp"
+}
+run_captured_pipeline() {
+  # Give the child only a write descriptor to an unlinked file, never a path.
+  # Some shells expose saved copies of a closed descriptor to pipeline children.
+  # Even then, writes cannot redirect publication or change the file we publish.
+  command -p rm -f -- "$capture_path" || return
+  ran_payload=yes
+  "$shell" -c '{
+  eval "$1"
+} 5>&-
+builtin printf "%s\n" "${@:2}" 2>/dev/null >&5
+exit "$1"' "$shell" "shift
 $command
-__aft_code=\$? __aft_ps=(\"\${PIPESTATUS[@]}\")
-__aft_status_tmp=\"\${__aft_pipeline_status}.tmp.\$\$\"
-(umask 077; set -C; printf '%s\\n' \"\${__aft_ps[@]}\" > \"\$__aft_status_tmp\") 2>/dev/null &&
-  mv -f -- \"\$__aft_status_tmp\" \"\$__aft_pipeline_status\" 2>/dev/null ||
-  rm -f -- \"\$__aft_status_tmp\" 2>/dev/null
-exit \"\$__aft_code\"" "$shell" "$pipeline_status_path" 3>&- 4>&-
-    ;;
-  ?*:zsh)
-    "$shell" -c "__aft_pipeline_status=\$1
-shift
-$command
-__aft_code=\$? __aft_ps=(\"\${pipestatus[@]}\")
-__aft_status_tmp=\"\${__aft_pipeline_status}.tmp.\$\$\"
-(umask 077; set -C; printf '%s\\n' \"\${__aft_ps[@]}\" > \"\$__aft_status_tmp\") 2>/dev/null &&
-  mv -f -- \"\$__aft_status_tmp\" \"\$__aft_pipeline_status\" 2>/dev/null ||
-  rm -f -- \"\$__aft_status_tmp\" 2>/dev/null
-exit \"\$__aft_code\"" "$shell" "$pipeline_status_path" 3>&- 4>&-
-    ;;
-  *)
-    # POSIX sh has no per-segment pipeline status array; preserve the original
-    # invocation instead of changing its semantics with a best-effort guess.
-    "$shell" -c "$command" 3>&- 4>&-
-    ;;
+builtin set -- \"\$?\" \"\${${status_array}[@]}\"" 3>&- 4>&- 6<&-
+  code=$?
+  publish_pipeline_status 5>&- 2>/dev/null
+}
+case "$pipeline_shell" in
+  bash) status_array=PIPESTATUS ;;
+  zsh) status_array=pipestatus ;;
+  *) status_array= ;;
 esac
-code=$?
+ran_payload=no
+if [ -n "$status_array" ] && [ -n "$pipeline_status_path" ]; then
+  pipeline_dir=${pipeline_status_path%/*}
+  if pipeline_path_is_safe &&
+    capture_path=$(command -p mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null) &&
+    [ ! -L "$capture_path" ]; then
+    run_captured_pipeline 5>"$capture_path" 6<"$capture_path"
+    if [ "$ran_payload" = no ]; then
+      command -p rm -f -- "$capture_path"
+    fi
+  fi
+fi
+if [ "$ran_payload" = no ]; then
+  "$shell" -c "$command" 3>&- 4>&-
+  code=$?
+fi
 printf "%s" "$code" >&"$exit_fd"
 exit "$code"
 "#
