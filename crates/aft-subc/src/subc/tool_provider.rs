@@ -977,8 +977,7 @@ const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
 
 /// Rewrites every served description for the tool set this catalog serves.
 /// A reference to a served tool takes the name the tool is served under. A
-/// reference to a tool this catalog does not serve (the preset leaves it out,
-/// or the session disabled it) is removed together with the smallest stretch
+/// reference to a tool left out of the reply is removed with the smallest stretch
 /// of text that still reads on its own without it: a parenthetical, then a
 /// `;` clause, then a sentence, then the whole line. A model must never be
 /// steered to a tool it was not offered, or by a name it cannot call.
@@ -1326,30 +1325,30 @@ fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bo
     } else {
         ""
     };
-    let mut look_alikes: Vec<String> = ["aft_zoom", "aft_outline"]
+    let look_alikes: Vec<String> = ["aft_zoom", "aft_outline", "grep", "aft_search"]
         .into_iter()
         .filter(|name| serves(*name))
-        .chain(["grep"])
-        .chain(serves("aft_search").then_some("aft_search"))
         .map(|name| format!("`{name}`"))
         .collect();
-    look_alikes.push("conflict snippets".into());
-    let list = match look_alikes.split_last() {
-        Some((last, rest)) if rest.len() >= 2 => format!("{}, and {last}", rest.join(", ")),
-        _ => look_alikes.join(" and "),
+    let not_sources = match look_alikes.len() {
+        0 => String::new(),
+        1 => format!("{} and conflict snippets do not. ", look_alikes[0]),
+        _ => format!("{}, and conflict snippets do not. ", look_alikes.join(", ")),
     };
     format!(
-        "Only `read`{rewrites} mint hashline tags. {list} do not. After navigation, call `read` on every file and range the patch addresses."
+        "Only `read`{rewrites} mint hashline tags. {not_sources}After navigation, call `read` on every file and range the patch addresses."
     )
 }
 
-/// The hashline `edit` description with `sentence` as its last rule: the patch
-/// grammar of AFT's hashline integration, then which calls mint tags.
-fn hashline_edit_description(sentence: &str) -> String {
+/// Hashline patch grammar, with the tag-source rule only when `read` is offered.
+fn hashline_edit_description(sentence: Option<&str>) -> String {
     let (grammar, _) = crate::hashline::integration::HASHLINE_EDIT_DESCRIPTION
         .rsplit_once("\n- ")
         .expect("the hashline description ends with its tag-source rule");
-    format!("{grammar}\n- {sentence}")
+    match sentence {
+        Some(sentence) => format!("{grammar}\n- {sentence}"),
+        None => grammar.to_owned(),
+    }
 }
 
 /// `offers` is the session's (`runon`, `revision_reads`) pair: which
@@ -1485,21 +1484,11 @@ fn render_catalog_answer(
         edit_slot_survives: answer.tools.iter().any(|tool| tool.name == "edit"),
         read_slot_survives: answer.tools.iter().any(|tool| tool.name == "read"),
     });
-    let hashline_tags = registration
-        .filter(|registration| registration.effective())
-        .map(|_| {
-            let serves = |plugin_name: &str| {
-                answer.tools.iter().any(|tool| {
-                    crate::tool_gate::canonical_tool_name(&tool.name) == Some(plugin_name)
-                })
-            };
-            hashline_tag_source_sentence(serves("bash") && options.head.bash_rewrite, serves)
-        });
-    if let Some(sentence) = &hashline_tags {
+    let hashline_enabled = registration.is_some_and(|registration| registration.effective());
+    if hashline_enabled {
         for tool in &mut answer.tools {
             if tool.name == "edit" {
                 *tool = RUNNER_HEAD_TOOLS.hashline_edit.catalog.clone();
-                tool.description = Some(hashline_edit_description(sentence));
             }
         }
     }
@@ -1515,9 +1504,6 @@ fn render_catalog_answer(
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
     }
-    // Rewrite references against the full preset so narrowing returns the
-    // same entries as the full catalog.
-    render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
     // Every preset can settle a keyed call after its reply (a held shell
     // call, or a scoped call whose end was never observed), so every catalog
@@ -1542,9 +1528,8 @@ fn render_catalog_answer(
             ),
         }
     }
-    // Select by the final names, after model and route choices. Preserve the
-    // full catalog's entries and call registration; only discovery is narrowed.
-    let mut text_hashline_tags = hashline_tags.as_deref();
+    // Narrow discovery by the final names without changing the session's hashline mode.
+    let mut narrowed = false;
     if request.params.contains_key("tools") {
         let selected = select_tools(&request.params, &answer.tools)?;
         let selected = if request.params.contains_key("direct") {
@@ -1552,16 +1537,33 @@ fn render_catalog_answer(
         } else {
             selected
         };
-        if selected.len() != answer.tools.len() {
-            // The full catalog's guidance for editing with hashline tags can
-            // refer to tools omitted from this reply.
-            text_hashline_tags = None;
-        }
+        narrowed = selected.len() != answer.tools.len();
         answer.tools = selected.into_iter().cloned().collect();
         // Tool selection powers capability discovery; keep preset-only replies free of guides.
         let guides = catalog_guides::for_tools(&answer.tools);
         answer = answer.with_capability_guides(guides);
     }
+    let hashline_tags = if hashline_enabled {
+        let serves = |plugin_name: &str| {
+            answer
+                .tools
+                .iter()
+                .any(|tool| crate::tool_gate::canonical_tool_name(&tool.name) == Some(plugin_name))
+        };
+        let sentence = serves("read").then(|| {
+            // Keep full replies byte-identical: the tag rule always included grep.
+            hashline_tag_source_sentence(serves("bash") && options.head.bash_rewrite, |name| {
+                (!narrowed && name == "grep") || serves(name)
+            })
+        });
+        if let Some(edit) = answer.tools.iter_mut().find(|tool| tool.name == "edit") {
+            edit.description = Some(hashline_edit_description(sentence.as_deref()));
+        }
+        sentence
+    } else {
+        None
+    };
+    render_tool_references(&mut answer.tools);
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
     });
@@ -1596,7 +1598,11 @@ fn render_catalog_answer(
             request.facts.as_ref(),
             &served,
             worker,
-            text_hashline_tags,
+            if narrowed {
+                None
+            } else {
+                hashline_tags.as_deref()
+            },
         );
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
@@ -6525,8 +6531,7 @@ mod tests {
         assert!(!names(&reply).contains(&"outline".to_string()));
     }
 
-    /// Every `aft_<tool>` reference left in a served description, with whether
-    /// the reply serves a tool under exactly that spelling.
+    /// References that do not exactly match the name of any tool in the reply.
     fn unresolved_references(reply: &Value) -> Vec<String> {
         let served = names(reply);
         let mut unresolved = Vec::new();
@@ -6586,22 +6591,72 @@ mod tests {
     #[test]
     fn singleton_catalog_descriptions_name_only_the_selected_tool() {
         let mut unresolved = Vec::new();
-        for mut request in [
-            preset_request("head"),
-            preset_request("worker"),
-            model_request("head", "gpt-5.5"),
-            model_request("head", "claude-opus-5-5"),
+        let standard = HeadSettings::UNCONFIGURED;
+        for (variant, request, head) in [
+            ("head", preset_request("head"), standard),
+            ("worker", preset_request("worker"), standard),
+            ("reader", preset_request("reader"), standard),
+            ("GPT head", model_request("head", "gpt-5.5"), standard),
+            (
+                "Claude head",
+                model_request("head", "claude-opus-5-5"),
+                standard,
+            ),
+            (
+                "hashline head",
+                model_request("head", "claude-opus-5-5"),
+                HeadSettings {
+                    hashline: true,
+                    ..standard
+                },
+            ),
+            (
+                "hashline head without bash rewrites",
+                model_request("head", "claude-opus-5-5"),
+                HeadSettings {
+                    hashline: true,
+                    bash_rewrite: false,
+                    ..standard
+                },
+            ),
         ] {
-            let full = catalog(request.clone(), &[], true).unwrap();
-            for name in names(&full) {
-                request["params"]["tools"] = json!([name]);
-                let selected = catalog(request.clone(), &[], true).unwrap();
-                assert_eq!(names(&selected), [name.clone()]);
-                unresolved.extend(
-                    unresolved_references(&selected)
-                        .into_iter()
-                        .map(|reference| format!("{} {reference}", request["preset"])),
-                );
+            for enabled_arguments in [false, true] {
+                let case = format!("{variant} (runon and ref: {enabled_arguments})");
+                let render = |body| {
+                    let (request, preset) = validate_catalog_request(body).unwrap();
+                    catalog_for_route(
+                        request,
+                        preset,
+                        &[],
+                        true,
+                        (enabled_arguments, enabled_arguments),
+                        crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                        false,
+                        head,
+                    )
+                    .unwrap()
+                    .answer
+                };
+                let full = render(request.clone());
+                for name in names(&full) {
+                    let mut request = request.clone();
+                    request["params"]["tools"] = json!([name]);
+                    let selected = render(request);
+                    assert_eq!(names(&selected), [name.as_str()]);
+                    let before = &tool(&full, &name)["description"];
+                    let after = &tool(&selected, &name)["description"];
+                    if before != after {
+                        println!(
+                            "singleton-description {}",
+                            json!({"case": case, "tool": name, "before": before, "after": after})
+                        );
+                    }
+                    unresolved.extend(
+                        unresolved_references(&selected)
+                            .into_iter()
+                            .map(|reference| format!("{case} {reference}")),
+                    );
+                }
             }
         }
         assert!(unresolved.is_empty(), "{}", unresolved.join("\n"));
@@ -7458,15 +7513,15 @@ mod tests {
     fn hashline_tag_rule_names_only_what_the_session_has() {
         let all = |_: &str| true;
         assert_eq!(
-            hashline_edit_description(&hashline_tag_source_sentence(true, all)),
+            hashline_edit_description(Some(&hashline_tag_source_sentence(true, all))),
             crate::hashline::integration::HASHLINE_EDIT_DESCRIPTION
         );
         assert_eq!(
-            hashline_tag_source_sentence(false, |name| name == "aft_search"),
+            hashline_tag_source_sentence(false, |name| matches!(name, "grep" | "aft_search")),
             "Only `read` mint hashline tags. `grep`, `aft_search`, and conflict snippets do not. After navigation, call `read` on every file and range the patch addresses."
         );
         assert_eq!(
-            hashline_tag_source_sentence(true, |_| false),
+            hashline_tag_source_sentence(true, |name| name == "grep"),
             "Only `read` (and accepted AFT `cat`/`head`/`tail` rewrites) mint hashline tags. `grep` and conflict snippets do not. After navigation, call `read` on every file and range the patch addresses."
         );
     }
