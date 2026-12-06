@@ -1,6 +1,6 @@
 [package]
 name = "aft-engine"
-version = "0.69.0"
+version = "0.70.0"
 edition = "2021"
 description = "Analysis and execution engine for Agent Foundational Toolkit"
 license = "MIT"
@@ -31,15 +31,15 @@ secret-test-fake = ["aft-base/secret-test-fake"]
 semantic-chunk-census = ["aft-index/semantic-chunk-census"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.69.0" }
-aft-db = { path = "../aft-db", version = "0.69.0" }
-aft-edit = { path = "../aft-edit", version = "0.69.0" }
-aft-github = { path = "../aft-github", version = "0.69.0" }
-aft-index = { path = "../aft-index", version = "0.69.0" }
-aft-inspect = { path = "../aft-inspect", version = "0.69.0" }
-aft-parse = { path = "../aft-parse", version = "0.69.0" }
-aft-shell = { path = "../aft-shell", version = "0.69.0" }
-aft-store = { path = "../aft-store", version = "0.69.0" }
+aft-base = { path = "../aft-base", version = "0.70.0" }
+aft-db = { path = "../aft-db", version = "0.70.0" }
+aft-edit = { path = "../aft-edit", version = "0.70.0" }
+aft-github = { path = "../aft-github", version = "0.70.0" }
+aft-index = { path = "../aft-index", version = "0.70.0" }
+aft-inspect = { path = "../aft-inspect", version = "0.70.0" }
+aft-parse = { path = "../aft-parse", version = "0.70.0" }
+aft-shell = { path = "../aft-shell", version = "0.70.0" }
+aft-store = { path = "../aft-store", version = "0.70.0" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -110,10 +110,10 @@ oxc_span = "0.126"
 oxc_str = "0.126"
 rustc-hash = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.69.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.70.0" }
 # The placeholder grammar, key-location rules and audit record AFT's vault
 # seam speaks. AFT owns the crate; basal links it later.
-secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
+secret-rules = { path = "../secret-rules", version = "0.70.0", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
 http-body-util = "0.1"
@@ -227,14 +227,14 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # ECMA-style look-around for validating JSON Schema patterns in tests.
 fancy-regex = "0.14"
-aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
-aft-edit = { path = "../aft-edit", version = "0.69.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.69.0", features = ["test-support"] }
-aft-index = { path = "../aft-index", version = "0.69.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.69.0", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.69.0", features = ["test-support"] }
-aft-shell = { path = "../aft-shell", version = "0.69.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.70.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.70.0", features = ["test-support"] }
+aft-edit = { path = "../aft-edit", version = "0.70.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.70.0", features = ["test-support"] }
+aft-index = { path = "../aft-index", version = "0.70.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.70.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.70.0", features = ["test-support"] }
+aft-shell = { path = "../aft-shell", version = "0.70.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
 cortexkit-role-tool-provider-conformance = "=0.15.30"
