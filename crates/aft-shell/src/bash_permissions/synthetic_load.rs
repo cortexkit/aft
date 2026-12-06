@@ -168,7 +168,7 @@ fn executable_words(
                         name,
                         "exec" | "nohup" | "setsid" | "stdbuf" | "time" | "caffeinate"
                     ) {
-                        index = execution_wrapper_option_end(&words, index)?;
+                        index = execution_wrapper_option_end(&words, index, name)?;
                         continue;
                     }
                     index += 1;
@@ -196,14 +196,17 @@ fn executable_words(
 /// Return the index after a known wrapper option and its value, if any. Return
 /// None for unknown options or non-literal values rather than guessing which
 /// later argument is the executable and falsely refusing an unrelated command.
-fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
-    let wrapper = words.first()?.as_deref()?;
+/// `wrapper` is the launcher's basename as matched, already folded to lower case
+/// where program names are case-insensitive.
+fn execution_wrapper_option_end(words: &Words, index: usize, wrapper: &str) -> Option<usize> {
+    // The exact word tells Bash's `time` keyword apart from an external time.
+    let word = words.first()?.as_deref()?;
     let option = words.get(index)?.as_deref()?;
     let (flag, attached) = if option.starts_with("--") {
         let (flag, value) = option
             .split_once('=')
             .map_or((option, None), |(flag, value)| (flag, Some(value)));
-        if !execution_wrapper_option_takes_value(wrapper, flag)? {
+        if !execution_wrapper_option_takes_value(wrapper, word, flag)? {
             return value.is_none().then_some(index + 1);
         }
         (flag, value)
@@ -212,7 +215,7 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
         let mut value_flag = None;
         for (offset, _) in flags.char_indices() {
             let flag = flags.get(offset..offset + 1)?;
-            if execution_wrapper_option_takes_value(wrapper, flag)? {
+            if execution_wrapper_option_takes_value(wrapper, word, flag)? {
                 value_flag = Some((flag, &flags[offset + 1..]));
                 break;
             }
@@ -226,7 +229,7 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
         Some(value) => (value, index + 1),
         None => (words.get(index + 1)?.as_deref()?, index + 2),
     };
-    let valid = match wrapper.rsplit('/').next()? {
+    let valid = match wrapper {
         "stdbuf" => {
             let suffix = value.trim_start_matches(|ch: char| ch.is_ascii_digit());
             value == "L"
@@ -267,8 +270,8 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
     valid.then_some(next)
 }
 
-fn execution_wrapper_option_takes_value(wrapper: &str, option: &str) -> Option<bool> {
-    match (wrapper.rsplit('/').next()?, option) {
+fn execution_wrapper_option_takes_value(wrapper: &str, word: &str, option: &str) -> Option<bool> {
+    match (wrapper, option) {
         ("exec", "a") => Some(true),
         ("exec", "c" | "l") => Some(false),
         ("setsid", "f" | "w" | "c" | "--fork" | "--wait" | "--ctty") => Some(false),
@@ -279,8 +282,8 @@ fn execution_wrapper_option_takes_value(wrapper: &str, option: &str) -> Option<b
         (
             "time",
             "a" | "v" | "q" | "l" | "--portability" | "--append" | "--verbose" | "--quiet",
-        ) if wrapper != "time" => Some(false),
-        ("time", "f" | "o" | "--format" | "--output") if wrapper != "time" => Some(true),
+        ) if word != "time" => Some(false),
+        ("time", "f" | "o" | "--format" | "--output") if word != "time" => Some(true),
         ("caffeinate", "d" | "i" | "m" | "s" | "u") => Some(false),
         ("caffeinate", "t" | "w") => Some(true),
         _ => None,
@@ -512,6 +515,17 @@ mod tests {
         assert_eq!(
             executable_words(&words, false),
             Some((words.to_vec(), false))
+        );
+        // A mixed-case launcher's own options are read under the folded name.
+        let words = ["Caffeinate", "-i", "yes"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[2..].to_vec(), false)),
+        );
+        let words = ["STDBUF", "-o", "L", "yes"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[3..].to_vec(), false)),
         );
     }
 
