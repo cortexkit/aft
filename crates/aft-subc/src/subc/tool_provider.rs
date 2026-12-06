@@ -5485,10 +5485,10 @@ mod tests {
     #[test]
     fn metadata_is_a_bijection_with_host_manifest_and_disable_keys() {
         let expected: BTreeSet<_> = METADATA.iter().map(|(name, _, _)| *name).collect();
-        assert_eq!(expected.len(), 23);
+        assert_eq!(expected.len(), 22);
         for available in [false, true] {
             let inventory = tools(&[], available);
-            assert_eq!(inventory.len(), if available { 23 } else { 22 });
+            assert_eq!(inventory.len(), if available { 22 } else { 21 });
             for tool in &inventory {
                 assert!(expected.contains(tool.name.as_str()));
                 assert_eq!(tool.semantics, if tool.name == "bash" { 3 } else { 1 });
