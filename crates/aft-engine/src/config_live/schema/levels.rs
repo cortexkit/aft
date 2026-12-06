@@ -40,7 +40,8 @@ fn annotate_children(node: &mut Value, path: &str) -> Option<Level> {
                 return None;
             }
             let approved = approved_level(&path);
-            // A group must be visible at least as early as its simplest child.
+            // The format refuses a child shown at a more basic level than its
+            // group, so a group takes the most basic level among its children.
             let level = annotate_children(child, &path).map_or(approved, |l| l.min(approved));
             child["x-ck-level"] = json!(level.as_str());
             Some(level)
