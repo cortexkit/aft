@@ -4284,8 +4284,8 @@ fn assert_file_only_write_scope(path: PathBuf) {
 }
 
 fn test_home() -> PathBuf {
-    let home = crate::environment::non_empty_os_var("HOME")
-        .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+    let home = aft_base::environment::non_empty_os_var("HOME")
+        .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
         .map(PathBuf::from)
         .expect("the test runner supplies a home directory");
     crate::policy_path::policy_path(&home)
