@@ -99,6 +99,9 @@ pub struct BgTask {
     /// released; see [`DbWriteOrder`]. Shared by every `BgTask` for the same
     /// session and task id in the process.
     pub(super) db_write_order: Arc<DbWriteOrder>,
+    /// The watchdog's last stamps of this task's output files and a counter
+    /// it advances when they change (see `note_shell_output`).
+    pub(super) shell_output: Mutex<shell_registry::ShellOutputWatch>,
 }
 
 impl BgTask {
