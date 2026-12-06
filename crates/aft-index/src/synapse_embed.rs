@@ -528,6 +528,16 @@ pub mod pause_test_support {
         refusal: impl Fn(u64) -> Value + Send + 'static,
         run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
     ) -> T {
+        with_fake_synapse_catalog(json!({"models":[model]}), clock, ready_at, refusal, run)
+    }
+
+    pub(crate) fn with_fake_synapse_catalog<T>(
+        models_list: Value,
+        clock: Arc<AtomicU64>,
+        ready_at: u64,
+        refusal: impl Fn(u64) -> Value + Send + 'static,
+        run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
+    ) -> T {
         use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
         // The real client sends project-free management opens only to daemon 0.39+.
         const FAKE_DAEMON_VERSION: &str = "0.39.0";
@@ -555,11 +565,6 @@ pub mod pause_test_support {
         .unwrap();
         let requests = Requests::default();
         let recorded = requests.clone();
-        let models = if model.is_array() {
-            model
-        } else {
-            json!([model])
-        };
         let server = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
                 // Safety net only: stops a hung test from blocking forever. The
@@ -589,12 +594,12 @@ pub mod pause_test_support {
                         drop(requests);
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
-                            json!({"models":models})
+                            models_list.clone()
                         } else if now < ready_at {
                             refusal(now)
                         } else {
                             let items = params.get("items").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![params.clone()]);
-                            json!({"fingerprint":params["required_fingerprint"],"table_epoch":1,"vectors":items.into_iter().map(|item|
+                            json!({"fingerprint":params["required_fingerprint"],"table_epoch":params["required_epoch"],"vectors":items.into_iter().map(|item|
                                 json!({"id":item["id"],"content_sha256":item["content_sha256"],"vector":[1.0,0.0]})).collect::<Vec<_>>()})
                         };
                         respond(&mut stream, &request, reply).await;
@@ -615,6 +620,31 @@ pub mod pause_test_support {
         let result = run(config, requests);
         server.join().unwrap();
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn models_list_default_sample(name: &str) -> Value {
+        let sample = match name {
+            "both-tasks-marked" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/both-tasks-marked.json"
+            ),
+            "one-pair-installed" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/one-pair-installed.json"
+            ),
+            "nothing-installed" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/nothing-installed.json"
+            ),
+            _ => panic!("unknown models.list sample {name}"),
+        };
+        serde_json::from_str::<Value>(sample).unwrap()["response"].clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_models_list() -> Value {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/synapse/models-list-live-raw.json"
+        ))
+        .unwrap()
     }
 
     /// A closed Windows TCP peer can report reset instead of EOF. Probe only at
@@ -2771,42 +2801,53 @@ mod tests {
     #[test]
     fn synapse_default_embedding_uses_only_the_marked_pin() {
         use super::pause_test_support::*;
-        with_fake_synapse_model(
-            json!({"model":MODEL,"default_for_task":"embed","fingerprint":"pinned",
-                "table_epoch":1,"dims":2,"recommended_batch":{"rows":100,"token_budget":8192}}),
-            Arc::new(std::sync::atomic::AtomicU64::new(START)),
-            START,
-            |_| unreachable!("ready lane"),
-            |mut config, requests| {
-                config.model.clear();
-                let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
-                assert_eq!(client.identity().fingerprint, "pinned");
-                client.embed_query("query", Duration::from_secs(2)).unwrap();
-                client.embed_batch(&["document".into()]).unwrap();
-                let requests = requests.lock().unwrap();
-                assert_eq!(requests.len(), 3);
-                for (_, request) in &requests[1..] {
-                    let params = &request["params"];
-                    assert!(params.get("model").is_none());
-                    assert_eq!(params["required_fingerprint"], "pinned");
-                    assert_eq!(params["allow_equivalent"], false);
-                }
-            },
-        );
+        for (sample, model, pin) in [
+            (
+                "both-tasks-marked",
+                "qwen3-embedding-0.6b-metal",
+                "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c",
+            ),
+            (
+                "one-pair-installed",
+                "gte-modernbert-base-metal",
+                "471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126",
+            ),
+        ] {
+            with_fake_synapse_catalog(
+                models_list_default_sample(sample),
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("ready lane"),
+                |mut config, requests| {
+                    config.model.clear();
+                    let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                    assert_eq!(client.metadata().model, model);
+                    assert_eq!(client.identity().fingerprint, pin);
+                    client.embed_query("query", Duration::from_secs(2)).unwrap();
+                    client.embed_batch(&["document".into()]).unwrap();
+                    let requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), 3);
+                    for (_, request) in &requests[1..] {
+                        let params = &request["params"];
+                        assert!(params.get("model").is_none());
+                        assert_eq!(params["required_fingerprint"], pin);
+                        assert_eq!(params["required_epoch"], 2);
+                        assert_eq!(params["allow_equivalent"], false);
+                    }
+                },
+            );
+        }
     }
 
     #[test]
     fn synapse_default_embedding_without_embed_mark_keeps_missing_model_error() {
         use super::pause_test_support::*;
-        for mark in [json!({}), json!({"default_for_task":"rerank"})] {
-            let mut model = json!({"model":MODEL,"fingerprint":"pinned","table_epoch":1,
-                "dims":2,"recommended_batch":{"rows":100,"token_budget":8192}});
-            model
-                .as_object_mut()
-                .unwrap()
-                .extend(mark.as_object().unwrap().clone());
-            with_fake_synapse_model(
-                model,
+        for catalog in [
+            legacy_models_list(),
+            models_list_default_sample("nothing-installed"),
+        ] {
+            with_fake_synapse_catalog(
+                catalog,
                 Arc::new(std::sync::atomic::AtomicU64::new(START)),
                 START,
                 |_| unreachable!("discovery does not embed"),
@@ -2830,9 +2871,9 @@ mod tests {
         use super::pause_test_support::*;
         use crate::data_layer::vectors::Producer;
         use crate::semantic_index::{EmbeddingModel, QueryBudget};
-        let serving = |models, check: &mut dyn FnMut(SemanticBackendConfig, Requests)| {
-            with_fake_synapse_model(
-                models,
+        let serving = |catalog, check: &mut dyn FnMut(SemanticBackendConfig, Requests)| {
+            with_fake_synapse_catalog(
+                catalog,
                 Arc::new(std::sync::atomic::AtomicU64::new(START)),
                 START,
                 |_| unreachable!("ready lane"),
@@ -2842,50 +2883,52 @@ mod tests {
                 },
             );
         };
-        let old_model = json!({"model_id":"old","fingerprints":["old-pin"],"table_epoch":1,
-            "recommended_batch":{"rows":8,"token_budget":4096}});
-        let mut marked_old = old_model.clone();
-        marked_old["default_for_task"] = json!("embed");
+        let both = models_list_default_sample("both-tasks-marked");
+        let mut old_model = both["result"]["models"][1].clone();
+        old_model
+            .as_object_mut()
+            .unwrap()
+            .remove("default_for_task");
         let mut old_fingerprint = None;
-        serving(json!([marked_old]), &mut |config, _| {
+        serving(both, &mut |config, _| {
             let mut model = EmbeddingModel::from_config(&config).unwrap();
             old_fingerprint = Some(model.fingerprint(&config).unwrap());
         });
         let old = old_fingerprint.unwrap();
-        let new_model = json!({"model_id":"new","fingerprints":["new-pin"],"table_epoch":1,
-            "default_for_task":"embed","equivalent_to":["old-pin"],
-            "recommended_batch":{"rows":8,"token_budget":4096}});
-        let reranker = json!({"model_id":"ranker","fingerprints":["rank-pin"],"table_epoch":1,
-            "default_for_task":"rerank"});
-        serving(
-            json!([reranker, old_model, new_model]),
-            &mut |config, requests| {
-                let mut model = EmbeddingModel::from_config(&config).unwrap();
-                let new = model.fingerprint(&config).unwrap();
-                assert_eq!(new.synapse_fingerprint.as_deref(), Some("new-pin"));
-                assert!(new.synapse_equivalent_to.is_empty());
-                assert_ne!(
-                    Producer::from_fingerprint(&old).model(),
-                    Producer::from_fingerprint(&new).model()
-                );
+        let old_pin = old.synapse_default_pin().unwrap();
+        let mut new_catalog = models_list_default_sample("one-pair-installed");
+        let installed = new_catalog["result"]["models"].as_array_mut().unwrap();
+        // Simulate a change in preference while the old model remains installed.
+        installed[0]["equivalent_to"] = json!([old_pin.fingerprint]);
+        installed.push(old_model);
+        serving(new_catalog, &mut |config, requests| {
+            let mut model = EmbeddingModel::from_config(&config).unwrap();
+            let new = model.fingerprint(&config).unwrap();
+            assert_eq!(
+                new.synapse_fingerprint.as_deref(),
+                Some("471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126")
+            );
+            assert!(new.synapse_equivalent_to.is_empty());
+            assert_ne!(
+                Producer::from_fingerprint(&old).model(),
+                Producer::from_fingerprint(&new).model()
+            );
 
-                let old_pin = old.synapse_default_pin().unwrap();
-                assert!(!model.uses_synapse_default_pin(&old_pin));
-                let mut query =
-                    EmbeddingModel::from_config_for_pinned_query(&config, Some(&old_pin)).unwrap();
-                assert!(query.uses_synapse_default_pin(&old_pin));
-                assert_eq!(
-                    query
-                        .embed_query_cached("query", QueryBudget::from_config(&config))
-                        .unwrap(),
-                    [1.0, 0.0]
-                );
-                let requests = requests.lock().unwrap();
-                let params = &requests.last().unwrap().1["params"];
-                assert_eq!(params["required_fingerprint"], "old-pin");
-                assert!(params.get("model").is_none());
-            },
-        );
+            assert!(!model.uses_synapse_default_pin(&old_pin));
+            let mut query =
+                EmbeddingModel::from_config_for_pinned_query(&config, Some(&old_pin)).unwrap();
+            assert!(query.uses_synapse_default_pin(&old_pin));
+            assert_eq!(
+                query
+                    .embed_query_cached("query", QueryBudget::from_config(&config))
+                    .unwrap(),
+                [1.0, 0.0]
+            );
+            let requests = requests.lock().unwrap();
+            let params = &requests.last().unwrap().1["params"];
+            assert_eq!(params["required_fingerprint"], old_pin.fingerprint.as_str());
+            assert!(params.get("model").is_none());
+        });
     }
 
     fn discover_model_with_fields(
