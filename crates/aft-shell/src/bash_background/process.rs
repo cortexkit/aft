@@ -199,6 +199,10 @@ pub(crate) fn observe_oom_priority_failure(marker: &Path) {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "payload_wrapper_tests.rs"]
+mod payload_wrapper_tests;
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -460,10 +464,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn payload_status_rejects_malformed_or_missing_snapshot() {
-        // A command can corrupt or skip the per-segment status data its shell
-        // hands back (here by shadowing the `builtin` helper, or by replacing
-        // the shell). Nothing is published then and the exit status stays
-        // authoritative.
+        // The command runs in the shell that reports its statuses, so it can
+        // corrupt or skip that report (here by shadowing the `builtin` helper,
+        // or by replacing the shell). Nothing is published then and the exit
+        // status stays authoritative. It could equally report well-formed but
+        // false statuses, which would be published; what it cannot choose is
+        // where the report is written.
         for (shell, kind) in pipeline_shells() {
             for (payload, code) in [
                 ("builtin() { command printf 'evil\\n'; }\nfalse | true", 0),
@@ -587,25 +593,17 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::process::Command;
 
-        // Bash before 4 (macOS /bin/bash) saves the pipeline-status descriptor
-        // without close-on-exec while it is closed around the user's command,
-        // so commands inherit that copy. The rule against stray descriptors
-        // exists so a leaked pipe cannot hold a wait open; this copy is a
-        // write-only handle to an unlinked regular file in the task's folder,
-        // which cannot do that, and junk written to it fails the wrapper's
-        // validation. So exactly one such regular-file descriptor is allowed
-        // there, never a pipe.
-        let bash_major = Command::new("/bin/bash")
-            .args(["-c", "echo ${BASH_VERSINFO[0]}"])
-            .output()
-            .ok()
-            .and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            })
-            .expect("read /bin/bash major version");
+        // A pipeline-capturing shell keeps its status descriptor open while
+        // the command runs: the statuses are written by an EXIT trap after the
+        // command, and a shell cannot mark a descriptor close-on-exec, so the
+        // command's children inherit it. The rule against stray descriptors
+        // exists so a leaked pipe cannot hold a wait open; this one is a
+        // handle to an unlinked regular file in the task's folder, which
+        // cannot do that. Junk written to it fails the wrapper's validation,
+        // and a command could write well-formed false statuses through it,
+        // but it cannot choose where the wrapper publishes them. So in every
+        // pipeline shell exactly one such regular-file descriptor is required,
+        // never a pipe, and none at all without capture.
         let mut shells = vec![("/bin/sh", ""), ("/bin/bash", "bash")];
         if Path::new("/bin/zsh").is_file() {
             shells.push(("/bin/zsh", "zsh"));
@@ -624,7 +622,7 @@ mod tests {
                 let probe = temp.path().join("probe");
                 // A redirection probe would create Bash's own saved stderr fd
                 // and falsely report it as an inherited control descriptor.
-                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    if [ -n \"$AFT_PROBE_ALLOW_STATUS_FD\" ] && [ -f \"/dev/fd/$fd\" ] && [ ! -p \"/dev/fd/$fd\" ]; then\n      AFT_PROBE_ALLOW_STATUS_FD=\n      continue\n    fi\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nprintf clean\n".as_bytes()).unwrap();
+                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nstatus_fd=\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    if [ -n \"$AFT_PROBE_EXPECT_STATUS_FD\" ] && [ -z \"$status_fd\" ] && [ -f \"/dev/fd/$fd\" ] && [ ! -p \"/dev/fd/$fd\" ] && [ ! -S \"/dev/fd/$fd\" ]; then\n      status_fd=$fd\n      continue\n    fi\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nif [ -n \"$AFT_PROBE_EXPECT_STATUS_FD\" ] && [ -z \"$status_fd\" ]; then\n  echo 'pipeline status descriptor not found' >&2\n  exit 45\nfi\nprintf clean\n".as_bytes()).unwrap();
                 let payload = if pipeline {
                     format!("'{}' | cat", probe.display())
                 } else {
@@ -646,10 +644,10 @@ mod tests {
                     kind,
                     "wait-for-identity",
                 ]);
-                if pipeline && kind == "bash" && bash_major < 4 {
-                    command.env("AFT_PROBE_ALLOW_STATUS_FD", "1");
+                if pipeline {
+                    command.env("AFT_PROBE_EXPECT_STATUS_FD", "1");
                 } else {
-                    command.env_remove("AFT_PROBE_ALLOW_STATUS_FD");
+                    command.env_remove("AFT_PROBE_EXPECT_STATUS_FD");
                 }
                 crate::sandbox_spawn::apply_marker_fd_allowlist(
                     &mut command,
@@ -738,7 +736,17 @@ mod tests {
                     "{shell}: {payload}"
                 );
                 assert_eq!(captured.stdout, reference.stdout, "{shell}: {payload}");
-                assert!(status_path.is_file(), "{shell}: capture was not published");
+                // zsh runs a pipeline's last stage in the main shell, so the
+                // last case's EXIT trap replaces the one the wrapper sets to
+                // record statuses. The command's trap wins (its output is
+                // compared above) and nothing is published; bash runs that
+                // stage in a subshell and still publishes.
+                let command_replaces_status_trap = kind == "zsh" && payload.contains("trap");
+                assert_eq!(
+                    status_path.is_file(),
+                    !command_replaces_status_trap,
+                    "{shell}: {payload}: published"
+                );
                 assert_eq!(
                     std::fs::read_to_string(exit_path).unwrap(),
                     reference.status.code().unwrap().to_string()

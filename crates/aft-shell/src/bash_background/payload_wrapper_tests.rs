@@ -1,0 +1,319 @@
+//! Behaviour of `PAYLOAD_WRAPPER` when it captures per-segment pipeline
+//! statuses: the command must run exactly as `shell -c command` would, and the
+//! wrapper's own staging files must never block it or write anywhere else.
+
+use super::{start_new_session, PAYLOAD_WRAPPER};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+/// Longer than any case here needs; a run that reaches it is hung.
+const RUN_LIMIT: Duration = Duration::from_secs(20);
+
+fn pipeline_shells() -> Vec<(&'static str, &'static str)> {
+    let mut shells = vec![("/bin/bash", "bash")];
+    if Path::new("/bin/zsh").is_file() {
+        shells.push(("/bin/zsh", "zsh"));
+    }
+    shells
+}
+
+fn wrapper_text() -> &'static str {
+    std::str::from_utf8(PAYLOAD_WRAPPER).expect("wrapper is UTF-8")
+}
+
+/// Waits for `command` in its own process group and kills the group once
+/// `RUN_LIMIT` passes. `None` means the run hung.
+fn output_within_limit(mut command: Command) -> Option<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    start_new_session(&mut command);
+    let child = command.spawn().expect("spawn wrapper");
+    let pid = child.id() as libc::pid_t;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    match receiver.recv_timeout(RUN_LIMIT) {
+        Ok(output) => Some(output.expect("wait for wrapper")),
+        Err(_) => {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = receiver.recv_timeout(RUN_LIMIT);
+            None
+        }
+    }
+}
+
+/// Runs `wrapper` the way the background spawn path does, with the exit and
+/// failure markers in `io` and the command's working directory `cwd`.
+fn run_wrapper(
+    wrapper: &str,
+    shell: &str,
+    kind: &str,
+    payload: &str,
+    status_path: &Path,
+    io: &Path,
+    cwd: &Path,
+) -> Option<Output> {
+    let exit_file = std::fs::File::create(io.join("exit")).unwrap();
+    let failure_file = std::fs::File::create(io.join("failure")).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", wrapper, "aft-payload-wrapper", shell, payload, "3"])
+        .arg(status_path)
+        .arg(kind)
+        .current_dir(cwd);
+    crate::sandbox_spawn::apply_marker_fd_allowlist(
+        &mut command,
+        exit_file.as_raw_fd(),
+        failure_file.as_raw_fd(),
+    )
+    .unwrap();
+    output_within_limit(command)
+}
+
+/// The exit code a POSIX shell reports for `status`, so a command killed by a
+/// signal compares equal to the wrapper's `exit 128+N`.
+fn shell_code(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .expect("exit status has a code or a signal")
+}
+
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Same command, same shell: once bare (`shell -c command`) and once through
+/// the capturing wrapper, each in its own working directory seeded with the
+/// same files.
+struct Comparison {
+    reference: Output,
+    captured: Output,
+    reference_dir: tempfile::TempDir,
+    captured_dir: tempfile::TempDir,
+    io: tempfile::TempDir,
+}
+
+impl Comparison {
+    fn run(shell: &str, kind: &str, payload: &str, seed: &[&str]) -> Self {
+        let reference_dir = tempfile::tempdir().unwrap();
+        let captured_dir = tempfile::tempdir().unwrap();
+        for name in seed {
+            std::fs::write(reference_dir.path().join(name), b"keep").unwrap();
+            std::fs::write(captured_dir.path().join(name), b"keep").unwrap();
+        }
+        let mut reference = Command::new(shell);
+        reference
+            .args(["-c", payload])
+            .current_dir(reference_dir.path());
+        let reference = output_within_limit(reference)
+            .unwrap_or_else(|| panic!("{kind}: reference run of {payload:?} hung"));
+        let io = tempfile::tempdir().unwrap();
+        let captured = run_wrapper(
+            wrapper_text(),
+            shell,
+            kind,
+            payload,
+            &io.path().join("pipeline-status"),
+            io.path(),
+            captured_dir.path(),
+        )
+        .unwrap_or_else(|| panic!("{kind}: wrapper run of {payload:?} hung"));
+        Self {
+            reference,
+            captured,
+            reference_dir,
+            captured_dir,
+            io,
+        }
+    }
+
+    fn assert_same_run(&self, label: &str, compare_stderr: bool) {
+        let code = shell_code(self.reference.status);
+        assert_eq!(
+            self.captured.status.code(),
+            Some(code),
+            "{label}: exit code; wrapper stderr {:?}",
+            String::from_utf8_lossy(&self.captured.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&self.captured.stdout),
+            String::from_utf8_lossy(&self.reference.stdout),
+            "{label}: stdout"
+        );
+        if compare_stderr {
+            assert_eq!(
+                String::from_utf8_lossy(&self.captured.stderr),
+                String::from_utf8_lossy(&self.reference.stderr),
+                "{label}: stderr"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(self.io.path().join("exit")).unwrap(),
+            code.to_string(),
+            "{label}: exit marker"
+        );
+        assert_eq!(
+            dir_entries(self.captured_dir.path()),
+            dir_entries(self.reference_dir.path()),
+            "{label}: files in the working directory"
+        );
+        for name in dir_entries(self.reference_dir.path()) {
+            assert_eq!(
+                std::fs::read(self.captured_dir.path().join(&name)).unwrap(),
+                std::fs::read(self.reference_dir.path().join(&name)).unwrap(),
+                "{label}: contents of {name}"
+            );
+        }
+    }
+
+    fn published(&self) -> Option<String> {
+        std::fs::read_to_string(self.io.path().join("pipeline-status")).ok()
+    }
+}
+
+#[test]
+fn payload_runs_open_ended_commands_exactly_as_written() {
+    // A command whose last line is left open (a trailing backslash or pipe,
+    // an unterminated heredoc) would absorb any text placed after it, so the
+    // wrapper must add nothing after the command. Files named like words the
+    // wrapper uses are seeded to show that none of them reach the command.
+    let seed = ["builtin", "set", "0", "1", "keep"];
+    for (shell, kind) in pipeline_shells() {
+        for payload in [
+            "echo a | cat \\",
+            "echo a | rm -f \\",
+            "echo a |",
+            "cat <<'EOF' | cat\nhello",
+            "printf 'no final newline' | cat",
+            "printf 'final newline\\n' | cat\n",
+            // The command's own descriptor 10 keeps its data (bash used to
+            // hold a saved copy of the wrapper's descriptor there).
+            "exec 10>f10; echo ten >&10; cat f10 | cat",
+        ] {
+            let run = Comparison::run(shell, kind, payload, &seed);
+            run.assert_same_run(&format!("{kind}: {payload:?}"), true);
+        }
+    }
+}
+
+#[test]
+fn payload_status_trap_keeps_exit_status_and_yields_to_command_traps() {
+    // The statuses come from an EXIT trap the wrapper sets before the command.
+    // It must never change how the shell exits, and a command that sets or
+    // clears its own EXIT trap wins: its trap runs as written and nothing is
+    // published.
+    for (shell, kind) in pipeline_shells() {
+        for (payload, statuses, compare_stderr) in [
+            ("false | (exit 3) | true", Some("1\n3\n0\n"), true),
+            ("true | (exit 4)", Some("0\n4\n"), true),
+            ("set -eu\nfalse | true", Some("1\n0\n"), true),
+            (
+                "set -e\nfalse | true\nfalse\necho unreachable",
+                Some("1\n"),
+                true,
+            ),
+            // An explicit exit leaves the statuses of the last pipeline that
+            // ran; production capture is limited to single pipelines.
+            ("false | true\nexit 7", Some("1\n0\n"), true),
+            ("kill -TERM $$", None, true),
+            // Bash reports the killed segment with process ids on stderr.
+            ("true | sh -c 'kill -9 $$'", Some("0\n137\n"), false),
+            ("false | true\nexec /bin/sh -c 'exit 3'", None, true),
+            ("trap 'echo own trap' EXIT\nfalse | true", None, true),
+            ("trap - EXIT\nfalse | true", None, true),
+        ] {
+            let label = format!("{kind}: {payload:?}");
+            let run = Comparison::run(shell, kind, payload, &[]);
+            run.assert_same_run(&label, compare_stderr);
+            assert_eq!(run.published().as_deref(), statuses, "{label}: statuses");
+        }
+    }
+}
+
+/// The two places where the outer shell creates a staging file, as written in
+/// the wrapper. The tests below replace the fresh file right after creation.
+const CAPTURE_MKTEMP: &str =
+    r#"capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null)"#;
+const PUBLISH_MKTEMP: &str =
+    r#"publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX")"#;
+
+fn fifo_supported(dir: &Path) -> bool {
+    let probe = dir.join("fifo-probe");
+    let path = std::ffi::CString::new(probe.to_str().unwrap()).unwrap();
+    let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0;
+    let _ = std::fs::remove_file(&probe);
+    made
+}
+
+#[test]
+fn payload_staging_file_swapped_for_fifo_or_symlink_never_blocks_or_redirects() {
+    // Another process able to write into the task's folder could replace a
+    // staging file between its creation and its use. A FIFO must not hold the
+    // wrapper open, and a symlink must not send the wrapper's write elsewhere.
+    for (shell, kind) in pipeline_shells() {
+        for (anchor, variable) in [
+            (CAPTURE_MKTEMP, "capture_path"),
+            (PUBLISH_MKTEMP, "publish_tmp"),
+        ] {
+            for swap in ["fifo", "symlink"] {
+                let temp = tempfile::tempdir().unwrap();
+                if swap == "fifo" && !fifo_supported(temp.path()) {
+                    eprintln!("skipping FIFO swap: mkfifo unsupported here");
+                    continue;
+                }
+                let victim = temp.path().join("victim");
+                std::fs::write(&victim, b"keep").unwrap();
+                let replacement = match swap {
+                    "fifo" => format!("mkfifo \"${variable}\""),
+                    _ => format!("ln -s '{}' \"${variable}\"", victim.display()),
+                };
+                let wrapper = wrapper_text().replacen(
+                    anchor,
+                    &format!("{anchor} && {{ rm -f -- \"${variable}\"; {replacement}; }}"),
+                    1,
+                );
+                assert_ne!(wrapper, wrapper_text(), "staging step not found");
+                let status = temp.path().join("pipeline");
+                std::fs::write(&status, b"").unwrap();
+                let label = format!("{kind}: {variable} swapped for a {swap}");
+                let output = run_wrapper(
+                    &wrapper,
+                    shell,
+                    kind,
+                    "false | true",
+                    &status,
+                    temp.path(),
+                    temp.path(),
+                )
+                .unwrap_or_else(|| panic!("{label}: wrapper hung"));
+                assert_eq!(output.status.code(), Some(0), "{label}: {output:?}");
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join("exit")).unwrap(),
+                    "0",
+                    "{label}"
+                );
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "{label}");
+                assert!(std::fs::read(&status).unwrap().is_empty(), "{label}");
+                assert_eq!(
+                    dir_entries(temp.path()),
+                    ["exit", "failure", "pipeline", "victim"],
+                    "{label}"
+                );
+            }
+        }
+    }
+}
