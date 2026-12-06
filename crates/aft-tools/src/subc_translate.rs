@@ -2899,7 +2899,6 @@ mod tests {
     #[test]
     fn relative_tool_paths_resolve_against_project_root() {
         let project_root = Path::new("/workspace/project");
-        let expected_file = "/workspace/project/src/main.ts";
         let cases = [
             (
                 "ast_search",

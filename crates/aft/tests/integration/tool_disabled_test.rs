@@ -107,7 +107,7 @@ fn write_file(root: &Path, name: &str) -> std::path::PathBuf {
 #[test]
 fn standalone_retired_import_in_disabled_tools_keeps_configure_working() {
     let mut f = fixture(Some(r#"{ "disabled_tools": ["aft_import"] }"#));
-    std::fs::create_dir(f.project.join(".cortexkit")).expect("create project config directory");
+    std::fs::create_dir_all(f.project.join(".cortexkit")).expect("create project config directory");
     std::fs::write(
         f.project.join(".cortexkit/aft.jsonc"),
         r#"{ "disabled_tools": ["aft_delete", "aft_import"] }"#,
