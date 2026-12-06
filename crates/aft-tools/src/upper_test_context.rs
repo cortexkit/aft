@@ -20,6 +20,59 @@ pub fn test_context(provider: Box<dyn LanguageProvider>, config: Config) -> AppC
     })
 }
 
+#[cfg(test)]
+const ISOLATED_TEST: &str = "AFT_TOOLS_ISOLATED_TEST";
+
+#[cfg(test)]
+fn isolated_test_command(name: &str) -> std::process::Command {
+    let (_, test) = name.split_once("::").expect("module path and test name");
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("test binary path"));
+    command
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env(ISOLATED_TEST, name)
+        .env_remove("AFT_STORAGE_DIR")
+        .env_remove("AFT_CACHE_DIR");
+    command
+}
+
+/// A test that needs a different environment runs its assertions in a fresh
+/// test process, so its environment cannot affect another test's checkout.
+#[cfg(test)]
+pub(crate) fn isolated_test_fixture(
+    name: &str,
+    prepare: impl FnOnce(&std::path::Path, &mut std::process::Command),
+) -> Option<std::path::PathBuf> {
+    const FIXTURE: &str = "AFT_TOOLS_ISOLATED_FIXTURE";
+    if std::env::var(ISOLATED_TEST).as_deref() == Ok(name) {
+        return Some(
+            std::env::var_os(FIXTURE)
+                .expect("isolated fixture path")
+                .into(),
+        );
+    }
+    let fixture = tempfile::tempdir().expect("isolated fixture directory");
+    let mut command = isolated_test_command(name);
+    command.env(FIXTURE, fixture.path());
+    prepare(fixture.path(), &mut command);
+    assert_isolated_test_passed(name, command.output().expect("run isolated test"));
+    None
+}
+
+#[cfg(test)]
+fn assert_isolated_test_passed(name: &str, output: std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "isolated test {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn registering_helper_uses_private_temporary_storage() {
     let ctx = test_context(
@@ -39,57 +92,69 @@ fn registering_helper_uses_private_temporary_storage() {
 
 #[test]
 fn checkout_bind_does_not_inherit_another_tests_storage_override() {
-    use std::{ffi::OsString, sync::Barrier};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::path::Path;
+    use std::process::Stdio;
 
-    struct RestoreStorage(Option<OsString>);
-    impl Drop for RestoreStorage {
-        fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                std::env::set_var("AFT_STORAGE_DIR", previous);
-            } else {
-                std::env::remove_var("AFT_STORAGE_DIR");
-            }
-        }
+    fn bind(project: &Path, storage: &Path) -> std::path::PathBuf {
+        let ctx = test_context(
+            crate::context::default_language_provider_factory(),
+            Config::default(),
+        );
+        let request = crate::protocol::RawRequest {
+            id: "storage-bind".into(),
+            command: "configure".into(),
+            session_id: None,
+            lsp_hints: None,
+            params: serde_json::json!({
+                "project_root": project,
+                "harness": "opencode",
+                "storage_dir": storage,
+                "config": [{"tier": "user", "source": "fixture", "doc":
+                    r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false},"git":{"co_author":"off"}}"#}]
+            }),
+        };
+        let response = crate::commands::configure::handle_configure(&request, &ctx);
+        assert!(response.success, "{}", response.data);
+        ctx.config().storage_dir.clone().unwrap()
     }
 
+    const NAME: &str = concat!(
+        module_path!(),
+        "::checkout_bind_does_not_inherit_another_tests_storage_override"
+    );
+    const READY: &str = "storage override child bound";
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let storage = base.join("configured-storage");
-    let other_storage = base.join("other-tests-storage");
     let project = base.join("project");
     std::fs::create_dir(&project).unwrap();
-    let bound_storage = {
-        let _env = crate::test_env::process_env_lock();
-        let _restore = RestoreStorage(std::env::var_os("AFT_STORAGE_DIR"));
-        std::env::set_var("AFT_STORAGE_DIR", &other_storage);
-        let barrier = Barrier::new(2);
-        std::thread::scope(|binder| {
-            let worker = binder.spawn(|| {
-                barrier.wait();
-                let ctx = test_context(
-                    crate::context::default_language_provider_factory(),
-                    Config::default(),
-                );
-                let request = crate::protocol::RawRequest {
-                    id: "storage-bind".into(),
-                    command: "configure".into(),
-                    session_id: None,
-                    lsp_hints: None,
-                    params: serde_json::json!({
-                        "project_root": project,
-                        "harness": "opencode",
-                        "storage_dir": storage,
-                        "config": [{"tier": "user", "source": "fixture", "doc":
-                            r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false},"git":{"co_author":"off"}}"#}]
-                    }),
-                };
-                let response = crate::commands::configure::handle_configure(&request, &ctx);
-                assert!(response.success, "{}", response.data);
-                ctx.config().storage_dir.clone().unwrap()
-            });
-            barrier.wait();
-            worker.join().unwrap()
-        })
-    };
-    assert_eq!(bound_storage, storage);
+    if std::env::var(ISOLATED_TEST).as_deref() == Ok(NAME) {
+        let other_storage = std::env::var_os("AFT_STORAGE_DIR").unwrap();
+        assert_eq!(bind(&project, &storage), Path::new(&other_storage));
+        println!("{READY}");
+        std::io::stdout().flush().unwrap();
+        // Keep this process and its override alive until the parent binds.
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        return;
+    }
+
+    let mut child = isolated_test_command(NAME)
+        .env("AFT_STORAGE_DIR", base.join("other-tests-storage"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_stdin = child.stdin.take().unwrap();
+    let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while child_stdout.read_line(&mut line).unwrap() > 0 && !line.contains(READY) {
+        line.clear();
+    }
+    let ready = line.contains(READY);
+    let bound_storage = ready.then(|| bind(&project, &storage));
+    drop(child_stdin);
+    child_stdout.read_to_string(&mut line).unwrap();
+    assert!(child.wait().unwrap().success() && ready, "{line}");
+    assert_eq!(bound_storage, Some(storage));
 }
