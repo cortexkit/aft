@@ -200,14 +200,13 @@ fn scan_with_read_exemption(
         }
 
         unknown_cwd |= scan_cwd.is_none();
-        if fold_executable_case && !basename(head).is_ascii() {
-            // macOS and Windows match names with Unicode case folding, so a
-            // non-ASCII name such as `ſh` can run `sh`. Which program it runs
-            // can't be told from the spelling, so the line is unreadable. The
-            // other commands keep their own asks so deny rules still match them.
-            unreadable_head = true;
-            continue;
-        }
+        // macOS and Windows match names with Unicode case folding, so a
+        // non-ASCII name such as `ſh` can run `sh`. Which program it runs
+        // can't be told from the spelling, so the line is unreadable. The
+        // command's redirects and the line's other commands keep their own
+        // asks, so folder and deny rules still match them.
+        let non_ascii_head = fold_executable_case && !basename(head).is_ascii();
+        unreadable_head |= non_ascii_head;
         let file_head = fold_basename(head, fold_executable_case);
         let file_head = file_head.as_ref();
         if FILE_COMMANDS.contains(&file_head) {
@@ -261,7 +260,7 @@ fn scan_with_read_exemption(
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
-        if !CWD_COMMANDS.contains(&head) {
+        if !CWD_COMMANDS.contains(&head) && !non_ascii_head {
             // A heredoc opener between words is not part of argv. Rules must
             // see the recovered command words, not the opener or body.
             let patterns = if recovered.is_some() {
@@ -1963,6 +1962,13 @@ mod tests {
             .patterns
             .iter()
             .any(|pattern| pattern == "git push --force")));
+        // Its redirects are still checked, so a folder rule applies to them.
+        let asks =
+            scan_with_read_exemption("\u{e9} > /etc/aft-case-fold-probe", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks
+            .iter()
+            .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
     }
 
     #[test]
