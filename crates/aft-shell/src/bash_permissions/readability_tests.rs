@@ -61,30 +61,35 @@ fn modeled_assignments_and_builtins() {
 #[test]
 fn unsetting_protected_names_remains_readable() {
     assert_readable(&["unset RUSTC_WRAPPER; printf '%s' marker", "unset ENV"]);
+    assert_unreadable("CMD=printf; unset CMD; \"$CMD\" marker", Path::new("."));
 }
 
 #[test]
 fn read_destinations_use_shell_name_case() {
-    assert_readable(&["read -r env <<< marker"]);
-    assert_unreadable("read -r ENV <<< marker", Path::new("."));
+    assert_readable(&[
+        "read -r env <<< marker",
+        "read -r ld_marker <<< marker",
+        "read -r git_ssh_marker <<< marker",
+    ]);
+    for command in [
+        "read -r ENV <<< marker",
+        "read -r LD_marker <<< marker",
+        "read -r GIT_SSH_marker <<< marker",
+    ] {
+        assert_unreadable(command, Path::new("."));
+    }
 }
 
 #[test]
-fn child_environment_names_fold_only_on_windows() {
-    let commands = [
+fn child_environment_names_still_fold_case() {
+    for command in [
         "env=marker printf '%s' marker",
         "env env=marker printf '%s' marker",
         "sudo env=marker printf '%s' marker",
         "export env=marker; printf '%s' marker",
-    ];
-    if cfg!(windows) {
-        for command in commands {
-            assert_unreadable(command, Path::new("."));
-        }
-    } else {
-        assert_readable(&commands);
+    ] {
+        assert_unreadable(command, Path::new("."));
     }
-    assert_readable(&["env=marker; printf '%s' \"$env\""]);
 }
 
 #[test]

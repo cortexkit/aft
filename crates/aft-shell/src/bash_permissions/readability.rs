@@ -417,12 +417,29 @@ impl<'a> Checker<'a> {
 }
 
 pub(super) fn protected_assignment(name: &str) -> bool {
+    protected_name(name, false)
+}
+
+fn protected_read_destination(name: &str) -> bool {
+    // The read builtin uses Bash's variable names and doesn't export them.
+    protected_name(name, true)
+}
+
+fn protected_name(name: &str, case_sensitive: bool) -> bool {
     // Reuse the loader and interpreter hooks blocked in tool-call environment maps.
     // Shell text may still set PATH to select which copy of a command to use.
-    aft_base::bash_env::is_preexec_hijack_env_key(name)
-        || ["GIT_CONFIG", "GIT_SSH"].iter().any(|prefix| {
+    let preexec = if case_sensitive {
+        aft_base::bash_env::is_preexec_hijack_shell_name(name)
+    } else {
+        aft_base::bash_env::is_preexec_hijack_env_key(name)
+    };
+    let matches = |value: &str, blocked: &str| {
+        value == blocked || !case_sensitive && value.eq_ignore_ascii_case(blocked)
+    };
+    preexec
+        || ["GIT_CONFIG", "GIT_SSH"].into_iter().any(|prefix| {
             name.get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                .is_some_and(|start| matches(start, prefix))
         })
         || [
             // Shell state, startup files, and interpreter selection.
@@ -466,6 +483,6 @@ pub(super) fn protected_assignment(name: &str) -> bool {
             "CARGO_BUILD_RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
         ]
-        .iter()
-        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+        .into_iter()
+        .any(|blocked| matches(name, blocked))
 }

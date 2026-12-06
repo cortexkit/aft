@@ -1,7 +1,8 @@
 use super::super::{indirect, indirect_word};
 use super::words::{path_head, simple_name};
 use super::{
-    children, fields, fixed, integer, name, protected_assignment, text, Checker, State, Value,
+    children, fields, fixed, integer, name, protected_assignment, protected_read_destination, text,
+    Checker, State, Value,
 };
 use tree_sitter::Node;
 
@@ -115,7 +116,7 @@ impl Checker<'_> {
     ) -> Option<()> {
         for arg in args {
             let arg = fixed(arg, self.source)?;
-            if !name(&arg) || protected_assignment(&arg) {
+            if !name(&arg) {
                 return None;
             }
             state.values.remove(&arg);
@@ -436,7 +437,7 @@ fn read_names(args: &[Node<'_>], source: &str) -> Option<()> {
         } else {
             options = false;
             if !name(&value)
-                || protected_assignment(&value)
+                || protected_read_destination(&value)
                 || matches!(value.as_str(), "RANDOM" | "SRANDOM")
             {
                 return None;

@@ -277,46 +277,52 @@ pub fn first_blocked_env_key(env: &HashMap<String, String>) -> Option<&str> {
 }
 
 /// Startup hooks that execute code before a command can enter its sandbox.
-/// These names must be rejected for user-configured and per-call environments.
+/// User-configured and per-call environments reject them case-insensitively.
 pub fn is_preexec_hijack_env_key(key: &str) -> bool {
-    if starts_with_prefix(key, "LD_")
-        || starts_with_prefix(key, "DYLD_")
-        || starts_with_prefix(key, "BASH_FUNC_")
-    {
+    preexec_hijack_name(key, false)
+}
+
+/// The same startup hooks, matched using Bash's case-sensitive variable names.
+pub fn is_preexec_hijack_shell_name(key: &str) -> bool {
+    preexec_hijack_name(key, true)
+}
+
+fn preexec_hijack_name(key: &str, case_sensitive: bool) -> bool {
+    if ["LD_", "DYLD_", "BASH_FUNC_"].into_iter().any(|prefix| {
+        if case_sensitive {
+            key.starts_with(prefix)
+        } else {
+            starts_with_prefix(key, prefix)
+        }
+    }) {
         return true;
     }
-    matches!(
-        key,
-        // The match is case-sensitive because every name here is uppercase;
-        // fold first so `pythonpath` cannot slip past on Unix, where the name
-        // still reaches an interpreter that reads it.
-        _ if [
-            "BASH_ENV",
-            "ENV",
-            "SHELLOPTS",
-            "BASHOPTS",
-            "PROMPT_COMMAND",
-            "PS4",
-            "IFS",
-            "PYTHONSTARTUP",
-            "PYTHONPATH",
-            "PYTHONHOME",
-            "PERL5OPT",
-            "PERL5LIB",
-            "PERLLIB",
-            "PERL5DB",
-            "RUBYOPT",
-            "RUBYLIB",
-            "NODE_OPTIONS",
-            "GCONV_PATH",
-            "LOCPATH",
-            "NLSPATH",
-            "HOSTALIASES",
-            "RESOLV_HOST_CONF",
-        ]
-        .iter()
-        .any(|name| matches_name(key, name))
-    )
+    [
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PROMPT_COMMAND",
+        "PS4",
+        "IFS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL5DB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "NODE_OPTIONS",
+        "GCONV_PATH",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "RESOLV_HOST_CONF",
+    ]
+    .into_iter()
+    .any(|name| key == name || !case_sensitive && matches_name(key, name))
 }
 
 #[cfg(test)]
