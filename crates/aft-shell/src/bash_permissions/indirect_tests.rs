@@ -166,7 +166,7 @@ fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
             r#"python3 ~/scripts/probe.py "$data""#,
         ),
         (
-            r#"env -u "$name" demo="$value" git status -- "$data""#,
+            r#"env -u FIXTURE demo="$value" git status -- "$data""#,
             r#"git status -- "$data""#,
         ),
         (

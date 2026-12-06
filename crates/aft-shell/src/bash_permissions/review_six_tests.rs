@@ -23,6 +23,7 @@ fn review_six_shell_locale_requires_safe_literal_values() {
         "read LANG",
         "unset LC_CTYPE",
         "env -u LC_ALL echo fixture",
+        "env -u \"$name\" echo fixture",
         "export -n LC_ALL=C; echo fixture",
     ] {
         assert!(unreadable(line), "{line}");
