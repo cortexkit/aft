@@ -34,6 +34,9 @@
 pub mod subc;
 
 #[cfg(test)]
+mod git_test_support;
+
+#[cfg(test)]
 #[global_allocator]
 static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
     aft_base::test_allocations::CountingAllocator;
