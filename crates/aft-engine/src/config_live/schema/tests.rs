@@ -327,22 +327,25 @@ fn config_settings_preserves_existing_descriptions_word_for_word() {
 
 #[test]
 fn config_settings_subconscious_defaults_match_ungated_resolution() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let context = ValidationContext::default();
     let effective = schema.review_tuple(&[], &context).unwrap().effective;
     assert!(effective.get("memory").is_none());
     assert!(effective.pointer("/shell/env_provider").is_none());
     assert!(effective.pointer("/semantic/model").is_none());
+    assert_eq!(effective["semantic"]["backend"], "synapse");
+    assert_eq!(effective["search"]["rerank"]["backend"], "synapse");
     assert!(effective.get("harnesses").is_none());
     assert_eq!(
         effective["storage"]["cache_dir"],
         json!({"kind": "default"})
     );
     let tier = user_fixture(effective);
-    let resolved = crate::config_resolve::resolve_config(&[tier]);
+    let resolved = resolve_config_for_mode(&[tier], None, ConfigMode::Subc(None));
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
-    assert_eq!(resolved.config.semantic.model, "all-MiniLM-L6-v2");
-    let empty = crate::config_resolve::resolve_config(&[]);
+    assert!(resolved.config.semantic.model.is_empty());
+    let empty = resolve_config_for_mode(&[], None, ConfigMode::Subc(None));
     assert_eq!(json!(resolved.config), json!(empty.config));
 }
 

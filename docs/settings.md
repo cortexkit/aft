@@ -352,11 +352,11 @@ Allow `aft_outline`/`aft_zoom` URL fetches to request private/link-local hosts. 
 
 ## semantic.backend
 
-Embedding backend. 'fastembed' uses local ONNX runtime, 'openai_compatible' calls a configured OpenAI-style API, 'ollama' calls a local Ollama embedding endpoint, and 'synapse' dials CortexKit Synapse over SubC.
+Embedding backend. The default is Local AI Engine ('synapse') under CortexKit and 'fastembed' in standalone mode. 'fastembed' uses local ONNX runtime, 'openai_compatible' calls a configured OpenAI-style API, 'ollama' calls a local Ollama embedding endpoint, and 'synapse' dials CortexKit Synapse over SubC.
 
 ## semantic.model
 
-Model identifier passed to the backend. Required for synapse; fastembed defaults to all-MiniLM-L6-v2. Applies to sessions that start after the change.
+Model identifier passed to the backend. Omit it to use Synapse's default embedding model or fastembed's all-MiniLM-L6-v2. Applies to sessions that start after the change.
 
 ## semantic.base_url
 
@@ -396,11 +396,11 @@ Optional cross-encoder reranking of aft_search results. Default off.
 
 ## search.rerank.backend
 
-Cross-encoder reranker for the head of aft_search results. Only prose questions are reranked, and exact matches keep their order. 'off' keeps fused order, 'onnx' runs a local model through ONNX Runtime (downloaded in the background on first use), 'remote' calls a Cohere-style /rerank endpoint, 'synapse' uses CortexKit Synapse. A project config may only set 'off'.
+Cross-encoder reranker for the head of aft_search results. The default is Local AI Engine ('synapse') under CortexKit and 'off' in standalone mode. Only prose questions are reranked, and exact matches keep their order. 'off' keeps fused order, 'onnx' runs a local model through ONNX Runtime (downloaded in the background on first use), 'remote' calls a Cohere-style /rerank endpoint, 'synapse' uses CortexKit Synapse. A project config may only set 'off'.
 
 ## search.rerank.model
 
-Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-reranker-v1-turbo or gte-reranker-modernbert-base. Required for remote and synapse. User config only.
+Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-reranker-v1-turbo or gte-reranker-modernbert-base. Required for remote; Synapse uses its default reranking model when none is set. User config only.
 
 ## search.rerank.endpoint
 

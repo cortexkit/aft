@@ -58,10 +58,12 @@ impl Corpus<'_> {
             semantic.served = true;
             return semantic;
         }
-        let vector = match embed_query_for_dimension(prose, ctx, Some(index.dimension())) {
-            Ok(vector) => vector,
-            Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
-        };
+        let pin = index.fingerprint().and_then(|fp| fp.synapse_default_pin());
+        let vector =
+            match embed_query_for_dimension(prose, ctx, Some(index.dimension()), pin.as_ref()) {
+                Ok(vector) => vector,
+                Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
+            };
         let mut results = index.search_filtered(
             &vector,
             SEMANTIC_ENUMERATION_LIMIT.saturating_add(1),

@@ -561,15 +561,19 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
 
     // A configure that publishes between the read and the swap wins; the
     // resolve is then repeated once against its snapshot.
+    use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let mut attempts = 0;
     let (applied, deferred, dropped, held) = loop {
         attempts += 1;
         let published = ctx.config_unpinned();
         let mut candidate = published.as_ref().clone();
-        let diagnostics = crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+        let diagnostics = resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             published.harness.as_ref(),
             &mut candidate,
+            mode,
         );
         if !diagnostics.errors.is_empty() {
             return keep_last_good(
@@ -591,12 +595,12 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             .collect();
         let held = if project_changed || holding {
             let mut floor = published.as_ref().clone();
-            let user_only_diagnostics =
-                crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
-                    &user_only_tiers,
-                    published.harness.as_ref(),
-                    &mut floor,
-                );
+            let user_only_diagnostics = resolve_config_onto_with_diagnostics_for_mode(
+                &user_only_tiers,
+                published.harness.as_ref(),
+                &mut floor,
+                mode,
+            );
             // The previous project text was accepted when it was applied; if
             // it no longer resolves, the published config is the floor.
             if !user_only_diagnostics.errors.is_empty() {

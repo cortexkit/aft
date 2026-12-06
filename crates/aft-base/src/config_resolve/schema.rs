@@ -222,6 +222,25 @@ mod tests {
             {
                 continue;
             }
+            // These descriptions now explain the mode-specific Synapse defaults.
+            if key.1 == "description"
+                && [
+                    ".semantic.backend",
+                    ".semantic.model",
+                    ".search.rerank",
+                    ".search.rerank.backend",
+                    ".search.rerank.model",
+                ]
+                .iter()
+                .any(|suffix| key.0.ends_with(suffix))
+            {
+                assert!(
+                    actual.contains_key(&key),
+                    "missing description at {}",
+                    key.0
+                );
+                continue;
+            }
             if key.0.ends_with(".storage.cache_dir") || key.0.ends_with(".formatter") {
                 assert!(actual
                     .get(&key)

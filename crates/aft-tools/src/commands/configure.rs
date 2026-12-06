@@ -2939,10 +2939,13 @@ fn handle_configure_inner(
     let config_diagnostics = if recovery {
         crate::config_resolve::ResolveDiagnostics::default()
     } else {
-        crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+        use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+        let connection = ctx.app().subc_connection_file();
+        resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             Some(&harness),
             &mut next_config,
+            ConfigMode::from_daemon_connection(connection.as_deref()),
         )
     };
     let config_dropped_keys = config_diagnostics.dropped;

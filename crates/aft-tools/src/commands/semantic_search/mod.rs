@@ -23,7 +23,10 @@ pub use crate::search_state::memo;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
+mod query_embedding;
 pub use crate::search_b2::plan_table;
+use query_embedding::embed_query_for_dimension;
+pub use query_embedding::with_precomputed_query_vector;
 pub mod planner;
 pub mod provenance;
 mod recall_audit;
@@ -8041,7 +8044,7 @@ fn embed_query_for_data(
 ) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
-    embed_query_for_dimension(query, ctx, dimension)
+    embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
 }
 
 /// The semantic lane's candidates from the data layer's meaning plane, and
@@ -8080,7 +8083,7 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
     crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
-    let index_dimension = {
+    let (index_dimension, pin) = {
         let semantic_index =
             try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
                 .ok_or_else(|| {
@@ -8089,152 +8092,14 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
                         INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
                     )
                 })?;
-        semantic_index.as_ref().and_then(|index| {
-            crate::commands::data_search::MeaningIndex::Snapshot(index).dimension()
+        semantic_index.as_ref().map_or((None, None), |index| {
+            (
+                crate::commands::data_search::MeaningIndex::Snapshot(index).dimension(),
+                index.fingerprint().and_then(|fp| fp.synapse_default_pin()),
+            )
         })
     };
-    embed_query_for_dimension(query, ctx, index_dimension)
-}
-
-thread_local! {
-    /// A query vector the caller already computed for one query text; see
-    /// [`with_precomputed_query_vector`].
-    static PRECOMPUTED_QUERY_VECTOR: std::cell::RefCell<Option<(String, Vec<f32>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Restores the previous precomputed query vector when dropped, so a panic in
-/// the search cannot leave a stale vector on the thread.
-struct PrecomputedQueryVectorGuard(Option<(String, Vec<f32>)>);
-
-impl Drop for PrecomputedQueryVectorGuard {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-/// Runs `run` with `vector` standing in for the embedding of `query` on this
-/// thread: a search of exactly that query text uses the vector instead of
-/// asking the context's model. Everything after the embedding is unchanged, so
-/// when the vector comes from the same model and query text, the answer is
-/// byte-identical to the normal path. A multi-repository parent folder uses
-/// this to embed a query once and search its child repositories in parallel
-/// without a model per child.
-pub fn with_precomputed_query_vector<R>(
-    query: &str,
-    vector: Vec<f32>,
-    run: impl FnOnce() -> R,
-) -> R {
-    let previous =
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| slot.borrow_mut().replace((query.to_owned(), vector)));
-    let _restore = PrecomputedQueryVectorGuard(previous);
-    run()
-}
-
-fn precomputed_query_vector(query: &str) -> Option<Vec<f32>> {
-    PRECOMPUTED_QUERY_VECTOR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|(text, _)| text == query)
-            .map(|(_, vector)| vector.clone())
-    })
-}
-
-fn embed_query_for_dimension(
-    query: &str,
-    ctx: &AppContext,
-    index_dimension: Option<usize>,
-) -> Result<Vec<f32>, String> {
-    if let Some(query_vector) = precomputed_query_vector(query) {
-        check_query_dimension(&query_vector, index_dimension)?;
-        return Ok(query_vector);
-    }
-    let semantic_config = ctx.config().semantic.clone();
-    let query_budget = QueryBudget::from_config(&semantic_config);
-    let mut model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-        ctx.semantic_embedding_model().lock()
-    });
-    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-    crate::semantic_index::observe_query_embedding_phase("model_mutex_first_acquired");
-
-    if model_ref.is_none() {
-        drop(model_ref);
-
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_start");
-        // Building the query model (loading it, or reaching the backend) is
-        // part of the first query's embedding wait.
-        let constructed_model = waits::timed(waits::SearchWait::Embed, || {
-            EmbeddingModel::from_config_for_query(&semantic_config)
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_end");
-        let constructed_model = constructed_model?;
-
-        model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_mutex_second_acquired");
-        if model_ref.is_none() {
-            *model_ref = Some(constructed_model);
-        } else {
-            drop(model_ref);
-            {
-                let _discarded_model = constructed_model;
-            }
-            model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-                ctx.semantic_embedding_model().lock()
-            });
-            #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-            crate::semantic_index::observe_query_embedding_phase("model_mutex_reacquired");
-        }
-    }
-
-    let model = model_ref
-        .as_mut()
-        .ok_or_else(|| "embedding model was not initialized".to_string())?;
-    // Cached queries should not wait behind another query's backend round trip.
-    let mut query_model = model.share_for_query();
-    drop(model_ref);
-    let known_dimension = query_model.known_dimension();
-    // Preserve the backend's timeout marker for `classify_embed_query_error`.
-    let query_vector = waits::timed(waits::SearchWait::Embed, || {
-        query_model.embed_query_cached(query, query_budget)
-    })
-    .map_err(|error| format!("failed to embed query: {error}"))?;
-    check_query_dimension(&query_vector, index_dimension)
-        .inspect_err(|_| query_model.discard_rejected_query(query, &query_vector))?;
-    // Update the installed model after accepting the backend's dimension.
-    if query_model.known_dimension() != known_dimension {
-        if let Some(model) = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        })
-        .as_mut()
-        {
-            model.adopt_query_dimension(&query_model);
-        }
-    }
-
-    Ok(query_vector)
-}
-
-fn check_query_dimension(
-    query_vector: &[f32],
-    index_dimension: Option<usize>,
-) -> Result<(), String> {
-    if let Some(index_dimension) = index_dimension {
-        if index_dimension != query_vector.len() {
-            return Err(format!(
-                "semantic embedding dimension mismatch: query backend returned {}, index expects {}. Rebuild the semantic index for the active backend/model.",
-                query_vector.len(),
-                index_dimension
-            ));
-        }
-    }
-
-    Ok(())
+    embed_query_for_dimension(query, ctx, index_dimension, pin.as_ref())
 }
 
 /// Classified query-embedding failure: the user-facing `detail` line that names
@@ -11746,6 +11611,40 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_synapse_meaning_search_returns_keyword_results_promptly() {
+        use aft_engine::test_bridge::search_misc::rerank::synapse;
+        let (_daemon, path, server) = synapse::fake_daemon(Vec::new(), false);
+        let mut semantic = synapse::config(path);
+        semantic.model.clear();
+        semantic.timeout_ms = 25_000;
+        semantic.query_timeout_ms = 30_000;
+        let (_project, _storage, ctx, _model_free) = served_over_fake_synapse(semantic);
+        let started = Instant::now();
+        let response = response_value(handle_semantic_search(
+            &semantic_request("where remix panel mounted option switching handled", 5),
+            &ctx,
+        ));
+        let elapsed = started.elapsed();
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["lexical_only_fallback"], true, "{response}");
+        assert!(
+            !response["results"].as_array().unwrap().is_empty(),
+            "{response}"
+        );
+        let text = response["text"].as_str().unwrap();
+        assert!(
+            text.contains("Semantic search unavailable; returning lexical-only fallback results."),
+            "{text}"
+        );
+        assert!(text.contains("not registered"), "{text}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "search waited for Synapse: {elapsed:?}"
+        );
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
     fn lane_paused_query_returns_lexical_results_with_approved_gap() {
         use aft_engine::test_bridge::search_misc::semantic::pause_test_support::*;
         aft_engine::test_bridge::search_misc::semantic::with_lane_pause_clock(START, |clock| {
@@ -11841,7 +11740,7 @@ mod tests {
             ),
         );
 
-        let query = || embed_query_for_dimension("same query", &ctx, Some(2));
+        let query = || embed_query_for_dimension("same query", &ctx, Some(2), None);
         assert!(query().unwrap_err().contains("returned 3, index expects 2"));
         assert_eq!(query().unwrap(), vec![1.0; 2]);
         assert_eq!(query().unwrap(), vec![1.0; 2]);

@@ -2,7 +2,7 @@ use super::*;
 use serde::de::DeserializeOwned;
 
 #[test]
-fn settings_declaration_leaves_a_missing_synapse_model_for_review_to_refuse() {
+fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
     use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
 
     let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
@@ -16,10 +16,7 @@ fn settings_declaration_leaves_a_missing_synapse_model_for_review_to_refuse() {
         )
         .unwrap();
     assert!(tuple.effective.pointer("/semantic/model").is_none());
-    assert_eq!(
-        validate_user(&tuple.effective).unwrap_err(),
-        "/semantic/model"
-    );
+    assert!(validate_user(&tuple.effective).is_ok());
 }
 
 macro_rules! golden {

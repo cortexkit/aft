@@ -154,20 +154,16 @@ fn validate_user(value: &Value) -> Result<ConfigTier, String> {
             return Err("/shell/env_provider".into());
         }
     }
-    if value.pointer("/semantic/backend").and_then(Value::as_str) == Some("synapse")
-        && value
-            .pointer("/semantic/model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("/semantic/model".into());
-    }
     Ok(tier)
 }
 
 fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
     let tier = validate_user(&view.effective).map_err(|_| "invalid_settings_view")?;
-    let resolved = crate::config_resolve::resolve_config(std::slice::from_ref(&tier));
+    let resolved = crate::config_resolve::resolve_config_for_mode(
+        std::slice::from_ref(&tier),
+        None,
+        crate::config_resolve::ConfigMode::Subc(None),
+    );
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
         return Err("invalid_settings_view");
     }

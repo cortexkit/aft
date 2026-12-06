@@ -338,6 +338,7 @@ pub enum SynapseEmbeddingError {
         requested: String,
         served: Vec<String>,
     },
+    PinnedModelUnavailable(String),
     ModelNotCertified(String),
     LanePaused(LanePause),
     InvalidEnvelope(String),
@@ -384,6 +385,10 @@ impl fmt::Display for SynapseEmbeddingError {
                 formatter,
                 "synapse_model_unavailable: requested {requested}; served models: {}",
                 served.join(", ")
+            ),
+            Self::PinnedModelUnavailable(pin) => write!(
+                formatter,
+                "synapse_model_unavailable: no model serves the index fingerprint {pin}"
             ),
             Self::ModelNotCertified(model) => {
                 write!(formatter, "synapse_model_not_certified: {model}")
@@ -550,6 +555,11 @@ pub mod pause_test_support {
         .unwrap();
         let requests = Requests::default();
         let recorded = requests.clone();
+        let models = if model.is_array() {
+            model
+        } else {
+            json!([model])
+        };
         let server = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
                 // Safety net only: stops a hung test from blocking forever. The
@@ -579,12 +589,12 @@ pub mod pause_test_support {
                         drop(requests);
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
-                            json!({"models":[model]})
+                            json!({"models":models})
                         } else if now < ready_at {
                             refusal(now)
                         } else {
                             let items = params.get("items").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![params.clone()]);
-                            json!({"fingerprint":"pinned","table_epoch":1,"vectors":items.into_iter().map(|item|
+                            json!({"fingerprint":params["required_fingerprint"],"table_epoch":1,"vectors":items.into_iter().map(|item|
                                 json!({"id":item["id"],"content_sha256":item["content_sha256"],"vector":[1.0,0.0]})).collect::<Vec<_>>()})
                         };
                         respond(&mut stream, &request, reply).await;
@@ -720,6 +730,7 @@ impl ModelServability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynapseModelMetadata {
     pub model: String,
+    is_embedding_default: bool,
     pub dims: Option<usize>,
     pub recommended_rows: usize,
     pub recommended_token_budget: usize,
@@ -878,15 +889,18 @@ pub struct SynapseEmbeddingClient {
 
 impl SynapseEmbeddingClient {
     pub fn from_config(config: &SemanticBackendConfig) -> Result<Self, SynapseEmbeddingError> {
+        Self::from_config_with_pin(config, None)
+    }
+
+    pub(crate) fn from_config_with_pin(
+        config: &SemanticBackendConfig,
+        pin: Option<&SynapseIdentity>,
+    ) -> Result<Self, SynapseEmbeddingError> {
         let connection_file = config
             .subc_connection_file
             .clone()
             .ok_or(SynapseEmbeddingError::MissingConnectionFile)?;
         validate_connection_file(&connection_file)?;
-        let model = config.model.trim();
-        if model.is_empty() {
-            return Err(SynapseEmbeddingError::MissingModel);
-        }
         let route_harness = config.route_harness.clone().unwrap_or_else(|| "aft".into());
         let required_operations: &'static [&'static str] =
             &[MODELS_LIST_OPERATION, QUERY_OPERATION, BATCH_OPERATION];
@@ -908,14 +922,14 @@ impl SynapseEmbeddingClient {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from(".")),
             route_harness,
-            model: model.to_string(),
+            model: config.model.trim().to_string(),
             call_timeout: Duration::from_millis(config.timeout_ms.max(1)),
             required_operations,
             connection,
             consecutive_timeouts: 0,
             circuit_open_until: None,
         };
-        let (metadata, models_list_envelope) = runtime.block_on(state.discover_model())?;
+        let (metadata, models_list_envelope) = runtime.block_on(state.discover_model(pin))?;
         Ok(Self {
             runtime,
             state,
@@ -999,7 +1013,7 @@ impl SynapseEmbeddingClient {
             &items,
             page_row_limit(
                 &self.state.route_project_root,
-                &self.state.model,
+                &self.metadata.model,
                 self.metadata.recommended_rows,
             ),
             self.metadata.recommended_token_budget,
@@ -1011,7 +1025,7 @@ impl SynapseEmbeddingClient {
                 Err(SynapseEmbeddingError::LanePaused(pause)) if !pause.retry_same_request() => {
                     shrink_page_rows(
                         &self.state.route_project_root,
-                        &self.state.model,
+                        &self.metadata.model,
                         page.len(),
                     );
                     return Err(SynapseEmbeddingError::LanePaused(pause));
@@ -1021,7 +1035,7 @@ impl SynapseEmbeddingClient {
         }
         grow_page_rows(
             &self.state.route_project_root,
-            &self.state.model,
+            &self.metadata.model,
             self.metadata.recommended_rows,
         );
         items
@@ -1154,12 +1168,14 @@ impl SynapseEmbeddingClient {
                 served: page.table_epoch,
             });
         }
-        if !self
-            .metadata
-            .identity
-            .observe_equivalence(&page.fingerprint, &page.equivalent_to)
-            || !self.metadata.identity.accepts(&page.fingerprint)
-        {
+        let identity = &mut self.metadata.identity;
+        let matches = if self.state.model.is_empty() {
+            page.fingerprint == identity.fingerprint
+        } else {
+            identity.observe_equivalence(&page.fingerprint, &page.equivalent_to)
+                && identity.accepts(&page.fingerprint)
+        };
+        if !matches {
             return Err(SynapseEmbeddingError::FingerprintMismatch {
                 expected: self.metadata.identity.fingerprint.clone(),
                 served: page.fingerprint.clone(),
@@ -1286,21 +1302,55 @@ fn classify_attempt_failure(
 impl SynapseState {
     async fn discover_model(
         &mut self,
+        pin: Option<&SynapseIdentity>,
     ) -> Result<(SynapseModelMetadata, Vec<u8>), SynapseEmbeddingError> {
         let timeout = self.call_timeout.min(Duration::from_secs(3));
         let raw = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
-        let models = parse_models_list(&raw)?;
-        if let Some(model) = models.iter().find(|model| model.model == self.model) {
+        let mut models = parse_models_list(&raw)?;
+        let selected = if let Some(pin) = pin {
+            let model = models
+                .iter_mut()
+                .find(|model| model.identity.fingerprint == pin.fingerprint)
+                .ok_or_else(|| {
+                    SynapseEmbeddingError::PinnedModelUnavailable(pin.fingerprint.clone())
+                })?;
+            if model.identity.table_epoch != pin.table_epoch {
+                return Err(SynapseEmbeddingError::TableEpochMismatch {
+                    expected: pin.table_epoch,
+                    served: model.identity.table_epoch,
+                });
+            }
+            Some(model)
+        } else if self.model.is_empty() {
+            let mut defaults = models.iter_mut().filter(|model| model.is_embedding_default);
+            let model = defaults.next().ok_or(SynapseEmbeddingError::MissingModel)?;
+            if defaults.next().is_some() {
+                return Err(SynapseEmbeddingError::InvalidEnvelope(
+                    "models.list marked multiple default embedding models".into(),
+                ));
+            }
+            Some(model)
+        } else {
+            models.iter_mut().find(|model| model.model == self.model)
+        };
+        if let Some(model) = selected {
+            if self.model.is_empty() {
+                // A changed default must rebuild the index, even if the new model
+                // advertises the old fingerprint as equivalent.
+                model.identity.equivalent_to.clear();
+            }
             model
                 .servability
-                .log_catalog_refusal_transition(&self.connection_file, &self.model);
+                .log_catalog_refusal_transition(&self.connection_file, &model.model);
             if matches!(model.servability, ModelServability::Refused(_)) {
-                return Err(SynapseEmbeddingError::ModelNotCertified(self.model.clone()));
+                return Err(SynapseEmbeddingError::ModelNotCertified(
+                    model.model.clone(),
+                ));
             }
             if model.recommended_rows == 0 || model.recommended_token_budget == 0 {
                 return Err(SynapseEmbeddingError::InvalidEnvelope(format!(
                     "configured model {} has no usable recommended_batch rows/token_budget",
-                    self.model
+                    model.model
                 )));
             }
             return Ok((model.clone(), raw));
@@ -1769,6 +1819,7 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+            .filter(|pin| !pin.trim().is_empty())
             .ok_or_else(|| {
                 SynapseEmbeddingError::InvalidEnvelope(format!("model {model} has no fingerprint"))
             })?;
@@ -1786,6 +1837,8 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
             .unwrap_or((0, 0));
         models.push(SynapseModelMetadata {
             model,
+            is_embedding_default: entry.get("default_for_task").and_then(Value::as_str)
+                == Some("embed"),
             dims,
             recommended_rows,
             recommended_token_budget,
@@ -1936,13 +1989,18 @@ fn verify_content_hash(
 
 fn constrained_params(model: &str, identity: &SynapseIdentity, extra: Value) -> Value {
     let mut params = Map::new();
-    params.insert("model".to_string(), Value::String(model.to_string()));
+    if !model.is_empty() {
+        params.insert("model".to_string(), Value::String(model.to_string()));
+    }
     params.insert(
         "required_fingerprint".to_string(),
         Value::String(identity.fingerprint.clone()),
     );
     params.insert("required_epoch".to_string(), json!(identity.table_epoch));
-    params.insert("allow_equivalent".to_string(), Value::Bool(true));
+    params.insert(
+        "allow_equivalent".to_string(),
+        Value::Bool(!model.is_empty()),
+    );
     params.insert("accept_declared".to_string(), Value::Bool(false));
     if let Some(extra) = extra.as_object() {
         params.extend(extra.clone());
@@ -1953,7 +2011,7 @@ fn constrained_params(model: &str, identity: &SynapseIdentity, extra: Value) -> 
 fn batch_request_key(model: &str, identity: &SynapseIdentity, items: &[BatchItem]) -> String {
     let mut stable = BTreeMap::new();
     stable.insert("accept_declared", json!(false));
-    stable.insert("allow_equivalent", json!(true));
+    stable.insert("allow_equivalent", json!(!model.is_empty()));
     stable.insert(
         "content_sha256",
         json!(items
@@ -1965,7 +2023,9 @@ fn batch_request_key(model: &str, identity: &SynapseIdentity, items: &[BatchItem
         "ids",
         json!(items.iter().map(|item| &item.id).collect::<Vec<_>>()),
     );
-    stable.insert("model", json!(model));
+    if !model.is_empty() {
+        stable.insert("model", json!(model));
+    }
     stable.insert("op", json!(BATCH_OPERATION));
     stable.insert("required_epoch", json!(identity.table_epoch));
     stable.insert("required_fingerprint", json!(identity.fingerprint));
@@ -2760,6 +2820,69 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn synapse_default_change_separates_stored_vectors_and_keeps_old_query_pin() {
+        use super::pause_test_support::*;
+        use crate::data_layer::vectors::Producer;
+        use crate::semantic_index::{EmbeddingModel, QueryBudget};
+        let serving = |models, check: &mut dyn FnMut(SemanticBackendConfig, Requests)| {
+            with_fake_synapse_model(
+                models,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("ready lane"),
+                |mut config, requests| {
+                    config.model.clear();
+                    check(config, requests);
+                },
+            );
+        };
+        let old_model = json!({"model_id":"old","fingerprints":["old-pin"],"table_epoch":1,
+            "recommended_batch":{"rows":8,"token_budget":4096}});
+        let mut marked_old = old_model.clone();
+        marked_old["default_for_task"] = json!("embed");
+        let mut old_fingerprint = None;
+        serving(json!([marked_old]), &mut |config, _| {
+            let mut model = EmbeddingModel::from_config(&config).unwrap();
+            old_fingerprint = Some(model.fingerprint(&config).unwrap());
+        });
+        let old = old_fingerprint.unwrap();
+        let new_model = json!({"model_id":"new","fingerprints":["new-pin"],"table_epoch":1,
+            "default_for_task":"embed","equivalent_to":["old-pin"],
+            "recommended_batch":{"rows":8,"token_budget":4096}});
+        let reranker = json!({"model_id":"ranker","fingerprints":["rank-pin"],"table_epoch":1,
+            "default_for_task":"rerank"});
+        serving(
+            json!([reranker, old_model, new_model]),
+            &mut |config, requests| {
+                let mut model = EmbeddingModel::from_config(&config).unwrap();
+                let new = model.fingerprint(&config).unwrap();
+                assert_eq!(new.synapse_fingerprint.as_deref(), Some("new-pin"));
+                assert!(new.synapse_equivalent_to.is_empty());
+                assert_ne!(
+                    Producer::from_fingerprint(&old).model(),
+                    Producer::from_fingerprint(&new).model()
+                );
+
+                let old_pin = old.synapse_default_pin().unwrap();
+                assert!(!model.uses_synapse_default_pin(&old_pin));
+                let mut query =
+                    EmbeddingModel::from_config_for_pinned_query(&config, Some(&old_pin)).unwrap();
+                assert!(query.uses_synapse_default_pin(&old_pin));
+                assert_eq!(
+                    query
+                        .embed_query_cached("query", QueryBudget::from_config(&config))
+                        .unwrap(),
+                    [1.0, 0.0]
+                );
+                let requests = requests.lock().unwrap();
+                let params = &requests.last().unwrap().1["params"];
+                assert_eq!(params["required_fingerprint"], "old-pin");
+                assert!(params.get("model").is_none());
+            },
+        );
     }
 
     fn discover_model_with_fields(

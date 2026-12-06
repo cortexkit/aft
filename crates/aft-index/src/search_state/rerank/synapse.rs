@@ -12,8 +12,8 @@ use crate::config::SemanticBackendConfig;
 use crate::synapse_embed::{SynapseEmbeddingError, SynapseRerankTransport};
 
 pub struct SynapseReranker {
-    model: String,
-    required_fingerprint: String,
+    requested_model: String,
+    fingerprint: RerankFingerprint,
     max_queue_ms: u64,
     transport: Mutex<SynapseRerankTransport>,
 }
@@ -35,18 +35,22 @@ impl SynapseReranker {
                     .into(),
             ));
         }
-        if model.trim().is_empty()
-            || required_fingerprint
-                .as_ref()
-                .is_some_and(|pin| pin.trim().is_empty())
+        if required_fingerprint
+            .as_ref()
+            .is_some_and(|pin| pin.trim().is_empty())
         {
             return Err(RerankError::Refused(
-                "Synapse reranking requires a model and a non-empty explicit fingerprint when provided".into(),
+                "Synapse reranking requires a non-empty explicit fingerprint when provided".into(),
             ));
         }
+        let model = model.trim().to_owned();
         let mut transport = SynapseRerankTransport::new(config).map_err(transport_error)?;
-        let pin = match required_fingerprint {
-            Some(pin) => pin,
+        let fingerprint = match required_fingerprint {
+            Some(pin) => RerankFingerprint {
+                backend: "synapse",
+                model: model.clone(),
+                revision: pin,
+            },
             None => {
                 let response = transport
                     .call("models.list", json!({}), deadline)
@@ -55,33 +59,51 @@ impl SynapseReranker {
             }
         };
         Ok(Self {
-            model,
-            required_fingerprint: pin,
+            requested_model: model,
+            fingerprint,
             max_queue_ms,
             transport: Mutex::new(transport),
         })
     }
 }
 
-fn discover_pin(response: &Value, model: &str) -> Result<String, RerankError> {
+fn reranker_id(entry: &Value) -> Option<&str> {
+    entry
+        .get("model_id")
+        .or_else(|| entry.get("model"))
+        .and_then(Value::as_str)
+}
+
+fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, RerankError> {
     let envelope = response.get("result").unwrap_or(response);
     let entries = envelope
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| RerankError::Failed("Synapse models.list omitted models".into()))?;
-    let entry = entries
-        .iter()
-        .find(|entry| {
-            entry
-                .get("model_id")
-                .or_else(|| entry.get("model"))
-                .and_then(Value::as_str)
-                == Some(model)
-        })
-        .ok_or_else(|| {
-            RerankError::Unavailable(format!("Synapse does not serve reranker {model}"))
-        })?;
-    entry
+    let entry = if model.is_empty() {
+        let mut defaults = entries.iter().filter(|entry| {
+            entry.get("default_for_task").and_then(Value::as_str) == Some("rerank")
+        });
+        let entry = defaults
+            .next()
+            .ok_or_else(|| RerankError::Unavailable("synapse rerank model is required".into()))?;
+        if defaults.next().is_some() {
+            return Err(RerankError::Failed(
+                "models.list marked multiple default reranking models".into(),
+            ));
+        }
+        entry
+    } else {
+        entries
+            .iter()
+            .find(|entry| reranker_id(entry) == Some(model))
+            .ok_or_else(|| {
+                RerankError::Unavailable(format!("Synapse does not serve reranker {model}"))
+            })?
+    };
+    let model = reranker_id(entry)
+        .ok_or_else(|| RerankError::Failed("Synapse reranker has no model id".into()))?;
+    let revision = entry
         .get("fingerprint")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -91,18 +113,19 @@ fn discover_pin(response: &Value, model: &str) -> Result<String, RerankError> {
                 .and_then(|values| values.first())
                 .and_then(Value::as_str)
         })
-        .filter(|pin| !pin.is_empty())
+        .filter(|pin| !pin.trim().is_empty())
         .map(str::to_string)
-        .ok_or_else(|| RerankError::Failed("Synapse reranker has no fingerprint".into()))
+        .ok_or_else(|| RerankError::Failed("Synapse reranker has no fingerprint".into()))?;
+    Ok(RerankFingerprint {
+        backend: "synapse",
+        model: model.into(),
+        revision,
+    })
 }
 
 impl RerankBackend for SynapseReranker {
     fn fingerprint(&self) -> RerankFingerprint {
-        RerankFingerprint {
-            backend: "synapse",
-            model: self.model.clone(),
-            revision: self.required_fingerprint.clone(),
-        }
+        self.fingerprint.clone()
     }
     fn max_batch(&self) -> usize {
         20
@@ -126,9 +149,9 @@ impl RerankBackend for SynapseReranker {
             .transport
             .try_lock_until(deadline)
             .ok_or(RerankError::Timeout)?;
-        let pin = &self.required_fingerprint;
+        let pin = &self.fingerprint.revision;
         let result = score_via(
-            &self.model,
+            &self.requested_model,
             pin,
             self.max_queue_ms,
             query,
@@ -143,7 +166,9 @@ impl RerankBackend for SynapseReranker {
         if matches!(&result, Err(RerankError::Refused(message)) if message.contains("substitution_rejected"))
         {
             if let Ok(response) = transport.call("models.list", json!({}), deadline) {
-                if let Ok(current) = discover_pin(&response, &self.model) {
+                if let Ok(current) =
+                    discover_pin(&response, &self.requested_model).map(|pin| pin.revision)
+                {
                     return Err(RerankError::Refused(format!("Synapse rerank fingerprint changed: pinned {pin}, served {current}; rebuild the backend to re-pin")));
                 }
             }
@@ -184,9 +209,11 @@ fn score_via(
     if deadline_ms == 0 {
         return Err(RerankError::Timeout);
     }
-    let response = call(
-        json!({"model":model, "query":query, "candidates":docs.iter().map(|doc| doc.text).collect::<Vec<_>>(), "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms}),
-    )?;
+    let mut params = json!({"query":query, "candidates":docs.iter().map(|doc| doc.text).collect::<Vec<_>>(), "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms});
+    if !model.is_empty() {
+        params["model"] = json!(model);
+    }
+    let response = call(params)?;
     parse_response(&response, pin, docs.len())
 }
 
