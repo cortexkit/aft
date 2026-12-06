@@ -295,6 +295,39 @@ fn narrow_package_runners_expose_an_inner_resource() {
 }
 
 #[test]
+fn bun_run_and_exec_keep_the_outer_resource_and_scan_the_inner_command() {
+    let cwd = Path::new(".");
+    let failed: Vec<_> = [
+        ("bun run test", "test"),
+        ("bun run git status", "git status"),
+        ("bun run sh -c 'git status'", "git status"),
+        ("bun run ./fixture.js arg", "fixture.js arg"),
+        ("bun --cwd fixture run git status", "git status"),
+        ("bun run --cwd fixture git status", "git status"),
+        ("bun exec 'true; git status'", "git status"),
+        ("bun --cwd fixture exec 'git status'", "git status"),
+    ].into_iter().filter_map(|(command, inner)| {
+        let asks = scan_with_syntax(command, cwd, cwd, None, shell_syntax(Path::new("/bin/bash")));
+        (asks.iter().any(|ask| ask.unreadable) || [command, inner].into_iter().any(|resource| {
+            !asks.iter().any(|ask| ask.patterns == [resource])
+        })).then_some((command, inner))
+    }).collect();
+    assert!(failed.is_empty(), "outer or inner resource missing: {failed:?}");
+}
+
+#[test]
+fn bun_delegation_requires_proven_options_and_an_inspectable_target() {
+    assert_verdicts("/bin/bash", &[
+        "bun --unknown run test",
+        "bun run --cw fixture test",
+        "bun run \"$TARGET\"",
+        "bun run git status --unmodeled",
+        "bun exec \"$SCRIPT\"",
+        "bun exec 'git status --unmodeled'",
+    ], true);
+}
+
+#[test]
 fn tool_option_tables_preserve_words_in_known_value_and_operand_slots() {
     assert_verdicts(
         "/bin/bash",
@@ -490,9 +523,6 @@ fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
             "pnpm sh --version",
             "pnpm bash --version",
             "pnpm env fixture",
-            "bun run sh --version",
-            "bun run fixture",
-            "bun exec 'true; true'",
             "pnpx --unmodeled fixture",
             "yarnpkg exec fixture",
             "yarn exec git status",
@@ -635,6 +665,23 @@ fn modeled_environment_families_require_known_inert_names() {
         ],
         false,
     );
+}
+
+#[test]
+fn rust_tool_environment_scope_does_not_claim_rust_application_variables() {
+    assert_verdicts("/bin/bash", &[
+        "RUST_TEST_GATE_SCANS_ONLY=1 true",
+        "env RUST_LOG=debug true",
+        "export RUST_BACKTRACE=1; true",
+        "RUST_TEST_THREADS=2 cargo check",
+    ], false);
+    assert_verdicts("/bin/bash", &[
+        "RUSTFLAGS=fixture cargo check",
+        "env RUSTDOCFLAGS=fixture cargo check",
+        "RUSTC_FIXTURE=fixture cargo check",
+        "RUSTDOC_FIXTURE=fixture cargo check",
+        "export RUSTUP_TOOLCHAIN=fixture; cargo check",
+    ], true);
 }
 
 #[test]
