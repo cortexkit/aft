@@ -587,6 +587,25 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::process::Command;
 
+        // Bash before 4 (macOS /bin/bash) saves the pipeline-status descriptor
+        // without close-on-exec while it is closed around the user's command,
+        // so commands inherit that copy. The rule against stray descriptors
+        // exists so a leaked pipe cannot hold a wait open; this copy is a
+        // write-only handle to an unlinked regular file in the task's folder,
+        // which cannot do that, and junk written to it fails the wrapper's
+        // validation. So exactly one such regular-file descriptor is allowed
+        // there, never a pipe.
+        let bash_major = Command::new("/bin/bash")
+            .args(["-c", "echo ${BASH_VERSINFO[0]}"])
+            .output()
+            .ok()
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+            .expect("read /bin/bash major version");
         let mut shells = vec![("/bin/sh", ""), ("/bin/bash", "bash")];
         if Path::new("/bin/zsh").is_file() {
             shells.push(("/bin/zsh", "zsh"));
@@ -605,7 +624,7 @@ mod tests {
                 let probe = temp.path().join("probe");
                 // A redirection probe would create Bash's own saved stderr fd
                 // and falsely report it as an inherited control descriptor.
-                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nprintf clean\n".as_bytes()).unwrap();
+                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    if [ -n \"$AFT_PROBE_ALLOW_STATUS_FD\" ] && [ -f \"/dev/fd/$fd\" ] && [ ! -p \"/dev/fd/$fd\" ]; then\n      AFT_PROBE_ALLOW_STATUS_FD=\n      continue\n    fi\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nprintf clean\n".as_bytes()).unwrap();
                 let payload = if pipeline {
                     format!("'{}' | cat", probe.display())
                 } else {
@@ -627,6 +646,11 @@ mod tests {
                     kind,
                     "wait-for-identity",
                 ]);
+                if pipeline && kind == "bash" && bash_major < 4 {
+                    command.env("AFT_PROBE_ALLOW_STATUS_FD", "1");
+                } else {
+                    command.env_remove("AFT_PROBE_ALLOW_STATUS_FD");
+                }
                 crate::sandbox_spawn::apply_marker_fd_allowlist(
                     &mut command,
                     exit.as_raw_fd(),
