@@ -22,6 +22,8 @@ mod indirect_word;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
+#[cfg(test)]
+mod tool_review_tests;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 

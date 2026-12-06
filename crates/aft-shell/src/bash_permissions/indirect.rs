@@ -28,12 +28,14 @@ pub(super) struct Script {
 pub(super) enum ShellSyntax {
     Bash,
     Posix,
+    Zsh,
 }
 
 impl ShellSyntax {
     pub(super) fn for_shell_name(name: &str) -> Self {
         match name {
             "sh" | "dash" | "ash" | "posh" | "yash" => Self::Posix,
+            "zsh" => Self::Zsh,
             _ => Self::Bash,
         }
     }
@@ -118,6 +120,12 @@ pub(super) fn inspect(
     let name = match head.as_str() {
         "command" => head.as_str(),
         head => match head.rsplit('/').next().unwrap_or(head) {
+            "gtimeout" => "timeout",
+            "gnice" => "nice",
+            "genv" => "env",
+            "gxargs" => "xargs",
+            "gstdbuf" => "stdbuf",
+            "gfind" => "find",
             name @ ("bash" | "sh" | "zsh" | "env" | "nohup" | "xargs" | "find" | "timeout"
             | "nice" | "sudo" | "watch" | "time" | "stdbuf" | "setsid" | "chroot"
             | "flock" | "parallel" | "git" | "ssh" | "dash" | "ash" | "ksh" | "ksh93"
@@ -176,7 +184,7 @@ fn inspect_launcher(
             )?;
             if !help(&flags) {
                 if has(&flags, "c") {
-                    // The Bash grammar does not model zsh's inline scripts.
+                    // Even an empty zsh payload has no Bash grammar model.
                     if name == "zsh" {
                         return Err(());
                     }
@@ -1057,12 +1065,12 @@ fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
         }
     }
     if let Some(subcommand) = args.first().and_then(Word::as_deref) {
-        git_options::check(subcommand, &args[1..])?;
-        if let Some((_, value)) = aliases
+        let alias = aliases
             .iter()
             .rev()
-            .find(|(alias, _)| alias.eq_ignore_ascii_case(subcommand))
-        {
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(subcommand));
+        git_options::check(subcommand, &args[1..], alias.is_some())?;
+        if let Some((_, value)) = alias {
             let value = value.ok_or(())?;
             if let Some(code) = value.strip_prefix('!') {
                 result.code(code.to_owned(), false);
@@ -1109,22 +1117,7 @@ fn git_config_value<'a>(
 fn git_inert_or_alias(pair: &str) -> Known<()> {
     let (key, _) = pair.split_once('=').ok_or(())?;
     let key = key.to_ascii_lowercase();
-    if ["color.", "advice.", "alias."]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
-        || matches!(
-            key.as_str(),
-            "user.name"
-                | "user.email"
-                | "core.quotepath"
-                | "init.defaultbranch"
-                | "safe.directory"
-                | "log.date"
-                | "log.decorate"
-                | "log.abbrevcommit"
-                | "diff.wserrorhighlight"
-        )
-    {
+    if key.starts_with("alias.") || git_options::inert_key(&key) {
         Ok(())
     } else {
         Err(())

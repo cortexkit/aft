@@ -59,6 +59,10 @@ pub(super) fn check(
     input_tail: bool,
     syntax: ShellSyntax,
 ) -> Option<Readable> {
+    // The Bash grammar does not model zsh, whether it runs the line or a payload.
+    if syntax == ShellSyntax::Zsh {
+        return None;
+    }
     if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
         return None;
     }
@@ -78,10 +82,11 @@ pub(super) fn check(
 }
 
 fn has_posix_divergence(node: Node<'_>) -> bool {
-    // POSIX shells may read (( as nested subshells, and may tokenize $'…'
-    // with ordinary single-quote rules. Neither follows the Bash parse.
+    // A POSIX shell may tokenize $'…' as an ordinary quoted word, (( as
+    // nested subshells, and [[ as a command with shell operators after it.
     matches!(node.kind(), "ansi_c_string" | "c_style_for_statement")
         || (node.kind() == "compound_statement" && node.child(0).is_some_and(|n| n.kind() == "(("))
+        || (node.kind() == "test_command" && node.child(0).is_some_and(|n| n.kind() == "[["))
         || children(node)
             .filter(Node::is_named)
             .any(has_posix_divergence)
