@@ -116,6 +116,7 @@ COPY tests/docker/fixtures/aft-linux-x64 /tmp/aft-local-binary
 RUN chmod +x /tmp/aft-local-binary && \
     mkdir -p /tmp/aft-platform-stage/bin && \
     cp /tmp/aft-local-binary /tmp/aft-platform-stage/bin/aft && \
+    mkdir -p /tmp/aft-local-packs && \
     npm pack /tmp/aft-platform-stage --pack-destination /tmp/aft-local-packs >/dev/null && \
     rm -rf /tmp/aft-platform-stage
 COPY tests/docker/fixtures/npm-packs/*.tgz /tmp/aft-local-packs/
