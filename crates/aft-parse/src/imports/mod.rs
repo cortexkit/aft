@@ -358,8 +358,7 @@ pub fn specifier_imported_name(spec: &str) -> &str {
 
 /// Whether a stored specifier matches a target name. Matches against either
 /// the imported name or the local binding so callers can pass whichever name
-/// they observed in source. Useful for `remove_import` where the agent may
-/// reference an aliased import by either name.
+/// they observed in source, including either name of an aliased import.
 pub fn specifier_matches(spec: &str, target: &str) -> bool {
     specifier_imported_name(spec) == target || specifier_local_name(spec) == target
 }
@@ -444,7 +443,7 @@ impl ImportSyntax for GoSyntax {
         parse_go_imports(source, tree)
     }
     fn generate_line(&self, req: &ImportRequest) -> String {
-        generate_go_import_line(req.module_path, req.default_import, false)
+        generate_go_import_line(req.module_path, req.default_import)
     }
     fn classify_group(&self, module_path: &str) -> ImportGroup {
         classify_group_go(module_path)
@@ -1558,13 +1557,9 @@ fn extract_import_clause(
 /// - `type Foo`               (per-specifier type-only)
 /// - `type Foo as Bar`        (per-specifier type-only with rename)
 ///
-/// **Why verbatim strings instead of a struct field per attribute:** dedup,
-/// sort, dropping a single import, and the regenerator are all driven by
-/// `Vec<String>` today. Encoding the alias inside the string preserves the
-/// shape so the rest of the pipeline (organize, remove_import, move_symbol)
-/// keeps working without a workspace-wide refactor. The cost is that callers
-/// who want the canonical name (e.g. dedup) must compare on the leading
-/// identifier only — see `extract_canonical_name` if you need that.
+/// Keep qualifiers and aliases in the stored text so symbol moves can
+/// regenerate the same binding. Use [`specifier_imported_name`] or
+/// [`specifier_local_name`] when comparing names rather than full specifiers.
 fn extract_named_imports(source: &str, node: &Node, names: &mut Vec<String>) {
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
@@ -2456,23 +2451,11 @@ fn parse_go_import_spec(source: &str, node: &Node) -> Option<ImportStatement> {
 }
 
 test_support_visibility! {
-/// Generate a Go import line (public API for command handler).
-///
-/// `in_group` controls whether to generate a spec for insertion into an
-/// existing grouped import (`\t"path"`) or a standalone import (`import "path"`).
-fn generate_go_import_line(module_path: &str, alias: Option<&str>, in_group: bool) -> String {
-    if in_group {
-        // Spec for grouped import block
-        match alias {
-            Some(a) => format!("\t{a} \"{module_path}\""),
-            None => format!("\t\"{module_path}\""),
-        }
-    } else {
-        // Standalone import
-        match alias {
-            Some(a) => format!("import {a} \"{module_path}\""),
-            None => format!("import \"{module_path}\""),
-        }
+/// Generate a standalone Go import line.
+fn generate_go_import_line(module_path: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(a) => format!("import {a} \"{module_path}\""),
+        None => format!("import \"{module_path}\""),
     }
 }
 }
