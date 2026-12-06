@@ -152,6 +152,7 @@ fn scan_with_read_exemption(
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
+    let mut unreadable_head = false;
     for node in command_nodes {
         let recovered = heredoc_words.remove(&node);
         let parts = if let Some(words) = &recovered {
@@ -202,8 +203,10 @@ fn scan_with_read_exemption(
         if fold_executable_case && !basename(head).is_ascii() {
             // macOS and Windows match names with Unicode case folding, so a
             // non-ASCII name such as `ſh` can run `sh`. Which program it runs
-            // can't be told from the spelling, so the line is unreadable.
-            return vec![parse_failed_ask(true)];
+            // can't be told from the spelling, so the line is unreadable. The
+            // other commands keep their own asks so deny rules still match them.
+            unreadable_head = true;
+            continue;
         }
         let file_head = fold_basename(head, fold_executable_case);
         let file_head = file_head.as_ref();
@@ -275,6 +278,9 @@ fn scan_with_read_exemption(
         }
     }
 
+    if unreadable_head {
+        asks.push(parse_failed_ask(true));
+    }
     if unknown_cwd {
         // A relative folder approval has no stable identity after a dynamic cd.
         // Add exact-command approval without replacing the individual command
@@ -1949,6 +1955,14 @@ mod tests {
             let asks = scan_with_read_exemption(command, root, root, None, false);
             assert!(asks.iter().all(|ask| !ask.unreadable), "{command}");
         }
+        // Readable commands on the same line keep their asks, so a deny rule
+        // such as `git push*` still applies to them.
+        let asks = scan_with_read_exemption("git push --force; \u{e9}", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks.iter().any(|ask| ask
+            .patterns
+            .iter()
+            .any(|pattern| pattern == "git push --force")));
     }
 
     #[test]
