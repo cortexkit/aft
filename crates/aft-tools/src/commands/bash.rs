@@ -593,11 +593,22 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         conservative_powershell_permission_asks(&params.command)
     } else if defer_permission_asks || params.permissions_requested || ctx.config().bash_permissions
     {
-        crate::bash_permissions::scan::scan_with_cwd_for_session(
+        let launch_names = if remote_requested || remote.is_some() || host_requested || has_secrets
+        {
+            None
+        } else {
+            crate::agent_child_env::bash_launch_environment_names(
+                &ctx.config(),
+                &shell_path,
+                &params.env,
+            )
+        };
+        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_names(
             analysis_command,
             ctx,
             analysis_workdir,
             req.session(),
+            launch_names.as_ref(),
         )
     } else {
         Vec::new()
@@ -1161,6 +1172,41 @@ mod tests {
                 ..crate::config::Config::default()
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_env_request_override_is_not_a_private_shell_variable() {
+        use crate::sandbox_spawn::SpawnPlan;
+        use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(project.path(), storage.path());
+        ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        let command = "SCANNER_FIXTURE_SHA=abc; git show \"$SCANNER_FIXTURE_SHA\"";
+        for (env, unreadable) in [
+            (json!({}), false),
+            (json!({ "SCANNER_FIXTURE_SHA": "ambient" }), true),
+        ] {
+            let mut request = spawn_test_request("launch-environment", command, false);
+            request.params["params"]["permissions_requested"] = json!(true);
+            request.params["params"]["env"] = env;
+            let response =
+                with_spawn_plan_for_test(SpawnPlan::refused_for_test("unexpected_spawn"), || {
+                    handle(&request, &ctx)
+                });
+            assert_eq!(
+                response.data["code"], ERROR_PERMISSION_REQUIRED,
+                "{response:?}"
+            );
+            let asks = response.data["asks"].as_array().unwrap();
+            assert_eq!(
+                asks.iter().any(|ask| ask["unreadable"] == true),
+                unreadable,
+                "{response:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -8,6 +8,7 @@ mod commands;
 mod numbers;
 mod words;
 use super::indirect::ShellSyntax;
+use commands::Assignment;
 pub(super) use numbers::integer;
 use words::{children, fields, fixed, name, text};
 
@@ -35,6 +36,7 @@ pub(super) struct Readable {
     delegated: HashMap<usize, Vec<super::indirect::Script>>,
     code_files: HashMap<usize, Vec<super::indirect::CodeFile>>,
     cwd_effects: HashSet<usize>,
+    may_change_exports: bool,
 }
 
 impl Readable {
@@ -63,6 +65,7 @@ struct Checker<'a> {
     source: &'a str,
     input_tail: bool,
     fold_executable_case: bool,
+    launch_names: Option<&'a HashSet<String>>,
     functions: HashSet<&'a str>,
     unstable: HashSet<String>,
     readable: Readable,
@@ -74,6 +77,7 @@ pub(super) fn check(
     input_tail: bool,
     syntax: ShellSyntax,
     fold_executable_case: bool,
+    launch_names: Option<&HashSet<String>>,
 ) -> Option<Readable> {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
     if syntax == ShellSyntax::Zsh {
@@ -88,17 +92,27 @@ pub(super) fn check(
     if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
         return None;
     }
-    let mut checker = Checker {
-        source,
-        input_tail,
-        fold_executable_case,
-        functions: HashSet::new(),
-        unstable: HashSet::new(),
-        readable: Readable::default(),
+    let classify = |launch_names| {
+        let mut checker = Checker {
+            source,
+            input_tail,
+            fold_executable_case,
+            launch_names,
+            functions: HashSet::new(),
+            unstable: HashSet::new(),
+            readable: Readable::default(),
+        };
+        checker.gather(root);
+        checker.statement(root, &mut State::default(), false)?;
+        Some(checker.readable)
     };
-    checker.gather(root);
-    checker.statement(root, &mut State::default(), false)?;
-    Some(checker.readable)
+    let readable = classify(launch_names)?;
+    if launch_names.is_some() && readable.may_change_exports {
+        // A sourced file can export names that weren't in the initial environment.
+        classify(None)
+    } else {
+        Some(readable)
+    }
 }
 
 fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {
@@ -247,10 +261,10 @@ impl<'a> Checker<'a> {
             "command" => self.command(node, state, local),
             "declaration_command" => self.declaration(node, state, local),
             "unset_command" => self.unset(children(node).filter(Node::is_named), state),
-            "variable_assignment" => self.assignment(node, state, false, true, local),
+            "variable_assignment" => self.assignment(node, state, Assignment::Local, local),
             "variable_assignments" => {
                 for child in children(node) {
-                    self.assignment(child, state, false, true, local)?;
+                    self.assignment(child, state, Assignment::Local, local)?;
                 }
                 Some(())
             }
@@ -352,7 +366,7 @@ impl<'a> Checker<'a> {
         let variable = node.child_by_field_name("variable");
         let variable = variable.map(|node| text(node, self.source));
         if let Some(variable) = variable {
-            if !name(variable) || protected_assignment(variable) {
+            if !name(variable) || self.protected_local_write(variable, false) {
                 return None;
             }
             state.values.remove(variable);
@@ -400,7 +414,7 @@ impl<'a> Checker<'a> {
                         _ if Some(child) == initializer
                             && child.kind() == "variable_assignment" =>
                         {
-                            self.assignment(child, &mut inside, false, true, local)?;
+                            self.assignment(child, &mut inside, Assignment::Local, local)?;
                             self.number(child.child_by_field_name("value")?, &mut inside, local)?;
                         }
                         _ if [initializer, condition, update].contains(&Some(child)) => {
@@ -481,10 +495,69 @@ impl<'a> Checker<'a> {
 }
 
 pub(super) fn protected_assignment(name: &str) -> bool {
-    aft_base::bash_env::is_code_bearing_shell_name(name, false)
+    SHELL_CONTROL_NAMES.contains(&name)
+        || aft_base::bash_env::is_code_bearing_shell_name(name, false)
 }
 
-fn protected_read_destination(name: &str) -> bool {
-    // Bash read uses exact variable names, including when a name was already exported.
-    aft_base::bash_env::is_code_bearing_shell_name(name, true)
+// These variables can change shell behavior or expansion without being exported.
+// PATH retains its explicit policy exception. SECONDS is not a control variable:
+// writing it only resets the elapsed-time counter.
+const SHELL_CONTROL_NAMES: &[&str] = &[
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_ARGV0",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_COMPAT",
+    "BASH_ENV",
+    "BASH_LINENO",
+    "BASH_LOADABLES_PATH",
+    "BASH_REMATCH",
+    "BASH_SOURCE",
+    "BASH_XTRACEFD",
+    "BASHOPTS",
+    "BASHPID",
+    "CDPATH",
+    "DIRSTACK",
+    "ENV",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "FUNCNAME",
+    "FUNCNEST",
+    "GLOBIGNORE",
+    "GLOBSORT",
+    "HISTCMD",
+    "HOME",
+    "IFS",
+    "LINENO",
+    "MAIL",
+    "MAILPATH",
+    "OLDPWD",
+    "OPTARG",
+    "OPTIND",
+    "PIPESTATUS",
+    "POSIXLY_CORRECT",
+    "PPID",
+    "PROMPT_COMMAND",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "PWD",
+    "RANDOM",
+    "SHELLOPTS",
+    "SRANDOM",
+    "UID",
+    "histchars",
+];
+
+impl Checker<'_> {
+    fn protected_local_write(&self, name: &str, case_sensitive: bool) -> bool {
+        SHELL_CONTROL_NAMES.contains(&name)
+            || self.launch_names.is_none_or(|names| names.contains(name))
+                && aft_base::bash_env::is_code_bearing_shell_name(name, case_sensitive)
+    }
 }

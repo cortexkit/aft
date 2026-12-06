@@ -83,17 +83,31 @@ pub fn scan_with_cwd_for_session(
     cwd: &Path,
     session_id: &str,
 ) -> Vec<PermissionAsk> {
+    scan_with_cwd_for_session_and_launch_names(command, ctx, cwd, session_id, None)
+}
+
+/// Also classify local assignments using a set that includes every name the
+/// launched shell may inherit. Pass `None` if the environment is unknown.
+pub fn scan_with_cwd_for_session_and_launch_names(
+    command: &str,
+    ctx: &dyn PermissionScanHost,
+    cwd: &Path,
+    session_id: &str,
+    launch_names: Option<&HashSet<String>>,
+) -> Vec<PermissionAsk> {
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_read_exemption(
+    scan_with_syntax_and_case(
         command,
         &project_root,
         cwd,
         Some(&owned_artifact),
+        default_shell_syntax(),
         FOLD_EXECUTABLE_CASE,
+        launch_names,
     )
 }
 
@@ -105,6 +119,12 @@ pub fn scan_with_project_root(
     scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
 }
 
+fn default_shell_syntax() -> ShellSyntax {
+    crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash)
+        .as_deref()
+        .map_or(ShellSyntax::Posix, shell_syntax)
+}
+
 fn scan_with_read_exemption(
     command: &str,
     project_root: &Path,
@@ -112,18 +132,14 @@ fn scan_with_read_exemption(
     read_exemption: Option<ReadExemption<'_>>,
     fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
-    let shell_path =
-        crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash);
-    let syntax = shell_path
-        .as_deref()
-        .map_or(ShellSyntax::Posix, shell_syntax);
     scan_with_syntax_and_case(
         command,
         project_root,
         cwd,
         read_exemption,
-        syntax,
+        default_shell_syntax(),
         fold_executable_case,
+        None,
     )
 }
 
@@ -148,16 +164,18 @@ pub(super) fn scan_with_syntax(
         read_exemption,
         syntax,
         FOLD_EXECUTABLE_CASE,
+        None,
     )
 }
 
-fn scan_with_syntax_and_case(
+pub(super) fn scan_with_syntax_and_case(
     command: &str,
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
     syntax: ShellSyntax,
     fold_executable_case: bool,
+    launch_names: Option<&HashSet<String>>,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
@@ -170,6 +188,7 @@ fn scan_with_syntax_and_case(
         false,
         syntax,
         fold_executable_case,
+        launch_names,
     )
 }
 
@@ -183,6 +202,7 @@ fn scan_at_depth(
     input_tail: bool,
     syntax: ShellSyntax,
     fold_executable_case: bool,
+    launch_names: Option<&HashSet<String>>,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -195,9 +215,14 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) =
-        super::readability::check(root, command, input_tail, syntax, fold_executable_case)
-    else {
+    let Some(readable) = super::readability::check(
+        root,
+        command,
+        input_tail,
+        syntax,
+        fold_executable_case,
+        launch_names,
+    ) else {
         return vec![parse_failed_ask(true)];
     };
     let mut builtins = Vec::new();
@@ -441,6 +466,8 @@ fn scan_at_depth(
                 script.input_tail,
                 script.syntax.unwrap_or(syntax),
                 fold_executable_case,
+                // A launcher can change the environment or source startup files.
+                None,
             ) {
                 if ask.unreadable {
                     return vec![parse_failed_ask(true)];

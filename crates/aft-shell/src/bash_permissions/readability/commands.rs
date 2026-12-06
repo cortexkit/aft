@@ -1,25 +1,35 @@
 use super::super::{executable_case::basename, heredoc_args, indirect, indirect_word};
 use super::words::{path_head, simple_name};
 use super::{
-    children, fields, fixed, integer, name, protected_assignment, protected_read_destination, text,
-    Checker, State, Value,
+    children, fields, fixed, integer, name, protected_assignment, text, Checker, State, Value,
 };
 use tree_sitter::Node;
+
+#[derive(Clone, Copy)]
+pub(super) enum Assignment {
+    Inline { builtin_read: bool },
+    Local,
+    Export,
+}
 
 impl Checker<'_> {
     pub(super) fn assignment(
         &mut self,
         node: Node<'_>,
         state: &mut State,
-        ifs_read: bool,
-        persists: bool,
+        assignment: Assignment,
         local: bool,
     ) -> Option<()> {
         let target = node.child_by_field_name("name")?;
         let var = text(target, self.source);
+        let protected = match assignment {
+            Assignment::Inline { builtin_read: true } if var == "IFS" => false,
+            Assignment::Inline { .. } | Assignment::Export => protected_assignment(var),
+            Assignment::Local => self.protected_local_write(var, false),
+        };
         if target.kind() != "variable_name"
             || !name(var)
-            || protected_assignment(var) && !(ifs_read && var == "IFS")
+            || protected
             || !children(node).any(|n| n.kind() == "=")
         {
             return None;
@@ -44,7 +54,7 @@ impl Checker<'_> {
         {
             return None;
         }
-        if persists {
+        if !matches!(assignment, Assignment::Inline { .. }) {
             state.values.remove(var);
             if let Some(proven) = proven.filter(|_| {
                 !matches!(
@@ -98,7 +108,12 @@ impl Checker<'_> {
                 {
                     return None;
                 }
-                self.assignment(arg, state, false, true, local)?;
+                let assignment = if command == "export" {
+                    Assignment::Export
+                } else {
+                    Assignment::Local
+                };
+                self.assignment(arg, state, assignment, local)?;
             } else if !(unexport
                 && fixed(arg, self.source)
                     .is_some_and(|arg| name(&arg) && !protected_assignment(&arg)))
@@ -167,7 +182,14 @@ impl Checker<'_> {
                     // The read builtin runs no external command. It may use
                     // a temporary IFS, and its result invalidates tracked values.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
-                    self.assignment(child, state, is_read_builtin, false, local)?;
+                    self.assignment(
+                        child,
+                        state,
+                        Assignment::Inline {
+                            builtin_read: is_read_builtin,
+                        },
+                        local,
+                    )?;
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     redirected = true;
@@ -208,6 +230,7 @@ impl Checker<'_> {
                 }
                 let file = indirect::CodeFile::new(path, true).ok()?;
                 self.readable.code_files.insert(node.id(), vec![file]);
+                self.readable.may_change_exports = true;
                 state.values.clear();
             }
             "trap" => {
@@ -240,16 +263,32 @@ impl Checker<'_> {
                         syntax: None,
                     }],
                 );
+                // A trap runs in this shell and may source a file between commands.
+                self.readable.may_change_exports = true;
                 state.values.clear();
             }
             "command" => {
+                let target = args
+                    .first()
+                    .and_then(|arg| fixed(*arg, self.source).or_else(|| self.bound(*arg, state)));
+                if matches!(target.as_deref(), Some("." | "source" | "trap" | "command")) {
+                    self.readable.may_change_exports = true;
+                }
                 self.launcher(node, &head, &args, state)?;
                 state.values.clear();
             }
             "test" | "[" => self.test_words(&args, head == "[")?,
             "unset" => self.unset(args.iter().copied(), state)?,
             "read" => {
-                read_names(&args, self.source)?;
+                let has_destination = read_names(&args, self.source, |name| {
+                    self.protected_local_write(name, true)
+                })?;
+                if !has_destination
+                    && self.launch_names.is_some()
+                    && self.protected_local_write("REPLY", true)
+                {
+                    return None;
+                }
                 state.values.clear();
             }
             "printf" => {
@@ -275,7 +314,10 @@ impl Checker<'_> {
         }
 
         if self.functions.contains(head.as_str())
-            || matches!(head.as_str(), "return" | "break" | "continue" | "exit")
+            || matches!(
+                head.as_str(),
+                "return" | "break" | "continue" | "exit" | "wait"
+            )
         {
             state.values.clear();
         }
@@ -437,9 +479,10 @@ fn set_options(args: &[Node<'_>], source: &str) -> Option<()> {
     Some(())
 }
 
-fn read_names(args: &[Node<'_>], source: &str) -> Option<()> {
+fn read_names(args: &[Node<'_>], source: &str, protected: impl Fn(&str) -> bool) -> Option<bool> {
     let mut args = args.iter();
     let mut options = true;
+    let mut has_destination = false;
     while let Some(arg) = args.next() {
         let value = fixed(*arg, source)?;
         if options && value == "--" {
@@ -461,13 +504,11 @@ fn read_names(args: &[Node<'_>], source: &str) -> Option<()> {
             }
         } else {
             options = false;
-            if !name(&value)
-                || protected_read_destination(&value)
-                || matches!(value.as_str(), "RANDOM" | "SRANDOM")
-            {
+            has_destination = true;
+            if !name(&value) || protected(&value) {
                 return None;
             }
         }
     }
-    Some(())
+    Some(has_destination)
 }

@@ -1,5 +1,9 @@
-use super::{indirect::ShellSyntax, scan::scan_with_syntax, PermissionKind};
-use std::path::Path;
+use super::{
+    indirect::ShellSyntax,
+    scan::{scan_with_syntax, scan_with_syntax_and_case},
+    PermissionKind,
+};
+use std::{collections::HashSet, path::Path};
 
 fn scan(line: &str) -> Vec<super::PermissionAsk> {
     let cwd = Path::new("/workspace/project");
@@ -10,8 +14,15 @@ fn unreadable(line: &str) -> bool {
     scan(line).iter().any(|ask| ask.unreadable)
 }
 
-fn unreadable_with_launch_names(line: &str, _launch_names: &[&str]) -> bool {
-    unreadable(line)
+fn unreadable_with_launch_names(line: &str, launch_names: &[&str]) -> bool {
+    let cwd = Path::new("/workspace/project");
+    let names = launch_names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<HashSet<_>>();
+    scan_with_syntax_and_case(line, cwd, cwd, None, ShellSyntax::Bash, false, Some(&names))
+        .iter()
+        .any(|ask| ask.unreadable)
 }
 
 #[test]
@@ -22,6 +33,7 @@ fn launch_env_distinguishes_shell_locals_from_exports() {
         "read -r SHA; true",
         "for SHA in abc; do echo \"$SHA\"; done",
         "SHA=0; (( SHA += 1 )); echo \"$SHA\"",
+        "SECONDS=0; echo \"$SECONDS\"",
     ] {
         assert!(!unreadable_with_launch_names(line, &names), "{line}");
         assert!(unreadable(line), "an older caller stays strict: {line}");
@@ -43,9 +55,39 @@ fn launch_env_refuses_inherited_or_exported_names() {
         "env X=1 true",
         "export X=1; true",
         "CDPATH=/x; true",
+        "PS4=fixture; true",
+        "POSIXLY_CORRECT=1; true",
+        "GLOBIGNORE=fixture; true",
+        ". /workspace/setup.sh; SHA=abc; true",
+        "command source /workspace/setup.sh; SHA=abc; true",
     ] {
         assert!(unreadable_with_launch_names(line, &["HOME"]), "{line}");
     }
+    assert!(unreadable_with_launch_names("read -r; true", &["REPLY"]));
+}
+
+#[test]
+fn launch_env_accepts_local_names_with_the_production_snapshot() {
+    let cwd = Path::new("/workspace/project");
+    let names = crate::agent_child_env::bounded_bash_names(
+        Path::new("/bin/bash"),
+        ["HOME", "PATH", "LANG"].map(str::to_owned),
+        &Default::default(),
+    )
+    .unwrap();
+    let asks = scan_with_syntax_and_case(
+        "SHA=abc; git show \"$SHA\"",
+        cwd,
+        cwd,
+        None,
+        ShellSyntax::Bash,
+        false,
+        Some(&names),
+    );
+    assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+    assert!(asks
+        .iter()
+        .any(|ask| ask.patterns.iter().any(|part| part.starts_with("git show"))));
 }
 
 #[test]

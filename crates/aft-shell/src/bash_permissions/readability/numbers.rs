@@ -1,5 +1,5 @@
 use super::words::simple_name;
-use super::{children, fields, fixed, name, protected_assignment, text, Checker, State, Value};
+use super::{children, fields, fixed, name, text, Checker, State, Value};
 use tree_sitter::Node;
 
 pub(in super::super) fn integer(raw: &str) -> bool {
@@ -119,7 +119,7 @@ impl Checker<'_> {
                             let lhs = node.named_child(0)?;
                             let name = text(lhs, self.source);
                             if !super::name(name)
-                                || protected_assignment(name)
+                                || self.protected_local_write(name, false)
                                 || shell_integer(name)
                             {
                                 return None;
@@ -131,7 +131,7 @@ impl Checker<'_> {
                             let lhs = node.child_by_field_name("left")?;
                             let name = text(lhs, self.source);
                             if !super::name(name)
-                                || protected_assignment(name)
+                                || self.protected_local_write(name, false)
                                 || shell_integer(name)
                             {
                                 return None;
