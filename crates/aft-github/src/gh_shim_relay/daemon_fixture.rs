@@ -28,10 +28,62 @@ pub(super) struct DaemonScript {
     /// later scoped route.open with `scope_ended`, as the daemon does once a
     /// scope is removed.
     pub(super) end_scope_after_first_write: bool,
-    /// Hold the reply to the first request until a second request arrives;
-    /// answer the second at once and the first 200 ms later.
+    /// Hold the reply to the first request until a second request arrives.
     pub(super) hold_first_request: bool,
-    pub(super) request_reply_delay: Option<Duration>,
+    /// If set, wait to release the held reply until the second call has finished.
+    pub(super) held_reply_release: Option<Arc<tokio::sync::Notify>>,
+    pub(super) first_reply_pause: Option<Arc<FirstReplyPause>>,
+}
+
+#[derive(Default)]
+pub(crate) struct FirstReplyPause {
+    pub(crate) received: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+    pub(crate) attempted: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+pub(crate) struct ManualSocketClock {
+    _release: std::sync::mpsc::Sender<()>,
+    watchdog: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ManualSocketClock {
+    pub(crate) fn new() -> Self {
+        tokio::time::pause();
+        // Tokio auto-advances a paused clock while the runtime waits for socket
+        // I/O. A blocking task prevents those jumps, so only the test advances
+        // time. The watchdog uses real time and fails rather than deciding the
+        // order of a socket event and a deadline.
+        let (_release, held) = std::sync::mpsc::channel::<()>();
+        let (expired, watchdog) = tokio::sync::oneshot::channel();
+        let _ = tokio::task::spawn_blocking(move || {
+            if held.recv_timeout(Duration::from_secs(30))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                let _ = expired.send(());
+                // Keep the clock frozen until the test observes the watchdog.
+                let _ = held.recv();
+            }
+        });
+        Self { _release, watchdog }
+    }
+
+    pub(crate) async fn wait<F: std::future::Future>(&mut self, work: F) -> F::Output {
+        tokio::select! {
+            biased;
+            _ = &mut self.watchdog => panic!("the fake daemon test stopped making progress"),
+            result = work => result,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ManualSocketClock {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
 }
 
 /// Everything the fake daemon was sent.
@@ -59,6 +111,8 @@ pub struct FakeDaemon {
     pub(super) log: Arc<Mutex<DaemonLog>>,
     pub(super) connection_file: std::path::PathBuf,
     pub(super) _dir: tempfile::TempDir,
+    #[cfg(test)]
+    route_closed: Arc<tokio::sync::Notify>,
 }
 
 impl FakeDaemon {
@@ -70,13 +124,12 @@ impl FakeDaemon {
     /// which it sends without waiting for an answer.
     #[cfg(test)]
     pub(super) async fn closes(&self, expected: usize) -> Vec<Value> {
-        for _ in 0..200 {
-            let closes = self.log.lock().unwrap().closes.clone();
-            if closes.len() >= expected {
-                return closes;
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while self.log.lock().unwrap().closes.len() < expected {
+                self.route_closed.notified().await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        })
+        .await;
         self.log.lock().unwrap().closes.clone()
     }
 
@@ -120,6 +173,10 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
     let daemon_id = [0x24; subc_transport::DAEMON_ID_LEN];
     let log = Arc::new(Mutex::new(DaemonLog::default()));
     let server_log = Arc::clone(&log);
+    #[cfg(test)]
+    let route_closed = Arc::new(tokio::sync::Notify::new());
+    #[cfg(test)]
+    let server_route_closed = route_closed.clone();
     let server_key = key.clone();
     tokio::spawn(async move {
         let flags = Flags::new(false, Priority::Passive, false);
@@ -127,6 +184,8 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
             let key = server_key.clone();
             let log = Arc::clone(&server_log);
             let script = script.clone();
+            #[cfg(test)]
+            let route_closed = server_route_closed.clone();
             tokio::spawn(async move {
                 let _connection = DaemonConnection(log.clone());
                 if subc_transport::authenticate_server(
@@ -150,6 +209,7 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                 while let Ok(Some(frame)) = aft_base::subc_fake::read_frame(&mut stream).await {
                     let header = frame.header;
                     let mut replies = Vec::new();
+                    let mut reply_pause = None;
                     match header.ty {
                         FrameType::Hello => replies.push(
                             Frame::build(
@@ -199,6 +259,9 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                 if script.hold_first_request && seen == 1 {
                                     held = Some(reply);
                                     continue;
+                                }
+                                if seen == 1 {
+                                    reply_pause = script.first_reply_pause.as_ref();
                                 }
                                 replies.push(reply);
                                 if let Some(first) = held.take() {
@@ -314,26 +377,37 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                 .unwrap()
                                 .closes
                                 .push(json!({"channel": header.channel}));
+                            #[cfg(test)]
+                            route_closed.notify_one();
                         }
                         _ => {}
                     }
-                    for reply in replies {
-                        if header.channel != 0 && header.ty == FrameType::Request {
-                            if let Some(delay) = script.request_reply_delay {
-                                tokio::time::sleep(delay).await;
+                    if let Some(pause) = reply_pause {
+                        pause.received.notify_one();
+                        pause.release.notified().await;
+                    }
+                    let sent = async {
+                        for reply in replies {
+                            if subc_transport::write_frame(&mut stream, &reply)
+                                .await
+                                .is_err()
+                            {
+                                return false;
                             }
                         }
-                        if subc_transport::write_frame(&mut stream, &reply)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                        true
                     }
-                    // A held reply goes out a little after the one that
-                    // released it, so the second call finishes first.
+                    .await;
+                    if let Some(pause) = reply_pause {
+                        pause.attempted.notify_one();
+                    }
+                    if !sent {
+                        return;
+                    }
                     for reply in std::mem::take(&mut deferred) {
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if let Some(release) = &script.held_reply_release {
+                            release.notified().await;
+                        }
                         if subc_transport::write_frame(&mut stream, &reply)
                             .await
                             .is_err()
@@ -369,6 +443,8 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
         log,
         connection_file,
         _dir: dir,
+        #[cfg(test)]
+        route_closed,
     }
 }
 

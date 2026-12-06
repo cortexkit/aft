@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use super::executable_case::{basename, fold_basename, host_patterns, FOLD_EXECUTABLE_CASE};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
@@ -87,7 +88,13 @@ pub fn scan_with_cwd_for_session(
     };
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_read_exemption(command, &project_root, cwd, Some(&owned_artifact))
+    scan_with_read_exemption(
+        command,
+        &project_root,
+        cwd,
+        Some(&owned_artifact),
+        FOLD_EXECUTABLE_CASE,
+    )
 }
 
 pub fn scan_with_project_root(
@@ -95,7 +102,7 @@ pub fn scan_with_project_root(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    scan_with_read_exemption(command, project_root, cwd, None)
+    scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
 }
 
 fn scan_with_read_exemption(
@@ -103,13 +110,21 @@ fn scan_with_read_exemption(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
+    fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     let shell_path =
         crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash);
     let syntax = shell_path
         .as_deref()
         .map_or(ShellSyntax::Posix, shell_syntax);
-    scan_with_syntax(command, project_root, cwd, read_exemption, syntax)
+    scan_with_syntax_and_case(
+        command,
+        project_root,
+        cwd,
+        read_exemption,
+        syntax,
+        fold_executable_case,
+    )
 }
 
 pub(super) fn shell_syntax(path: &Path) -> ShellSyntax {
@@ -118,12 +133,31 @@ pub(super) fn shell_syntax(path: &Path) -> ShellSyntax {
         .map_or(ShellSyntax::Posix, ShellSyntax::for_shell_name)
 }
 
+#[cfg(test)]
 pub(super) fn scan_with_syntax(
     command: &str,
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
     syntax: ShellSyntax,
+) -> Vec<PermissionAsk> {
+    scan_with_syntax_and_case(
+        command,
+        project_root,
+        cwd,
+        read_exemption,
+        syntax,
+        FOLD_EXECUTABLE_CASE,
+    )
+}
+
+fn scan_with_syntax_and_case(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+    read_exemption: Option<ReadExemption<'_>>,
+    syntax: ShellSyntax,
+    fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
     let cwd = resolve_existing(cwd);
@@ -135,9 +169,11 @@ pub(super) fn scan_with_syntax(
         0,
         false,
         syntax,
+        fold_executable_case,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_at_depth(
     command: &str,
     local_project: Option<&Path>,
@@ -146,6 +182,7 @@ fn scan_at_depth(
     depth: usize,
     input_tail: bool,
     syntax: ShellSyntax,
+    fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -155,11 +192,14 @@ fn scan_at_depth(
     };
 
     let root = tree.root_node();
-    let Some(readable) = super::readability::check(root, command, input_tail, syntax) else {
+    let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let mut command_nodes = Vec::new();
-    collect_commands(root, &mut command_nodes);
+    let Some(readable) =
+        super::readability::check(root, command, input_tail, syntax, fold_executable_case)
+    else {
+        return vec![parse_failed_ask(true)];
+    };
     let mut builtins = Vec::new();
     collect_rule_builtins(root, &mut builtins);
 
@@ -193,6 +233,12 @@ fn scan_at_depth(
     let mut directory_stack = Vec::new();
     for node in command_nodes {
         let mut parts = command_parts(command, node);
+        let recovered = heredoc_args.get(&node);
+        if let Some(args) = recovered {
+            parts.extend(args.iter().map(|arg| Part {
+                text: node_text(command, *arg).to_owned(),
+            }));
+        }
         // The modeled input word is needed to validate a launcher's arity,
         // but the user only wrote the command prefix that precedes it.
         let omitted = if input_tail
@@ -212,7 +258,7 @@ fn scan_at_depth(
         let Some(decoded) = readable.head(node) else {
             return vec![parse_failed_ask(true)];
         };
-        let head = super::indirect::permission_head(decoded);
+        let head = fold_basename(basename(decoded), fold_executable_case);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
@@ -311,23 +357,44 @@ fn scan_at_depth(
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
-        let raw = source(command, node);
-        let raw = if let Some(prefix) = omitted
-            .as_ref()
-            .and_then(|part| raw.strip_suffix(&part.text))
-        {
-            prefix.trim_end().to_owned()
+        let mut patterns = if recovered.is_some() {
+            // The heredoc is not an argument. Use the recovered argv instead.
+            let raw_head = super::indirect::quote(decoded);
+            let head_len = raw_head.len();
+            let argv = std::iter::once(raw_head)
+                .chain(tokens[1..].iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            host_patterns(&argv, Some(0..head_len), fold_executable_case)
         } else {
-            raw
+            command_patterns(command, node, fold_executable_case)
         };
+        if let Some(part) = omitted {
+            for pattern in &mut patterns {
+                if let Some(prefix) = pattern.strip_suffix(&part.text) {
+                    *pattern = prefix.trim_end().to_owned();
+                }
+            }
+        }
         let canonical = super::indirect::normalized_words(&tokens);
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(command, name));
-        if first != Some(head) || depth != 0 || !raw.starts_with(head) || canonical != tokens {
-            push_bash_ask(&mut asks, &mut seen, canonical.join(" "), &canonical);
+        if first != Some(head)
+            || depth != 0
+            || !patterns[0].starts_with(head)
+            || canonical != tokens
+        {
+            let normalized = canonical.join(" ");
+            if !patterns.contains(&normalized) {
+                if patterns.len() == 1 {
+                    push_bash_ask(&mut asks, &mut seen, vec![normalized], &canonical);
+                } else {
+                    patterns.insert(1, normalized);
+                }
+            }
         }
-        push_bash_ask(&mut asks, &mut seen, raw, &canonical);
+        push_bash_ask(&mut asks, &mut seen, patterns, &canonical);
 
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
@@ -340,6 +407,7 @@ fn scan_at_depth(
                 depth + 1,
                 script.input_tail,
                 script.syntax.unwrap_or(syntax),
+                fold_executable_case,
             ) {
                 if ask.unreadable {
                     return vec![parse_failed_ask(true)];
@@ -353,7 +421,7 @@ fn scan_at_depth(
         push_bash_ask(
             &mut asks,
             &mut seen,
-            source(command, node),
+            command_patterns(command, node, false),
             &[head.to_owned()],
         );
     }
@@ -1459,12 +1527,16 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     out
 }
 
-fn source(command: &str, node: Node<'_>) -> String {
-    let node = node
+fn command_patterns(command: &str, node: Node<'_>, fold_executable_case: bool) -> Vec<String> {
+    let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")
         .unwrap_or(node);
-    node_text(command, node).trim().to_string()
+    let offset = statement.start_byte();
+    let head = node
+        .child_by_field_name("name")
+        .map(|head| head.start_byte() - offset..head.end_byte() - offset);
+    host_patterns(node_text(command, statement), head, fold_executable_case)
 }
 
 fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
@@ -1536,22 +1608,29 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
-    // tree-sitter-bash 0.25.x emits `file_redirect` and `heredoc_redirect`
-    // (and `redirection` in some shapes). All three carry a redirect target
-    // as a child `word`/`file`/`raw_string`/`string`/`concatenation`/
-    // `simple_expansion`/`expansion`/`command_substitution`.
+    if node.kind() == "heredoc_redirect" {
+        // A file redirect after the opener belongs to this command. Pipeline
+        // stages and right-hand `&&`/`||` statements have their own commands.
+        let mut cursor = node.walk();
+        for redirect in node.children_by_field_name("redirect", &mut cursor) {
+            if redirect.kind() == "file_redirect" {
+                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
+            }
+        }
+    }
+
     if matches!(
         node.kind(),
         "file_redirect" | "heredoc_redirect" | "herestring_redirect" | "redirection"
     ) {
-        let input_only = node.kind() == "file_redirect" && {
-            let mut cursor = node.walk();
-            let is_plain_input = node
-                .children(&mut cursor)
-                .any(|child| !child.is_named() && child.kind() == "<");
-            is_plain_input
-        };
         let mut cursor = node.walk();
+        let file_redirect = node.kind() == "file_redirect";
+        let input_only =
+            file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
+        let number_is_path = file_redirect
+            && !node
+                .children(&mut cursor)
+                .any(|child| matches!(child.kind(), ">&" | "<&" | ">&-" | "<&-"));
         for child in node.children(&mut cursor) {
             if is_dynamic_node(child) {
                 on_target(RedirectTarget::Dynamic);
@@ -1560,7 +1639,8 @@ fn collect_redirection_targets_from_node(
             if matches!(
                 child.kind(),
                 "word" | "file" | "raw_string" | "string" | "concatenation"
-            ) {
+            ) || (number_is_path && child.kind() == "number")
+            {
                 let text = node_text(source, child);
                 match path_arg_target(text, cwd) {
                     PathArgTarget::Path(path) => {
@@ -1772,7 +1852,7 @@ fn display_path(path: &Path) -> String {
 fn push_bash_ask(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
-    pattern: String,
+    patterns: Vec<String>,
     tokens: &[String],
 ) {
     let stable = arity::prefix(tokens).join(" ");
@@ -1784,7 +1864,7 @@ fn push_bash_ask(
         seen,
         PermissionAsk {
             kind: PermissionKind::Bash,
-            patterns: vec![pattern],
+            patterns,
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
@@ -1923,6 +2003,88 @@ mod tests {
             .filter(|ask| matches!(ask.kind, PermissionKind::ExternalDirectory))
             .map(|ask| (ask.patterns, ask.always))
             .collect()
+    }
+
+    #[test]
+    fn executable_case_marks_non_ascii_heads_unreadable_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for command in [
+            "\u{17f}h -c 'git push'",
+            "ba\u{17f}h -c 'git push'",
+            "ma\u{212a}e --eval=x x",
+        ] {
+            let asks = scan_with_read_exemption(command, root, root, None, true);
+            assert_eq!(asks.len(), 1, "{command}");
+            assert!(asks[0].unreadable, "{command}");
+            let asks = scan_with_read_exemption(command, root, root, None, false);
+            assert!(asks.iter().all(|ask| !ask.unreadable), "{command}");
+        }
+    }
+
+    #[test]
+    fn executable_case_checks_file_command_targets_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        // The system temp folder is exempt from these asks, so aim outside it.
+        let command = "Touch /etc/aft-case-fold-probe";
+        let external = |fold| {
+            scan_with_read_exemption(command, project.path(), project.path(), None, fold)
+                .iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        };
+        assert!(external(true));
+        assert!(!external(false));
+    }
+
+    #[test]
+    fn executable_case_checks_both_spellings_against_host_denies() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for fold in [true, false] {
+            let asks = scan_with_read_exemption("Git push --force", root, root, None, fold);
+            assert_eq!(asks.len(), 1);
+            let patterns = &asks[0].patterns;
+            let matches_prefix =
+                |prefix| patterns.iter().any(|pattern| pattern.starts_with(prefix));
+            assert_eq!(matches_prefix("git push"), fold, "deny `git push*`");
+            assert!(matches_prefix("Git push"), "deny `Git push*`");
+            assert_eq!(
+                patterns[0],
+                if fold {
+                    "git push --force"
+                } else {
+                    "Git push --force"
+                }
+            );
+            assert_eq!(patterns.len(), if fold { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn executable_case_preserves_the_path_prefix_and_rest_of_the_line() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "CI=UP ./Tools/Git  show Git";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        let patterns = &asks[0].patterns;
+        assert!(patterns
+            .iter()
+            .any(|pattern| pattern == "CI=UP ./Tools/git  show Git"));
+        assert!(patterns.iter().any(|pattern| pattern == command));
+    }
+
+    #[test]
+    fn executable_case_checks_the_xargs_target_on_case_insensitive_hosts() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let command = "XARGS Git push --force";
+        let asks = scan_with_read_exemption(command, root, root, None, true);
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[0].patterns, ["xargs Git push --force", command]);
+        assert_eq!(asks[1].patterns, ["git push --force", "Git push --force"]);
+        let asks = scan_with_read_exemption(command, root, root, None, false);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].patterns, [command]);
     }
 
     #[test]

@@ -48,6 +48,7 @@ impl Readable {
 struct Checker<'a> {
     source: &'a str,
     input_tail: bool,
+    fold_executable_case: bool,
     functions: HashSet<&'a str>,
     unstable: HashSet<String>,
     readable: Readable,
@@ -58,6 +59,7 @@ pub(super) fn check(
     source: &str,
     input_tail: bool,
     syntax: ShellSyntax,
+    fold_executable_case: bool,
 ) -> Option<Readable> {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
     if syntax == ShellSyntax::Zsh {
@@ -72,6 +74,7 @@ pub(super) fn check(
     let mut checker = Checker {
         source,
         input_tail,
+        fold_executable_case,
         functions: HashSet::new(),
         unstable: HashSet::new(),
         readable: Readable::default(),

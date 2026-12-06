@@ -268,6 +268,7 @@ impl Checker<'_> {
             }
             "heredoc_redirect" => {
                 let mut quoted = false;
+                let args = fields(node, "argument");
                 for child in children(node) {
                     match child.kind() {
                         "<<" | "<<-" | "file_descriptor" | "heredoc_end" | "&&" | "||" => {}
@@ -293,6 +294,8 @@ impl Checker<'_> {
                         "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
                             self.redirect(child, state, local)?
                         }
+                        // The owning command checks these as ordinary argv words.
+                        _ if args.contains(&child) => {}
                         _ if child.is_named() => self.statement(child, state, local)?,
                         _ => return None,
                     }

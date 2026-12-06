@@ -1,4 +1,4 @@
-use super::super::{indirect, indirect_word};
+use super::super::{executable_case::basename, heredoc_args, indirect, indirect_word};
 use super::words::{path_head, simple_name};
 use super::{
     children, fields, fixed, integer, name, protected_assignment, protected_read_destination, text,
@@ -153,7 +153,12 @@ impl Checker<'_> {
         {
             return None;
         }
-        let args = fields(node, "argument");
+        // Unicode case-insensitive lookup can resolve a non-ASCII spelling to
+        // a different executable. Neither the parser nor the host can tell which.
+        if self.fold_executable_case && !basename(&head).is_ascii() {
+            return None;
+        }
+        let mut args = fields(node, "argument");
         let mut redirected = false;
         for child in children(node) {
             match child.kind() {
@@ -171,6 +176,10 @@ impl Checker<'_> {
                 _ if args.contains(&child) => self.word(child, state, local)?,
                 _ => return None,
             }
+        }
+        for arg in heredoc_args::after_opener(node) {
+            self.word(arg, state, local)?;
+            args.push(arg);
         }
         self.readable.heads.insert(node.id(), head.clone());
 
@@ -302,7 +311,13 @@ impl Checker<'_> {
                 arg.end_byte() == self.source.len()
                     && indirect::is_input_word(text(*arg, self.source))
             });
-        let result = indirect::inspect(&raw, scalar, true, passes_input_tail);
+        let result = indirect::inspect(
+            &raw,
+            scalar,
+            true,
+            passes_input_tail,
+            self.fold_executable_case,
+        );
         if result.unreadable {
             return None;
         }

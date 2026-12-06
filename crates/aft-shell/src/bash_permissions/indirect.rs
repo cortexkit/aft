@@ -3,9 +3,11 @@
 //! Only recognized command shapes are peeled. Unknown options or words at the
 //! point where a launcher selects its command must not hide that command.
 
-use super::indirect_word::Word;
+use super::{
+    executable_case::{basename, fold_basename},
+    indirect_word::Word,
+};
 use crate::bash_parse::decode_literal_word;
-use std::borrow::Cow;
 
 mod allowed_options;
 mod git_options;
@@ -107,66 +109,6 @@ impl Delegation {
     }
 }
 
-const FOLD_PROGRAM_CASE: bool = cfg!(any(target_os = "macos", windows));
-
-fn basename(head: &str) -> &str {
-    if cfg!(windows) {
-        head.rsplit(['/', '\\']).next().unwrap_or(head)
-    } else {
-        head.rsplit('/').next().unwrap_or(head)
-    }
-}
-
-pub(super) fn permission_head(head: &str) -> Cow<'_, str> {
-    permission_head_with_case(head, FOLD_PROGRAM_CASE)
-}
-
-fn permission_head_with_case(head: &str, fold: bool) -> Cow<'_, str> {
-    let head = basename(head);
-    if fold && head.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        let name = head.to_ascii_lowercase();
-        if launcher_name(&name).is_some()
-            || matches!(
-                name.as_str(),
-                "rm" | "cp" | "mv" | "mkdir" | "touch" | "chmod" | "chown" | "cat"
-            )
-        {
-            return Cow::Owned(name);
-        }
-    }
-    Cow::Borrowed(head)
-}
-
-#[cfg(test)]
-mod case_tests {
-    use super::permission_head_with_case;
-
-    #[test]
-    fn case_insensitive_lookup_folds_modeled_external_basenames_only() {
-        for (input, folded) in [
-            ("/usr/bin/Git", "git"),
-            ("Bash", "bash"),
-            ("SH", "sh"),
-            ("Env", "env"),
-            ("Sudo", "sudo"),
-            ("XARGS", "xargs"),
-            ("Find", "find"),
-            ("Sed", "sed"),
-            ("Npx", "npx"),
-            ("RM", "rm"),
-            ("GMAKE", "gmake"),
-            ("USERTool", "USERTool"),
-            ("Command", "Command"),
-        ] {
-            assert_eq!(permission_head_with_case(input, true), folded);
-            assert_eq!(
-                permission_head_with_case(input, false),
-                input.rsplit('/').next().unwrap()
-            );
-        }
-    }
-}
-
 fn launcher_name(name: &str) -> Option<&str> {
     Some(match name {
         "gtimeout" => "timeout",
@@ -189,6 +131,7 @@ pub(super) fn inspect(
     scalar: impl Iterator<Item = bool>,
     nested: bool,
     input_tail: bool,
+    fold_executable_case: bool,
 ) -> Delegation {
     let mut result = Delegation::default();
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
@@ -197,7 +140,7 @@ pub(super) fn inspect(
     };
     // Builtins are recognized by their shell name, external launchers also by
     // an explicit path. Avoid decoding every operand of ordinary commands.
-    let basename = permission_head(&head);
+    let basename = fold_basename(basename(&head), fold_executable_case);
     let name = if head == "command" {
         "command"
     } else if let Some(name) = launcher_name(&basename) {

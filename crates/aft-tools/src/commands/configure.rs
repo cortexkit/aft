@@ -1933,6 +1933,20 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
             std::fs::write(folder.join(format!("file{file}.json")), "{}").unwrap();
         }
     }
+    // Keep an unrelated checkout registered throughout the warning pass.
+    let other = tempfile::tempdir().unwrap();
+    let side = other.path().join("side");
+    std::fs::create_dir(&side).unwrap();
+    let other_checkout = crate::data_layer::runtime::DataCheckout::open_planes(
+        &crate::path_identity::canonicalize_normalized(&side),
+        &other.path().join("store"),
+        None,
+        crate::data_layer::checkout::Planes {
+            text: false,
+            callgraph: false,
+        },
+    )
+    .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut calls = Vec::new();
     ConfigureWarningWork {
@@ -1954,9 +1968,13 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
         });
     });
     assert!(rx.try_recv().is_ok(), "the warning pass must publish");
-    // The streaming pass interleaves Biome discovery with the walk. Root
-    // lookups also include walk setup, which is independent of file count.
-    calls.retain(|path| path != &root);
+    assert!(
+        calls.iter().any(|path| path == other_checkout.root()),
+        "the inventory lookup must exercise an unrelated checkout root"
+    );
+    // Inventory lookup probes other checkout roots on this thread. Count
+    // only this project's descendants, excluding the root used for walk setup.
+    calls.retain(|path| path.starts_with(&root) && path != &root);
     calls.sort();
     assert_eq!(
         calls,
@@ -8480,7 +8498,9 @@ mod tests {
         assert!(response.data.get("source_file_count").is_none());
         assert!(ctx.drain_configure_warnings().is_empty());
 
-        let walk_start_deadline = Instant::now() + Duration::from_secs(5);
+        // The walk is held back 2 s by the hook above, so on a slow runner it
+        // can start well after that; this waits for an event that will come.
+        let walk_start_deadline = Instant::now() + Duration::from_secs(30);
         while !walk_start_file.exists() {
             assert!(
                 Instant::now() < walk_start_deadline,
@@ -8492,7 +8512,7 @@ mod tests {
         // The deferred walk still completes and publishes its frame (for
         // missing-binary warnings); only the count field is gone.
         let frame =
-            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(5));
+            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(30));
         assert_eq!(frame.frame_type, "configure_warnings");
     }
 
