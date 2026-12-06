@@ -1,347 +1,682 @@
-use super::{git_config_value, scalar, word, Known, Words};
+use super::{allowed_options::Options, word, Known, Word, Words};
 
 mod config;
 
 pub(super) use config::inert_key;
 
-/// Refuse the documented forms that hand a program or script to another process.
-pub(super) fn check(subcommand: &str, args: Words<'_>, known_alias: bool) -> Known<()> {
+pub(super) fn check(subcommand: &str, mut args: Words<'_>, known_alias: bool) -> Known<()> {
     match subcommand {
         "config" => return config::check(args),
-        "bisect" => {
-            if !args.is_empty() && word(args, 0)? == "run" {
-                return Err(());
-            }
-            return Ok(());
-        }
+        "bisect" => return nested(args, BISECT, None),
         "submodule" => {
-            let mut args = args;
-            while !args.is_empty() {
-                match word(args, 0)? {
-                    "-q" | "--quiet" => args = &args[1..],
-                    "foreach" => return Err(()),
-                    flag if flag.starts_with('-') && !matches!(flag, "-h" | "--help") => {
-                        return Err(())
-                    }
-                    _ => break,
-                }
+            while matches!(
+                args.first().and_then(Word::as_deref),
+                Some("-q" | "--quiet")
+            ) {
+                args = &args[1..];
             }
-            return Ok(());
+            return nested(args, SUBMODULE, None);
         }
+        "stash" => return nested(args, STASH, Some(STASH_PUSH)),
+        "worktree" => return nested(args, WORKTREE, None),
+        "hook" => return nested(args, HOOK, None),
         _ => {}
     }
     if let Some((_, options)) = TABLE.iter().find(|(names, _)| names.contains(&subcommand)) {
-        options.check(args, false)
-    } else if known_alias || BUILTINS_WITHOUT_CODE_OPTIONS.contains(&subcommand) {
+        if matches!(
+            subcommand,
+            "clone" | "fetch" | "fetch-pack" | "ls-remote" | "pull" | "push" | "send-pack"
+        ) {
+            options.check_operands(args, check_transport_operand)
+        } else {
+            options.check(args)
+        }
+    } else if known_alias {
+        // The caller checks the alias expansion separately.
         Ok(())
     } else {
-        // Git can correct a misspelling or expand an alias from disk. Without
-        // knowing the target, do not assume any subcommand's operand boundaries.
-        Options::EMPTY.check(args, true)
+        Err(())
     }
 }
 
-// These known builtins don't use the options in this table to run a program.
-// For example, `add -u` updates tracked files, while `clone -u` picks a program.
-const BUILTINS_WITHOUT_CODE_OPTIONS: &[&str] = &[
-    "add",
-    "branch",
-    "cat-file",
-    "checkout",
-    "commit",
-    "diff",
-    "init",
-    "log",
-    "ls-files",
-    "ls-tree",
-    "merge",
-    "merge-base",
-    "mv",
-    "reset",
-    "restore",
-    "rev-list",
-    "rev-parse",
-    "rm",
-    "show",
-    "stash",
-    "status",
-    "switch",
-    "tag",
-    "worktree",
+fn check_transport_operand(word: &Word) -> Known<()> {
+    if word
+        .as_deref()
+        .is_some_and(|operand| operand.starts_with("ext::"))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn nested(args: Words<'_>, commands: &[(&str, Options)], default: Option<Options>) -> Known<()> {
+    if args.is_empty() || args.len() == 1 && matches!(word(args, 0)?, "--help" | "-h") {
+        return Ok(());
+    }
+    match args.first().and_then(Word::as_deref) {
+        Some(name) if !name.starts_with('-') => commands
+            .iter()
+            .find(|(command, _)| *command == name)
+            .ok_or(())?
+            .1
+            .check_operands(&args[1..], check_transport_operand),
+        _ => default.ok_or(())?.check(args),
+    }
+}
+
+const BISECT: &[(&str, Options)] = &[
+    (
+        "start",
+        Options::new("", "", &["no-checkout", "first-parent"], &[]),
+    ),
+    ("good", Options::EMPTY),
+    ("bad", Options::EMPTY),
+    ("skip", Options::EMPTY),
+    ("reset", Options::EMPTY),
+    ("log", Options::EMPTY),
 ];
+
+const SUBMODULE: &[(&str, Options)] = &[
+    (
+        "add",
+        Options::new("fq", "b", &["force", "quiet"], &["branch", "name", "depth"]),
+    ),
+    ("init", Options::EMPTY),
+    (
+        "status",
+        Options::new("q", "", &["quiet", "cached", "recursive"], &[]),
+    ),
+    ("sync", Options::new("q", "", &["quiet", "recursive"], &[])),
+    (
+        "update",
+        Options::new(
+            "fq",
+            "j",
+            &[
+                "force",
+                "quiet",
+                "init",
+                "recursive",
+                "no-fetch",
+                "checkout",
+                "merge",
+                "rebase",
+                "remote",
+            ],
+            &["jobs", "depth"],
+        ),
+    ),
+];
+
+const STASH_PUSH: Options = Options::new(
+    "pSkuaq",
+    "m",
+    &[
+        "patch",
+        "staged",
+        "keep-index",
+        "no-keep-index",
+        "include-untracked",
+        "all",
+        "quiet",
+    ],
+    &["message"],
+);
+const STASH: &[(&str, Options)] = &[
+    ("push", STASH_PUSH),
+    ("list", LOG),
+    ("show", DIFF),
+    ("apply", Options::new("q", "", &["quiet", "index"], &[])),
+    ("pop", Options::new("q", "", &["quiet", "index"], &[])),
+    ("drop", Options::new("q", "", &["quiet"], &[])),
+    ("clear", Options::EMPTY),
+    ("branch", Options::EMPTY),
+];
+
+const WORKTREE: &[(&str, Options)] = &[
+    (
+        "list",
+        Options::new("vz", "", &["verbose", "porcelain"], &[]),
+    ),
+    (
+        "add",
+        Options::new(
+            "fq",
+            "bB",
+            &["force", "quiet", "detach", "no-checkout", "lock"],
+            &["reason"],
+        ),
+    ),
+    ("remove", Options::new("f", "", &["force"], &[])),
+    (
+        "prune",
+        Options::new("nv", "", &["dry-run", "verbose"], &["expire"]),
+    ),
+    ("move", Options::new("f", "", &["force"], &[])),
+];
+
+const HOOK: &[(&str, Options)] = &[("run", Options::new("", "", &["ignore-missing"], &[]))];
+
+const DIFF: Options = Options {
+    optional_long: &["color", "word-diff", "unified"],
+    attached_long: &["diff-filter", "output"],
+    ..Options::new(
+        "pszRw",
+        "",
+        &[
+            "stat",
+            "shortstat",
+            "numstat",
+            "name-only",
+            "name-status",
+            "check",
+            "cached",
+            "staged",
+            "no-index",
+            "quiet",
+            "exit-code",
+            "binary",
+            "no-ext-diff",
+            "no-textconv",
+            "no-color",
+            "patch",
+            "no-patch",
+            "no-renames",
+            "ignore-space-change",
+            "ignore-all-space",
+        ],
+        &[],
+    )
+};
+
+const LOG: Options = Options {
+    numeric_short: true,
+    optional_long: &["pretty", "decorate", "color"],
+    attached_long: &["format", "date", "diff-filter"],
+    ..Options::new(
+        "pstzg",
+        "nSG",
+        &[
+            "oneline",
+            "stat",
+            "shortstat",
+            "numstat",
+            "name-only",
+            "name-status",
+            "no-ext-diff",
+            "no-textconv",
+            "patch",
+            "no-patch",
+            "no-decorate",
+            "no-color",
+            "all",
+            "graph",
+            "first-parent",
+            "no-merges",
+            "reverse",
+            "follow",
+            "abbrev-commit",
+            "count",
+        ],
+        &["max-count", "skip", "author", "grep", "since", "until"],
+    )
+};
+
+const CLONE: Options = Options {
+    checked_short: "c",
+    checked_long: &["config"],
+    validate: |pair| config::check_key(pair.split_once('=').ok_or(())?.0),
+    ..Options::new(
+        "qvn",
+        "obj",
+        &[
+            "quiet",
+            "verbose",
+            "bare",
+            "mirror",
+            "no-checkout",
+            "single-branch",
+            "no-tags",
+            "recurse-submodules",
+            "no-recurse-submodules",
+        ],
+        &["branch", "depth", "origin", "jobs", "filter", "template"],
+    )
+};
+
+fn remote(value: &str) -> Known<()> {
+    (!value.starts_with("ext::")).then_some(()).ok_or(())
+}
+
+const FETCH: Options = Options::new(
+    "qvfpnt",
+    "j",
+    &[
+        "quiet",
+        "verbose",
+        "all",
+        "prune",
+        "tags",
+        "no-tags",
+        "force",
+        "dry-run",
+        "unshallow",
+    ],
+    &["depth", "jobs", "filter"],
+);
 
 const TABLE: &[(&[&str], Options)] = &[
     (
-        &["rebase"],
-        Options {
-            code_short: "x",
-            code_long: &["exec"],
-            value_short: "CX",
-            value_long: &["onto", "strategy", "strategy-option"],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["difftool"],
-        Options {
-            code_short: "xt",
-            code_long: &["extcmd", "tool"],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["mergetool"],
-        Options {
-            code_short: "t",
-            code_long: &["tool"],
-            exact_short: true,
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["grep"],
-        Options {
-            code_short: "O",
-            code_long: &["open-files-in-pager"],
-            value_short: "ABCefm",
-            value_long: &[
-                "after-context",
-                "before-context",
-                "context",
-                "max-count",
-                "threads",
+        &["add"],
+        Options::new(
+            "AunfvN",
+            "",
+            &[
+                "all",
+                "update",
+                "dry-run",
+                "force",
+                "verbose",
+                "intent-to-add",
             ],
-            ..Options::EMPTY
-        },
+            &[],
+        ),
     ),
     (
-        &["filter-branch"],
-        Options {
-            code_long: &[
-                "setup",
-                "env-filter",
-                "tree-filter",
-                "index-filter",
-                "parent-filter",
-                "msg-filter",
-                "commit-filter",
-                "tag-name-filter",
+        &["apply"],
+        Options::new(
+            "Rv",
+            "pC",
+            &[
+                "check", "stat", "numstat", "summary", "reverse", "index", "cached", "verbose",
             ],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["clone"],
-        Options {
-            code_short: "u",
-            code_long: &["upload-pack"],
-            value_short: "obj",
-            config: true,
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["fetch", "pull", "ls-remote"],
-        Options {
-            code_long: &["upload-pack"],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["fetch-pack"],
-        Options {
-            code_long: &["upload-pack", "exec"],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["push"],
-        Options {
-            code_long: &["receive-pack", "exec"],
-            value_short: "o",
-            value_long: &["push-option"],
-            ..Options::EMPTY
-        },
-    ),
-    (
-        &["send-pack"],
-        Options {
-            code_long: &["receive-pack", "exec"],
-            ..Options::EMPTY
-        },
+            &["include", "exclude", "directory"],
+        ),
     ),
     (
         &["archive"],
         Options {
-            code_long: &["exec"],
-            ..Options::EMPTY
+            checked_long: &["remote"],
+            validate: remote,
+            ..Options::new(
+                "v",
+                "o",
+                &["list", "verbose"],
+                &["format", "output", "prefix"],
+            )
         },
+    ),
+    (
+        &["branch"],
+        Options::new(
+            "adDflmrv",
+            "",
+            &[
+                "list",
+                "show-current",
+                "all",
+                "remotes",
+                "verbose",
+                "delete",
+                "force",
+            ],
+            &["sort", "format"],
+        ),
+    ),
+    (&["cat-file"], Options::new("etsp", "", &[], &[])),
+    (
+        &["check-ignore"],
+        Options::new(
+            "qvnz",
+            "",
+            &["verbose", "quiet", "stdin", "non-matching", "no-index"],
+            &[],
+        ),
+    ),
+    (
+        &["checkout"],
+        Options::new(
+            "qf",
+            "bB",
+            &["quiet", "force", "detach", "ours", "theirs", "no-track"],
+            &[],
+        ),
+    ),
+    (
+        &["cherry-pick"],
+        Options::new(
+            "enxs",
+            "m",
+            &[
+                "continue",
+                "skip",
+                "abort",
+                "quit",
+                "no-commit",
+                "no-edit",
+                "signoff",
+            ],
+            &["mainline", "strategy", "strategy-option"],
+        ),
+    ),
+    (&["clone"], CLONE),
+    (
+        &["commit"],
+        Options::new(
+            "aqsvn",
+            "mFC",
+            &[
+                "all",
+                "amend",
+                "no-edit",
+                "no-verify",
+                "quiet",
+                "verbose",
+                "signoff",
+                "allow-empty",
+                "dry-run",
+            ],
+            &["message", "file", "reuse-message", "author", "date"],
+        ),
+    ),
+    (&["diff"], DIFF),
+    (
+        &["difftool"],
+        Options::new(
+            "dy",
+            "",
+            &["dir-diff", "no-prompt", "prompt", "tool-help"],
+            &[],
+        ),
+    ),
+    (&["fetch"], FETCH),
+    (
+        &["fetch-pack"],
+        Options::new(
+            "qv",
+            "",
+            &["quiet", "verbose", "all", "no-progress"],
+            &["depth"],
+        ),
+    ),
+    (
+        &["grep"],
+        Options::new(
+            "inIlLwqvzchEFGP",
+            "ABCefm",
+            &[
+                "ignore-case",
+                "line-number",
+                "fixed-strings",
+                "extended-regexp",
+                "name-only",
+                "count",
+                "cached",
+            ],
+            &[
+                "after-context",
+                "before-context",
+                "context",
+                "max-count",
+                "max-depth",
+                "threads",
+                "regexp",
+            ],
+        ),
+    ),
+    (
+        &["init"],
+        Options::new(
+            "q",
+            "b",
+            &["bare", "quiet"],
+            &["initial-branch", "template"],
+        ),
+    ),
+    (&["instaweb"], Options::new("", "", &["stop"], &[])),
+    (&["log", "show"], LOG),
+    (
+        &["ls-files"],
+        Options::new(
+            "cdomstuivz",
+            "xX",
+            &[
+                "cached",
+                "deleted",
+                "modified",
+                "others",
+                "exclude-standard",
+                "stage",
+                "unmerged",
+                "full-name",
+                "error-unmatch",
+            ],
+            &["exclude", "exclude-from"],
+        ),
+    ),
+    (
+        &["ls-remote"],
+        Options::new(
+            "qhbt",
+            "",
+            &[
+                "quiet",
+                "heads",
+                "branches",
+                "tags",
+                "refs",
+                "symref",
+                "get-url",
+                "exit-code",
+            ],
+            &["sort"],
+        ),
+    ),
+    (
+        &["ls-tree"],
+        Options::new(
+            "rdtlz",
+            "",
+            &["name-only", "name-status", "full-name", "full-tree", "long"],
+            &["format"],
+        ),
+    ),
+    (
+        &["merge"],
+        Options::new(
+            "qvn",
+            "msX",
+            &[
+                "quiet",
+                "verbose",
+                "ff",
+                "ff-only",
+                "no-ff",
+                "no-edit",
+                "no-commit",
+                "squash",
+                "abort",
+                "continue",
+                "quit",
+            ],
+            &["message", "strategy", "strategy-option"],
+        ),
+    ),
+    (
+        &["merge-base"],
+        Options::new(
+            "a",
+            "",
+            &["all", "is-ancestor", "octopus", "independent", "fork-point"],
+            &[],
+        ),
+    ),
+    (
+        &["mergetool"],
+        Options::new("y", "", &["no-prompt", "prompt", "tool-help"], &[]),
+    ),
+    (
+        &["mv"],
+        Options::new("fknv", "", &["force", "dry-run", "verbose"], &[]),
+    ),
+    (
+        &["pull"],
+        Options::new(
+            "qvfp",
+            "j",
+            &[
+                "quiet",
+                "verbose",
+                "ff-only",
+                "no-ff",
+                "rebase",
+                "no-rebase",
+                "tags",
+                "no-tags",
+                "prune",
+            ],
+            &["depth", "jobs"],
+        ),
+    ),
+    (
+        &["push", "send-pack"],
+        Options::new(
+            "qufvn",
+            "o",
+            &[
+                "quiet",
+                "verbose",
+                "set-upstream",
+                "force",
+                "dry-run",
+                "atomic",
+                "all",
+                "tags",
+                "follow-tags",
+                "delete",
+                "no-verify",
+                "porcelain",
+                "force-with-lease",
+            ],
+            &["push-option"],
+        ),
+    ),
+    (
+        &["rebase"],
+        Options::new(
+            "iqv",
+            "CXs",
+            &[
+                "interactive",
+                "quiet",
+                "verbose",
+                "continue",
+                "skip",
+                "abort",
+                "quit",
+                "autostash",
+                "no-autostash",
+                "rebase-merges",
+            ],
+            &["onto", "strategy", "strategy-option"],
+        ),
+    ),
+    (
+        &["reset"],
+        Options::new(
+            "qNp",
+            "",
+            &["quiet", "soft", "mixed", "hard", "merge", "keep", "patch"],
+            &[],
+        ),
+    ),
+    (
+        &["restore"],
+        Options::new(
+            "qSWp",
+            "s",
+            &["quiet", "staged", "worktree", "patch", "ours", "theirs"],
+            &["source"],
+        ),
+    ),
+    (&["rev-list"], LOG),
+    (
+        &["rev-parse"],
+        Options {
+            optional_long: &["short"],
+            ..Options::new(
+                "q",
+                "",
+                &[
+                    "verify",
+                    "quiet",
+                    "show-toplevel",
+                    "show-prefix",
+                    "git-dir",
+                    "git-common-dir",
+                    "is-inside-work-tree",
+                    "is-shallow-repository",
+                    "abbrev-ref",
+                    "symbolic-full-name",
+                    "end-of-options",
+                ],
+                &["git-path"],
+            )
+        },
+    ),
+    (
+        &["rm"],
+        Options::new(
+            "qfnr",
+            "",
+            &["quiet", "force", "dry-run", "cached", "ignore-unmatch"],
+            &[],
+        ),
     ),
     (
         &["send-email"],
         Options {
-            code_long: &["to-cmd", "cc-cmd", "header-cmd", "sendmail-cmd"],
-            smtp: true,
-            ..Options::EMPTY
+            checked_long: &["smtp-server"],
+            validate: |server| (!server.contains(['/', '\\'])).then_some(()).ok_or(()),
+            ..Options::new("", "", &["dry-run", "quiet"], &["to", "cc", "from"])
         },
     ),
     (
-        &["instaweb"],
+        &["status"],
         Options {
-            code_long: &["httpd", "browser"],
-            ..Options::EMPTY
+            optional_long: &["porcelain", "untracked-files", "ignored"],
+            ..Options::new(
+                "sbz",
+                "",
+                &["short", "branch", "long", "show-stash", "no-ahead-behind"],
+                &[],
+            )
         },
     ),
     (
-        &["web--browse"],
-        Options {
-            code_long: &["browser"],
-            ..Options::EMPTY
-        },
+        &["switch"],
+        Options::new(
+            "qf",
+            "cC",
+            &[
+                "quiet",
+                "force",
+                "detach",
+                "discard-changes",
+                "no-track",
+                "guess",
+                "no-guess",
+            ],
+            &["create", "force-create"],
+        ),
+    ),
+    (
+        &["tag"],
+        Options::new(
+            "ldf",
+            "m",
+            &["list", "delete", "force"],
+            &["sort", "format", "message"],
+        ),
     ),
 ];
-
-struct Options {
-    code_short: &'static str,
-    code_long: &'static [&'static str],
-    value_short: &'static str,
-    value_long: &'static [&'static str],
-    exact_short: bool,
-    config: bool,
-    smtp: bool,
-}
-
-impl Options {
-    const EMPTY: Self = Self {
-        code_short: "",
-        code_long: &[],
-        value_short: "",
-        value_long: &[],
-        exact_short: false,
-        config: false,
-        smtp: false,
-    };
-
-    fn check(&self, mut args: Words<'_>, fallback: bool) -> Known<()> {
-        while let Some((arg, rest)) = args.split_first() {
-            args = rest;
-            let literal = arg.as_deref();
-            let value = literal.or_else(|| arg.scalar_prefix()).ok_or(())?;
-            // A scalar can still supply all or part of an option name.
-            if literal.is_none() && matches!(value, "" | "-") {
-                return Err(());
-            }
-            if value == "--" && literal.is_some() {
-                break;
-            }
-            let consumes_next = if let Some(long) = value.strip_prefix("--") {
-                let (name, attached) = long
-                    .split_once('=')
-                    .map_or((long, None), |(name, value)| (name, Some(value)));
-                if self.code_long.iter().any(|flag| flag.starts_with(name))
-                    || (fallback
-                        && TABLE.iter().any(|(_, row)| {
-                            row.code_long.iter().any(|flag| flag.starts_with(name))
-                        }))
-                {
-                    return Err(());
-                }
-                if (self.config || fallback) && "config".starts_with(name) {
-                    if literal.is_none() && attached.is_none() {
-                        return Err(());
-                    }
-                    check_clone_config(
-                        &mut args,
-                        attached.map(|value| (value, literal.is_some())),
-                    )?;
-                } else if (self.smtp || fallback) && "smtp-server".starts_with(name) {
-                    literal.ok_or(())?;
-                    let server = super::option_value(&mut args, attached, false)?.ok_or(())?;
-                    if server.contains(['/', '\\']) {
-                        return Err(());
-                    }
-                }
-                literal.is_some() && attached.is_none() && self.takes_long_value(name, args)
-            } else if let Some(short) = value.strip_prefix('-').filter(|short| !short.is_empty()) {
-                self.check_short(short, literal.is_some(), &mut args, fallback)?
-            } else {
-                false
-            };
-            if consumes_next {
-                // An unquoted unknown operand could disappear or produce more
-                // than one word, exposing a later option to Git's parser.
-                scalar(args, 0)?;
-                args = &args[1..];
-            }
-        }
-        Ok(())
-    }
-
-    fn takes_long_value(&self, name: &str, args: Words<'_>) -> bool {
-        if self.value_long.contains(&name) {
-            return true;
-        }
-        // A prefix can also match an option outside the table. Don't skip a
-        // potential option as its operand unless we know the exact spelling.
-        args.first()
-            .and_then(|arg| arg.as_deref())
-            .is_some_and(|arg| !arg.starts_with('-'))
-            && self
-                .value_long
-                .iter()
-                .filter(|flag| flag.starts_with(name))
-                .count()
-                == 1
-    }
-
-    fn check_short<'a>(
-        &self,
-        short: &'a str,
-        literal: bool,
-        args: &mut Words<'a>,
-        fallback: bool,
-    ) -> Known<bool> {
-        if self.exact_short {
-            return if !self.code_short.is_empty()
-                && (!literal || short.len() == 1 && self.code_short.contains(short))
-            {
-                Err(())
-            } else {
-                Ok(false)
-            };
-        }
-        for (index, flag) in short.char_indices() {
-            if self.code_short.contains(flag)
-                || (fallback && TABLE.iter().any(|(_, row)| row.code_short.contains(flag)))
-            {
-                return Err(());
-            }
-            if flag == 'c' && (self.config || fallback) {
-                let tail = &short[index + flag.len_utf8()..];
-                let attached = (!tail.is_empty() || !literal).then_some((tail, literal));
-                check_clone_config(args, attached)?;
-                return Ok(false);
-            }
-            if self.value_short.contains(flag) {
-                let attached = index + flag.len_utf8() < short.len();
-                return if attached || literal {
-                    Ok(!attached)
-                } else {
-                    Err(())
-                };
-            }
-        }
-        if literal || (self.code_short.is_empty() && !self.config && !fallback) {
-            Ok(false)
-        } else {
-            Err(())
-        }
-    }
-}
-
-fn check_clone_config<'a>(args: &mut Words<'a>, attached: Option<(&'a str, bool)>) -> Known<()> {
-    let (pair, _) = git_config_value(args, attached)?;
-    let (key, _) = pair.split_once('=').ok_or(())?;
-    // Unlike the global -c, clone persists these values in the repository.
-    config::check_key(key)
-}

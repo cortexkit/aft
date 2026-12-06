@@ -1,11 +1,13 @@
-use super::super::{has, help, options, word, Delegation, Flags, Known, Words};
-use super::PACKAGE;
+use super::super::{
+    allowed_options::Options, has, help, options, word, Delegation, Flags, Known, Words,
+};
 
 #[derive(Clone, Copy)]
 pub(in super::super) enum Runner {
     Npx,
     Npm,
     Pnpm,
+    Pnpx,
     Yarn,
     Bun,
     Bunx,
@@ -21,7 +23,8 @@ impl Runner {
             "npx" => Self::Npx,
             "npm" => Self::Npm,
             "pnpm" => Self::Pnpm,
-            "yarn" => Self::Yarn,
+            "pnpx" => Self::Pnpx,
+            "yarn" | "yarnpkg" => Self::Yarn,
             "bun" => Self::Bun,
             "bunx" => Self::Bunx,
             "uv" => Self::Uv,
@@ -33,11 +36,13 @@ impl Runner {
     }
 
     pub(super) fn check(self, mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
-        let all_args = args;
         let mut flags = self.prefix().take(&mut args)?;
         let format = match self {
-            Self::Npx | Self::Bunx | Self::Uvx => Format::Package,
+            Self::Npx | Self::Pnpx | Self::Bunx | Self::Uvx => Format::Package,
             _ => {
+                if has(&flags, "--") {
+                    return Err(());
+                }
                 if args.is_empty() {
                     return Ok(());
                 }
@@ -47,22 +52,26 @@ impl Runner {
                     (Self::Npm, "exec" | "x") => (NPM, Format::AfterSeparator),
                     (Self::Pnpm, "exec") => (PNPM, Format::Command),
                     (Self::Pnpm, "dlx") => (PNPM, Format::Package),
-                    (Self::Yarn, "exec") => (EMPTY, Format::Command),
                     (Self::Yarn, "dlx") => (YARN_DLX, Format::Package),
                     (Self::Bun, "x") => (BUNX, Format::Package),
                     (Self::Uv, "run") => (UV_RUN, Format::Command),
                     (Self::Uv, "tool") => {
-                        flags.extend(UV_GLOBAL.take(&mut args)?);
-                        if word(args, 0)? != "run" {
-                            return Ok(());
+                        let tool_flags = UV_GLOBAL.take(&mut args)?;
+                        if has(&tool_flags, "--") {
+                            return Err(());
                         }
+                        flags.extend(tool_flags);
+                        match word(args, 0)? {
+                            "run" => {}
+                            "list" => return INFO.check(&args[1..]),
+                            _ => return Err(()),
+                        };
                         args = &args[1..];
                         (UVX, Format::Package)
                     }
                     (Self::Pipx, "run") => (PIPX_RUN, Format::Package),
                     (Self::Poetry, "run") => (EMPTY, Format::Command),
-                    (Self::Npm | Self::Pnpm, _) => return PACKAGE.check(all_args),
-                    _ => return Ok(()),
+                    _ => return self.check_command(command, args),
                 };
                 let target_flags = prefix.take(&mut args)?;
                 if matches!(format, Format::AfterSeparator) && !has(&target_flags, "--") {
@@ -109,6 +118,37 @@ impl Runner {
         result.argv(args, same_directory)
     }
 
+    fn check_command(self, command: &str, args: Words<'_>) -> Known<()> {
+        // A declared package script or an explicit source file stays within
+        // the file-based execution boundary. Implicit PATH and shell fallbacks
+        // (including Bun run/exec and Yarn exec) have no such guarantee.
+        match (self, command) {
+            (Self::Npm | Self::Pnpm, "run" | "run-script") => SCRIPT.check(args),
+            (Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun, "install") => INSTALL.check(args),
+            (Self::Npm, "pack") => PACK.check(args),
+            (Self::Npm, "list" | "ls" | "view" | "outdated") => INFO.check(args),
+            (Self::Npm, "config") if matches!(word(args, 0)?, "get" | "list") => {
+                INFO.check(&args[1..])
+            }
+            (Self::Pnpm | Self::Pipx, "list") | (Self::Poetry, "show") => INFO.check(args),
+            (Self::Uv, "pip") if matches!(word(args, 0)?, "list" | "show" | "freeze") => {
+                INFO.check(&args[1..])
+            }
+            (Self::Bun, "build") => BUN_BUILD.check(args),
+            (Self::Bun, "test") => BUN_TEST.check(args),
+            (Self::Bun, path)
+                if path.starts_with(['.', '/'])
+                    && path.contains('/')
+                    && [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"]
+                        .iter()
+                        .any(|suffix| path.ends_with(suffix)) =>
+            {
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
     fn prefix(self) -> Prefix {
         match self {
             Self::Npx => Prefix {
@@ -116,7 +156,7 @@ impl Runner {
                 ..NPM
             },
             Self::Npm => NPM,
-            Self::Pnpm => PNPM,
+            Self::Pnpm | Self::Pnpx => PNPM,
             Self::Yarn | Self::Bun => Prefix {
                 values: &["cwd"],
                 ..EMPTY
@@ -283,3 +323,41 @@ const PIPX_RUN: Prefix = Prefix {
     values: &["spec"],
     ..EMPTY
 };
+
+const SCRIPT: Options = Options::new("sh", "", &["silent", "help", "if-present"], &[]);
+const INSTALL: Options = Options::new(
+    "sh",
+    "",
+    &[
+        "silent",
+        "help",
+        "ignore-scripts",
+        "frozen-lockfile",
+        "immutable",
+    ],
+    &[],
+);
+const INFO: Options = Options::new(
+    "sh",
+    "",
+    &["silent", "help", "json", "long", "parseable"],
+    &[],
+);
+const PACK: Options = Options::new(
+    "sh",
+    "",
+    &["silent", "help", "json", "dry-run", "ignore-scripts"],
+    &[],
+);
+const BUN_BUILD: Options = Options::new(
+    "h",
+    "",
+    &["help", "minify", "splitting"],
+    &["outdir", "outfile", "target", "format"],
+);
+const BUN_TEST: Options = Options::new(
+    "h",
+    "t",
+    &["help", "bail"],
+    &["test-name-pattern", "timeout"],
+);

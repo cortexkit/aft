@@ -212,7 +212,8 @@ fn scan_at_depth(
         let Some(decoded) = readable.head(node) else {
             return vec![parse_failed_ask(true)];
         };
-        let head = decoded.rsplit('/').next().unwrap_or(decoded);
+        let head = super::indirect::permission_head(decoded);
+        let head = head.as_ref();
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
@@ -3199,8 +3200,8 @@ mod tests {
         let command = concat!(
             "cd ~/Work/Projects/CortexKit/aft || exit 1; ",
             "W=~/Work/Projects/CortexKit-scratch/aft-drop-stale-lock; ",
-            "[ -d $W ] && git worktree remove --force $W; ",
-            "git worktree add -q -b land/drop-stale-plugin-lockfile $W origin/main ",
+            "[ -d $W ] && git worktree remove --force -- \"$W\"; ",
+            "git worktree add -q -b land/drop-stale-plugin-lockfile -- \"$W\" origin/main ",
             "&& cd $W || exit 1; git rm -q packages/opencode-plugin/bun.lock; ",
             "cp benchmarks/aft-search/slice-descriptors/a.json ",
             "benchmarks/aft-search/slice-descriptors/b.json"

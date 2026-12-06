@@ -1,4 +1,4 @@
-use super::super::{Known, Word, Words};
+use super::super::{scalar, Known, Word, Words};
 use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
 
 pub(super) fn check(args: Words<'_>) -> Known<()> {
@@ -23,59 +23,63 @@ fn check_args(mut args: Words<'_>, bsd: bool) -> Known<()> {
             value
         } else {
             prefix = decode_literal_prefix(&arg.raw);
+            if flags && (!arg.is_scalar() || matches!(prefix.as_str(), "" | "-" | "--")) {
+                return Err(());
+            }
             &prefix
         };
         if flags && value == "--" && literal.is_some() {
             flags = false;
         } else if flags && value.starts_with("--") {
+            literal.ok_or(())?;
             let long = &value[2..];
             let (name, attached) = long
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             match name {
                 "quiet" | "silent" | "regexp-extended" | "unbuffered" | "separate" | "sandbox"
-                | "posix" | "debug" | "help" | "version" | "in-place" | "binary" => {}
+                | "posix" | "debug" | "help" | "version" | "binary"
+                    if attached.is_none() => {}
+                "in-place" => {}
                 "expression" => {
-                    literal.ok_or(())?;
                     script_value(&mut args, attached)?;
                     explicit_script = true;
                 }
                 "line-length" => {
-                    if literal.is_some() && attached.is_none() {
-                        args = args.get(1..).ok_or(())?;
+                    if attached.is_none() {
+                        scalar(args, 0)?;
+                        args = &args[1..];
                     }
                 }
-                "file" => return Err(()),
-                _ if literal.is_none() => {}
                 // A script file, or an option with unknown arity, can hide code.
                 _ => return Err(()),
             }
         } else if let Some(short) = value.strip_prefix('-').filter(|s| flags && !s.is_empty()) {
+            literal.ok_or(())?;
             for (index, flag) in short.char_indices() {
                 let tail = &short[index + flag.len_utf8()..];
                 let attached = (!tail.is_empty()).then_some(tail);
                 match flag {
                     'e' => {
-                        literal.ok_or(())?;
                         script_value(&mut args, attached)?;
                         explicit_script = true;
                         break;
                     }
                     'i' | 'I' => {
                         if bsd && attached.is_none() {
-                            args = args.get(1..).ok_or(())?;
+                            scalar(args, 0)?;
+                            args = &args[1..];
                         }
                         break;
                     }
                     'l' if !bsd => {
-                        if literal.is_some() && attached.is_none() {
-                            args = args.get(1..).ok_or(())?;
+                        if attached.is_none() {
+                            scalar(args, 0)?;
+                            args = &args[1..];
                         }
                         break;
                     }
                     'E' | 'r' | 'n' | 'u' | 's' | 'z' | 'b' | 'l' | 'a' => {}
-                    'f' => return Err(()),
-                    _ if literal.is_none() => break,
                     _ => return Err(()),
                 }
             }
@@ -105,6 +109,7 @@ fn script_value(args: &mut Words<'_>, attached: Option<&str>) -> Known<()> {
 }
 
 fn script_word(arg: &Word) -> Known<()> {
+    arg.is_scalar().then_some(()).ok_or(())?;
     if let Some(script_text) = arg.as_deref() {
         return script(script_text);
     }

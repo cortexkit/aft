@@ -104,10 +104,9 @@ fn git_program_selectors_require_approval() {
         "/bin/bash",
         &[
             "git archive --format=tar HEAD",
-            "git clone --conf color.ui=never origin",
+            "git clone --config color.ui=never origin",
             "git send-email --smtp-server mail.example.invalid",
             "git instaweb --stop",
-            "git unknown -- --exec=marker",
             "git log -t -- --upload-pack",
         ],
         false,
@@ -156,7 +155,7 @@ fn gnu_launcher_spellings_expose_the_same_command() {
         "gtimeout 5 git status",
         "gnice -n 5 git status",
         "genv DEMO=1 git status",
-        "gxargs -n 1 git status",
+        "gxargs -n 1 git status --",
         "gstdbuf -o L git status",
         "/opt/bin/gfind . -exec git status \\;",
     ]);
@@ -174,7 +173,9 @@ fn assert_exposes_status(cases: &[&str]) {
                 None,
                 shell_syntax(Path::new("/bin/bash")),
             );
-            !asks.iter().any(|ask| ask.patterns == ["git status"])
+            !asks
+                .iter()
+                .any(|ask| ask.patterns == ["git status"] || ask.patterns == ["git status --"])
                 || asks.iter().any(|ask| ask.unreadable)
         })
         .collect();
@@ -261,8 +262,8 @@ fn narrow_package_runners_expose_an_inner_resource() {
         "npm exec --package=git -- git status",
         "pnpm exec git status",
         "pnpm dlx --package=git git status",
-        "yarn exec git status",
         "yarn dlx -p git git status",
+        "pnpx git status",
         "bunx --bun git status",
         "bun x --package git git status",
         "uv run --with git -- git status",
@@ -288,33 +289,26 @@ fn narrow_package_runners_expose_an_inner_resource() {
     );
     assert_verdicts(
         "/bin/bash",
-        &[
-            "npx --version",
-            "bun run fixture \"$ARG\"",
-            "bun ./fixture.js \"$ARG\"",
-        ],
+        &["npx --version", "bun ./fixture.js \"$ARG\""],
         false,
     );
 }
 
 #[test]
-fn tool_option_tables_preserve_dynamic_operands_but_check_visible_code_options() {
+fn tool_option_tables_preserve_words_in_known_value_and_operand_slots() {
     assert_verdicts(
         "/bin/bash",
         &[
             "cargo check --features \"$FEATURES\"",
-            "cargo check --features $FEATURES",
-            "cargo check \"$OPTION\"",
             "cargo nextest run -E \"$FILTER\"",
             "tar -xzf \"$ARCHIVE\" -C fixture",
-            "tar -xzf $ARCHIVE -C fixture",
             "rg pattern -- $FILE",
             r#"sed "s/needle/$((2+3))/g" file"#,
             r#"sed "s/needle/replacement/$((2+3))" file"#,
             r#"sed "s/needle/$REPLACEMENT/g" file"#,
-            r#"sed "${LINE}p" file"#,
+            r#"sed -- "${LINE}p" file"#,
             r#"sed "s2needle2$((2+3))2g" file"#,
-            "sed -n 1,20p $FILE",
+            "sed -n -- 1,20p $FILE",
             "sed -i 's/needle/replacement/' crates/file",
         ],
         false,
@@ -338,7 +332,7 @@ fn tool_option_tables_preserve_dynamic_operands_but_check_visible_code_options()
 #[test]
 fn dynamic_operands_remain_visible_without_resolution() {
     let cwd = Path::new(".");
-    let command = "cargo check --features $FEATURES";
+    let command = "cargo check --features \"$FEATURES\"";
     let asks = scan_with_syntax(
         command,
         cwd,
@@ -467,9 +461,15 @@ fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
         "/bin/bash",
         &[
             "git unknown",
+            "git unknown -- --exec=fixture",
             "git status --unmodeled",
             "git push --forc",
             "git config --sho-origin --list",
+            "git config get alias.fixture --unmodeled",
+            "git worktree -- add --unmodeled fixture",
+            "git clone --conf color.ui=never origin",
+            "git ls-remote 'ext::fixture'",
+            "git archive --remote=ext::fixture HEAD",
             "npm --yes true exec -- fixture",
             "npm -y true exec -- fixture",
             "npm --workspaces false exec -- fixture",
@@ -495,8 +495,10 @@ fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
             "bun exec 'true; true'",
             "pnpx --unmodeled fixture",
             "yarnpkg exec fixture",
+            "yarn exec git status",
             "yarn exec 'true; true'",
             "uv tool unknown",
+            "uv tool list --unmodeled",
             "pipx unknown",
             "poetry unknown",
             "rg --hostname-bin=fixture --hyperlink-format=default text file",
@@ -520,13 +522,18 @@ fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
             "cargo check \"$OPTION\"",
             "cargo check --features $FEATURES",
             "tar -xzf $ARCHIVE -C fixture",
+            "sed -n 1,20p $FILE",
+            r#"sed "${LINE}p" file"#,
             "gsed 'e :' fixture",
             "gtar --to-command=fixture -xf fixture.tar",
             "gmake --eval='all:' all",
             "bsdtar -I fixture -cf fixture.tar file",
             "man -C fixture.conf ls",
+            "man --config-file=fixture.conf ls",
             "tar --rmt-command=fixture -cf host:/a file",
             "tar --rmt=fixture -cf host:/a file",
+            "rsync --unmodeled file dir/",
+            "scp -Q file host:/a",
             "sftp -b - host",
             "sftp -b file host",
         ],
@@ -535,8 +542,26 @@ fn tool_allowlists_reject_unknown_spellings_and_ambiguous_values() {
 }
 
 #[test]
+fn known_option_values_do_not_get_reparsed_as_options() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "tar --exclude --to-command=fixture -cf archive.tar file",
+            "tar -cvf archive.tar -- --to-command=fixture",
+            "rsync -avBe file dir/",
+            "cargo run -- --config fixture",
+            "gmake -f Makefile all",
+            "git rev-parse --git-path objects",
+            "git rev-list --count HEAD",
+            "git grep 'ext::fixture'",
+        ],
+        false,
+    );
+}
+
+#[test]
 fn git_config_cannot_reclassify_a_write_after_its_first_operand() {
-    for action in [
+    let lines = [
         "--get",
         "-l",
         "--list",
@@ -548,10 +573,9 @@ fn git_config_cannot_reclassify_a_write_after_its_first_operand() {
         "--null --get",
         "--type=bool --get",
         "--get --global",
-    ] {
-        let line = format!("git config core.pager fixture {action}");
-        assert_verdicts("/bin/bash", &[&line], true);
-    }
+    ]
+    .map(|action| format!("git config core.pager fixture {action}"));
+    assert_verdicts("/bin/bash", &lines.each_ref().map(String::as_str), true);
     assert_verdicts(
         "/bin/bash",
         &[
@@ -566,7 +590,7 @@ fn git_config_cannot_reclassify_a_write_after_its_first_operand() {
 
 #[test]
 fn modeled_environment_families_require_known_inert_names() {
-    for key in [
+    let lines: Vec<_> = [
         "GIT_ALLOW_PROTOCOL",
         "GIT_FUTURE_OPTION",
         "npm_config_userconfig",
@@ -580,21 +604,27 @@ fn modeled_environment_families_require_known_inert_names() {
         "RSYNC_RSH",
         "RSYNC_CONNECT_PROG",
         "TARGET_CC",
+        "TARGET_CXX",
         "HOST_CC",
+        "HOST_CXX",
         "CC_x86_64_unknown_linux_gnu",
         "CFLAGS",
         "MAKE_FIXTURE",
-    ] {
-        assert_verdicts(
-            "/bin/bash",
-            &[
-                &format!("{key}=fixture true"),
-                &format!("env {key}=fixture true"),
-                &format!("export {key}=fixture; true"),
-            ],
-            true,
-        );
-    }
+    ]
+    .into_iter()
+    .flat_map(|key| {
+        [
+            format!("{key}=fixture true"),
+            format!("env {key}=fixture true"),
+            format!("export {key}=fixture; true"),
+        ]
+    })
+    .collect();
+    assert_verdicts(
+        "/bin/bash",
+        &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+        true,
+    );
     assert_verdicts(
         "/bin/bash",
         &[
@@ -604,5 +634,49 @@ fn modeled_environment_families_require_known_inert_names() {
             "APP_FIXTURE=1 true",
         ],
         false,
+    );
+}
+
+#[test]
+fn scanner_keeps_native_program_lookup_case_and_canonicalizes_rule_heads() {
+    let cwd = Path::new(".");
+    let fold = cfg!(any(target_os = "macos", windows));
+    for (command, pattern) in [
+        ("/usr/bin/Git push --force", "git push --force"),
+        ("Bash -c 'git push'", "git push"),
+        ("SH -c 'git push'", "git push"),
+        ("Env git push", "git push"),
+        ("Sudo git push", "git push"),
+        ("Npx git push", "git push"),
+        ("Find . -exec git push \\;", "git push"),
+        ("Git -c alias.fixture=status fixture", "git status"),
+        ("RM -f file", "rm -f file"),
+    ] {
+        let asks = scan_with_syntax(
+            command,
+            cwd,
+            cwd,
+            None,
+            shell_syntax(Path::new("/bin/bash")),
+        );
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert_eq!(
+            asks.iter().any(|ask| ask.patterns == [pattern]),
+            fold,
+            "{command}: {asks:?}"
+        );
+    }
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "Git -c 'alias.fixture=!true' fixture",
+            "GIT -c alias.fixture=status fixture --unknown",
+            "XARGS -I{} git {}",
+            "Sed 'e :' file",
+        ],
+        fold,
     );
 }

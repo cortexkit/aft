@@ -77,7 +77,9 @@ const OPTIONS: &[(&str, Action)] = &[
 
 pub(super) fn check(mut args: Words<'_>) -> Known<()> {
     let mut action = None;
-    let mut parse_flags = leading_options(&mut args, &mut action)?;
+    let parse_flags = leading_options(&mut args, &mut action)?;
+    let mut explicit_subcommand = false;
+    let mut more_flags = false;
     if parse_flags && action.is_none() {
         match args.first().and_then(|arg| arg.as_deref()) {
             Some("get" | "list" | "set" | "unset") => {
@@ -87,23 +89,29 @@ pub(super) fn check(mut args: Words<'_>) -> Known<()> {
                     Write
                 });
                 args = &args[1..];
-                parse_flags = leading_options(&mut args, &mut action)?;
+                explicit_subcommand = true;
+                more_flags = leading_options(&mut args, &mut action)?;
             }
             _ => {}
         }
     }
     let key = args.first();
-    let mut count = 0;
-    while let Some((_, rest)) = args.split_first() {
-        count += 1;
-        args = rest;
-        if parse_flags {
-            parse_flags = leading_options(&mut args, &mut action)?;
+    if explicit_subcommand {
+        // Modern subcommands may parse interspersed flags. Validate their
+        // spellings without letting them change the selected action.
+        let mut tail = args.get(1..).unwrap_or_default();
+        while more_flags && !tail.is_empty() {
+            more_flags = leading_options(&mut tail, &mut action)?;
+            if !tail.is_empty() {
+                tail = &tail[1..];
+            }
         }
     }
+    // Git's legacy syntax stops parsing options at the first key. A word
+    // such as `--get` after the key cannot turn a write into a read.
     match action {
         Some(Write) => check_key(key.and_then(|key| key.as_deref()).ok_or(())?),
-        None if count > 1 => check_key(key.and_then(|key| key.as_deref()).ok_or(())?),
+        None if args.len() > 1 => check_key(key.and_then(|key| key.as_deref()).ok_or(())?),
         // A non-scalar expansion could supply a key and a value, not just a key.
         None if key.is_some_and(|arg| !arg.is_scalar()) => Err(()),
         _ => Ok(()),
@@ -150,19 +158,10 @@ fn leading_options(args: &mut Words<'_>, action: &mut Option<Action>) -> Known<b
 }
 
 fn long_option(name: &str) -> Known<Action> {
-    if let Some((_, action)) = OPTIONS.iter().find(|(flag, _)| *flag == name) {
-        return Ok(*action);
-    }
-    let mut matches = OPTIONS.iter().filter(|(flag, _)| flag.starts_with(name));
-    let (_, action) = matches.next().ok_or(())?;
-    if matches.next().is_some()
-        || ["edit", "rename-section", "remove-section"]
-            .iter()
-            .any(|flag| flag.starts_with(name))
-    {
-        return Err(());
-    }
-    Ok(*action)
+    OPTIONS
+        .iter()
+        .find_map(|(flag, action)| (*flag == name).then_some(*action))
+        .ok_or(())
 }
 
 fn apply<'a>(

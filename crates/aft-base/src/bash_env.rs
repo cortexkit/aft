@@ -1,4 +1,4 @@
-//! The fixed deny list for `bash.env` and per-call `env` names.
+//! Environment names permitted in shell text, `bash.env`, and per-call `env`.
 //!
 //! Two strengths, both case-insensitive at config load:
 //!
@@ -10,8 +10,7 @@
 //!   repository must not swap the user's credentials, identity, or the trust
 //!   chain of its network traffic.
 //!
-//! The list is fixed in code and changes only through review; a config-time
-//! extension could only ever tighten it, which nobody has asked for.
+//! These rules are fixed in code and change only through review.
 
 use std::collections::HashMap;
 
@@ -120,6 +119,57 @@ const BLOCKED_ENV_VARS: &[&str] = &[
 ];
 
 const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
+
+// Some tools give entire prefixes meaning, including config not yet modeled by
+// AFT. Permit only names known to affect output, identity, or build scheduling.
+const TOOL_ENV_FAMILIES: &[&str] = &[
+    "GIT_",
+    "CARGO_",
+    "RUST",
+    "RSYNC_",
+    "RIPGREP_",
+    "MAKE",
+    "CC_",
+    "CXX_",
+    "AR_",
+    "CFLAGS",
+    "CPPFLAGS",
+    "CXXFLAGS",
+    "ARFLAGS",
+    "LDFLAGS",
+    "HOST_CC",
+    "HOST_CXX",
+    "HOST_AR",
+    "HOST_CFLAGS",
+    "HOST_CPPFLAGS",
+    "HOST_LDFLAGS",
+    "TARGET_CC",
+    "TARGET_CXX",
+    "TARGET_AR",
+    "TARGET_CFLAGS",
+    "TARGET_CPPFLAGS",
+    "TARGET_LDFLAGS",
+];
+
+const INERT_TOOL_ENV_NAMES: &[&str] = &[
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_TERMINAL_PROMPT",
+    "CARGO_BUILD_JOBS",
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_QUIET",
+    "CARGO_TERM_VERBOSE",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "RUST_TEST_NOCAPTURE",
+    "RUST_TEST_THREADS",
+];
 
 // These map overrides can alter AFT's path, repository, sandbox, or worker
 // setup. They don't select an unmodeled command in shell text. In particular,
@@ -244,14 +294,23 @@ pub(crate) fn is_blocked_env_key(key: &str) -> bool {
             .any(|prefix| starts_with_prefix(key, prefix))
 }
 
-/// Whether a shell assignment or environment map may select code not shown in
-/// the command. Assignments fold case; Bash `read` destinations usually do not.
+/// Whether a name makes shell text unreadable. Assignments fold case; Bash
+/// `read` destinations usually do not.
 pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
+    // Unknown names in tool families need review when embedded in command
+    // text. The separate validators for explicit environment maps keep their
+    // own policy; they do not classify a line as readable or unreadable.
+    if starts_with_prefix(key, "NPM_CONFIG_") {
+        // `fund` controls the install summary, not the `npm fund` subcommand.
+        return !["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
+            .iter()
+            .any(|name| matches_name(key, name));
+    }
+    if matches_any_env_name(key, &[], TOOL_ENV_FAMILIES, case_sensitive) {
+        return !matches_any_env_name(key, INERT_TOOL_ENV_NAMES, &[], case_sensitive);
+    }
     preexec_hijack_name(key, case_sensitive)
         || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, case_sensitive)
-        || cargo_target_program(key, case_sensitive)
-        || cargo_registry_program(key, case_sensitive)
-        || npm_program_option(key)
 }
 
 fn matches_any_env_name(
@@ -270,54 +329,6 @@ fn matches_any_env_name(
                 starts_with_prefix(key, prefix)
             }
         })
-}
-
-fn cargo_target_program(key: &str, case_sensitive: bool) -> bool {
-    const PREFIX: &str = "CARGO_TARGET_";
-    let Some((prefix, tail)) = key.split_at_checked(PREFIX.len()) else {
-        return false;
-    };
-    let matches =
-        |value: &str, name: &str| value == name || !case_sensitive && matches_name(value, name);
-    matches(prefix, PREFIX)
-        && tail.rsplit_once('_').is_some_and(|(target, kind)| {
-            !target.is_empty()
-                && ["RUNNER", "LINKER", "RUSTFLAGS"]
-                    .iter()
-                    .any(|name| matches(kind, name))
-        })
-}
-
-fn cargo_registry_program(key: &str, case_sensitive: bool) -> bool {
-    const SUFFIX: &str = "_CREDENTIAL_PROVIDER";
-    let Some((head, tail)) = key.split_at_checked(key.len().saturating_sub(SUFFIX.len())) else {
-        return false;
-    };
-    (tail == SUFFIX || !case_sensitive && matches_name(tail, SUFFIX))
-        && matches_any_env_name(
-            head,
-            &[],
-            &["CARGO_REGISTRY_", "CARGO_REGISTRIES_"],
-            case_sensitive,
-        )
-}
-
-fn npm_program_option(key: &str) -> bool {
-    // npm maps the prefix case-insensitively and normalizes underscores to
-    // dashes. Match options passed to Node or used to select another executable.
-    const PREFIX: &str = "NPM_CONFIG_";
-    starts_with_prefix(key, PREFIX)
-        && [
-            "NODE_OPTIONS",
-            "NODE-OPTIONS",
-            "SCRIPT_SHELL",
-            "SCRIPT-SHELL",
-            "GIT",
-            "SHELL",
-            "EDITOR",
-        ]
-        .iter()
-        .any(|option| matches_name(&key[PREFIX.len()..], option))
 }
 
 // A provider's purpose is to replace PATH. Every other name uses the fixed deny
@@ -365,8 +376,39 @@ pub(crate) fn first_refused_env_key(
 /// minus the module-control prefixes: those names never reach a child (AFT
 /// strips them), and a call that passes one explicitly is asking for it.
 pub(crate) fn is_blocked_request_env_key(key: &str) -> bool {
-    is_code_bearing_shell_name(key, false)
+    preexec_hijack_name(key, false)
+        || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, false)
+        || blocked_tool_env_map_key(key)
         || matches_any_env_name(key, MAP_ONLY_BLOCKED_ENV_VARS, &["SCCACHE_"], false)
+}
+
+fn blocked_tool_env_map_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    if let Some(tail) = key.strip_prefix("CARGO_TARGET_") {
+        return tail.rsplit_once('_').is_some_and(|(target, kind)| {
+            !target.is_empty() && matches!(kind, "RUNNER" | "LINKER" | "RUSTFLAGS")
+        });
+    }
+    if key
+        .strip_suffix("_CREDENTIAL_PROVIDER")
+        .is_some_and(|head| {
+            head.starts_with("CARGO_REGISTRY_") || head.starts_with("CARGO_REGISTRIES_")
+        })
+    {
+        return true;
+    }
+    key.strip_prefix("NPM_CONFIG_").is_some_and(|option| {
+        matches!(
+            option,
+            "NODE_OPTIONS"
+                | "NODE-OPTIONS"
+                | "SCRIPT_SHELL"
+                | "SCRIPT-SHELL"
+                | "GIT"
+                | "SHELL"
+                | "EDITOR"
+        )
+    })
 }
 
 pub fn first_blocked_env_key(env: &HashMap<String, String>) -> Option<&str> {
@@ -526,6 +568,19 @@ mod tests {
                 is_project_blocked_env_key(key),
                 "project tier must refuse {key}"
             );
+        }
+    }
+
+    #[test]
+    fn shell_tool_families_do_not_change_environment_map_validation() {
+        for key in [
+            "GIT_ALLOW_PROTOCOL",
+            "RUSTDOCFLAGS",
+            "RSYNC_RSH",
+            "npm_config_userconfig",
+        ] {
+            assert!(is_code_bearing_shell_name(key, false), "{key}");
+            assert!(!is_blocked_request_env_key(key), "{key}");
         }
     }
 }

@@ -10,7 +10,9 @@ fn assert_scanned(cases: &[&str]) {
             asks.iter().any(|ask| ask.unreadable)
                 || !asks.iter().any(|ask| {
                     ask.kind == PermissionKind::Bash
-                        && ask.patterns.iter().any(|pattern| pattern == "git status")
+                        && ask.patterns.iter().any(|pattern| {
+                            matches!(pattern.as_str(), "git status" | "git status --")
+                        })
                 })
         })
         .collect();
@@ -125,9 +127,9 @@ fn literal_launcher_targets_reach_command_rules() {
         "command git status",
         "env -u NAME DEMO=1 git status",
         "nohup git status",
-        "xargs -n 1 git status",
+        "xargs -n 1 git status --",
         "find . -exec git status \\;",
-        "find . -execdir git status {} +",
+        "find . -execdir git status -- {} +",
         "find . -ok git status \\;",
         "timeout --signal TERM 5 git status",
         "nice -n 5 git status",
@@ -140,7 +142,7 @@ fn literal_launcher_targets_reach_command_rules() {
         "chroot / git status",
         "flock -w 2 lockfile git status",
         "flock lockfile -c 'git status'",
-        "parallel git status ::: one two",
+        "parallel git status -- ::: one two",
         "ssh -p 22 example.invalid git status",
         "ssh example.invalid -p 22 git status",
     ]);
@@ -152,55 +154,67 @@ fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
     let cwd = Path::new(".");
     for (command, target) in [
         (
-            r#"timeout -- "$limit" git status "$data""#,
-            r#"git status "$data""#,
+            r#"timeout -- "$limit" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
         (
-            r#"timeout --signal="$signal" -- "$(printf 5)" git status "$data""#,
-            r#"git status "$data""#,
+            r#"timeout --signal="$signal" -- "$(printf 5)" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
         (
             r#"timeout 5 python3 ~/scripts/probe.py "$data""#,
             r#"python3 ~/scripts/probe.py "$data""#,
         ),
         (
-            r#"env -u "$name" FOO="$value" git status "$data""#,
-            r#"git status "$data""#,
+            r#"env -u "$name" FOO="$value" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
         (
-            r#"env "FOO=$value" git status "$data""#,
-            r#"git status "$data""#,
+            r#"env "FOO=$value" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
         (
-            r#"nice -n "$priority" git status "$data""#,
-            r#"git status "$data""#,
+            r#"nice -n "$priority" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
-        (r#"nohup git status "$data""#, r#"git status "$data""#),
-        (r#"time -p git status "$data""#, r#"git status "$data""#),
+        (r#"nohup git status -- "$data""#, r#"git status -- "$data""#),
+        (
+            r#"time -p git status -- "$data""#,
+            r#"git status -- "$data""#,
+        ),
         (
             r#"/usr/bin/time -p sqlite3 -readonly "$live""#,
             r#"sqlite3 -readonly "$live""#,
         ),
         (
-            r#"stdbuf -o "$buffer" git status "$data""#,
-            r#"git status "$data""#,
+            r#"stdbuf -o "$buffer" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
-        (r#"setsid git status "$data""#, r#"git status "$data""#),
         (
-            r#"flock -- ~/lock git status "$data""#,
-            r#"git status "$data""#,
+            r#"setsid git status -- "$data""#,
+            r#"git status -- "$data""#,
+        ),
+        (
+            r#"flock -- ~/lock git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
         (r#"flock -- "$lock" -c 'git status'"#, "git status"),
         (
-            r#"sudo -u "$user" git status "$data""#,
-            r#"git status "$data""#,
+            r#"sudo -u "$user" git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
-        (r#"command git status "$data""#, r#"git status "$data""#),
         (
-            r#"xargs -n "$count" git status "$data""#,
-            r#"git status "$data""#,
+            r#"command git status -- "$data""#,
+            r#"git status -- "$data""#,
         ),
-        (r#"watch -x git status "$data""#, r#"git status "$data""#),
+        (
+            r#"xargs -n "$count" git status -- "$data""#,
+            r#"git status -- "$data""#,
+        ),
+        (
+            r#"watch -x git status -- "$data""#,
+            r#"git status -- "$data""#,
+        ),
     ] {
         let asks = scan_with_project_root(command, cwd, cwd);
         assert!(
