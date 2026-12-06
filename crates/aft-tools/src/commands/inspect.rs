@@ -3367,7 +3367,9 @@ fn build_inspect_payload_with_offset(
             category_summary["total_analyzed_lines"] = serde_json::json!(0);
             category_summary["duplicated_percent"] = serde_json::json!(0.0);
         }
-        if category_is_incomplete(payload) {
+        if category_is_incomplete(payload)
+            || (*category == InspectCategory::Metrics && payload["symbols_complete"] == false)
+        {
             category_summary["complete"] = Value::Bool(false);
             let category_gaps = incomplete_category_gaps(*category, payload);
             category_summary["gaps"] = Value::Array(category_gaps.clone());
@@ -3415,7 +3417,11 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if sections.includes(*category) {
-            let detail = details_for(*category, payload, top_k, offset);
+            let detail = if *category == InspectCategory::Metrics {
+                summary[category.as_str()].clone()
+            } else {
+                details_for(payload, top_k, offset)
+            };
             let total_count = payload
                 .get("items")
                 .or_else(|| payload.get("groups"))
@@ -4669,11 +4675,7 @@ fn summary_for(category: InspectCategory, payload: &Value) -> Value {
 fn computed_summary_for(category: InspectCategory, payload: &Value) -> Value {
     let mut summary = match category {
         InspectCategory::Diagnostics => diagnostics_summary_for(payload),
-        InspectCategory::Metrics => serde_json::json!({
-            "files": payload.get("files").or_else(|| payload.pointer("/totals/file_count")).and_then(Value::as_u64).unwrap_or(0),
-            "symbols": payload.get("symbols").or_else(|| payload.pointer("/totals/symbol_count")).and_then(Value::as_u64).unwrap_or(0),
-            "loc": payload.get("loc").or_else(|| payload.pointer("/totals/loc")).and_then(Value::as_u64).unwrap_or(0),
-        }),
+        InspectCategory::Metrics => reply::metrics_summary_for(payload),
         InspectCategory::Todos => serde_json::json!({
             "count": count_from_payload(Some(payload)),
             "by_kind": payload.get("by_kind").or_else(|| payload.get("by_marker")).cloned().unwrap_or_else(|| serde_json::json!({})),
@@ -4937,10 +4939,7 @@ fn uncovered_files_details_for<'a>(
     (listed, total)
 }
 
-fn details_for(category: InspectCategory, payload: &Value, top_k: usize, offset: usize) -> Value {
-    if category == InspectCategory::Metrics {
-        return computed_summary_for(category, payload);
-    }
+fn details_for(payload: &Value, top_k: usize, offset: usize) -> Value {
     let items = payload
         .get("items")
         .or_else(|| payload.get("groups"))
@@ -6905,6 +6904,41 @@ mod fresh_payload_tests {
             serde_json::json!("2"),
         ] {
             assert!(parse_offset(&serde_json::json!({"offset": invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn inspect_metrics_symbol_gap_is_incomplete_in_summary_and_details() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Metrics,
+            serde_json::json!({
+                "files": 1, "symbols": 0, "loc": 2,
+                "symbols_complete": false, "symbols_counted_files": 0,
+                "skipped_files": [{"file": "src/app.ts", "reason": "analysis did not finish"}],
+                "skipped_files_count": 1,
+            }),
+        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
+
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        assert!(payload["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("PARTIAL — metrics:"));
+        for shape in ["summary", "details"] {
+            let metrics = &payload[shape]["metrics"];
+            assert_eq!(metrics["loc"], 2);
+            assert_eq!(metrics["complete"], false);
+            assert_eq!(metrics["symbols_complete"], false);
+            assert_eq!(metrics["symbols_counted_files"], 0);
+            assert_eq!(metrics["skipped_files"][0]["file"], "src/app.ts");
+            assert_eq!(metrics["gaps"][0]["kind"], "analysis_incomplete");
         }
     }
 

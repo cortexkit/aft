@@ -175,7 +175,7 @@ fn inspect_metrics_mixed_rust_and_typescript_uses_cached_symbol_counts() {
 }
 
 #[test]
-fn inspect_metrics_symbols_name_files_missing_from_the_parse_cache() {
+fn inspect_metrics_combines_cached_and_new_symbol_tables() {
     let project = tempfile::tempdir().expect("temp project");
     let parsed = write_file(project.path(), "src/parsed.rs", "pub fn alpha() {}\n");
     let unparsed = write_file(
@@ -190,9 +190,9 @@ fn inspect_metrics_symbols_name_files_missing_from_the_parse_cache() {
     let payload = metrics_payload(&job);
 
     assert_eq!(payload["files"], 2);
-    assert_eq!(payload["symbols"], 1);
-    assert_eq!(payload["symbols_complete"], false);
-    assert_eq!(payload["symbols_counted_files"], 1);
+    assert_eq!(payload["symbols"], 3);
+    assert_eq!(payload["symbols_complete"], true);
+    assert_eq!(payload["symbols_counted_files"], 2);
 }
 
 #[test]
