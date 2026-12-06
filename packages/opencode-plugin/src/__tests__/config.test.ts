@@ -1050,7 +1050,7 @@ describe("loadAftConfig", () => {
     });
 
     expect((JSON.parse(result.stdout) as { disabled_tools: string[] }).disabled_tools).toHaveLength(
-      23,
+      22,
     );
   });
 

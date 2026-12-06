@@ -131,7 +131,7 @@ describe("doctor feature report", () => {
     expect(problems).toEqual([]);
     expect(lines).toEqual([
       "Search/navigation: all 8 on",
-      "Editing: 8 of 10 on; off: aft_move, aft_delete",
+      "Editing: 7 of 9 on; off: aft_move, aft_delete",
       "Shell: all 4 on",
       "Indexes: all 3 on",
       "GitHub: read on (config), write off",
@@ -149,7 +149,7 @@ describe("doctor feature report", () => {
         bash: { configured: false, proposed: false, effective: "off" },
       }),
     );
-    expect(lines).toContain("Editing: 9 of 10 on; off: aft_delete; on: aft_move (config)");
+    expect(lines).toContain("Editing: 8 of 9 on; off: aft_delete; on: aft_move (config)");
     expect(lines).toContain("Shell: 3 of 4 on; off: bash (config)");
   });
 
