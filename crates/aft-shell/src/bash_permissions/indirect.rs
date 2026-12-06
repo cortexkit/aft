@@ -568,25 +568,10 @@ fn environment_assignment(arg: &Word) -> Known<()> {
         .ok_or(())?
         .split_once('=')
         .ok_or(())?;
-    if name.starts_with("BASH_FUNC_")
-        || matches!(name, "BASH_ENV" | "ENV")
-        || git_configuration_environment(name)
-    {
+    if super::readability::protected_assignment(name) {
         return Err(());
     }
     Ok(())
-}
-
-pub(super) fn git_configuration_environment(name: &str) -> bool {
-    matches!(
-        name,
-        "GIT_CONFIG"
-            | "GIT_CONFIG_PARAMETERS"
-            | "GIT_CONFIG_COUNT"
-            | "GIT_CONFIG_SYSTEM"
-            | "GIT_CONFIG_GLOBAL"
-    ) || name.starts_with("GIT_CONFIG_KEY_")
-        || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
 fn fixed_before_options(word: &Word, flags: &Flags<'_>) -> Known<()> {

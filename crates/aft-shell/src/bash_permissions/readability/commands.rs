@@ -143,7 +143,12 @@ impl Checker<'_> {
         let head = fixed(head_node, self.source)
             .or_else(|| path_head(raw_head))
             .or_else(|| self.bound(head_node, state))?;
-        if head.is_empty() {
+        // The host may use zsh, whose modifiers and equals expansion can
+        // select an executable that the Bash parse does not show.
+        if head.is_empty()
+            || matches!(head.as_str(), "noglob" | "nocorrect" | "-")
+            || head.starts_with('=')
+        {
             return None;
         }
         let args = fields(node, "argument");
@@ -152,7 +157,10 @@ impl Checker<'_> {
             match child.kind() {
                 "command_name" if child == head_node => self.word(child, state, local)?,
                 "variable_assignment" if !args.contains(&child) => {
-                    self.assignment(child, state, head == "read", false, local)?;
+                    // The read builtin runs no external command. It may use
+                    // a temporary IFS, and its result invalidates tracked values.
+                    let is_read_builtin = head == "read" && !self.functions.contains("read");
+                    self.assignment(child, state, is_read_builtin, false, local)?;
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     redirected = true;

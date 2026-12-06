@@ -416,22 +416,56 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn protected_assignment(name: &str) -> bool {
-    matches!(
-        name,
-        "BASH_ENV"
-            | "ENV"
-            | "PS1"
-            | "PS2"
-            | "PS3"
-            | "PS4"
-            | "PROMPT_COMMAND"
-            | "SHELLOPTS"
-            | "BASHOPTS"
-            | "BASH_ALIASES"
-            | "BASH_CMDS"
-            | "GLOBIGNORE"
-            | "IFS"
-    ) || name.starts_with("BASH_FUNC_")
-        || super::indirect::git_configuration_environment(name)
+pub(super) fn protected_assignment(name: &str) -> bool {
+    // Reuse the loader and interpreter hooks blocked in tool-call environment maps.
+    // Shell text may still set PATH to select which copy of a command to use.
+    aft_base::bash_env::is_preexec_hijack_env_key(name)
+        || ["GIT_CONFIG", "GIT_SSH"].iter().any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+        || [
+            // Shell state, startup files, and interpreter selection.
+            "PS1",
+            "PS2",
+            "PS3",
+            "BASH_ALIASES",
+            "BASH_CMDS",
+            "GLOBIGNORE",
+            "ZDOTDIR",
+            "SHELL",
+            "COMSPEC",
+            // Git configuration and helper programs, plus common pager,
+            // editor, and credential hooks used outside Git as well.
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_EXEC_PATH",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_PAGER",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "SSH_SK_PROVIDER",
+            "SUDO_ASKPASS",
+            "GIT_PROXY_COMMAND",
+            "PAGER",
+            "EDITOR",
+            "VISUAL",
+            "MANPAGER",
+            "SYSTEMD_PAGER",
+            "LESSOPEN",
+            "LESSCLOSE",
+            // Startup hooks and wrappers used by developer tooling.
+            "NODE_PATH",
+            "PYTHONUSERBASE",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+        ]
+        .iter()
+        .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }

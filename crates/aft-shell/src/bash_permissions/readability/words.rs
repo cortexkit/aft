@@ -76,6 +76,52 @@ fn no_hidden_expansions(text: &str) -> bool {
     true
 }
 
+#[derive(Default)]
+struct BraceExpansion {
+    groups: Vec<bool>,
+    dot: bool,
+}
+
+impl BraceExpansion {
+    fn in_word(&mut self, node: Node<'_>, source: &str) -> bool {
+        match node.kind() {
+            "command_name" | "concatenation" => {
+                children(node).any(|piece| self.in_word(piece, source))
+            }
+            "word" | "number" => self.unquoted(text(node, source)),
+            _ => {
+                // Quoted segments and substitutions can be items in a brace
+                // group, but their contents are not delimiters of that group.
+                self.dot = false;
+                false
+            }
+        }
+    }
+
+    fn unquoted(&mut self, raw: &str) -> bool {
+        let mut bytes = raw.bytes();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    if bytes.next() == Some(b'\n') {
+                        continue;
+                    }
+                }
+                b'{' => self.groups.push(false),
+                b'}' if self.groups.pop() == Some(true) => return true,
+                b',' | b'.' if byte == b',' || self.dot => {
+                    if let Some(group) = self.groups.last_mut() {
+                        *group = true;
+                    }
+                }
+                _ => {}
+            }
+            self.dot = byte == b'.';
+        }
+        false
+    }
+}
+
 fn parameter(raw: &str) -> bool {
     name(raw)
         || !raw.is_empty()
@@ -85,6 +131,21 @@ fn parameter(raw: &str) -> bool {
 
 impl Checker<'_> {
     pub(super) fn word(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
+        if matches!(node.kind(), "command_name" | "word" | "concatenation") {
+            let raw = text(node, self.source);
+            if raw.contains('{')
+                && raw.contains('}')
+                && BraceExpansion::default().in_word(node, self.source)
+            {
+                // The resource would show the original word, not the arguments
+                // produced by the shell. Mark the command unreadable instead.
+                return None;
+            }
+        }
+        self.word_parts(node, state, local)
+    }
+
+    fn word_parts(&mut self, node: Node<'_>, state: &mut State, local: bool) -> Option<()> {
         if node.is_error() || node.is_missing() {
             return None;
         }
@@ -96,7 +157,7 @@ impl Checker<'_> {
                 for child in children(node) {
                     match child.kind() {
                         "\"" | "$" => {}
-                        _ if child.is_named() => self.word(child, state, local)?,
+                        _ if child.is_named() => self.word_parts(child, state, local)?,
                         _ => return None,
                     }
                 }
@@ -147,7 +208,7 @@ impl Checker<'_> {
                     parameter(text(child, self.source)).then_some(())?;
                     expanded = true;
                 }
-                _ if child.is_named() && expanded => self.word(child, state, local)?,
+                _ if child.is_named() && expanded => self.word_parts(child, state, local)?,
                 _ => return None,
             }
         }
