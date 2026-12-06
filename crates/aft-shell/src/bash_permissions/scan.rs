@@ -1660,7 +1660,21 @@ fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
-    let text = home(&unquote(arg), cwd);
+    let unquoted = unquote(arg);
+    // Bash expands a tilde prefix only when it is unquoted; `'~root/f'` names
+    // a folder called `~root` in the working directory.
+    let tilde_expands = unquoted_tilde_prefix(arg);
+    let expanded = if tilde_expands {
+        expand_tilde_prefix(&unquoted)
+    } else {
+        Some(unquoted)
+    };
+    let Some(text) = expanded else {
+        // The word names a directory the scanner cannot determine, so its
+        // location is unknown in the same way as a path after a dynamic cd.
+        return PathArgTarget::RelativeToUnknown;
+    };
+    let text = home(&text, cwd);
     if dynamic(&text) {
         return PathArgTarget::Dynamic;
     }
@@ -1736,6 +1750,89 @@ fn home(text: &str, cwd: Option<&Path>) -> String {
         }
         None => text,
     }
+}
+
+/// Whether the raw word starts with a tilde prefix Bash will expand: a leading
+/// `~` and, up to the first `/`, no quote, backslash or expansion character.
+fn unquoted_tilde_prefix(raw: &str) -> bool {
+    let Some(after) = raw.strip_prefix('~') else {
+        return false;
+    };
+    let prefix = &after[..after.find('/').unwrap_or(after.len())];
+    !prefix.contains(['\'', '"', '\\', '$', '`'])
+}
+
+/// Bash expands a leading `~+` to `$PWD`, `~-` to `$OLDPWD`, `~N`, `~+N` and
+/// `~-N` to directory-stack entries, and `~name` to that user's home before the
+/// command sees the word. Plain `~` and `~/` are left for `home`. `None` means
+/// the prefix names a directory the scanner cannot determine, so the caller
+/// must not treat the word as a path in the project.
+fn expand_tilde_prefix(text: &str) -> Option<String> {
+    let Some(after) = text.strip_prefix('~') else {
+        return Some(text.to_owned());
+    };
+    let (prefix, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+    let base = match prefix {
+        "" => return Some(text.to_owned()),
+        _ if prefix
+            .trim_start_matches(['+', '-'])
+            .bytes()
+            .all(|byte| byte.is_ascii_digit()) =>
+        {
+            // `~+` and `~-` read `PWD` and `OLDPWD`, which the command can set
+            // to anything (`export PWD=/etc`), and the directory-stack forms
+            // depend on earlier directory changes, including ones made before
+            // this command line. None of them follows the scan's directory.
+            return None;
+        }
+        name => user_home(name)?,
+    };
+    let mut expanded = base.into_os_string().into_string().ok()?;
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+/// The home directory the account database lists for `name`. Bash uses the
+/// same lookup; a name it cannot find here may still resolve when the command
+/// runs, so a failed lookup is unknown rather than a literal relative path.
+#[cfg(unix)]
+fn user_home(name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 16384];
+    // SAFETY: the passwd entry and byte buffer are writable for their declared
+    // sizes; the entry is read only after getpwnam_r reports a match.
+    let status = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: a successful lookup initialized the entry, and pw_dir points into
+    // the live buffer. The path is copied before the buffer is released.
+    let path = unsafe {
+        let entry = entry.assume_init();
+        if entry.pw_dir.is_null() {
+            return None;
+        }
+        PathBuf::from(std::ffi::OsStr::from_bytes(
+            std::ffi::CStr::from_ptr(entry.pw_dir).to_bytes(),
+        ))
+    };
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(not(unix))]
+fn user_home(_name: &str) -> Option<PathBuf> {
+    None
 }
 
 fn glob_prefix(text: &str) -> Option<&str> {
@@ -3253,6 +3350,49 @@ mod tests {
             expected.push((command, Some(resolve_existing(&home.join(suffix)))));
         }
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tilde_prefixes_expand_before_the_external_directory_check() {
+        // A fixed project path keeps the result independent of where the
+        // checkout lives (the system temp folder is exempt from these asks).
+        let project = Path::new("/aft-tilde-fixture/project");
+        let external = |command: &str| {
+            scan_with_project_root(command, project, project)
+                .into_iter()
+                .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+                .flat_map(|ask| ask.patterns)
+                .collect::<Vec<_>>()
+        };
+        let root_home = user_home("root").expect("the root account has a home directory");
+        let root = external("echo fixture >> ~root/.profile");
+        assert!(
+            root.iter()
+                .any(|pattern| pattern.starts_with(&*root_home.to_string_lossy())),
+            "{root:?}"
+        );
+        // A quoted tilde is a literal folder name inside the working folder.
+        for command in [
+            "touch '~root/file'",
+            "echo fixture > \"~root\"/f",
+            "echo fixture > \\~root/f",
+            "echo fixture > '~-/f'",
+        ] {
+            assert!(external(command).is_empty(), "{command}");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for command in [
+            "echo fixture > ~+/f",
+            "export PWD=/etc; echo fixture > ~+/f",
+            "echo fixture > ~-/f",
+            "echo fixture > ~2/f",
+            "echo fixture > ~+1/f",
+            "echo fixture > ~aft-no-such-user-fixture/f",
+            "touch ~-/f",
+        ] {
+            assert_unknown_cwd_ask(command, temp.path());
+        }
     }
 
     #[test]
