@@ -1076,7 +1076,13 @@ fn collect_at_store_revision(
     for ctx in &contexts {
         if observe {
             let registry = ctx.bash_background();
-            for snapshot in registry.shell_snapshots_cached(&mut facts.samples) {
+            let observed_at = now();
+            // Registries keep finished tasks much longer than the feed shows
+            // them; skip expired ones before they are redacted or sampled.
+            let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+                state::ended_retained(metadata.finished_at, observed_at)
+            };
+            for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
                 if !state::retained(&project_row(&snapshot, None), now()) {
                     continue;
                 }
