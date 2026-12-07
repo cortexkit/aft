@@ -86,10 +86,12 @@ fn module_page_documents_every_live_setting() {
             duplicate: vec![],
         }
     );
+    // A Windows checkout may give the page CRLF line endings.
+    let lf_page = page.replace("\r\n", "\n");
     for path in ["/semantic/api_key", "/search/rerank/api_key"] {
         let schema_path = format!("{}/x-ck-apply", path.replace('/', "/properties/"));
         assert_eq!(declaration.pointer(&schema_path), Some(&json!("live")));
-        let (_, section) = page.split_once(&format!("### `{path}`\n")).unwrap();
+        let (_, section) = lf_page.split_once(&format!("### `{path}`\n")).unwrap();
         let section = section.split("\n### ").next().unwrap();
         assert!(section.contains("- **When it applies:** Live for subsequent operations."));
     }
