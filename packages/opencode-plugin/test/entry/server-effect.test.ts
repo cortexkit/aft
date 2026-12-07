@@ -36,8 +36,6 @@ function testDependencies(events: string[]) {
     deliverLoadNotices: () => {},
     migrateConfigLocations: () => [],
     ensureOnnxRuntime: async () => null,
-    startLspAutoInstall: () => null,
-    pushLspPaths: async () => {},
     isOrtAutoDownloadSupported: () => true,
     resolveStorageRoot: () => {
       events.push("storage");

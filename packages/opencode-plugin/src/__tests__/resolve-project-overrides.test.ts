@@ -19,7 +19,7 @@
  *   - Always forwards the resolved `disabled_tools` and `indexes`; a config
  *     without a resolved disabled list is refused rather than defaulted.
  *   - EXCLUDES global per-process state injected at plugin init:
- *     storage_dir, _ort_dylib_dir, harness, bash_permissions, lsp_paths_extra.
+ *     storage_dir, _ort_dylib_dir, harness, bash_permissions.
  *   - Always sets `restrict_to_project_root` (defaulting to false) so the
  *     Rust side doesn't fall back to its own historical default.
  */
@@ -156,18 +156,10 @@ describe("resolveProjectOverridesForConfigure", () => {
 
   test("EXCLUDES global per-process state keys (defensive guard)", () => {
     // These fields aren't AftConfig schema fields — they're set at plugin
-    // init from process state (XDG dirs, ONNX download path, harness ID,
-    // LSP install cache). A future schema change could accidentally surface
-    // them; this test catches that.
+    // init from process state (XDG dirs, ONNX download path, harness ID).
+    // A future schema change could accidentally surface them.
     const overrides = resolveProjectOverridesForConfigure(RESOLVED);
-    const forbiddenGlobals = [
-      "storage_dir",
-      "_ort_dylib_dir",
-      "harness",
-      "bash_permissions",
-      "lsp_paths_extra",
-      "lsp_inflight_installs",
-    ];
+    const forbiddenGlobals = ["storage_dir", "_ort_dylib_dir", "harness", "bash_permissions"];
     for (const key of forbiddenGlobals) {
       expect(key in overrides).toBe(false);
     }
