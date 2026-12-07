@@ -47,6 +47,7 @@ pub fn settings_declaration() -> Value {
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
     declare(&mut schema, "", Some(&defaults::values()), "", false);
     annotate_string_choices(&mut schema);
+    annotate_backend_choices(&mut schema["properties"]);
     levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.
@@ -131,6 +132,34 @@ fn annotate_string_choices(schema: &mut Value) {
     }
 }
 
+fn annotate_backend_choices(fields: &mut Value) {
+    for (path, pointer) in [
+        ("semantic.backend", "/semantic/properties/backend"),
+        (
+            "search.rerank.backend",
+            "/search/properties/rerank/properties/backend",
+        ),
+    ] {
+        let node = fields
+            .pointer_mut(pointer)
+            .and_then(Value::as_object_mut)
+            .expect("backend setting");
+        let Some(Value::Array(values)) = node.remove("enum") else {
+            panic!("expected string choices for {path}");
+        };
+        let branches = values.into_iter().map(|value| {
+            let value = value.as_str().expect("string backend choice");
+            let title = titles::title(&format!("{path}: {value}")).expect("backend choice title");
+            let mut branch = json!({"const": value, "title": title});
+            if value == "synapse" {
+                branch["x-ck-requires"] = json!(["local-embed-rerank/v1"]);
+            }
+            branch
+        });
+        node.insert("oneOf".into(), Value::Array(branches.collect()));
+    }
+}
+
 fn setup_sections(fields: &mut Value) {
     for (feature, order, recommended) in [
         (
@@ -181,7 +210,7 @@ fn declare(
     if let Some(title) = titles::title(path) {
         node.insert("title".into(), json!(title));
     }
-    // Subconscious accepts dependency marks on named settings, not within the harness map.
+    // The settings validator rejects dependency marks inside dynamic maps such as harnesses.
     if !harness {
         annotate_dependencies(node, path);
     }
