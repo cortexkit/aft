@@ -820,7 +820,7 @@ fn inspect_tier2_reuse_skips_fresh_files_and_rescans_stale_file() {
 
 #[test]
 fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
-    use aft_engine::test_bridge::display_data::data_layer::runtime::DataCheckout;
+    use aft_engine::test_bridge::display_data::surfaces::bind_for_test;
 
     let temp = tempfile::tempdir().expect("fixture");
     let root = aft::path_identity::canonicalize_normalized(temp.path());
@@ -853,17 +853,40 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
     git(&["add", "src"]);
     git(&["commit", "-qm", "fixture"]);
     let bind = |manager: &InspectManager, path: &Path, storage: &Path| {
-        let checkout = DataCheckout::open(path, storage, None).expect("bind checkout");
-        assert!(matches!(
-            checkout.fresh_view(Duration::from_secs(30)),
-            aft_engine::test_bridge::display_data::data_layer::runtime::Fresh::Ready(_)
-        ));
+        let mut config = Config {
+            project_root: Some(path.to_path_buf()),
+            storage_dir: Some(storage.to_path_buf()),
+            ..Config::default()
+        };
+        config.indexes.trigram = true;
+        config.indexes.callgraph = true;
+        config.indexes.semantic = false;
+        let ctx = aft::context::AppContext::new(
+            Box::new(aft::parser::TreeSitterProvider::new()),
+            crate::context_storage::isolate(config),
+        )
+        .with_test_checkpoint_store();
+        ctx.set_canonical_cache_root(path.to_path_buf());
+        bind_for_test(&ctx);
+        let checkout = ctx.data_checkout().expect("bound checkout");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !checkout
+            .view()
+            .is_some_and(|view| view.status().callgraph_published)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "call graph did not publish at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         manager.bind_data_checkout(path, &checkout);
-        checkout
+        ctx
     };
     let storage = root.join("storage");
     let a_mgr = InspectManager::new();
-    let a_checkout = bind(&a_mgr, &a, &storage);
+    let a_ctx = bind(&a_mgr, &a, &storage);
     let categories = [
         InspectCategory::DeadCode,
         InspectCategory::UnusedExports,
@@ -886,7 +909,9 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
         "HEAD",
     ]);
     let b_mgr = InspectManager::new();
-    let b_checkout = bind(&b_mgr, &b, &storage);
+    let b_ctx = bind(&b_mgr, &b, &storage);
+    let a_checkout = a_ctx.data_checkout().unwrap();
+    let b_checkout = b_ctx.data_checkout().unwrap();
     assert_eq!(
         a_checkout.checkout().family_dir(),
         b_checkout.checkout().family_dir()
