@@ -182,7 +182,7 @@ describe("OpenCode V2 tool surface", () => {
       aft_safety: "fb216b0b379bdc10a59160ecc19c8e4c20877a5941d81619f8754dc80766acdc",
       glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
       grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
-      shell: "040121f576f8eb41ba6f445f59be3bcb59db21acd22334a6268be2126c5debc4",
+      shell: "7210b8872c8db38d9b0b851f583defce8589cf9519393b39e705a00201ea6d73",
     });
   });
 

@@ -1,6 +1,6 @@
 {
-  "generation": "9ae52d83457bc9d98c344b721363d0f9f0524a9f8c6edb71c5c008c94c73e08e",
-  "catalog_digest": "9ae52d83457bc9d98c344b721363d0f9f0524a9f8c6edb71c5c008c94c73e08e",
+  "generation": "628bad9f0540ed6f972dfd84e35d936bb1f8f019f63f19db1db763b0aa945234",
+  "catalog_digest": "628bad9f0540ed6f972dfd84e35d936bb1f8f019f63f19db1db763b0aa945234",
   "tools": [
     {
       "remote": true,
@@ -43,7 +43,7 @@
             "type": "string"
           },
           "description": {
-            "description": "Human-readable description shown in UI (5-10 words)",
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
             "type": "string"
           },
           "wait": {
