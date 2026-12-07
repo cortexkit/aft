@@ -5,7 +5,7 @@
 //! flat [`Config`]. It intentionally performs no IO; callers supply the already
 //! read config documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use serde::de;
@@ -7029,7 +7029,7 @@ mod tests {
         );
         assert_eq!(
             config.lsp_install_disabled,
-            HashSet::from(["typescript".into()])
+            std::collections::HashSet::from(["typescript".into()])
         );
         assert!(config.disabled_lsp.contains("python"));
 
