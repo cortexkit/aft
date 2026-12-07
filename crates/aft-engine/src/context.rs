@@ -2042,6 +2042,7 @@ pub struct App {
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
     active_watchers: AtomicUsize,
@@ -2064,6 +2065,7 @@ impl App {
         Self {
             db: parking_lot::Mutex::new(None),
             subc_connection_file: parking_lot::RwLock::new(None),
+            provider_vault: std::sync::OnceLock::new(),
             route_delivery_sessions: Arc::default(),
             lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
             active_watchers: AtomicUsize::new(0),
@@ -2078,19 +2080,6 @@ impl App {
             #[cfg(any(test, feature = "test-support"))]
             test_storage: crate::test_storage::storage_for_context(),
         }
-    }
-
-    /// Create the shared process `App` handle required by the actor split.
-    pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
-        Arc::new(Self::new(provider_factory))
-    }
-
-    pub fn default_shared() -> Arc<Self> {
-        Self::shared(default_language_provider_factory)
-    }
-
-    pub fn create_provider(&self) -> Box<dyn LanguageProvider> {
-        (self.provider_factory)()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2973,6 +2962,7 @@ impl AppContext {
         #[cfg(any(test, feature = "test-support"))]
         let config = app.isolate_test_config(config);
         let mut config = config;
+        config.attach_provider_vault(app.provider_vault.get());
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -5874,6 +5864,7 @@ impl AppContext {
                 return None;
             };
             let mut next = next;
+            next.attach_provider_vault(self.app.provider_vault.get());
             next.aft_search_registered = next.tool_registered("aft_search");
             #[cfg(any(test, feature = "test-support"))]
             let next = self.app.isolate_test_config(next);

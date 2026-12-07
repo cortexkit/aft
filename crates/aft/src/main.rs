@@ -3427,6 +3427,7 @@ mod deferred_semantic_search_tests {
                         model: "test-embedding".to_string(),
                         base_url: Some(base_url),
                         api_key_env: None,
+                        api_key: None,
                         query_timeout_ms: 3_000,
                         ..SemanticBackendConfig::default()
                     },

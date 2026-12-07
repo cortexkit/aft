@@ -152,6 +152,8 @@ pub mod progress_sender;
 pub mod project_content;
 pub mod project_walk;
 pub mod protocol;
+#[doc(hidden)]
+pub mod provider_vault;
 pub mod pty_render;
 pub mod query_shape;
 pub mod read_policy;

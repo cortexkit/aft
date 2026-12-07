@@ -19,6 +19,85 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
     assert!(validate_user(&tuple.effective).is_ok());
 }
 
+#[test]
+fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
+    use ::subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    let review = |layer, document| {
+        schema.review_tuple(
+            &[LayerValue::new(layer, document)],
+            &ValidationContext::default(),
+        )
+    };
+    let reference = json!({
+        "semantic": {"api_key": "{vault:apikey:embed}"},
+        "search": {"rerank": {"api_key": "{vault:apikey:rank}"}}
+    });
+    let user = review(Layer::User, reference.clone()).unwrap();
+    assert_eq!(
+        user.effective.pointer("/semantic/api_key"),
+        reference.pointer("/semantic/api_key")
+    );
+    assert_eq!(
+        user.effective.pointer("/search/rerank/api_key"),
+        reference.pointer("/search/rerank/api_key")
+    );
+    assert!(validate_user(&user.effective).is_ok());
+
+    let project = ValidationContext::new("aft", Some("test-root".into()));
+    assert!(schema
+        .validate_layer(Layer::Project, &json!({"format_on_edit": true}), &project)
+        .is_ok());
+    for (document, path) in [
+        (
+            json!({"semantic": reference["semantic"]}),
+            "/semantic/api_key",
+        ),
+        (
+            json!({"search": reference["search"]}),
+            "/search/rerank/api_key",
+        ),
+    ] {
+        let refusal = schema
+            .validate_layer(Layer::Project, &document, &project)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::LayerForbidden);
+        assert_eq!(refusal.path, path);
+    }
+
+    let literal = json!({"semantic": {"api_key": "canary-literal-api-key"}});
+    assert!(validate_user(&literal).is_err());
+    let refusal = schema
+        .validate_layer(Layer::User, &literal, &ValidationContext::default())
+        .unwrap_err();
+    assert_eq!(refusal.path, "/semantic/api_key");
+    assert!(!format!("{refusal:?}").contains("canary-literal-api-key"));
+}
+
+#[test]
+fn settings_do_not_send_a_new_credential_to_the_old_embedding_endpoint() {
+    let make_config = |endpoint, credential| {
+        resolve_daemon_user_tier(
+            &validate_user(&json!({"semantic": {
+                "backend": "openai_compatible", "base_url": endpoint, "api_key": credential,
+            }}))
+            .unwrap(),
+        )
+        .config
+    };
+    let initial = make_config("https://embed.one/v1", "{vault:apikey:one}");
+    let rotated = make_config("https://embed.one/v1", "{vault:apikey:one-renewed}");
+    let relocated = make_config("https://embed.two/v1", "{vault:apikey:two}");
+    let live = crate::config_live::apply_live_config(&initial, &rotated, &initial);
+    assert!(live.applied.contains(&"semantic.api_key"));
+    assert_eq!(live.next.semantic.api_key, rotated.semantic.api_key);
+    let deferred = crate::config_live::apply_live_config(&initial, &relocated, &initial);
+    assert!(deferred.deferred.contains(&"semantic.api_key"));
+    assert_eq!(deferred.next.semantic.api_key, initial.semantic.api_key);
+    assert_eq!(deferred.next.semantic.base_url, initial.semantic.base_url);
+}
+
 macro_rules! golden {
     ($name:literal) => {
         include_str!(concat!(

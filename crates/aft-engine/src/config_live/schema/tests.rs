@@ -116,12 +116,14 @@ fn config_settings_named_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [14, 73, 33]);
+    assert_eq!(counts, [14, 75, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
         ("indexes/properties/semantic", "simple"),
         ("shell/properties/env_provider", "advanced"),
+        ("semantic/properties/api_key", "advanced"),
+        ("search/properties/rerank/properties/api_key", "advanced"),
         ("lsp/properties/auto_install", "advanced"),
         ("lsp/properties/grace_days", "expert"),
         ("lsp/properties/versions", "expert"),

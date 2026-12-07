@@ -1085,15 +1085,15 @@ search outside the session's root is denied.
 
 #### Embedding backends
 
-`aft_search` supports three embedding backends. Set them under the `semantic` block in your
+Set the embedding backend under the `semantic` block in your
 **user-level** AFT config (`~/.config/cortexkit/aft.jsonc`).
 
-> **Trust boundary:** `backend`, `base_url`, and `api_key_env` are user-only. Project-level
+> **Trust boundary:** `backend`, `base_url`, `api_key`, and `api_key_env` are user-only. Project-level
 > `aft.jsonc` files cannot inject these — a hostile repository cannot point your embeddings
 > at an attacker-controlled endpoint or steal your API keys. Project config can still tune
 > `model`, `timeout_ms`, and `max_batch_size`.
 
-**1. `fastembed` (default)** — local ONNX Runtime, no network, no API key. Uses
+**1. `fastembed` (standalone default)** — local ONNX Runtime, no network, no API key. Uses
 `all-MiniLM-L6-v2` (384 dims, ~22MB downloaded on first use). Works fully offline.
 
 ```jsonc
@@ -1113,15 +1113,17 @@ OpenAI, Together, Voyage, Anyscale, Fireworks, vLLM, LM Studio, etc.
     "backend": "openai_compatible",
     "model": "text-embedding-3-small",
     "base_url": "https://api.openai.com/v1",
-    "api_key_env": "OPENAI_API_KEY",   // env var name, not the key itself
+    "api_key": "{vault:apikey:openai}", // vault reference, not the key itself
     "timeout_ms": 25000,                // optional, default 25000
     "max_batch_size": 64                // optional, default 64
   }
 }
 ```
 
-The plugin reads the API key from the environment variable named in `api_key_env` at request
-time. The key itself is never stored in config or logs.
+On the CortexKit stack, store the key in the vault and grant AFT read access to that credential.
+AFT reads ahead and refreshes the key every five minutes; if it has no usable key, search falls
+back to word matches. Use `"api_key_env": "OPENAI_API_KEY"` instead in standalone OpenCode or Pi,
+where the vault is not available. Do not paste a literal key into `api_key`.
 
 **3. `ollama`** — self-hosted Ollama at its `/api/embeddings` endpoint. No API key required.
 
@@ -1136,13 +1138,16 @@ time. The key itself is never stored in config or logs.
 }
 ```
 
+**4. `synapse` (CortexKit default)** — Local AI Engine over the CortexKit daemon, no API key.
+
 **Choosing a backend:**
 
 | backend | when |
 |---|---|
-| `fastembed` | Default. Offline, free, zero setup beyond ONNX Runtime. Lower recall than larger models but good enough for most code search. |
+| `fastembed` | Standalone default. Offline, free, zero setup beyond ONNX Runtime. Lower recall than larger models but good enough for most code search. |
 | `openai_compatible` | You want higher recall (1536/3072-dim models), already pay for an embeddings API, or your repo is large enough that local CPU embedding is too slow. |
 | `ollama` | You want a local self-hosted model larger than `all-MiniLM-L6-v2` without paying per-token. |
+| `synapse` | CortexKit default. Use Local AI Engine's served embedding model. |
 
 **Switching backends rebuilds the index.** AFT stores a fingerprint
 (`backend`, `model`, `base_url`, `dimension`, plus an internal `chunking_version` for the
@@ -1155,8 +1160,7 @@ mean hundreds of API calls and a few minutes of wall-clock time. `aft_search` re
 the OpenCode TUI sidebar. **First launch on AFT v0.23+** triggers a one-time rebuild
 because `chunking_version` bumped to add file-summary chunks.
 
-Switching API keys (rotating `OPENAI_API_KEY` without changing `api_key_env`) does **not**
-trigger a rebuild — the key isn't part of the fingerprint.
+Rotating an API key does **not** trigger a rebuild — the key isn't part of the fingerprint.
 
 **Constraints:**
 - `base_url` must be `http://` or `https://`.
