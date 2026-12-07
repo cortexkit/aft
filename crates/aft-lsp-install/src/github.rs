@@ -410,6 +410,7 @@ impl GithubInstaller {
             }
         }
         let mut releases = self.release_list(repo, cancelled).await?;
+        check_cancel(cancelled)?;
         let now = (options.now)();
         let pick = pick_github_release(&releases, now, options.grace_days).map_err(invalid)?;
         let blocked = pick.blocked_by_grace;
@@ -422,7 +423,11 @@ impl GithubInstaller {
         if let Some(release) = &target {
             strip_tag_v(&release.tag).ok_or_else(|| invalid("unsafe GitHub release tag"))?;
         }
-        let check = VersionCheck::github(now, target.as_ref().map(|release| release.tag.as_str()));
+        let check = VersionCheck::github(
+            now,
+            target.as_ref().map(|release| release.tag.as_str()),
+            options.grace_days,
+        );
         check.write(check_path)?;
         Ok((
             target,

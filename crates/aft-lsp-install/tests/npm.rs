@@ -386,7 +386,10 @@ async fn npm_failed_registry_probe_does_not_write_and_keeps_legacy_install() {
         NpmOutcome::Installed { .. }
     ));
     let version_path = validator.paths().version_check(PKG);
-    let legacy = VersionCheck::github(now(), Some(PIN));
+    let legacy = VersionCheck {
+        grace_days: None,
+        ..VersionCheck::npm(now(), Some(PIN), 7)
+    };
     legacy.write(&version_path).unwrap();
     let old = fs::read(&version_path).unwrap();
     let installer = installer(&fixture, vec![real]);

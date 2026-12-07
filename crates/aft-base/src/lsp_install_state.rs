@@ -21,6 +21,7 @@ pub struct InstallerSnapshot {
     pub folders: Vec<PathBuf>,
     pub folders_epoch: u64,
     pub auto_install_binaries: HashSet<String>,
+    pub disabled_install_binaries: HashSet<String>,
     pub inflight_by_root: HashMap<PathBuf, HashSet<String>>,
 }
 
@@ -175,6 +176,7 @@ impl InstallerStateWriter {
             next.folders != current.folders || draft.folder_digests != state.folder_digests;
         if folders_changed
             || next.auto_install_binaries != current.auto_install_binaries
+            || next.disabled_install_binaries != current.disabled_install_binaries
             || next.inflight_by_root != current.inflight_by_root
         {
             next.revision = current.revision + 1;

@@ -563,7 +563,7 @@ async fn fresh_cached_tag_is_tried_before_list_and_only_successful_lists_write_a
     let mut fixture = Fixture::new().await;
     let cache = Cache::new();
     let check_path = cache.paths.version_check(REPO);
-    let prior = VersionCheck::github(now() - chrono::TimeDelta::days(1), Some("v1"));
+    let prior = VersionCheck::github(now() - chrono::TimeDelta::days(1), Some("v1"), 7);
     prior.write(&check_path).unwrap();
     let attempt = start(&fixture, &cache, None);
     fixture.next(TAG).await.respond(Reply::missing());
@@ -600,7 +600,7 @@ async fn fresh_cached_tag_is_tried_before_list_and_only_successful_lists_write_a
     );
     assert_eq!(
         VersionCheck::read(&check_path),
-        Some(VersionCheck::github(now(), Some("v2")))
+        Some(VersionCheck::github(now(), Some("v2"), 7))
     );
     fixture.assert_no_request();
 }

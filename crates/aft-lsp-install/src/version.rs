@@ -106,18 +106,18 @@ fn optional_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64
 
 impl VersionCheck {
     pub fn npm(now: DateTime<Utc>, version: Option<&str>, grace_days: u64) -> Self {
-        Self::new(now, version, Some(grace_days))
+        Self::new(now, version, grace_days)
     }
 
-    pub fn github(now: DateTime<Utc>, tag: Option<&str>) -> Self {
-        Self::new(now, tag, None)
+    pub fn github(now: DateTime<Utc>, tag: Option<&str>, grace_days: u64) -> Self {
+        Self::new(now, tag, grace_days)
     }
 
-    fn new(now: DateTime<Utc>, target: Option<&str>, grace_days: Option<u64>) -> Self {
+    fn new(now: DateTime<Utc>, target: Option<&str>, grace_days: u64) -> Self {
         Self {
             last_checked: now.to_rfc3339_opts(SecondsFormat::Millis, true),
             latest_eligible: target.map(str::to_owned),
-            grace_days,
+            grace_days: Some(grace_days),
         }
     }
 
@@ -152,6 +152,9 @@ impl VersionCheck {
     }
 
     pub fn github_cached_tag(&self, now: DateTime<Utc>, grace_days: u64) -> Option<&str> {
+        if self.grace_days != Some(grace_days) {
+            return None;
+        }
         self.latest_eligible
             .as_deref()
             .filter(|tag| is_safe_version(tag) && now < self.recheck_at(now, grace_days))
@@ -484,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn version_checks_preserve_disk_format_and_require_matching_npm_grace() {
+    fn version_checks_require_matching_grace_for_npm_and_github() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".aft-version-check");
         let npm_check = VersionCheck::npm(now(), Some("1.2.3"), 1);
@@ -513,16 +516,17 @@ mod tests {
         );
         assert_eq!(npm_check.npm_probe_fallback(spec, 1), Some("1.2.3"));
 
-        let github_check = VersionCheck::github(now(), Some("v1.2.3"));
+        let github_check = VersionCheck::github(now(), Some("v1.2.3"), 7);
         github_check.write(&path).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
             json!({
-                "last_checked":"2026-03-20T12:00:00.000Z", "latest_eligible":"v1.2.3"
+                "last_checked":"2026-03-20T12:00:00.000Z", "latest_eligible":"v1.2.3", "graceDays":7
             })
         );
         let from_disk = VersionCheck::read(&path).unwrap();
         assert_eq!(from_disk.github_cached_tag(now(), 7), Some("v1.2.3"));
+        assert_eq!(from_disk.github_cached_tag(now(), 14), None);
         assert_eq!(
             from_disk.github_cached_tag(now() - TimeDelta::days(1), 7),
             None
@@ -531,10 +535,15 @@ mod tests {
             from_disk.github_cached_tag(now() + TimeDelta::days(7), 7),
             None
         );
+        let legacy = VersionCheck {
+            grace_days: None,
+            ..from_disk
+        };
+        assert_eq!(legacy.github_cached_tag(now(), 7), None);
         assert_eq!(
-            npm_target(spec, None, Some(&from_disk), now(), 7),
+            npm_target(spec, None, Some(&legacy), now(), 7),
             Ok(NpmTarget::Probe)
         );
-        assert_eq!(from_disk.prior_npm_decision(spec), Some("v1.2.3"));
+        assert_eq!(legacy.prior_npm_decision(spec), Some("v1.2.3"));
     }
 }

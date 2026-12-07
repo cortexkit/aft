@@ -68,7 +68,7 @@ impl ConfigureWarningWork {
         }
         boundary(WarningBoundary::ResolvingLsp);
         let mut held = HashMap::new();
-        for warning in lsp.warnings_matching(&self.config, &snapshot, |_| true) {
+        for warning in lsp.warnings_matching(&self.config, &snapshot, false, |_| true) {
             let binary = binary(&warning);
             if is_inflight(&snapshot, &self.installer_root, binary) {
                 held.insert(binary.to_owned(), warning);
@@ -140,8 +140,10 @@ impl HeldWarnings {
                 // Resolution can touch the filesystem. Only that short check
                 // uses a blocking thread; the install wait itself is async.
                 let Ok((settled, missing)) = tokio::task::spawn_blocking(move || {
-                    let missing = candidates
-                        .warnings_matching(&config, &snapshot, |binary| settled.contains(binary));
+                    let missing =
+                        candidates.warnings_matching(&config, &snapshot, true, |binary| {
+                            settled.contains(binary)
+                        });
                     (settled, missing)
                 })
                 .await

@@ -116,9 +116,9 @@ struct Pass {
     generation: u64,
 }
 
-struct Install {
-    cancel: Cancel,
-    generation: u64,
+enum Finishing {
+    Validate,
+    Restart,
 }
 
 struct Probe {
@@ -141,7 +141,7 @@ struct LeaseRetry {
 
 enum Event {
     Validated(&'static ServerSpec, u64, io::Result<CacheStatus>),
-    Installed(&'static ServerSpec, u64, Outcome),
+    Installed(&'static ServerSpec, Outcome),
 }
 
 struct Coordinator {
@@ -168,8 +168,8 @@ struct Coordinator {
     lease_retry: Option<LeaseRetry>,
     probes: HashMap<Server, Probe>,
     busy: HashMap<Server, Busy>,
-    installing: HashMap<Server, Install>,
-    finishing: HashMap<Server, u64>,
+    installing: HashMap<Server, Cancel>,
+    finishing: HashMap<Server, Finishing>,
     quarantined: HashSet<Server>,
     attempts: Attempts,
     // Do not loop on a due result, a lock timeout, or a cache that disappears
@@ -194,7 +194,15 @@ impl Coordinator {
         if settings == self.settings {
             return;
         }
-        *self.generation.lock() += 1;
+        {
+            let mut generation = self.generation.lock();
+            for spec in ordered().filter(|spec| !settings.keeps_install(spec, &self.settings)) {
+                if let Some(cancel) = self.installing.get(spec.id) {
+                    cancel.request();
+                }
+            }
+            *generation += 1;
+        }
         self.settings = settings;
         self.attempts = Attempts::default();
         self.attempted.clear();
@@ -250,13 +258,13 @@ impl Coordinator {
             // Until the walk returns this root may still need a running job.
             return;
         }
-        for (&server, install) in &self.installing {
+        for (&server, cancel) in &self.installing {
             if !self
                 .roots
                 .values()
                 .any(|root| root.relevant.contains(server))
             {
-                install.cancel.request();
+                cancel.request();
             }
         }
     }
@@ -331,9 +339,7 @@ impl Coordinator {
     fn complete(&mut self, event: Event) {
         match event {
             Event::Validated(spec, generation, status) => self.validated(spec, generation, status),
-            Event::Installed(spec, generation, outcome) => {
-                self.installed(spec, generation, outcome)
-            }
+            Event::Installed(spec, outcome) => self.installed(spec, outcome),
         }
     }
 
@@ -354,7 +360,9 @@ impl Coordinator {
             }
             return;
         }
-        self.finishing.remove(spec.id);
+        if matches!(self.finishing.get(spec.id), Some(Finishing::Validate)) {
+            self.finishing.remove(spec.id);
+        }
         let is_busy = matches!(status, Ok(CacheStatus::Busy));
         let hit = match status {
             Ok(CacheStatus::Hit(install)) => Some(install),
@@ -397,24 +405,41 @@ impl Coordinator {
         }
     }
 
-    fn installed(&mut self, spec: &'static ServerSpec, generation: u64, outcome: Outcome) {
-        self.installing.remove(spec.id);
+    fn installed(&mut self, spec: &'static ServerSpec, outcome: Outcome) {
+        // The task returns only after releasing its package lock and cleaning
+        // up staging. Until then `installing` prevents a replacement from starting.
+        let cancel = self
+            .installing
+            .remove(spec.id)
+            .expect("one install per server");
+        let outcome =
+            if cancel.requested() && !matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
+                Outcome::Cancelled
+            } else {
+                outcome
+            };
         outcome.log(spec.id);
         if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
             self.quarantined.insert(spec.id);
             self.publication.validated(spec.id, None);
             return;
         }
-        if generation == *self.generation.lock() {
-            self.attempts.record(spec.id, &outcome, (self.clock)());
-            if !matches!(outcome, Outcome::Cancelled) {
+        self.attempts.record(spec.id, &outcome, (self.clock)());
+        let cancelled = matches!(outcome, Outcome::Cancelled);
+        let finishing = if cancelled && self.auto() && self.settings.enabled(spec) {
+            // A still-eligible replacement may need a new pass and cache
+            // scan. Don't settle held warnings in between the two attempts.
+            Finishing::Restart
+        } else {
+            if !cancelled {
                 self.attempted.insert(spec.id);
             }
-        }
+            Finishing::Validate
+        };
         if !self.roots.is_empty() {
             // The cache probe, not the installer exit status, determines whether
             // readers have a usable binary after the attempt.
-            self.finishing.insert(spec.id, generation);
+            self.finishing.insert(spec.id, finishing);
             self.probe(spec, false, false);
         }
     }
@@ -521,12 +546,14 @@ impl Coordinator {
             }
         } else if !self.roots.values().any(|root| root.discovery_pending) {
             self.lease_retry = None;
+            self.finishing
+                .retain(|_, finish| matches!(finish, Finishing::Validate));
             if self.installing.is_empty() && self.finishing.is_empty() {
                 self.pass = None;
             }
         }
 
-        self.publish_inflight(generation);
+        self.publish_inflight();
 
         // A ticket waits for its non-busy scan, not for background polls or
         // an install's post-completion validation unless its scan joined it.
@@ -543,7 +570,7 @@ impl Coordinator {
         }
     }
 
-    fn publish_inflight(&self, generation: u64) {
+    fn publish_inflight(&self) {
         let inflight = self
             .roots
             .iter()
@@ -554,12 +581,14 @@ impl Coordinator {
                     .filter(|spec| {
                         root.relevant.contains(spec.id)
                             && (self.busy.contains_key(spec.id)
-                                || (self.auto()
-                                    && self.settings.enabled(spec)
-                                    && (self.installing.get(spec.id).is_some_and(|install| {
-                                        install.generation == generation
-                                            && !install.cancel.requested()
-                                    }) || self.finishing.get(spec.id) == Some(&generation))))
+                                || self.installing.contains_key(spec.id)
+                                || match self.finishing.get(spec.id) {
+                                    Some(Finishing::Validate) => true,
+                                    Some(Finishing::Restart) => {
+                                        self.auto() && self.settings.enabled(spec)
+                                    }
+                                    None => false,
+                                })
                     })
                     .map(|spec| spec.binary.to_owned())
                     .collect();
@@ -611,16 +640,11 @@ impl Coordinator {
         let current = Arc::clone(&self.generation);
         let publication = Arc::clone(&self.publication);
         let cancel = Cancel::default();
-        self.installing.insert(
-            spec.id,
-            Install {
-                cancel: cancel.clone(),
-                generation,
-            },
-        );
+        self.finishing.remove(spec.id);
+        self.installing.insert(spec.id, cancel.clone());
         // The installer can withdraw a folder as soon as it starts. Readers
         // must already see which roots scheduled that work.
-        self.publish_inflight(generation);
+        self.publish_inflight();
         self.tasks.spawn(async move {
             let now = || clock();
             let cancelled = move || cancel.requested();
@@ -666,7 +690,7 @@ impl Coordinator {
                         .map(Outcome::from)
                 }
             };
-            Event::Installed(spec, generation, outcome.unwrap_or_else(Outcome::from))
+            Event::Installed(spec, outcome.unwrap_or_else(Outcome::from))
         });
     }
 
@@ -676,7 +700,6 @@ impl Coordinator {
         for cancel in self
             .installing
             .values()
-            .map(|install| &install.cancel)
             .chain(self.probes.values().map(|probe| &probe.cancel))
         {
             cancel.request();
@@ -687,7 +710,7 @@ impl Coordinator {
         // Do not abort install tasks: their process and file cleanup must
         // finish before the pass lease and the runtime are dropped.
         while let Some(joined) = self.tasks.join_next().await {
-            if let Ok(Event::Installed(spec, _, outcome)) = joined {
+            if let Ok(Event::Installed(spec, outcome)) = joined {
                 if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
                     self.publication.validated(spec.id, None);
                 }

@@ -1686,7 +1686,7 @@ impl LspWarningCandidates {
 
     #[cfg(test)]
     fn warnings(&self, root: &Path, config: &Config, installer: &InstallerSnapshot) -> Vec<Value> {
-        self.warnings_matching(config, installer, |binary| {
+        self.warnings_matching(config, installer, false, |binary| {
             !installer_warnings::is_inflight(installer, root, binary)
         })
     }
@@ -1695,6 +1695,7 @@ impl LspWarningCandidates {
         &self,
         config: &Config,
         installer: &InstallerSnapshot,
+        held: bool,
         include: impl Fn(&str) -> bool,
     ) -> Vec<Value> {
         let mut warnings = Vec::new();
@@ -1709,10 +1710,14 @@ impl LspWarningCandidates {
         };
 
         for ((_, binary), workspaces) in &self.builtins {
-            if !installer.auto_install_binaries.contains(binary)
-                || !include(binary)
-                || warned_binaries.contains(binary)
-            {
+            // Turning auto-install off ends the wait, but doesn't erase a
+            // warning we already held. Disabling the server does erase it.
+            let eligible = if held {
+                !installer.disabled_install_binaries.contains(binary)
+            } else {
+                installer.auto_install_binaries.contains(binary)
+            };
+            if !eligible || !include(binary) || warned_binaries.contains(binary) {
                 continue;
             }
 

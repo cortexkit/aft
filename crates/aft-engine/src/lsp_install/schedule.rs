@@ -50,6 +50,16 @@ impl Settings {
             .filter(|pin| !pin.is_empty())
     }
 
+    pub fn keeps_install(&self, spec: &ServerSpec, previous: &Self) -> bool {
+        let pin = self.pin(spec);
+        self.auto
+            && self.enabled(spec)
+            && pin == previous.pin(spec)
+            // Pinned installs bypass the grace window. An unpinned install
+            // must select its target again when the cutoff policy changes.
+            && (pin.is_some() || self.grace_days == previous.grace_days)
+    }
+
     fn allows(&self, spec: &ServerSpec, install: &ValidatedInstall) -> bool {
         match spec.source {
             InstallSource::Npm(npm) => {
@@ -131,10 +141,19 @@ impl Publication {
         self.publish_folders(&folders);
         let mut draft = self.writer.draft();
         draft.snapshot.auto_install_binaries = if settings.auto {
-            SERVERS.iter().map(|spec| spec.binary.to_owned()).collect()
+            SERVERS
+                .iter()
+                .filter(|spec| settings.enabled(spec))
+                .map(|spec| spec.binary.to_owned())
+                .collect()
         } else {
             HashSet::new()
         };
+        draft.snapshot.disabled_install_binaries = SERVERS
+            .iter()
+            .filter(|spec| !settings.enabled(spec))
+            .map(|spec| spec.binary.to_owned())
+            .collect();
         assert!(self.writer.publish(draft));
     }
 

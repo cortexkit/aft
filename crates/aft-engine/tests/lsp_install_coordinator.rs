@@ -447,9 +447,9 @@ mod unix {
         let install = TexlabDownload::pinned().await;
         let state = install.coordinator.handle();
         let generation = pass_counts(&install.coordinator).0;
-        install
-            .coordinator
-            .settings(2, &config(&[(REPO, "v1"), (NPM, "2.0.0")]));
+        let mut settings = config(&[(REPO, "v1"), (NPM, "2.0.0")]);
+        settings.lsp_grace_days += 1;
+        install.coordinator.settings(2, &settings);
         assert_eq!(pass_counts(&install.coordinator).0, generation + 1);
         assert!(state.snapshot().inflight_by_root[&install.root].contains(TEXLAB));
 
@@ -462,7 +462,10 @@ mod unix {
     async fn app_installer_replacement_waits_for_cancelled_download_cleanup() {
         let mut install = TexlabDownload::pinned().await;
         let state = install.coordinator.handle();
+        let generation = pass_counts(&install.coordinator).0;
         install.coordinator.settings(2, &config(&[(REPO, "v2")]));
+        assert_eq!(pass_counts(&install.coordinator).0, generation + 1);
+        assert!(state.snapshot().inflight_by_root[&install.root].contains(TEXLAB));
 
         let next = install.fixture.next(TEXLAB_V2).await;
         install.assert_no_payload();
