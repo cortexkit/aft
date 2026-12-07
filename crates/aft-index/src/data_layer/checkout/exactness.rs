@@ -585,6 +585,16 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                     "restart lost the publication; refusing a cold-build substitute".into(),
                 );
             }
+            let published_state_number = || {
+                let view = checkout.view().ok_or("no published view")?;
+                view.published
+                    ._snapshot
+                    .manifest()
+                    .checkout(checkout.checkout)
+                    .map(|state| state.number)
+                    .ok_or("no published checkout state")
+            };
+            let before = published_state_number()?;
             let changes: Vec<String> = serde_json::from_slice(&std::fs::read(
                 args.get(8).ok_or("refresh requires changes JSON")?,
             )?)?;
@@ -612,9 +622,12 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                 &out.join("prepublish-health.json"),
                 &json!({"stored_slices_failures": []}),
             )?;
-            checkout
-                .publish_changes()?
-                .ok_or("refresh did not publish a delta")?;
+            let published_delta = checkout.publish_changes()?.is_some();
+            // A kept-graph restore publishes during refresh and leaves no
+            // delta pending. Require a newer saved state for this checkout.
+            if !published_delta && (mode != "step-refresh" || published_state_number()? <= before) {
+                return Err("refresh did not publish a delta".into());
+            }
             if let Some(sites_resolved) = incremental {
                 println!("EXACTNESS incremental refresh published: {sites_resolved} site files");
             }
@@ -704,16 +717,15 @@ mod tests {
                 ],
                 &StepOnly,
             )
-            .unwrap();
         };
         let source = root.join("main.ts");
         let a = "export function alpha() {}\nalpha();\n";
         std::fs::write(&source, a).unwrap();
-        step("step-cold", "a");
+        step("step-cold", "a").unwrap();
         std::fs::write(&source, "export function beta() {}\nbeta();\n").unwrap();
-        step("step-cold", "b");
+        step("step-cold", "b").unwrap();
         std::fs::write(&source, a).unwrap();
-        step("step-refresh", "back");
+        step("step-refresh", "back").unwrap();
 
         let result: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("back/step.json")).unwrap())
@@ -722,6 +734,11 @@ mod tests {
             result["refresh"],
             json!({"cold_build": false, "changed_paths": 0, "resolved": 0, "sites_resolved": 0})
         );
+
+        save(&changes, &json!([])).unwrap();
+        let error = step("step-refresh", "unchanged").unwrap_err();
+        assert_eq!(error.to_string(), "refresh did not publish a delta");
+        assert!(!dir.path().join("unchanged/step.json").exists());
     }
 
     #[test]

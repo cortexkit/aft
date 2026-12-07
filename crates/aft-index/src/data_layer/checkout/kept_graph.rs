@@ -271,28 +271,22 @@ impl Checkout {
     }
 }
 
-/// A graph record key is determined by the content and the language assigned
-/// to the path. A path with no language has no such record: an unread file, for
-/// example, may have a stat-derived key that changes when Git recreates it.
-/// Text and path membership still come from the live checkout in the commit.
+/// Resolution depends on path membership and symlink targets even for paths
+/// with no language. A content-only change to a path with no language, such as
+/// a new stat-derived key for an unread file, needs no resolution refresh.
 fn differing<'a>(
     before: &'a CheckoutState,
     after: &'a CheckoutState,
 ) -> impl Iterator<Item = &'a [u8]> {
-    let mut before = before
-        .paths()
-        .iter()
-        .filter(|record| !record.language.is_empty())
-        .peekable();
-    let mut after = after
-        .paths()
-        .iter()
-        .filter(|record| !record.language.is_empty())
-        .peekable();
+    let mut before = before.paths().iter().peekable();
+    let mut after = after.paths().iter().peekable();
     std::iter::from_fn(move || loop {
         match (before.peek(), after.peek()) {
             (Some(a), Some(b)) if a.path == b.path => {
-                let changed = a.content != b.content || a.language != b.language;
+                let changed = a.kind != b.kind
+                    || a.link != b.link
+                    || a.language != b.language
+                    || (!a.language.is_empty() && a.content != b.content);
                 let path = &before.next().unwrap().path;
                 let _ = after.next();
                 if changed {
