@@ -63,22 +63,27 @@ mod tests {
             a_warnings.outcome(a, "clangd", &Outcome::Success(None));
             a_warnings.outcome(a, "clangd", &download);
         });
-        assert_eq!(
-            lines,
-            [
-                r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
-                r#"WARN [lsp] install failed server=clangd root="/project/b" reason="download failed: HTTP 502""#,
-                r#"WARN [lsp] install failed server=texlab root="/project/a" reason="download failed: HTTP 502""#,
-                r#"WARN [lsp] install failed server=python root="/project/a" reason="npm install exited with status 1""#,
-                r#"WARN [lsp] install skipped server=vue root="/project/a" reason="npm not found""#,
-                r#"WARN [lsp] install failed server=svelte root="/project/a" reason="could not confirm npm process termination""#,
-                r#"WARN [lsp] install skipped server=astro root="/project/a" reason="install lock contended""#,
-                r#"WARN [lsp] install skipped server=biome root="/project/a" reason="install lock held by another process for 10 minutes""#,
-                r#"WARN [lsp] install skipped server=clangd root="/project/a" reason="all releases are within the 7-day grace window""#,
-                r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
-                r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
-            ]
-        );
+        // The log shows each root the way AFT displays paths, which on Windows
+        // uses backslashes; build the expected text the same way.
+        let shown = |path: &Path| format!("{:?}", normalize_path(path).to_string_lossy());
+        let expected = [
+            r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
+            r#"WARN [lsp] install failed server=clangd root="/project/b" reason="download failed: HTTP 502""#,
+            r#"WARN [lsp] install failed server=texlab root="/project/a" reason="download failed: HTTP 502""#,
+            r#"WARN [lsp] install failed server=python root="/project/a" reason="npm install exited with status 1""#,
+            r#"WARN [lsp] install skipped server=vue root="/project/a" reason="npm not found""#,
+            r#"WARN [lsp] install failed server=svelte root="/project/a" reason="could not confirm npm process termination""#,
+            r#"WARN [lsp] install skipped server=astro root="/project/a" reason="install lock contended""#,
+            r#"WARN [lsp] install skipped server=biome root="/project/a" reason="install lock held by another process for 10 minutes""#,
+            r#"WARN [lsp] install skipped server=clangd root="/project/a" reason="all releases are within the 7-day grace window""#,
+            r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
+            r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
+        ]
+        .map(|line| {
+            line.replace(r#""/project/a""#, &shown(a))
+                .replace(r#""/project/b""#, &shown(b))
+        });
+        assert_eq!(lines, expected);
     }
 
     #[test]
