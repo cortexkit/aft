@@ -213,8 +213,7 @@ const BashBaseParams = {
   ),
   description: Type.Optional(
     Type.String({
-      description:
-        "Human-readable description shown in UI logs. Helps users understand what the command does without reading shell syntax.",
+      description: BASH_DESCRIPTION,
     }),
   ),
 };
