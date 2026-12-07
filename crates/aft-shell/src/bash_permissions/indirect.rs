@@ -382,8 +382,30 @@ pub(super) fn quote(word: &str) -> String {
 
 pub(super) fn normalized_words(raw: &[String]) -> Vec<String> {
     raw.iter()
-        .map(|word| decode_literal_word(word).map_or_else(|| word.clone(), |value| quote(&value)))
+        .enumerate()
+        .map(|(index, word)| {
+            decode_literal_word(word).map_or_else(
+                || word.clone(),
+                |value| {
+                    if index > 0 && bare_argument(&value) {
+                        value
+                    } else {
+                        quote(&value)
+                    }
+                },
+            )
+        })
         .collect()
+}
+
+/// An argument such as `--git-dir=repo` reads the same unquoted: an `=` after
+/// the first character is literal in every shell the host may use. Users write
+/// such words unquoted in rules (`git --git-dir=repo *`), and the host allows
+/// an ask only when an allow rule matches every one of its patterns.
+fn bare_argument(word: &str) -> bool {
+    !word.starts_with('=')
+        && word.contains('=')
+        && word.split('=').all(|part| part.is_empty() || bare(part))
 }
 
 type Flags<'a> = Vec<(&'a str, Option<&'a str>)>;

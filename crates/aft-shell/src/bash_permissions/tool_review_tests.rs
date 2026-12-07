@@ -770,3 +770,42 @@ fn scanner_keeps_native_program_lookup_case_and_canonicalizes_rule_heads() {
         fold,
     );
 }
+
+#[test]
+fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
+    // OpenCode allows an ask only when every one of its patterns matches an
+    // allow rule, and an "always" approval stores the ask's `always` patterns.
+    // Users write option values as `git --git-dir=repo *`, so the canonical
+    // pattern must spell `--git-dir=repo` the same way, or an allow rule (and
+    // an earlier "always" approval) stops matching and the host asks again.
+    let cwd = Path::new(".");
+    let scan = |command: &str| {
+        scan_with_syntax(
+            command,
+            cwd,
+            cwd,
+            None,
+            shell_syntax(Path::new("/bin/bash")),
+        )
+    };
+    let asks = scan("git --git-dir=repo status");
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].patterns, ["git --git-dir=repo status"]);
+    assert_eq!(asks[0].always, ["git --git-dir=repo *"]);
+    let asks = scan("git \"--git-dir=repo\" status");
+    assert!(
+        asks.iter()
+            .any(|ask| ask.patterns.iter().any(|p| p == "git --git-dir=repo status")),
+        "{asks:?}"
+    );
+    // A word that starts with `=` (zsh equals expansion) or holds a space
+    // still needs its quotes to stay the same single argument.
+    for (command, unquoted) in [("echo '=x'", "echo =x"), ("echo 'a=b c'", "echo a=b c")] {
+        let asks = scan(command);
+        assert!(
+            asks.iter()
+                .all(|ask| ask.patterns.iter().all(|p| p != unquoted)),
+            "{command}: {asks:?}"
+        );
+    }
+}
