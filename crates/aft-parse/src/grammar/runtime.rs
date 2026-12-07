@@ -48,6 +48,32 @@ fn engine_failure(language: &str, error: &str) -> GrammarUnavailable {
 }
 }
 
+/// Stack for turning Wasm into Pulley bytecode. Cranelift's optimizer recurses
+/// once per nested expression, so a large grammar function needs a deep stack:
+/// in a debug build on x86-64 Linux, creating a store and compiling the
+/// SystemVerilog grammar reached about 940 KiB. AArch64 frames are larger, and
+/// on Windows ARM64 the same compile overflowed the 2 MiB default stack of a
+/// background data-layer worker and ended the process. The entry thread and the
+/// executor workers use 8 MiB too.
+const COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Run a Wasm compile on its own thread with [`COMPILE_STACK_BYTES`] of stack,
+/// so the stack it needs no longer depends on which thread first asked for the
+/// grammar. A compile happens once per grammar and once per parser store, so
+/// the extra thread is cheap next to the compile itself. `Err` means the thread
+/// could not be started.
+fn on_compile_stack<T: Send>(compile: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("aft-grammar-compile".into())
+            .stack_size(COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, compile)?;
+        Ok(worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
@@ -486,7 +512,7 @@ fn download(&self, storage: storage::Storage, generation: u64) {
         };
         let mut compiles = 0;
         let mut milliseconds = 0.0;
-        let result = (|| {
+        let compile = || {
             let mut store =
                 tree_sitter::WasmStore::new(engine).map_err(|error| error.to_string())?;
             compiles = 1;
@@ -501,7 +527,10 @@ fn download(&self, storage: storage::Storage, generation: u64) {
                 tree_sitter::Query::new(&language, query).map_err(|error| error.to_string())?;
             }
             Ok::<_, String>(language)
-        })();
+        };
+        let result = on_compile_stack(compile)
+            .map_err(|error| format!("grammar compile thread failed to start: {error}"))
+            .and_then(|result| result);
         let language = result.map_err(|error| {
             log::warn!("{} grammar load failed: {error}", self.manifest.language);
             GrammarState::LoadFailed
@@ -556,10 +585,14 @@ fn download(&self, storage: storage::Storage, generation: u64) {
 pub fn prepare_parser(parser: &mut tree_sitter::Parser, language: &str) -> Result<(), GrammarUnavailable> {
     {
         let engine = ENGINE.as_ref().map_err(|error| engine_failure(language, error))?;
-        let store = tree_sitter::WasmStore::new(engine).map_err(|error| {
-            log::warn!("grammar parser store failed: {error}");
-            GrammarUnavailable::new(language, GrammarState::LoadFailed)
-        })?;
+        // A new store compiles Tree-sitter's own Wasm support module.
+        let store = on_compile_stack(|| tree_sitter::WasmStore::new(engine).map_err(|error| error.to_string()))
+            .map_err(|error| format!("compile thread failed to start: {error}"))
+            .and_then(|store| store)
+            .map_err(|error| {
+                log::warn!("grammar parser store failed: {error}");
+                GrammarUnavailable::new(language, GrammarState::LoadFailed)
+            })?;
         parser.set_wasm_store(store).map_err(|error| {
             log::warn!("grammar parser store assignment failed: {error}");
             GrammarUnavailable::new(language, GrammarState::LoadFailed)
