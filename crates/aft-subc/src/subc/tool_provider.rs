@@ -8434,10 +8434,11 @@ pub(in crate::subc) mod route_tests {
             )],
         );
         let metrics = Arc::new(metrics);
-        let identity = test_support::route_identity(&root, "catalog-text-override");
+        let mut identity = test_support::route_identity(&root, "catalog-text-override");
+        Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
         let ctx = test_support::test_ctx();
         let reply = exchange_with_actor(
-            json!({"op":"tool.catalog","params":{"tools":["read","grep"],"text_override":"bench"}}),
+            json!({"op":"tool.catalog","preset":"head","params":{"tools":["read","grep"],"text_override":"bench"}}),
             identity.clone(),
             ctx.clone(),
             &metrics,
@@ -8452,11 +8453,14 @@ pub(in crate::subc) mod route_tests {
         let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
         assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
         let pin = tool.schema_pin().encode().unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let dispatched = called.clone();
         let call = exchange_with_actor(
-            json!({"op":"tool.call","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
-            identity, ctx, &metrics, |request, _| {
+            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
+            identity, ctx, &metrics, move |request, _| {
                 assert_eq!(request.command, "read");
-                Response::success(request.id, json!({"called":true}))
+                dispatched.store(true, Ordering::SeqCst);
+                Response::success(request.id, json!({}))
             },
         ).await;
         assert_eq!(
@@ -8465,7 +8469,9 @@ pub(in crate::subc) mod route_tests {
             "{}",
             String::from_utf8_lossy(&call.body)
         );
-        assert!(String::from_utf8_lossy(&call.body).contains("\"called\":true"));
+        let body: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(body["isError"], false, "{body}");
+        assert!(called.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

@@ -7096,7 +7096,7 @@ mod tests {
             result.config.text_overrides,
             BTreeMap::from([("bench".into(), PathBuf::from("user.json"))])
         );
-        assert!(result.dropped_keys.iter().any(|drop| drop.tier == "project"
+        assert!(result.dropped.iter().any(|drop| drop.tier == "project"
             && drop.key == "dev.text_overrides"
             && drop.reason == USER_ONLY_REASON));
     }
