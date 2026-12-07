@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import json
 import os
 import re
@@ -20,8 +20,6 @@ SWATINEM_FAMILIES = (
     "v0-rust-release-",
     "aft-aarch64-pc-windows-msvc-",
 )
-# Protect keys an overlapping workflow run may still be using.
-RECENT_ACCESS_WINDOW = timedelta(hours=6)
 WORKSPACE_FAMILY = "aft-workspace-v"
 WORKSPACE_LANES = ("linux-archive", "macos-libtest", "windows-x64-archive", "windows-arm64-archive")
 PAGE_SIZE = 100
@@ -64,7 +62,7 @@ def cache_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def prune_dependency_family(api, family: str, listed: list[dict], recent_since: datetime) -> None:
+def prune_dependency_family(api, family: str, listed: list[dict]) -> None:
     prefix = re.escape(family)
     if family == "aft-rust-v":
         prefix += r"[0-9]+-"
@@ -78,9 +76,11 @@ def prune_dependency_family(api, family: str, listed: list[dict], recent_since: 
         if key:
             lanes[key["lane"]].append(entry)
     for entries in lanes.values():
+        # Prefix restores use creation order. A restore just before saving a
+        # replacement makes the old key look recent, so access time cannot rank them.
         newest = max(entries, key=lambda entry: (cache_time(entry["created_at"]), entry["id"]))
         for entry in entries:
-            if entry is newest or cache_time(entry["last_accessed_at"]) >= recent_since:
+            if entry is newest:
                 print(f"Kept {entry['key']} ({entry['size_in_bytes']} bytes)")
             else:
                 delete(api, entry["id"], entry["key"], entry["size_in_bytes"])
@@ -111,15 +111,14 @@ def prune_workspace_lanes(api, listed, started):
             delete(api, entry["id"], entry["key"], entry["size_in_bytes"])
 
 
-def main(api=request, *, now: datetime | None = None) -> None:
+def main(api=request) -> None:
     if os.environ.get("GITHUB_REF") != MAIN:
         print("Cache prune skipped: not on main")
         return
 
-    recent_since = (now or datetime.now(timezone.utc)) - RECENT_ACCESS_WINDOW
     for family in SWATINEM_FAMILIES:
         try:
-            prune_dependency_family(api, family, list_main_caches(api, family), recent_since)
+            prune_dependency_family(api, family, list_main_caches(api, family))
         except API_ERRORS as exc:
             print(f"Cache prune warning: could not prune {family}: {exc}")
 
