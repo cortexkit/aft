@@ -207,6 +207,99 @@ fn heredoc_opener_redirect_target_outside_the_project_is_listed() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
+    let project = tempfile::tempdir().unwrap();
+    // Files under /etc are outside the project and cannot be approved as a
+    // group. The scanner must name each file separately without running bash.
+    let cwd = Path::new("/etc").canonicalize().unwrap();
+    let redirects = ["2>&1", ">out.txt", "2>/dev/null", ">>log.txt", "1>&2"];
+    let redirect_sets = std::iter::once(vec![])
+        .chain(redirects.map(|r| vec![r]))
+        .chain(
+            redirects
+                .into_iter()
+                .flat_map(|first| redirects.into_iter().map(move |second| vec![first, second])),
+        );
+    let mut checked = 0;
+    for redirects in redirect_sets {
+        for split in 0..=redirects.len() {
+            for (head, body) in [
+                ("cat", "hello"),
+                ("cat -", "hello"),
+                ("python3 -", "print('hello')"),
+            ] {
+                for opener in ["<<EOF", "<<'EOF'", "<<\"EOF\"", "<<-EOF"] {
+                    let line = [head]
+                        .into_iter()
+                        .chain(redirects[..split].iter().copied())
+                        .chain([opener])
+                        .chain(redirects[split..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let tab = if opener == "<<-EOF" { "\t" } else { "" };
+                    for (suffix, pipe, and) in [
+                        ("", false, false),
+                        (" | grep -v Warn", true, false),
+                        (" && echo done", false, true),
+                        (" | grep -v Warn && echo done", true, true),
+                    ] {
+                        let command = format!("{line}{suffix}\n{tab}{body}\n{tab}EOF");
+                        let asks = scan_with_syntax_and_names(
+                            &command,
+                            project.path(),
+                            &cwd,
+                            // Reads are exempt here, so a dropped or misclassified write is visible.
+                            Some(&|_| true),
+                            ShellSyntax::Bash,
+                            ExecutableNames::EXACT,
+                            None,
+                        );
+                        assert!(
+                            !asks.iter().any(|ask| ask.unreadable),
+                            "{command:?}: {asks:?}"
+                        );
+                        let bash = bash_asks(&asks);
+                        assert_eq!(
+                            bash.len(),
+                            1 + usize::from(pipe) + usize::from(and),
+                            "{command:?}: {asks:?}"
+                        );
+                        assert_eq!(
+                            bash.iter()
+                                .any(|(patterns, _)| patterns == &["grep -v Warn"]),
+                            pipe,
+                            "{command:?}: {asks:?}"
+                        );
+                        assert_eq!(
+                            bash.iter().any(|(patterns, _)| patterns == &["echo done"]),
+                            and,
+                            "{command:?}: {asks:?}"
+                        );
+
+                        // Descriptor duplicates are not file targets and /dev/null is exempt.
+                        let actual: HashSet<_> = asks
+                            .iter()
+                            .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+                            .flat_map(|ask| ask.targets.iter().map(|target| target.path.clone()))
+                            .collect();
+                        let expected: HashSet<_> =
+                            [(">out.txt", "out.txt"), (">>log.txt", "log.txt")]
+                                .into_iter()
+                                .filter(|(redirect, _)| redirects.contains(redirect))
+                                .map(|(_, file)| cwd.join(file))
+                                .collect();
+                        assert_eq!(actual, expected, "{command:?}: {asks:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4_128);
+}
+
 #[test]
 fn heredoc_opener_lines_outside_the_repair_stay_unreadable() {
     for line in [

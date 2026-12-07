@@ -7,13 +7,19 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { type BinaryBridge, type BridgeOptions, BridgePool } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
+import { Effect } from "effect";
 import { withEnv } from "../../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
 import { loadAftConfig } from "../../config.js";
+import { keepAskingForUnreadableCommand } from "../../permissions/unreadable.js";
+import { requestPermission, type V2PermissionHostContext } from "../../permissions/v2.js";
 import { _resetSubagentCacheForTest } from "../../shared/subagent-detect.js";
 import { createBashKillTool, createBashTool } from "../../tools/bash.js";
+import { executeV2Bash } from "../../tools/bash/executor.js";
 import { createBashWatchTool } from "../../tools/bash_watch.js";
+import { projectV2Tool } from "../../tools/definitions/v2.js";
 import type { PluginContext } from "../../types.js";
 import { mockAsk, noopAsk } from "../test-helpers";
+import { permissionHost, type V2PermissionRule } from "../v2-permission-host.js";
 import {
   cleanupHarnesses,
   configureParamsFromLegacyOverrides,
@@ -213,6 +219,94 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
     expect(commands).not.toContain("bash_status");
     expect(commands).not.toContain("bash_promote");
   }
+
+  skipOnWindows(
+    "OpenCode 2 shell: quoted heredoc before a descriptor redirect and pipe reaches deny rules",
+    async () => {
+      const { h, bash } = await pluginHarness({ bash_permissions: true });
+      async function run(deny: string, openers: string[]) {
+        const agentRules: V2PermissionRule[] = [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "shell", resource: deny, effect: "deny" },
+        ];
+        const { host, calls, prompts } = permissionHost({
+          agentRules,
+          evaluate: (input, effect) => {
+            const event = { ...input, effect };
+            keepAskingForUnreadableCommand(event);
+            return event.effect;
+          },
+        });
+        const location = { directory: h.tempDir };
+        const withPolicy = {
+          ...host,
+          app: { version: "2.4.5" },
+          session: {
+            get: ({ sessionID }: { sessionID: string }) =>
+              Effect.succeed({ id: sessionID, agent: "build", location, permissions: [] }),
+          },
+          agent: {
+            get: ({ agentID }: { agentID: string }) =>
+              Effect.succeed({ data: { id: agentID, permissions: agentRules }, location }),
+          },
+        } as unknown as V2PermissionHostContext;
+        const projected = projectV2Tool("bash", bash, location, {
+          executeBash: executeV2Bash,
+          requestPermission: (request, context, signal) =>
+            requestPermission(withPolicy, request, context, signal),
+        });
+        const results = [];
+        for (const [index, opener] of openers.entries()) {
+          results.push(
+            await Effect.runPromiseExit(
+              projected.execute(
+                {
+                  command: `${opener}\nhello\nEOF`,
+                  description: "Print a greeting from a heredoc",
+                },
+                {
+                  sessionID: "heredoc",
+                  messageID: "message",
+                  id: `call-${index}`,
+                  progress: () => Effect.void,
+                },
+              ),
+            ),
+          );
+        }
+        return { calls, prompts, results };
+      }
+
+      const openers = [
+        "cat <<'EOF' 2>&1 | grep -v Warn",
+        "cat - <<'EOF' 2>&1 | grep -v Warn",
+        "cat - <<'EOF' | grep -v Warn",
+        "cat - <<'EOF' 2>&1",
+      ];
+      const allowed = await run("git stash *", openers);
+      expect(allowed.prompts.map(({ resources, metadata }) => ({ resources, metadata }))).toEqual(
+        [],
+      );
+      for (const result of allowed.results) {
+        expect(result).toMatchObject({
+          _tag: "Success",
+          value: { content: expect.stringContaining("hello\n") },
+        });
+      }
+
+      const denied = await run("grep -v *", openers.slice(0, 3));
+      expect(denied.prompts).toHaveLength(0);
+      expect(denied.results.map((result) => result._tag)).toEqual([
+        "Failure",
+        "Failure",
+        "Failure",
+      ]);
+      expect(
+        denied.calls.filter(({ resources }) => resources.includes("grep -v Warn")),
+      ).toHaveLength(3);
+    },
+    E2E_TEST_TIMEOUT_MS,
+  );
 
   skipOnWindows(
     "unknown-cwd commands still obey the host rm deny rule",
