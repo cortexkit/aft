@@ -1,10 +1,10 @@
-//! Backslash-newline inside a word, escaped substitutions inside backticks,
+//! Backslash-newline inside a word, legacy backtick substitutions,
 //! bash-only redirect operators under a POSIX shell, and lowercase
 //! environment names on Windows.
 
 use super::{
     executable_case::ExecutableNames, indirect::ShellSyntax, scan::scan_with_syntax_and_names,
-    PermissionAsk,
+    PermissionAsk, PermissionKind,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -166,6 +166,83 @@ fn review_eleven_doubly_escaped_backtick_stays_readable() {
         r"echo `echo \\ a`",
     ] {
         assert!(readable(line), "{line}");
+    }
+}
+
+fn assert_backtick_bodies_unreadable(lines: &[&str]) {
+    let readable: Vec<_> = lines
+        .iter()
+        .flat_map(|&line| [ShellSyntax::Bash, ShellSyntax::Posix].map(|syntax| (line, syntax)))
+        .filter(|&(line, syntax)| !unreadable_with(line, syntax, ExecutableNames::EXACT))
+        .map(|(line, syntax)| {
+            (
+                line,
+                if syntax == ShellSyntax::Bash {
+                    "bash"
+                } else {
+                    "posix"
+                },
+            )
+        })
+        .collect();
+    assert!(readable.is_empty(), "readable backticks: {readable:?}");
+}
+
+#[test]
+fn backtick_body_with_quotes_or_backslashes_is_unreadable() {
+    assert_backtick_bodies_unreadable(&[
+        r"echo `echo \\'; git push; echo \\'`",
+        r#"echo `echo \\"; git push; echo \\"`"#,
+        r"echo `echo $(echo \\'; git push; echo \\')`",
+        r"echo `echo a\\'; git push; echo \\'`",
+        r#"echo `echo a\\"; git push; echo \\"`"#,
+        r"echo `echo a\\\\\\'; git push; echo \\\\\\'`",
+        r#"echo "`echo \"'\"; git push; echo \"'\"`""#,
+        "cat <<EOF\n`echo a\\\\'; git push; echo \\\\'`\nEOF",
+        r"echo `echo $(echo a\\'; git push; echo \\')`",
+        "echo `echo '; git push; echo '`",
+        r#"echo `echo "text"`"#,
+        r"echo `gi\\ t`",
+    ]);
+}
+
+#[test]
+fn backtick_body_with_newlines_is_unreadable() {
+    assert_backtick_bodies_unreadable(&[
+        "echo `gi\\\\\nt push`",
+        "echo `echo a\\\\\n#; git push\n`",
+        "echo `date\npwd`",
+    ]);
+}
+
+#[test]
+fn backtick_closing_earlier_than_the_grammar_is_unreadable() {
+    assert_backtick_bodies_unreadable(&[
+        "echo `echo '`; git push; echo '` #'",
+        r#"echo `echo "`; git push; echo "` #""#,
+        "echo `echo $(echo `pwd`)`",
+    ]);
+}
+
+#[test]
+fn plain_backticks_and_dollar_parens_list_their_inner_commands() {
+    for (line, inner) in [
+        ("echo `date`", "date"),
+        ("x=`git rev-parse HEAD`", "git rev-parse HEAD"),
+        (r#"echo "`pwd`""#, "pwd"),
+        ("echo $(printf '%s' hello\\ world\npwd)", "pwd"),
+    ] {
+        for syntax in [ShellSyntax::Bash, ShellSyntax::Posix] {
+            for bounded in [false, true] {
+                let asks = asks_with(line, syntax, ExecutableNames::EXACT, bounded);
+                assert!(!asks.iter().any(|ask| ask.unreadable), "{line:?}: {asks:?}");
+                assert!(
+                    asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                        && ask.patterns.iter().any(|pattern| pattern == inner)),
+                    "missing {inner:?} for {line:?}: {asks:?}"
+                );
+            }
+        }
     }
 }
 
