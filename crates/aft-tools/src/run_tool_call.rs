@@ -2168,26 +2168,13 @@ mod tests {
     fn phase_trace_reports_execution_and_writer_egress_subphases() {
         let t0 = Instant::now();
         let trace = PhaseTrace {
-            frame_decoded: t0,
-            arrival_order: 0,
-            stop_owner: None,
-            launch_restore_wait: Duration::ZERO,
             executor_submitted: Some(t0 + Duration::from_millis(1)),
             job_admitted: Some(t0 + Duration::from_millis(3)),
-            queue_observation: None,
-            setup_done: None,
             translate_done: Some(t0 + Duration::from_millis(6)),
             execute_done: Some(t0 + Duration::from_millis(10)),
             format_done: Some(t0 + Duration::from_millis(15)),
             finalize_done: Some(t0 + Duration::from_millis(21)),
-            cpu: PhaseCpuTrace::default(),
-            waiting_on: WaitingOn::None,
-            waiting_on_build_id: None,
-            wait_ms: 0,
-            intentional_wait: false,
-            arg_shape: None,
-            edit_phases: None,
-            deferred_search_waits: None,
+            ..PhaseTrace::new(t0)
         };
 
         let phases = trace
@@ -2205,6 +2192,8 @@ mod tests {
             })
             .unwrap();
 
+        assert_eq!(phases.pre_dispatch, Duration::from_millis(1));
+        assert_eq!(phases.pre_dispatch_other, Duration::from_millis(1));
         assert_eq!(phases.queue, Duration::from_millis(2));
         assert_eq!(phases.setup, Duration::ZERO);
         assert_eq!(phases.translate, Duration::from_millis(3));
