@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
-      "catalog_digest": "05c9a8d519f2a3ca9d7e64c67c05670ee64437ff92e4d86b6415fda4c90b442a",
+      "generation": "10b0c3b4ad3313d8dcd4addc2bc1edb804b4c35e3bc99de25e7fb5c5ec3d3eb7",
+      "catalog_digest": "10b0c3b4ad3313d8dcd4addc2bc1edb804b4c35e3bc99de25e7fb5c5ec3d3eb7",
       "tools": [
         {
           "remote": true,
@@ -910,94 +910,6 @@
             "required": [
               "path",
               "destination"
-            ]
-          }
-        },
-        {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
             ]
           }
         },
@@ -1202,7 +1114,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -1241,8 +1152,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
-      "catalog_digest": "b525d0a151adbbe08343029a8bad3a14c03e14e6326811b51fe3ed0fb7160d5f",
+      "generation": "0c2e389f32c74443464adb8bd440246e72f5cdadca2012a969a6ebae028fae7a",
+      "catalog_digest": "0c2e389f32c74443464adb8bd440246e72f5cdadca2012a969a6ebae028fae7a",
       "tools": [
         {
           "remote": true,
@@ -2139,94 +2050,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -2427,7 +2250,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -2468,8 +2290,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3cb7fd039f506aab4233e121be62f717694048fab3e809032d978d94acc52c88",
-      "catalog_digest": "3cb7fd039f506aab4233e121be62f717694048fab3e809032d978d94acc52c88",
+      "generation": "1d6d4cba09ace75e0994066491a77f5cf70bdedf15723c376beafd85c37611d3",
+      "catalog_digest": "1d6d4cba09ace75e0994066491a77f5cf70bdedf15723c376beafd85c37611d3",
       "tools": [
         {
           "read_only": true,
@@ -3282,94 +3104,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -3569,7 +3303,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -3610,8 +3343,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
-      "catalog_digest": "b669e33c4d6f80ded915b3b789e9eb88bc1f22284ec95dd22b9f142edc04bd68",
+      "generation": "18523aad65e28d1e76a36527abe4bf964d801213931f734751c046bc1e63b03f",
+      "catalog_digest": "18523aad65e28d1e76a36527abe4bf964d801213931f734751c046bc1e63b03f",
       "tools": [
         {
           "remote": true,
@@ -4456,94 +4189,6 @@
             "required": [
               "path",
               "destination"
-            ]
-          }
-        },
-        {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
             ]
           }
         },
@@ -4748,7 +4393,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "patch",
@@ -4788,8 +4432,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
-      "catalog_digest": "cfe74ea29ee5afd3283d1dd6acff05f9f05a811ba524b3c618030f6fb6979b6b",
+      "generation": "646f2b22163098016aa91c6833c9c15d950c1a15f4b1bd8e8d013d25c9833bbd",
+      "catalog_digest": "646f2b22163098016aa91c6833c9c15d950c1a15f4b1bd8e8d013d25c9833bbd",
       "tools": [
         {
           "remote": true,
@@ -5635,94 +5279,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -5923,7 +5479,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -5964,8 +5519,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
-      "catalog_digest": "b4b3141b0e3b716f36fc28063bbcdbf515899faf3d915e0302cef3667fac2ed5",
+      "generation": "124384c0f295f102dde94bf99afa8b288c05569012d3e39c727a23c3a29b04e1",
+      "catalog_digest": "124384c0f295f102dde94bf99afa8b288c05569012d3e39c727a23c3a29b04e1",
       "tools": [
         {
           "remote": true,
@@ -6754,94 +6309,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -7042,7 +6509,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "move",
           "patch",
           "read",
@@ -7082,8 +6548,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
-      "catalog_digest": "ee62bbd2ddb879aa05f46dc18ce8855ae02143406af73016c6f1126b0ab84a76",
+      "generation": "aa5f5d61cfc10b61132d4ed01a9cc80bf285d092ad127f6ee9a4b647d04904ab",
+      "catalog_digest": "aa5f5d61cfc10b61132d4ed01a9cc80bf285d092ad127f6ee9a4b647d04904ab",
       "tools": [
         {
           "remote": true,
@@ -7869,94 +7335,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -8157,7 +7535,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "move",
           "outline",
           "patch",
@@ -8197,8 +7574,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
-      "catalog_digest": "a575a7bf2f68bcd8a62e608c96c30a028bd7bb961ea83ff0a77b42cc2dda3463",
+      "generation": "eb56de30839ceaeb33b053864579c2adc72c6c05ff236353fcb9b30fbb252181",
+      "catalog_digest": "eb56de30839ceaeb33b053864579c2adc72c6c05ff236353fcb9b30fbb252181",
       "tools": [
         {
           "remote": true,
@@ -8979,94 +8356,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -9267,7 +8556,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "patch",
@@ -9307,8 +8595,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
-      "catalog_digest": "c7684b9f4eabccb585c536cefe5caf749ae8753d3c2635d5a4babe697ec0f427",
+      "generation": "9c66971ed856fac58a6cd43420e823abeb82f0ced4ba3964c17a6bd1da20c14a",
+      "catalog_digest": "9c66971ed856fac58a6cd43420e823abeb82f0ced4ba3964c17a6bd1da20c14a",
       "tools": [
         {
           "remote": true,
@@ -10086,94 +9374,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -10374,7 +9574,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -10411,8 +9610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
-      "catalog_digest": "c591bbf3466759160cb739e382d54cf5232a21a195fd300549a0ef8038990ccc",
+      "generation": "b0a2c60ffd1b587fec5b1cfa0894d41ee0bba44159164fe13f5416880f4c5958",
+      "catalog_digest": "b0a2c60ffd1b587fec5b1cfa0894d41ee0bba44159164fe13f5416880f4c5958",
       "tools": [
         {
           "remote": true,
@@ -11379,94 +10578,6 @@
             "required": [
               "path",
               "destination"
-            ]
-          }
-        },
-        {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
             ]
           }
         },
@@ -11671,7 +10782,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -11711,8 +10821,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
-      "catalog_digest": "70779c4b24371830463ace4008b8ae11c5635fd967c52e5ee8f6cebc411391e5",
+      "generation": "b2903244e74f51f36f50c2935e852b491bda1d68acbd0d24dd422d598473d766",
+      "catalog_digest": "b2903244e74f51f36f50c2935e852b491bda1d68acbd0d24dd422d598473d766",
       "tools": [
         {
           "remote": true,
@@ -12683,94 +11793,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -12971,7 +11993,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -13013,8 +12034,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cb220087fb3ec20a7a1a6412d5815f9483d30eef484a43c9d18e32e0676eec55",
-      "catalog_digest": "cb220087fb3ec20a7a1a6412d5815f9483d30eef484a43c9d18e32e0676eec55",
+      "generation": "a4e07627f66ea3b4308e6e5998d06bb6b53ae0e0a53c2c620de846a821e0f36f",
+      "catalog_digest": "a4e07627f66ea3b4308e6e5998d06bb6b53ae0e0a53c2c620de846a821e0f36f",
       "tools": [
         {
           "name": "powershell",
@@ -13901,94 +12922,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -14188,7 +13121,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -14230,8 +13162,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
-      "catalog_digest": "5dfa412f92272467989aad01df3a30d60e2349e75f81caf628a1add9a9cba8c4",
+      "generation": "753fd37baf8ac5816c1084faca4377298f24ad8198337fd7591beb4a0c1c7046",
+      "catalog_digest": "753fd37baf8ac5816c1084faca4377298f24ad8198337fd7591beb4a0c1c7046",
       "tools": [
         {
           "remote": true,
@@ -15150,94 +14082,6 @@
             "required": [
               "path",
               "destination"
-            ]
-          }
-        },
-        {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
             ]
           }
         },
@@ -15442,7 +14286,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "patch",
@@ -15483,8 +14326,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
-      "catalog_digest": "2fdf1a56b3a6711620b50001448c5c621fc7aeb2a1d265885d44b7d5283afb03",
+      "generation": "a782a99720d4f349d140a3766a1682ea1149e17b9c2c02cdfa57ba58db02ba1b",
+      "catalog_digest": "a782a99720d4f349d140a3766a1682ea1149e17b9c2c02cdfa57ba58db02ba1b",
       "tools": [
         {
           "remote": true,
@@ -16404,94 +15247,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -16692,7 +15447,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",
@@ -16734,8 +15488,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
-      "catalog_digest": "de28e51d4e7e7e24fc7e8e34c5b258e4ef041aa4cd7759bfb9cbe777fd41eec2",
+      "generation": "b4f877c5d5a722488aa72ee09ea2a13fafc7c13cc3063ed3763449cae14c9f8d",
+      "catalog_digest": "b4f877c5d5a722488aa72ee09ea2a13fafc7c13cc3063ed3763449cae14c9f8d",
       "tools": [
         {
           "remote": true,
@@ -17598,94 +16352,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -17886,7 +16552,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "move",
           "patch",
           "powershell",
@@ -17927,8 +16592,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
-      "catalog_digest": "17a4603a9c80b80301a0fd7016884a94c0cc2702aabfeab96dbf7a1ff972477b",
+      "generation": "fa557661b753dd1aae6659980145b869ab9757ad3f594cdfe0077caebdef7af8",
+      "catalog_digest": "fa557661b753dd1aae6659980145b869ab9757ad3f594cdfe0077caebdef7af8",
       "tools": [
         {
           "remote": true,
@@ -18788,94 +17453,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -19076,7 +17653,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "move",
           "outline",
           "patch",
@@ -19117,8 +17693,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
-      "catalog_digest": "fb9d126225c3c4d6ff511b0c777858c4e362c1c47b6641e0313dfa6b2031eaee",
+      "generation": "a3d3f69545503ded42e666fe55c2bec647905333beebfc62632be6a477d64b02",
+      "catalog_digest": "a3d3f69545503ded42e666fe55c2bec647905333beebfc62632be6a477d64b02",
       "tools": [
         {
           "remote": true,
@@ -19973,94 +18549,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -20261,7 +18749,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "patch",
@@ -20302,8 +18789,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
-      "catalog_digest": "e7e279f14a989048fdbec3a28ddb654b9292e70ef764fc4af0a620525120eb5f",
+      "generation": "fe4c38808edac73843b74cb32dc3d312f3443351a68d3f2ab279a1df709d6c8d",
+      "catalog_digest": "fe4c38808edac73843b74cb32dc3d312f3443351a68d3f2ab279a1df709d6c8d",
       "tools": [
         {
           "remote": true,
@@ -21155,94 +19642,6 @@
           }
         },
         {
-          "remote": true,
-          "name": "import",
-          "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [
-            "aft:code.imports/v1"
-          ],
-          "description": "Language-aware import management. Supports TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP, Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.\n\nOps:\n- 'add': Add an import. Auto-detects group (stdlib/external/internal), deduplicates. Requires 'module'. Optional 'names', 'defaultImport', 'typeOnly'.\n- 'remove': Remove an import or a specific named import. Requires 'module'. Provide 'removeName' to remove a single named import; omit to remove the entire import.\n- 'organize': Re-sort and re-group all imports by language convention, deduplicate. Requires only 'path'. Use safety checkpoint/undo for recovery before broad cleanup.",
-          "input_schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-              "op": {
-                "description": "Import operation",
-                "type": "string",
-                "enum": [
-                  "add",
-                  "remove",
-                  "organize"
-                ]
-              },
-              "path": {
-                "description": "Path to the file (absolute or relative to project root)",
-                "type": "string"
-              },
-              "module": {
-                "description": "Module path (required for add, remove — e.g. 'react', './utils', 'std::fmt')",
-                "type": "string"
-              },
-              "names": {
-                "description": "Named imports to add. Each entry uses the language's native named-import text, including per-name aliasing where the language uses `as` (e.g. ['useState', 'debounce as db'], Solidity ['ERC20', 'IERC20 as IToken']).",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "defaultImport": {
-                "description": "Default import name, ES only (e.g. 'React')",
-                "type": "string"
-              },
-              "namespace": {
-                "description": "Namespace binding: `import * as ns from 'mod'` (ES), `import * as N from \"./X.sol\"` (Solidity).",
-                "type": "string"
-              },
-              "alias": {
-                "description": "Whole-module alias. Solidity: `import \"./X.sol\" as X` (module=path, alias=X).",
-                "type": "string"
-              },
-              "modifiers": {
-                "description": "Statement-level modifier tokens, language-validated: Java/C# 'static'; C# 'global'/'unsafe'; Java/Kotlin/Scala 'wildcard'; Swift '@testable'. Unsupported tokens for the file's language return a clear error.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "importKind": {
-                "description": "Symbol-kind-specific import: PHP 'function'/'const'; Swift 'struct'/'class'/'enum'/'protocol'/'func'; Scala 'given'.",
-                "type": "string"
-              },
-              "typeOnly": {
-                "description": "Type-only import (TS only, default: false)",
-                "type": "boolean"
-              },
-              "removeName": {
-                "description": "Named import to remove for 'remove' op; omit to remove entire import",
-                "type": "string"
-              },
-              "validate": {
-                "description": "Validation level: 'syntax' (default) or 'full'. Syntax = tree-sitter parse check only. Full = also runs LSP type-checking (slower, catches more errors)",
-                "type": "string",
-                "enum": [
-                  "syntax",
-                  "full"
-                ]
-              }
-            },
-            "required": [
-              "op",
-              "path"
-            ]
-          }
-        },
-        {
           "name": "safety",
           "schema_digest": "15decddce4704d6bee2980603562727f50089c5abeb1f39a40aed33ce67bff54",
           "semantics": 1,
@@ -21443,7 +19842,6 @@
           "edit",
           "glob",
           "grep",
-          "import",
           "inspect",
           "move",
           "outline",

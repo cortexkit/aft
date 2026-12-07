@@ -134,18 +134,6 @@
         "baseline_property": "filePath"
       },
       {
-        "id": "PATH-V049-009",
-        "harnesses": ["opencode", "pi"],
-        "subc_artifact": "import",
-        "tool": "aft_import",
-        "json_pointer": "/path",
-        "semantic_role": "source file whose imports are managed",
-        "canonical": "path",
-        "legacy": "filePath",
-        "requiredness": "required",
-        "baseline_property": "filePath"
-      },
-      {
         "id": "PATH-V049-011",
         "harnesses": ["opencode", "pi"],
         "subc_artifact": "safety",
@@ -203,7 +191,6 @@
       {"id": "SUBC-TOOL-V049-015", "name": "ast_replace", "preview": "unknown; verify host/command capability"},
       {"id": "SUBC-TOOL-V049-016", "name": "delete", "preview": "unknown; verify host/command capability"},
       {"id": "SUBC-TOOL-V049-017", "name": "move", "preview": "unknown; verify host/command capability"},
-      {"id": "SUBC-TOOL-V049-018", "name": "import", "preview": "unknown; verify host/command capability"},
       {"id": "SUBC-TOOL-V049-020", "name": "safety", "preview": "unknown; verify host/command capability"},
       {"id": "SUBC-TOOL-V049-021", "name": "status", "preview": "not a mutation; subc-only probe"},
       {"id": "SUBC-TOOL-V049-023", "name": "bash_status", "preview": "not a mutation"},
@@ -230,7 +217,6 @@
       "ast_replace": "ast_grep_replace",
       "delete": "aft_delete",
       "move": "aft_move",
-      "import": "aft_import",
       "safety": "aft_safety"
     },
     "profiles": [
@@ -246,7 +232,7 @@
         "id": "REG-V049-OC-REC",
         "harness": "opencode",
         "surface": "recommended",
-        "contract_tools": ["bash", "read", "write", "edit", "apply_patch", "aft_outline", "aft_zoom", "aft_inspect", "aft_import", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_safety"],
+        "contract_tools": ["bash", "read", "write", "edit", "apply_patch", "aft_outline", "aft_zoom", "aft_inspect", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_safety"],
         "conditional": ["bash_status", "bash_write", "bash_watch", "bash_kill when bash.background is true", "grep and glob when search_index is true", "aft_search when semantic_search is true", "aft_inspect when inspect.enabled is not false", "aft_safety when backup.enabled is not false"],
         "parity_role": "host profile"
       },
@@ -254,7 +240,7 @@
         "id": "REG-V049-OC-ALL",
         "harness": "opencode",
         "surface": "all",
-        "contract_tools": ["bash", "read", "write", "edit", "apply_patch", "aft_outline", "aft_zoom", "aft_inspect", "aft_import", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_callgraph", "aft_delete", "aft_move", "aft_safety"],
+        "contract_tools": ["bash", "read", "write", "edit", "apply_patch", "aft_outline", "aft_zoom", "aft_inspect", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_callgraph", "aft_delete", "aft_move", "aft_safety"],
         "conditional": ["recommended-profile conditionals remain in force"],
         "parity_role": "full shared parity profile"
       },
@@ -270,7 +256,7 @@
         "id": "REG-V049-PI-REC",
         "harness": "pi",
         "surface": "recommended",
-        "contract_tools": ["bash", "read", "write", "edit", "aft_outline", "aft_zoom", "aft_inspect", "aft_import", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_safety"],
+        "contract_tools": ["bash", "read", "write", "edit", "aft_outline", "aft_zoom", "aft_inspect", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_safety"],
         "conditional": ["bash_status", "bash_write", "bash_watch", "bash_kill when bash.background is true", "grep when search_index is true", "aft_search when semantic_search is true", "aft_inspect when inspect.enabled is not false", "aft_safety when backup.enabled is not false"],
         "parity_role": "host profile"
       },
@@ -278,18 +264,18 @@
         "id": "REG-V049-PI-ALL",
         "harness": "pi",
         "surface": "all",
-        "contract_tools": ["bash", "read", "write", "edit", "aft_outline", "aft_zoom", "aft_inspect", "aft_import", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_callgraph", "aft_delete", "aft_move", "aft_safety"],
+        "contract_tools": ["bash", "read", "write", "edit", "aft_outline", "aft_zoom", "aft_inspect", "aft_conflicts", "ast_grep_search", "ast_grep_replace", "aft_callgraph", "aft_delete", "aft_move", "aft_safety"],
         "conditional": ["recommended-profile conditionals remain in force"],
         "parity_role": "full shared parity profile"
       }
     ],
     "checked_expected_sets": {
       "REG-V049-OC-MIN": ["aft_outline", "aft_safety", "aft_zoom"],
-      "REG-V049-OC-REC": ["aft_conflicts", "aft_import", "aft_inspect", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "apply_patch", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "glob", "grep", "read", "write"],
-      "REG-V049-OC-ALL": ["aft_callgraph", "aft_conflicts", "aft_delete", "aft_import", "aft_inspect", "aft_move", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "apply_patch", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "glob", "grep", "read", "write"],
+      "REG-V049-OC-REC": ["aft_conflicts", "aft_inspect", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "apply_patch", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "glob", "grep", "read", "write"],
+      "REG-V049-OC-ALL": ["aft_callgraph", "aft_conflicts", "aft_delete", "aft_inspect", "aft_move", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "apply_patch", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "glob", "grep", "read", "write"],
       "REG-V049-PI-MIN": ["aft_outline", "aft_safety", "aft_zoom"],
-      "REG-V049-PI-REC": ["aft_conflicts", "aft_import", "aft_inspect", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "grep", "read", "write"],
-      "REG-V049-PI-ALL": ["aft_callgraph", "aft_conflicts", "aft_delete", "aft_import", "aft_inspect", "aft_move", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "grep", "read", "write"]
+      "REG-V049-PI-REC": ["aft_conflicts", "aft_inspect", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "grep", "read", "write"],
+      "REG-V049-PI-ALL": ["aft_callgraph", "aft_conflicts", "aft_delete", "aft_inspect", "aft_move", "aft_outline", "aft_safety", "aft_search", "aft_zoom", "ast_grep_replace", "ast_grep_search", "bash", "bash_kill", "bash_status", "bash_watch", "bash_write", "edit", "grep", "read", "write"]
     },
     "host_only_allowlist": [
       {"id": "HOSTONLY-V049-001", "harness": "subc", "tool": "status", "reason": "manifest health probe is not an agent-registered tool", "owning_test": "scripts/capture-subc-parity.ts"},
@@ -319,7 +305,6 @@
       {"id": "SHARED-V049-015", "bare": "ast_replace", "opencode": "ast_grep_replace", "pi": "ast_grep_replace", "subc": "ast_replace"},
       {"id": "SHARED-V049-016", "bare": "delete", "opencode": "aft_delete", "pi": "aft_delete", "subc": "delete"},
       {"id": "SHARED-V049-017", "bare": "move", "opencode": "aft_move", "pi": "aft_move", "subc": "move"},
-      {"id": "SHARED-V049-018", "bare": "import", "opencode": "aft_import", "pi": "aft_import", "subc": "import"},
       {"id": "SHARED-V049-020", "bare": "safety", "opencode": "aft_safety", "pi": "aft_safety", "subc": "safety"}
     ],
     "host_control_tools": [

@@ -563,18 +563,6 @@ fn mutating_calls() -> Vec<(&'static str, Value)> {
             "aft_move",
             json!({ "path": "src/quota.rs", "destination": "src/quota-old.rs" }),
         ),
-        (
-            "import",
-            json!({ "op": "add", "path": "src/quota.rs", "module": "std::fmt" }),
-        ),
-        (
-            "aft_import",
-            json!({ "op": "remove", "path": "src/quota.rs", "module": "std::fmt" }),
-        ),
-        (
-            "import",
-            json!({ "op": "organize", "path": "src/quota.rs" }),
-        ),
         ("safety", json!({ "op": "restore", "name": "green" })),
         (
             "aft_safety",

@@ -122,12 +122,6 @@
           "schema": "<embedded schema>"
         },
         {
-          "name": "import",
-          "description": "<embedded description>",
-          "execution_mode": "mutating",
-          "schema": "<embedded schema>"
-        },
-        {
           "name": "safety",
           "description": "<embedded description>",
           "execution_mode": "mutating",

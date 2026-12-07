@@ -33,11 +33,10 @@ use sha2::{Digest, Sha256};
 /// Every agent-visible tool name a registration adapter may publish, in
 /// sorted order. Known-name checks use this complete inventory, never the
 /// currently enabled subset.
-pub const CANONICAL_TOOLS: [&str; 23] = [
+pub const CANONICAL_TOOLS: [&str; 22] = [
     "aft_callgraph",
     "aft_conflicts",
     "aft_delete",
-    "aft_import",
     "aft_inspect",
     "aft_move",
     "aft_outline",
