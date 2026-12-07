@@ -352,7 +352,7 @@ def main() -> int:
             log("release interrupted; operator checkout unchanged")
             return 130
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("start", "checkpoint", "resume", "publish", "phase", "dry-landing"))
+    parser.add_argument("operation", choices=("start", "checkpoint", "resume", "publish", "phase", "base", "dry-landing"))
     parser.add_argument("version")
     parser.add_argument("--legacy-merge", action="store_true")
     parser.add_argument("--tag-commit", help="tag this later test-only main commit instead of the merge")
@@ -364,6 +364,8 @@ def main() -> int:
             return dry_landing_preflight()
         elif args.operation == "phase":
             print(json.loads(state_path(args.version).read_text())["phase"])
+        elif args.operation == "base":
+            print(json.loads(state_path(args.version).read_text())["base"])
         elif args.operation == "checkpoint":
             checkpoint(args.version)
         elif args.operation == "resume":
