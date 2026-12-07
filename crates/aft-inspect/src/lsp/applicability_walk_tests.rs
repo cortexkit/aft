@@ -187,12 +187,6 @@ fn applicability_walk_equivalent_config_sets_share_one_scan() {
                 config
                     .disabled_lsp
                     .insert(format!("custom-{}", (offset + rotation) % 16));
-                config
-                    .lsp_auto_install_binaries
-                    .insert(format!("binary-{}", (offset + rotation) % 16));
-                config
-                    .lsp_inflight_installs
-                    .insert(format!("install-{}", (offset + rotation) % 16));
             }
             config
         })

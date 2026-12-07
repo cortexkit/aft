@@ -50,6 +50,7 @@ pub const MIN_IDLE_CHECKOUT_HOURS: u32 = 1;
 pub const MAX_IDLE_CHECKOUT_HOURS: u32 = 24 * 365;
 /// Language-server idle window, in minutes. Independent of artifact eviction.
 pub const DEFAULT_LSP_IDLE_MINUTES: u32 = 60;
+pub(crate) const DEFAULT_LSP_GRACE_DAYS: u64 = 7;
 pub const MIN_LSP_IDLE_MINUTES: u32 = 5;
 pub const MAX_LSP_IDLE_MINUTES: u32 = 1440;
 pub const DEFAULT_WORKER_RUST_ANALYZERS: usize = 2;
@@ -1092,6 +1093,20 @@ pub struct Config {
     pub invalid_lsp_initialization_options: Vec<String>,
     /// Lowercase LSP server IDs disabled by user config.
     pub disabled_lsp: HashSet<String>,
+    // Installer settings come only from the Rust user-tier resolver, not the
+    // serialized configure parameters shared with the host plugins.
+    /// Automatically install language servers needed by bound projects.
+    #[serde(skip)]
+    pub lsp_auto_install: bool,
+    /// Minimum release age in days for unpinned language server installs.
+    #[serde(skip)]
+    pub lsp_grace_days: u64,
+    /// Exact language server version pins, keyed by npm package or GitHub repository.
+    #[serde(skip)]
+    pub lsp_versions: HashMap<String, String>,
+    /// User-disabled LSP IDs for installation, before Python server selection.
+    #[serde(skip)]
+    pub lsp_install_disabled: HashSet<String>,
     /// Whether the system should request inline diagnostics after a tool call edits or writes a file.
     #[serde(skip)]
     pub diagnostics_on_edit: bool,
@@ -1107,26 +1122,6 @@ pub struct Config {
     /// Process-wide ceiling before project config tightens the worker limit.
     #[serde(skip)]
     pub lsp_user_worker_rust_analyzers: Option<usize>,
-    /// Extra directories to search when resolving LSP binaries.
-    /// The plugin populates these from its own auto-install cache (e.g.
-    /// `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`) so an LSP binary
-    /// installed by AFT is discoverable without needing it on PATH.
-    /// Resolution order: `<project_root>/node_modules/.bin/<bin>` →
-    /// `lsp_paths_extra/<bin>` (in order) → PATH via `which`. Python-family
-    /// servers additionally probe the selected workspace's `.venv`/`venv` first.
-    pub lsp_paths_extra: Vec<PathBuf>,
-    /// Binary names the hosting plugin knows how to auto-install.
-    ///
-    /// Built-in LSPs discovered from files only emit missing-binary warnings
-    /// when their binary is in this set. User-configured `lsp_servers` keep
-    /// warning unconditionally.
-    pub lsp_auto_install_binaries: HashSet<String>,
-    /// Binary names with plugin-managed auto-installs currently in flight.
-    ///
-    /// Missing-binary warnings are suppressed while the install is actively
-    /// running; install failure reporting is handled by the plugin after the
-    /// background work settles.
-    pub lsp_inflight_installs: HashSet<String>,
     /// Persistent storage directory for indexes (trigram, semantic).
     /// Set by the plugin to the XDG-compliant path (e.g. ~/.local/share/opencode/storage/plugin/aft/).
     /// Falls back to ~/.cache/aft/ if not set.
@@ -1211,6 +1206,10 @@ impl Default for Config {
             lsp_servers: Vec::new(),
             invalid_lsp_initialization_options: Vec::new(),
             disabled_lsp: HashSet::new(),
+            lsp_auto_install: true,
+            lsp_grace_days: DEFAULT_LSP_GRACE_DAYS,
+            lsp_versions: HashMap::new(),
+            lsp_install_disabled: HashSet::new(),
             diagnostics_on_edit: false,
             lsp_idle_minutes: DEFAULT_LSP_IDLE_MINUTES,
             lsp_idle_shutdown: true,
@@ -1218,9 +1217,6 @@ impl Default for Config {
             lsp_user_max_servers: None,
             lsp_worker_rust_analyzers: DEFAULT_WORKER_RUST_ANALYZERS,
             lsp_user_worker_rust_analyzers: None,
-            lsp_paths_extra: Vec::new(),
-            lsp_auto_install_binaries: HashSet::new(),
-            lsp_inflight_installs: HashSet::new(),
             storage_dir: None,
             url_fetch_allow_private: false,
             disabled_tools: crate::feature_config::DEFAULT_DISABLED_TOOLS

@@ -577,6 +577,7 @@ fn standalone_read_answers_while_inspect_initializes_a_language_server() {
     let signal = temp_dir.path().join("initialize-started");
     let delay_ms = SLOW_LSP_WORK.as_millis().to_string();
     let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", bin_dir.as_os_str()),
         (
             "AFT_FAKE_LSP_INIT_DELAY_MS",
             std::ffi::OsStr::new(&delay_ms),
@@ -589,7 +590,6 @@ fn standalone_read_answers_while_inspect_initializes_a_language_server() {
             "command": "configure",
             "harness": "opencode",
             "project_root": project.display().to_string(),
-            "lsp_paths_extra": [bin_dir.display().to_string()],
             "config": user_config(json!({
                 "indexes": { "trigram": false, "semantic": false, "callgraph": false },
                 "inspect": {"diagnostics_timeout_ms": 30000},

@@ -103,8 +103,8 @@ fn typescript_package(dir: &Path, modules: &Path) {
     .unwrap();
 }
 
-fn spawn_configured(root: &Path, lsp_paths_extra: &[PathBuf]) -> AftProcess {
-    spawn_configured_with_tmp(root, lsp_paths_extra, &root.join(".typescript-server-tmp"))
+fn spawn_configured(root: &Path, path_prefix: &[PathBuf]) -> AftProcess {
+    spawn_configured_with_tmp(root, path_prefix, &root.join(".typescript-server-tmp"))
 }
 
 /// `tmp` becomes TMPDIR for AFT and, through it, the TypeScript server.
@@ -116,16 +116,16 @@ fn spawn_configured(root: &Path, lsp_paths_extra: &[PathBuf]) -> AftProcess {
 /// treats TMPDIR as the temp root a standalone call may use without an
 /// outside-access ask, so a test that reads a sibling of `root` must pass a
 /// `tmp` that contains that sibling.
-fn spawn_configured_with_tmp(root: &Path, lsp_paths_extra: &[PathBuf], tmp: &Path) -> AftProcess {
+fn spawn_configured_with_tmp(root: &Path, path_prefix: &[PathBuf], tmp: &Path) -> AftProcess {
     fs::create_dir_all(tmp).unwrap();
-    let mut aft = AftProcess::spawn_with_env(&[("TMPDIR", tmp.as_os_str())]);
+    let path = crate::test_helpers::prepend_path(path_prefix);
+    let mut aft = AftProcess::spawn_with_env(&[("TMPDIR", tmp.as_os_str()), ("PATH", &path)]);
     let configure = aft.send(
         &json!({
             "id": "cfg",
             "command": "configure",
             "harness": "opencode",
             "project_root": root,
-            "lsp_paths_extra": lsp_paths_extra,
             // Keep the assertions about the TypeScript servers: linters that
             // happen to be on PATH would add their own gaps.
             "config": super::helpers::user_config(json!({
