@@ -242,6 +242,7 @@ mod unix {
     use aft_lsp_install::validate::GithubFailureMarker;
     use github_fixture::{Fixture, Reply, ASSET};
     use std::os::unix::fs::symlink;
+    use tokio::sync::oneshot;
 
     fn npm(root: &Path, body: &str) -> NpmInstaller {
         let package = root.join("node_modules/npm");
@@ -285,6 +286,223 @@ mod unix {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         coordinator.tx.send(Request::PassCounts(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    const TEXLAB_LIST: &str = "/repos/latex-lsp/texlab/releases?per_page=30";
+    const TEXLAB_V1: &str = "/repos/latex-lsp/texlab/releases/tags/v1";
+    const TEXLAB_V2: &str = "/repos/latex-lsp/texlab/releases/tags/v2";
+
+    fn texlab_asset(version: &str) -> String {
+        let InstallSource::Github(github) = server(TEXLAB).unwrap().source else {
+            unreachable!()
+        };
+        github.asset(Host::detect().unwrap(), version).unwrap().name
+    }
+
+    fn texlab_release(version: &str) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "published_at": "2026-01-01T00:00:00Z",
+            "assets": [{ "name": texlab_asset(version), "browser_download_url": format!("https://{ASSET}/download") }],
+        })
+    }
+
+    fn texlab_archive() -> Vec<u8> {
+        let dist = tempfile::tempdir().unwrap();
+        crate::executable_cache::write_executable(
+            &dist.path().join(TEXLAB),
+            b"#!/bin/sh\necho 'texlab 1'\n",
+        )
+        .unwrap();
+        let archive = std::process::Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .args(["--format", "ustar", "-czf", "-", "-C"])
+            .arg(dist.path())
+            .arg(TEXLAB)
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "fixture tar failed: {:?}",
+            archive.stderr
+        );
+        archive.stdout
+    }
+
+    struct TexlabDownload {
+        coordinator: InstallCoordinator,
+        fixture: Fixture,
+        paths: CachePaths,
+        root: PathBuf,
+        _cache: tempfile::TempDir,
+        _project: tempfile::TempDir,
+        release: oneshot::Sender<()>,
+        closed: oneshot::Receiver<()>,
+    }
+
+    impl TexlabDownload {
+        async fn start(settings: &Config, endpoint: &str, reply: serde_json::Value) -> Self {
+            let cache = tempfile::tempdir().unwrap();
+            let paths = CachePaths::new(cache.path());
+            let (project, root) = project("main.tex");
+            let mut fixture = Fixture::new().await;
+            let github = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+            let coordinator = InstallCoordinator::start(
+                Some(cache.path().into()),
+                move || Installers {
+                    npm: None,
+                    github: Some(github),
+                },
+                PASS_WINDOW,
+                Arc::new(now),
+            );
+            coordinator.settings(1, settings);
+            coordinator.bind(root.clone()).unwrap();
+            fixture
+                .next(endpoint)
+                .await
+                .respond(Reply::ok(reply.to_string()));
+            let (release, gate) = oneshot::channel();
+            let (closed_tx, closed) = oneshot::channel();
+            fixture.next("/download").await.respond(Reply::Gated {
+                body: texlab_archive(),
+                release: gate,
+                closed: closed_tx,
+            });
+            let partial = paths.github(TEXLAB).join(texlab_asset("1"));
+            wait_for(Duration::from_secs(5), || {
+                fs::metadata(&partial).is_ok_and(|meta| meta.len() == 1)
+            });
+            assert!(paths.install_lock(REPO).is_file());
+            Self {
+                coordinator,
+                fixture,
+                paths,
+                root,
+                _cache: cache,
+                _project: project,
+                release,
+                closed,
+            }
+        }
+
+        async fn pinned() -> Self {
+            Self::start(&config(&[(REPO, "v1")]), TEXLAB_V1, texlab_release("1")).await
+        }
+
+        fn assert_no_payload(&self) {
+            let package = self.paths.github(TEXLAB);
+            assert!(!package.join(texlab_asset("1")).exists());
+            assert!(!self.paths.github_extracted(TEXLAB).exists());
+            assert!(GithubMetadata::read(&package).is_none());
+            assert!(GithubFailureMarker::read(&package).is_none());
+            assert!(self.coordinator.handle().snapshot().folders.is_empty());
+        }
+
+        async fn wait_closed(&mut self) {
+            tokio::time::timeout(Duration::from_secs(5), &mut self.closed)
+                .await
+                .expect("settings change should cancel the stalled download")
+                .unwrap();
+        }
+    }
+
+    async fn wait_finished(state: &InstallerStateHandle) {
+        let mut updates = state.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.snapshot().inflight_by_root.is_empty() {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("installation should finish");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_turning_off_auto_install_cancels_stalled_download() {
+        let mut install = TexlabDownload::pinned().await;
+        let mut settings = config(&[(REPO, "v1")]);
+        settings.lsp_auto_install = false;
+        install.coordinator.settings(2, &settings);
+        install.wait_closed().await;
+        install.coordinator.shutdown();
+        install.assert_no_payload();
+        assert!(!install.paths.install_lock(REPO).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_disabling_server_cancels_stalled_download() {
+        let mut install = TexlabDownload::pinned().await;
+        let mut settings = config(&[(REPO, "v1")]);
+        settings.lsp_install_disabled.insert(TEXLAB.into());
+        install.coordinator.settings(2, &settings);
+        install.wait_closed().await;
+        install.coordinator.shutdown();
+        install.assert_no_payload();
+        assert!(!install.paths.install_lock(REPO).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_unrelated_settings_keep_stalled_download_in_flight() {
+        let install = TexlabDownload::pinned().await;
+        let state = install.coordinator.handle();
+        let generation = pass_counts(&install.coordinator).0;
+        install
+            .coordinator
+            .settings(2, &config(&[(REPO, "v1"), (NPM, "2.0.0")]));
+        assert_eq!(pass_counts(&install.coordinator).0, generation + 1);
+        assert!(state.snapshot().inflight_by_root[&install.root].contains(TEXLAB));
+
+        install.release.send(()).unwrap();
+        wait_finished(&state).await;
+        assert_eq!(state.snapshot().folders.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_replacement_waits_for_cancelled_download_cleanup() {
+        let mut install = TexlabDownload::pinned().await;
+        let state = install.coordinator.handle();
+        install.coordinator.settings(2, &config(&[(REPO, "v2")]));
+
+        let next = install.fixture.next(TEXLAB_V2).await;
+        install.assert_no_payload();
+        next.respond(Reply::ok(texlab_release("2").to_string()));
+        install
+            .fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(texlab_archive()));
+        wait_finished(&state).await;
+        assert_eq!(state.snapshot().folders.len(), 1);
+        assert_eq!(
+            GithubMetadata::read(&install.paths.github(TEXLAB))
+                .unwrap()
+                .installed
+                .version,
+            "v2"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_stricter_grace_cancels_download_and_rechecks_cached_github_tag() {
+        let mut settings = Config {
+            lsp_grace_days: 0,
+            ..Config::default()
+        };
+        let releases = serde_json::json!([texlab_release("1")]);
+        let mut install = TexlabDownload::start(&settings, TEXLAB_LIST, releases.clone()).await;
+        let state = install.coordinator.handle();
+        settings.lsp_grace_days = 90;
+        install.coordinator.settings(2, &settings);
+
+        install
+            .fixture
+            .next(TEXLAB_LIST)
+            .await
+            .respond(Reply::ok(releases.to_string()));
+        wait_finished(&state).await;
+        install.assert_no_payload();
+        install.fixture.assert_no_request();
     }
 
     #[test]
@@ -528,18 +746,8 @@ mod unix {
             (ctx, ticket)
         };
         let (a, _) = open(&root_a);
-        let tag = "/repos/latex-lsp/texlab/releases/tags/v1";
-        let InstallSource::Github(github) = server(TEXLAB).unwrap().source else {
-            unreachable!()
-        };
-        let asset = github.asset(Host::detect().unwrap(), "1").unwrap();
-        let release = || {
-            Reply::ok(serde_json::json!({
-            "tag_name": "v1", "published_at": "2026-01-01T00:00:00Z",
-            "assets": [{ "name": asset.name, "browser_download_url": format!("https://{ASSET}/download") }],
-        }).to_string())
-        };
-        fixture.next(tag).await.respond(release());
+        let release = || Reply::ok(texlab_release("1").to_string());
+        fixture.next(TEXLAB_V1).await.respond(release());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         fixture.next("/download").await.respond(Reply::Stall {
@@ -574,33 +782,15 @@ mod unix {
             || !paths.install_lock(REPO).exists(),
         );
         assert!(GithubFailureMarker::read(&paths.github(TEXLAB)).is_none());
-        assert!(!paths.github(TEXLAB).join(&asset.name).exists());
+        assert!(!paths.github(TEXLAB).join(texlab_asset("1")).exists());
 
-        let dist = tempfile::tempdir().unwrap();
-        crate::executable_cache::write_executable(
-            &dist.path().join(TEXLAB),
-            b"#!/bin/sh\necho 'texlab 1'\n",
-        )
-        .unwrap();
-        let archive = std::process::Command::new("tar")
-            .env("COPYFILE_DISABLE", "1")
-            .args(["--format", "ustar", "-czf", "-", "-C"])
-            .arg(dist.path())
-            .arg(TEXLAB)
-            .output()
-            .unwrap();
-        assert!(
-            archive.status.success(),
-            "fixture tar failed: {:?}",
-            archive.stderr
-        );
         b.mark_subc_bound();
         app.request_lsp_install(root_b.clone()).unwrap();
-        fixture.next(tag).await.respond(release());
+        fixture.next(TEXLAB_V1).await.respond(release());
         fixture
             .next("/download")
             .await
-            .respond(Reply::ok(archive.stdout));
+            .respond(Reply::ok(texlab_archive()));
         wait_for(Duration::from_secs(5), || {
             let current = state.snapshot();
             current.folders.len() == 1 && current.inflight_by_root.is_empty()

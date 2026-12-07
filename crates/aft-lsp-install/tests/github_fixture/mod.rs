@@ -50,6 +50,12 @@ pub enum Reply {
         started: oneshot::Sender<()>,
         closed: oneshot::Sender<()>,
     },
+    #[allow(dead_code)] // Used by the coordinator tests.
+    Gated {
+        body: Vec<u8>,
+        release: oneshot::Receiver<()>,
+        closed: oneshot::Sender<()>,
+    },
 }
 
 impl Reply {
@@ -253,6 +259,26 @@ async fn serve(
             let _ = started.send(());
             let _ = stream.read(&mut buffer).await;
             let _ = closed.send(());
+        }
+        Reply::Gated {
+            body,
+            release,
+            closed,
+        } => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&body[..1]).await?;
+            tokio::select! {
+                ready = release => {
+                    if ready.is_ok() {
+                        stream.write_all(&body[1..]).await?;
+                    }
+                }
+                _ = stream.read(&mut buffer) => { let _ = closed.send(()); }
+            }
         }
     }
     stream.shutdown().await
