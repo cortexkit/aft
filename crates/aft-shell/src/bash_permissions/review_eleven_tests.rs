@@ -156,16 +156,12 @@ fn review_eleven_escaped_substitution_inside_backticks_is_unreadable() {
     ));
 }
 
-/// Three backslashes leave an escaped backtick after bash removes one
-/// level, so the text stays literal and the line stays readable.
+/// Even when escaping leaves text literal, a raw backslash makes a
+/// backtick body unreadable.
 #[test]
-fn review_eleven_doubly_escaped_backtick_stays_readable() {
-    for line in [
-        r"echo `echo \\\`git push\\\` `",
-        "echo `git rev-parse HEAD`",
-        r"echo `echo \\ a`",
-    ] {
-        assert!(readable(line), "{line}");
+fn backtick_body_with_literal_backslashes_is_unreadable() {
+    for line in [r"echo `echo \\\`git push\\\` `", r"echo `echo \\ a`"] {
+        assert!(unreadable(line), "{line}");
     }
 }
 

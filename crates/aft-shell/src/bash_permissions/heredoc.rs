@@ -222,8 +222,8 @@ pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
 /// still needs its node.
 ///
 /// A backtick after an odd number of backslashes needs no node either: it is
-/// a literal character at the level where it is read. Inside a backtick
-/// substitution there is one more level: see [`backtick_bodies_plain`].
+/// a literal character outside a backtick substitution. Inside one, any
+/// backslash makes the line unreadable: see [`backtick_bodies_plain`].
 fn substitutions_visible(source: &str, tree: &Tree) -> bool {
     let nodes = preorder(tree.root_node());
     let mut opens = HashSet::new();
@@ -259,25 +259,27 @@ fn substitutions_visible(source: &str, tree: &Tree) -> bool {
             })
 }
 
-/// Whether no backtick substitution in `nodes` hides a substitution or
-/// expansion behind a backslash.
+/// Whether every backtick substitution in `nodes` has a body the grammar
+/// reads the way bash does.
 ///
-/// Inside `` `…` `` bash first removes one level of backslashes before
-/// `` ` ``, `$` and `\`, then parses the result as a command. A run of `n`
-/// backslashes before a backtick or `$` therefore leaves `(n - 1) / 2` of
-/// them when `n` is odd, and the byte is live again when that count is even:
-/// `` \` `` opens a nested substitution and `\$(` a command substitution,
-/// while the grammar reads both as escaped text, in a word, a string or an
-/// expansion alike. `` \\\` `` stays an escaped, literal backtick. An even
-/// run leaves the byte unescaped for the grammar too, which gives it a node.
+/// Bash closes a backtick substitution at the first unescaped backtick,
+/// even inside quotes, then removes one level of backslashes before
+/// `` ` ``, `$` and `\` and parses the result as a command. The grammar
+/// does neither, so a quote, a backslash or a newline in the body can make
+/// it read a command bash runs as quoted text. Rather than model that
+/// unescaping, accept only bodies without any of those bytes, and require
+/// the grammar to close the substitution at the same backtick bash does.
 fn backtick_bodies_plain(source: &str, nodes: &[Node<'_>]) -> bool {
     nodes
         .iter()
         .filter(|node| is_backtick_substitution(**node))
         .all(|node| {
-            let text = &source.as_bytes()[node.start_byte()..node.end_byte()];
-            (0..text.len())
-                .all(|at| !matches!(text[at], b'`' | b'$') || backslashes_before(text, at) % 4 != 1)
+            let tail = &source.as_bytes()[node.start_byte() + 1..node.end_byte()];
+            // With no backslash before it, the first backtick cannot be
+            // escaped, so it is where bash closes the substitution.
+            tail.iter()
+                .position(|byte| matches!(byte, b'`' | b'\\' | b'\'' | b'"' | b'\n'))
+                .is_some_and(|at| tail[at] == b'`' && at + 1 == tail.len())
         })
 }
 
