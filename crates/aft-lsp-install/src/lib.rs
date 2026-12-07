@@ -2,6 +2,9 @@
 
 pub mod cache_paths;
 pub mod digest;
+mod extract;
+pub mod github;
+pub mod http;
 pub mod lease;
 pub mod lock;
 mod quarantine;
