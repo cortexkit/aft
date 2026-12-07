@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
-use super::scan::walk_shell_commands;
+use super::{readability::bare_comparison_word, scan::walk_shell_commands};
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -504,7 +504,7 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
     let parts = shell_words(
         source,
         node.children(&mut cursor).filter(|child| {
-            (child.is_named() || child.kind() == "$")
+            (child.is_named() || child.kind() == "$" || bare_comparison_word(*child, source))
                 && !child.kind().contains("redirect")
                 && child.kind() != "variable_assignment"
         }),

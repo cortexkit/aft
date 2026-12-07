@@ -85,7 +85,10 @@ fn no_hidden_expansions(text: &str) -> bool {
 /// can run past blanks and `;` up to a closing bracket, so only a plain
 /// literal one is accepted. A digit word glued to `<` or `>` is a descriptor
 /// for bash, which the grammar reads as an operand instead.
-fn bare_comparison_word(operator: Node<'_>, source: &str) -> bool {
+pub(in crate::bash_permissions) fn bare_comparison_word(operator: Node<'_>, source: &str) -> bool {
+    if operator.is_named() || !matches!(operator.kind(), "==" | "=~") {
+        return false;
+    }
     let bytes = source.as_bytes();
     let blanks = |gap: &[u8]| !gap.is_empty() && gap.iter().all(|b| matches!(b, b' ' | b'\t'));
     let (Some(before), Some(operand)) = (
@@ -222,9 +225,7 @@ impl Checker<'_> {
             "expansion" => self.parameter_expansion(node, local),
             "command_substitution" | "process_substitution" => self.statement(node, local),
             "arithmetic_expansion" => self.arithmetic(node, local),
-            "==" | "=~" if !node.is_named() => {
-                bare_comparison_word(node, self.source).then_some(())
-            }
+            _ if bare_comparison_word(node, self.source) => Some(()),
             _ => None,
         }
     }

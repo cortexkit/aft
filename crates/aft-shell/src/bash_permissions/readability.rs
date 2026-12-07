@@ -12,6 +12,7 @@ mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
 use commands::Assignment;
 pub(super) use numbers::integer;
+pub(super) use words::bare_comparison_word;
 use words::{children, fields, fixed, name, text};
 
 #[derive(Default)]

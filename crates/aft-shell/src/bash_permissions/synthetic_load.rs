@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::executable_case::{basename, fold_basename, FOLD_EXECUTABLE_CASE};
+use super::readability::bare_comparison_word;
 use super::scan::{collect_commands, parse_tree_best_effort};
 
 type Words = [Option<String>];
@@ -81,8 +82,13 @@ fn literal_word(source: &str, node: Node<'_>) -> Option<String> {
 fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
     let mut words = Vec::new();
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "command_elements" {
+    for child in node.children(&mut cursor) {
+        if bare_comparison_word(child, source) {
+            // Bash treats `=~` as literal here, but `literal_word` rejects unquoted `~`.
+            words.push(Some(text(source, child).to_owned()));
+        } else if !child.is_named() {
+            continue;
+        } else if child.kind() == "command_elements" {
             words.extend(command_words(source, child));
         } else if !matches!(
             child.kind(),
