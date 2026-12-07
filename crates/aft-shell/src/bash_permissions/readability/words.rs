@@ -158,7 +158,18 @@ impl Checker<'_> {
             "string" | "concatenation" | "command_name" => {
                 for child in children(node) {
                     match child.kind() {
-                        "\"" | "$" => {}
+                        "$" => {
+                            // The grammar splits a locale string glued to a word
+                            // into `$` and a plain string. Bash can translate it.
+                            if node.kind() == "concatenation"
+                                && child
+                                    .next_sibling()
+                                    .is_some_and(|next| next.kind() == "string")
+                            {
+                                return None;
+                            }
+                        }
+                        "\"" => {}
                         _ if child.is_named() => self.word_parts(child, local)?,
                         _ => return None,
                     }

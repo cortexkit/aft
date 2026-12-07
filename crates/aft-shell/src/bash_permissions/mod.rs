@@ -41,6 +41,8 @@ mod review_five_tests;
 mod review_nine_tests;
 #[cfg(test)]
 mod review_seven_tests;
+#[cfg(test)]
+mod review_seventeen_tests;
 #[cfg(all(test, unix))]
 mod review_six_tests;
 #[cfg(test)]
