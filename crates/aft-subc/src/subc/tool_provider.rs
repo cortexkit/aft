@@ -8453,13 +8453,12 @@ pub(in crate::subc) mod route_tests {
         let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
         assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
         let pin = tool.schema_pin().encode().unwrap();
-        let called = Arc::new(AtomicBool::new(false));
-        let dispatched = called.clone();
+        static CALLED: AtomicBool = AtomicBool::new(false);
         let call = exchange_with_actor(
             json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
-            identity, ctx, &metrics, move |request, _| {
+            identity, ctx, &metrics, |request, _| {
                 assert_eq!(request.command, "read");
-                dispatched.store(true, Ordering::SeqCst);
+                CALLED.store(true, Ordering::SeqCst);
                 Response::success(request.id, json!({}))
             },
         ).await;
@@ -8471,7 +8470,7 @@ pub(in crate::subc) mod route_tests {
         );
         let body: Value = serde_json::from_slice(&call.body).unwrap();
         assert_eq!(body["isError"], false, "{body}");
-        assert!(called.load(Ordering::SeqCst));
+        assert!(CALLED.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
