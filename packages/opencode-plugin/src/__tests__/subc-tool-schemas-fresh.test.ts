@@ -130,7 +130,7 @@ describe("subc tool schemas artifact", () => {
   });
 
   test("all bare names present with object schemas", () => {
-    expect(SUBC_BARE_TOOL_NAMES).toHaveLength(23);
+    expect(SUBC_BARE_TOOL_NAMES).toHaveLength(22);
     const parsed = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf8")) as Record<
       string,
       Record<string, unknown>
@@ -144,6 +144,7 @@ describe("subc tool schemas artifact", () => {
     expect(Object.keys(parsed).sort()).toEqual([...SUBC_BARE_TOOL_NAMES].sort());
     expect(parsed.patch.description).toStartWith("Use the `patch` tool to edit files.");
     expect(parsed).not.toHaveProperty("apply_patch");
+    expect(parsed).not.toHaveProperty("import");
     expect(parsed).not.toHaveProperty("status");
     // The manifest is shared by trusted and untrusted subc consumers, so it must
     // retain the global gate-off surface and never advertise denied GitHub reads.

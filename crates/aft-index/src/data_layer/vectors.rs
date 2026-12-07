@@ -76,6 +76,7 @@ const MAX_IDENTITY_STRING: usize = 4096;
 pub struct Producer {
     model: ModelIdentity,
     caps: EmbedTextCaps,
+    synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
 impl Producer {
@@ -105,6 +106,7 @@ impl Producer {
                 chunk_template: fingerprint.chunking_version,
             },
             caps: fingerprint.embed_text_caps,
+            synapse_default_pin: fingerprint.synapse_default_pin().map(Arc::new),
         }
     }
 
@@ -122,6 +124,7 @@ impl Producer {
         Self {
             model,
             caps: EmbedTextCaps::default(),
+            synapse_default_pin: None,
         }
     }
 }
@@ -806,6 +809,7 @@ pub struct MeaningSnapshot {
     members: Arc<Members>,
     root: PathBuf,
     dimensions: usize,
+    synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
 impl std::fmt::Debug for MeaningSnapshot {
@@ -820,6 +824,10 @@ impl std::fmt::Debug for MeaningSnapshot {
 }
 
 impl MeaningSnapshot {
+    pub(super) fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
+        self.synapse_default_pin.as_deref()
+    }
+
     /// How much of the view this generation covers.
     #[must_use]
     pub fn coverage(&self) -> &Coverage {
@@ -1530,6 +1538,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
 
@@ -1552,6 +1561,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
 
@@ -2825,7 +2835,7 @@ impl VectorPlane {
         use aft_store::heap::HeapBytes as _;
         let Self {
             checkout: _,
-            producer: Producer { model, caps: _ },
+            producer: Producer { model, .. },
             max_files: _,
             loaded,
             members,
@@ -2876,6 +2886,7 @@ mod tests {
                 chunk_template: 2,
             },
             caps: EmbedTextCaps::default(),
+            synapse_default_pin: None,
         }
     }
 

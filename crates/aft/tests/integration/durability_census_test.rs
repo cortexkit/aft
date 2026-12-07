@@ -229,31 +229,51 @@ impl Census {
             self.daemon_pid,
         );
         if self.verify_counts {
+            let startup = label.starts_with("configure + startup");
             if !self.macos_full_sync {
                 let full = events
                     .iter()
                     .filter(|event| event.op == "F_FULLFSYNC")
                     .count();
-                assert_eq!(full, 0, "{label}: default mode full drive flushes");
+                assert_eq!(
+                    full,
+                    if startup { 2 } else { 0 },
+                    "{label}: default mode full drive flushes"
+                );
             }
-            if label.starts_with("configure + startup") {
-                // SQLite keeps its own fsync policy. These stores' extra drive
-                // flushes are different calls and must not creep back in.
-                for store in [
-                    "storage: index",
-                    "storage: symbols",
-                    "storage: callgraph",
-                    "storage: inspect",
-                    "storage: artifact-owners",
+            if startup {
+                // SQLite syncs the header at WAL start or restart with the
+                // checkpoint sync flags. checkpoint_fullfsync makes each new
+                // WAL header here cost one drive flush in either mode, but
+                // ordinary commits still use plain fsync when they need a sync.
+                for (store, wal_suffix) in [
+                    ("storage: aft.db-wal", Some("/aft.db-wal")),
+                    ("storage: index", None),
+                    ("storage: symbols", None),
+                    ("storage: callgraph", None),
+                    ("storage: inspect", Some(".sqlite-wal")),
+                    ("storage: artifact-owners", None),
                 ] {
-                    let count = events
-                        .iter()
-                        .filter(|event| {
-                            store_of(&event.path, &roots, &self.project) == store
-                                && matches!(event.op.as_str(), "F_FULLFSYNC" | "F_BARRIERFSYNC")
-                        })
-                        .count();
-                    assert_eq!(count, 0, "{label}: {store} extra drive flushes");
+                    let mut wal_flushes = 0;
+                    let mut extra_flushes = 0;
+                    for event in events.iter().filter(|event| {
+                        store_of(&event.path, &roots, &self.project) == store
+                            && matches!(event.op.as_str(), "F_FULLFSYNC" | "F_BARRIERFSYNC")
+                    }) {
+                        if event.op == "F_FULLFSYNC"
+                            && wal_suffix.is_some_and(|suffix| event.path.ends_with(suffix))
+                        {
+                            wal_flushes += 1;
+                        } else {
+                            extra_flushes += 1;
+                        }
+                    }
+                    assert_eq!(
+                        wal_flushes,
+                        usize::from(wal_suffix.is_some()),
+                        "{label}: {store} WAL drive flushes"
+                    );
+                    assert_eq!(extra_flushes, 0, "{label}: {store} extra drive flushes");
                 }
                 return;
             }

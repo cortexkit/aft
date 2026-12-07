@@ -413,10 +413,6 @@ fn result_probes() -> Vec<CallSpec> {
             json!({"path":".cortexkit", "destination":"tool-result-moved"}),
         ),
         (
-            "import".into(),
-            json!({"op":"organize", "path":".cortexkit/aft.jsonc"}),
-        ),
-        (
             "safety".into(),
             json!({"op":"restore", "name":"tool-result-no-such-checkpoint"}),
         ),
@@ -4630,6 +4626,10 @@ async fn conformance_inventory(subject: Subject) {
     for case in [
         "tool_result_v1_valid",
         "tool_result_legacy_route_unchanged",
+        "catalog_tools_narrowed",
+        "catalog_tools_refused",
+        "catalog_direct_narrowed",
+        "catalog_direct_refused",
         "catalog_schemas_portable",
         "catalog_notice_templates",
     ] {

@@ -1064,17 +1064,6 @@
     },
     {
       "path": "crates/aft-tools/src/subc_format.rs",
-      "line": 99,
-      "column": 80,
-      "token": "filePath",
-      "text": "import_file_arg: import_string_arg_for_call(bare_name, arguments, \"filePath\"),",
-      "location": "line 99, column 80",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_format.rs",
       "line": 101,
       "column": 76,
       "token": "filePath",
@@ -1339,33 +1328,11 @@
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2194,
-      "column": 77,
-      "token": "filePath",
-      "text": ".ok_or_else(|| invalid_request(\"aft_import: missing required param 'filePath'\"))?;",
-      "location": "line 2194, column 77",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
       "line": 2686,
       "column": 35,
       "token": "filePath",
       "text": "&& blank(obj.get(\"filePath\"))",
       "location": "line 2686, column 35",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2901,
-      "column": 59,
-      "token": "filePath",
-      "text": "let mut args = serde_json::json!({ \"op\": op, \"filePath\": \"src/main.ts\" });",
-      "location": "line 2901, column 59",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -1736,55 +1703,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_added/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_all_names_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_already_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_partial_names/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_organize_groups/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_remove_not_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_remove_removed_name/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "crates/aft/tests/fixtures/subc_parity/format/move_summary/input.json",
       "token": "filePath",
       "location": "file-level",
@@ -1981,41 +1899,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_add_missing_module/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_add_translate_full/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_missing_file_path/expected.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_organize_translate/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_remove_translate_name/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "crates/aft/tests/fixtures/subc_parity/translate/move_translate_paths/input.json",
       "token": "filePath",
       "location": "file-level",
@@ -2079,17 +1962,6 @@
       "token": "filePath",
       "text": "json!({ \"filePath\": \"issue://owner/repo/7\", \"content\": \"tool call body\" }),",
       "location": "line 447, column 18",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/import_test.rs",
-      "line": 3829,
-      "column": 31,
-      "token": "filePath",
-      "text": "\"op\": \"add\", \"filePath\": file, \"module\": module,",
-      "location": "line 3829, column 31",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
@@ -2393,17 +2265,6 @@
     },
     {
       "path": "crates/aft/tests/integration/subc_bridge_test.rs",
-      "line": 13610,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": root1.join(\"src/import-target.ts\").to_string_lossy(),",
-      "location": "line 13610, column 14",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_bridge_test.rs",
       "line": 15686,
       "column": 25,
       "token": "filePath",
@@ -2541,39 +2402,6 @@
       "token": "filePath",
       "text": "&json!({ \"filePath\": \"src/main.ts\", \"oldString\": \"1\", \"newString\": \"2\" }),",
       "location": "line 600, column 19",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 650,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 650, column 14",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 668,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 668, column 14",
-      "ordinal": 2,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 689,
-      "column": 36,
-      "token": "filePath",
-      "text": "json!({ \"op\": \"organize\", \"filePath\": \"src/import-target.ts\" }),",
-      "location": "line 689, column 36",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
@@ -3482,34 +3310,12 @@
     },
     {
       "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 144,
-      "column": 20,
-      "token": "filePath",
-      "text": "\"legacy\": \"filePath\",",
-      "location": "line 144, column 20",
-      "ordinal": 7,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 146,
-      "column": 31,
-      "token": "filePath",
-      "text": "\"baseline_property\": \"filePath\"",
-      "location": "line 146, column 31",
-      "ordinal": 6,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
       "line": 156,
       "column": 20,
       "token": "filePath",
       "text": "\"legacy\": \"filePath\",",
       "location": "line 156, column 20",
-      "ordinal": 8,
+      "ordinal": 7,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
@@ -3520,7 +3326,7 @@
       "token": "filePath",
       "text": "\"baseline_property\": \"filePath\"",
       "location": "line 158, column 31",
-      "ordinal": 7,
+      "ordinal": 6,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
@@ -4436,27 +4242,6 @@
     },
     {
       "path": "packages/opencode-plugin/src/__tests__/e2e/helpers.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/honest-reporting.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/import-canonicalization.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/import.test.ts",
       "token": "filePath",
       "location": "file-level",
       "class": "compatibility-fixture",
@@ -5654,61 +5439,6 @@
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
     },
     {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 96,
-      "column": 15,
-      "token": "filePath",
-      "text": "const filePath = await resolvePathArg(ctx, context, args.path as string);",
-      "location": "line 96, column 15",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 100,
-      "column": 80,
-      "token": "filePath",
-      "text": "const denial = await assertExternalDirectoryPermission(ctx, context, filePath);",
-      "location": "line 100, column 80",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 106,
-      "column": 44,
-      "token": "filePath",
-      "text": "[resolveRelativePattern(context, filePath)],",
-      "location": "line 106, column 44",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 107,
-      "column": 23,
-      "token": "filePath",
-      "text": "{ filepath: filePath },",
-      "location": "line 107, column 23",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 111,
-      "column": 56,
-      "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { op, filePath };",
-      "location": "line 111, column 56",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
       "path": "packages/opencode-plugin/src/tools/navigation.ts",
       "line": 109,
       "column": 15,
@@ -6006,13 +5736,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "packages/pi-plugin/src/__tests__/e2e/import.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "packages/pi-plugin/src/__tests__/e2e/navigate.test.ts",
       "token": "filePath",
       "location": "file-level",
@@ -6077,20 +5800,6 @@
     },
     {
       "path": "packages/pi-plugin/src/__tests__/hoisted.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/pi-plugin/src/__tests__/imports-renderers.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/pi-plugin/src/__tests__/imports.test.ts",
       "token": "filePath",
       "location": "file-level",
       "class": "compatibility-fixture",
@@ -6487,39 +6196,6 @@
       "text": "? theme.fg(\"accent\", shortenPath(filePath))",
       "location": "line 1187, column 38",
       "ordinal": 2,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 202,
-      "column": 15,
-      "token": "filePath",
-      "text": "const filePath = await resolvePathArg(extCtx.cwd, params.path as string);",
-      "location": "line 202, column 15",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 203,
-      "column": 57,
-      "token": "filePath",
-      "text": "await assertExternalDirectoryPermission(extCtx, filePath, {",
-      "location": "line 203, column 57",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 207,
-      "column": 67,
-      "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { op: params.op, filePath };",
-      "location": "line 207, column 67",
-      "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
     },
@@ -7042,17 +6718,6 @@
     },
     {
       "path": "scripts/capture-subc-parity.ts",
-      "line": 152,
-      "column": 59,
-      "token": "filePath",
-      "text": "const params: Record<string, unknown> = { file: rawArgs.filePath };",
-      "location": "line 152, column 59",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
       "line": 185,
       "column": 24,
       "token": "filePath",
@@ -7196,61 +6861,6 @@
     },
     {
       "path": "scripts/capture-subc-parity.ts",
-      "line": 511,
-      "column": 86,
-      "token": "filePath",
-      "text": "{ name: \"import_add_translate_full\", tool_name: \"import\", agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", names: [\"alpha\"], defaultImport: \"DefaultImport\", namespace: \"ns\", alias: \"Alias\", modifiers: [\"type\"], importKind: \"function\", typeOnly: true, validate: \"syntax\" } },",
-      "location": "line 511, column 86",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 512,
-      "column": 92,
-      "token": "filePath",
-      "text": "{ name: \"import_remove_translate_name\", tool_name: \"import\", agent_args: { op: \"remove\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", removeName: \"alpha\" } },",
-      "location": "line 512, column 92",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 513,
-      "column": 91,
-      "token": "filePath",
-      "text": "{ name: \"import_organize_translate\", tool_name: \"import\", agent_args: { op: \"organize\", filePath: `${PROJECT_ROOT}/src/main.ts` } },",
-      "location": "line 513, column 91",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 514,
-      "column": 139,
-      "token": "filePath",
-      "text": "{ name: \"import_add_missing_module\", tool_name: \"import\", expected_error: \"'module' is required for 'add' op\", agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts` } },",
-      "location": "line 514, column 139",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 515,
-      "column": 113,
-      "token": "filePath",
-      "text": "{ name: \"import_missing_file_path\", tool_name: \"import\", expected_error: \"aft_import: missing required param 'filePath'\", agent_args: { op: \"organize\" } },",
-      "location": "line 515, column 113",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
       "line": 548,
       "column": 95,
       "token": "filePath",
@@ -7322,50 +6932,6 @@
       "token": "filePath",
       "text": "{ name: \"callgraph_trace_data_translate\", tool_name: \"callgraph\", agent_args: { op: \"trace_data\", filePath: \"src/main.ts\", symbol: \"run\", expression: \"value\", depth: 2 } },",
       "location": "line 553, column 101",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 593,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\" },",
-      "location": "line 593, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 599,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"react\" },",
-      "location": "line 599, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 605,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"@cortexkit/anthropic-auth-core\", names: [\"PrimeManager\", \"LogTestRecord\"], typeOnly: true },",
-      "location": "line 605, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 611,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", names: [\"Value\", \"X as LocalX\"], typeOnly: true },",
-      "location": "line 611, column 30",
       "ordinal": 1,
       "class": "audit-implementation",
       "reason": "The audit or capture implementation names the vocabulary it checks."
@@ -8318,28 +7884,6 @@
     },
     {
       "path": "tests/pi-rpc/aft-tools.test.ts",
-      "line": 552,
-      "column": 13,
-      "token": "filePath",
-      "text": "filePath: \"import-add.ts\",",
-      "location": "line 552, column 13",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "tests/pi-rpc/aft-tools.test.ts",
-      "line": 560,
-      "column": 40,
-      "token": "filePath",
-      "text": "arguments: { op: \"organize\", filePath: \"import-organize.ts\", validate: \"syntax\" },",
-      "location": "line 560, column 40",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "tests/pi-rpc/aft-tools.test.ts",
       "line": 565,
       "column": 24,
       "token": "filePath",
@@ -8621,50 +8165,6 @@
       "text": "arguments: json!({\"filePath\":path}),",
       "location": "line 1743, column 32",
       "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2909,
-      "column": 59,
-      "token": "filePath",
-      "text": "let mut args = serde_json::json!({ \"op\": op, \"filePath\": \"src/main.ts\" });",
-      "location": "line 2909, column 59",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 650,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 650, column 14",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 689,
-      "column": 36,
-      "token": "filePath",
-      "text": "json!({ \"op\": \"organize\", \"filePath\": \"src/import-target.ts\" }),",
-      "location": "line 689, column 36",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 668,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 668, column 14",
-      "ordinal": 2,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },

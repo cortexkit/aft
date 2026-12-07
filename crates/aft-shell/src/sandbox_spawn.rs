@@ -92,6 +92,10 @@ pub use host::*;
 
 #[cfg(unix)]
 mod build_slots;
+#[cfg(unix)]
+mod native_launch;
+#[cfg(unix)]
+use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
@@ -1731,47 +1735,14 @@ fn resolve_sandbox_spawn_with_mode(
                 },
             )
         };
-        let resolved = crate::pinned_executable::with_task_image(task_bundle_dir, || {
-            let profile = match build_native_profile(ctx, principal, task_bundle_dir, mode) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    return setup_refusal(error);
-                }
-            };
-            let launcher_path = match native_launcher_path(ctx) {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = cleanup_task_temp_dir(&profile.temp_dir);
-                    return setup_refusal(format!("failed to locate the aft executable: {error}"));
-                }
-            };
-            crate::slog_info!(
-            "sandbox profile apply: tier=native task_kind={task_kind:?} writable_roots={} read_deny={}",
-            profile.writable_roots.len(),
-            profile.read_deny.len()
-        );
-            crate::slog_debug!(
-            "sandbox profile paths: tier=native writable_roots={:?} write_deny_nested={:?} read_deny={:?} socket_deny={:?} cache_roots={:?} temp_dir={:?}",
-            profile.writable_roots,
-            profile.write_deny_nested,
-            profile.read_deny,
-            profile.socket_deny,
-            profile.cache_roots,
-            profile.temp_dir
-        );
-            SpawnPlan::Launcher {
-                profile,
-                launcher_path,
-                task_launcher: cfg!(target_os = "linux")
-                    .then(|| crate::pinned_executable::task_executable(task_bundle_dir)),
-            }
-        });
-        match resolved {
-            Ok(plan) => plan,
-            Err(error) => setup_refusal(format!(
-                "failed to retain the startup executable for the task: {error}"
-            )),
-        }
+        native_launch::resolve_native_launch(
+            ctx,
+            principal,
+            task_bundle_dir,
+            task_kind,
+            mode,
+            setup_refusal,
+        )
     }
 
     #[cfg(all(not(unix), not(windows)))]
@@ -1827,6 +1798,7 @@ fn build_native_profile(
     task_bundle_dir: &Path,
     mode: SandboxMode,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::Paths);
     let env_home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1892,6 +1864,7 @@ fn build_native_profile(
 
     if mode == SandboxMode::Off {
         let temp = create_task_temp_dir(&task_io_dir)?;
+        enter_profile_step(ProfileStep::Body);
         let result = SandboxProfile::build(
             project_roots,
             Vec::new(),
@@ -1922,10 +1895,15 @@ fn build_native_profile(
     let result = (|| {
         let finalize = |mut profile: SandboxProfile| -> Result<SandboxProfile, String> {
             #[cfg(target_os = "linux")]
-            linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            {
+                enter_profile_step(ProfileStep::Backend);
+                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            }
+            enter_profile_step(ProfileStep::Credentials);
             add_credential_floor(&mut profile, &env_home, &project_roots)?;
             #[cfg(target_os = "macos")]
             deny_macos_operator_ssh_agent(&mut profile);
+            enter_profile_step(ProfileStep::Canonicalize);
             let profile = profile
                 .canonicalize_for_launch()
                 .map_err(|error| error.to_string())?;
@@ -1933,8 +1911,10 @@ fn build_native_profile(
             Ok(profile)
         };
         if mode == SandboxMode::Credentials {
+            enter_profile_step(ProfileStep::Credentials);
             return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
         }
+        enter_profile_step(ProfileStep::CheckoutControls);
         let git_policies = project_roots
             .iter()
             .map(|root| resolve_git_policy(root))
@@ -1950,6 +1930,7 @@ fn build_native_profile(
                 &temp_dir,
             )?);
         }
+        enter_profile_step(ProfileStep::AccessPolicy);
         let mut policy = ctx.access_policy("").map_err(|response| {
             response.data["message"]
                 .as_str()
@@ -1972,6 +1953,7 @@ fn build_native_profile(
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
+            enter_profile_step(ProfileStep::WorkerPool);
             grant_worker_pool_reads(
                 &home,
                 &project_roots,
@@ -1981,6 +1963,7 @@ fn build_native_profile(
         }
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
+        enter_profile_step(ProfileStep::CheckoutControls);
         let mut control_roots = if jailed {
             project_roots.clone()
         } else {
@@ -1998,6 +1981,7 @@ fn build_native_profile(
         // cannot be created refuses the worker launch. Head shells get an
         // explicit read grant so a canary left by an earlier worker, inside
         // otherwise private storage, never makes a head look jailed.
+        enter_profile_step(ProfileStep::Credentials);
         let canary_dirs = crate::worker_jail_canary::prepare_homes(&home, jailed)?;
         if !jailed {
             policy
@@ -2009,6 +1993,7 @@ fn build_native_profile(
         if jailed {
             install_worker_mktemp(&temp_dir)?;
         }
+        enter_profile_step(ProfileStep::Body);
         for (root, git_policy) in project_roots.iter().zip(&git_policies) {
             #[cfg(target_os = "linux")]
             write_deny_nested.push(root.join(".git"));
@@ -2134,14 +2119,18 @@ fn build_native_profile(
         profile.write_deny_nested = write_deny_nested;
         profile.read_deny.extend(shell_read_deny);
         #[cfg(target_os = "linux")]
-        linux_mount_policy::strict(
-            &mut profile,
-            ctx,
-            &home,
-            &env_home,
-            &project_roots,
-            &control_roots,
-        )?;
+        {
+            enter_profile_step(ProfileStep::Backend);
+            linux_mount_policy::strict(
+                &mut profile,
+                ctx,
+                &home,
+                &env_home,
+                &project_roots,
+                &control_roots,
+            )?;
+        }
+        enter_profile_step(ProfileStep::Credentials);
         add_credential_floor(&mut profile, &env_home, &project_roots)?;
         #[cfg(target_os = "macos")]
         {
@@ -2195,13 +2184,17 @@ fn build_native_profile(
             profile.writable_files = jail.files;
         }
         protect_worker_credential_services(&mut profile, &home)?;
+        enter_profile_step(ProfileStep::Canonicalize);
         profile = profile
             .canonicalize_for_launch()
             .map_err(|error| error.to_string())?;
         refuse_store_overlap(&profile, &session_store, &task_io_dir)?;
 
         #[cfg(target_os = "linux")]
-        let profile = launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?;
+        let profile = {
+            enter_profile_step(ProfileStep::Backend);
+            launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?
+        };
         verify_worker_gh_fence(&profile)?;
 
         Ok(profile)

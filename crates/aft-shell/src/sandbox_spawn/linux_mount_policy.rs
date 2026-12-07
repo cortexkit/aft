@@ -14,6 +14,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::sandbox_profile::LinuxMountPolicy;
 use crate::{
+    bash_background::profile_steps::{enter_profile_step, ProfileStep},
     config::SandboxMode,
     sandbox_profile::{resolved_env_deny_paths, SandboxProfile},
 };
@@ -140,6 +141,7 @@ pub(super) fn build_relaxed_profile(
     task_io: &Path,
     temp: &Path,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::AccessPolicy);
     let mut policy = ctx
         .access_policy("")
         .map_err(|error| error.data.to_string())?;
@@ -188,6 +190,7 @@ pub(super) fn build_relaxed_profile(
         .extend([temp.to_path_buf(), task_io.to_path_buf()]);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         grant_worker_pool_reads(home, roots, &mut stores, &mut write_deny);
     }
     // Select grants against the complete credential and store floors before
@@ -206,6 +209,7 @@ pub(super) fn build_relaxed_profile(
         slot_files.extend(slots.files);
         policy.private_stores = stores.clone();
     }
+    enter_profile_step(ProfileStep::CheckoutControls);
     let write_grants = policy.shell_grants(crate::access_policy::AccessOperation::Write);
     let mut control_roots = roots.to_vec();
     control_roots.extend(write_grants.iter().cloned());
@@ -219,6 +223,7 @@ pub(super) fn build_relaxed_profile(
     writable.extend(linked_git_grants(git_policies));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         let targets = worker_target_roots(home, roots, &policy, &worker_cargo_configs(home, roots));
         stores.read_allow.extend(targets.iter().cloned());
         writable.extend(targets);
@@ -228,6 +233,7 @@ pub(super) fn build_relaxed_profile(
     let files = files.into_iter().chain(slot_files).collect::<Vec<_>>();
     stores.write_allow.extend(writable.iter().cloned());
     stores.write_allow.extend(files.iter().cloned());
+    enter_profile_step(ProfileStep::CheckoutControls);
     let mut checkout_denies = vec![home.join("Work")];
     for (root, git) in control_roots.iter().zip(&control_git_policies) {
         write_deny.extend(checkout_control_denies(root, git)?);
@@ -252,6 +258,7 @@ pub(super) fn build_relaxed_profile(
             }
         }
     }
+    enter_profile_step(ProfileStep::Body);
     let storage = ctx.storage_dir();
     for path in [
         crate::pinned_executable::shims_dir(&storage),
@@ -282,6 +289,7 @@ pub(super) fn build_relaxed_profile(
     stores
         .read_allow
         .extend(policy.shell_grants(crate::access_policy::AccessOperation::Read));
+    enter_profile_step(ProfileStep::Credentials);
     let jailed = worker_jail_active();
     #[cfg(not(target_os = "linux"))]
     let mut read_deny = read_deny;

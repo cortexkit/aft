@@ -71,7 +71,6 @@ Registered unless listed in `disabled_tools`.
 |------|-------------|------------|
 | `aft_outline` | Structural outline of a file, directory, files, or URL; or indexed file tree | `target` (string or array), `files` |
 | `aft_zoom` | Inspect symbols (same-file or cross-file); opt-in call-graph annotations | `path`, `symbols` (string or array), `targets`, `url`, `callgraph` |
-| `aft_import` | Language-aware import add/remove/organize | `op`, `path`, `module`, `names[]` |
 | `aft_conflicts` | Show all git merge conflicts with line-numbered regions | `path` (optional) |
 | `aft_search` | Hybrid semantic + lexical code search by meaning | `query`, `topK`, `path` |
 | `aft_inspect` | Codebase-health snapshot (TODOs, metrics, dead code, unused exports, duplicates) | `sections`, `scope`, `topK` |
@@ -1376,41 +1375,6 @@ Call graph and data-flow analysis across the workspace.
   "depth": 3
 }
 ```
-
----
-
-### aft_import
-
-Language-aware import management for TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP,
-Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.
-
-```json
-// Add named imports with auto-grouping and deduplication
-{
-  "op": "add",
-  "path": "src/api.ts",
-  "module": "react",
-  "names": ["useState", "useEffect"]
-}
-
-// Remove a single named import
-{ "op": "remove", "path": "src/api.ts", "module": "react", "removeName": "useEffect" }
-
-// Re-sort and deduplicate all imports by language convention
-{ "op": "organize", "path": "src/api.ts" }
-```
-
-Beyond `module`/`names`, `add` accepts language-appropriate fields: `defaultImport` and
-`namespace` (ES `import X, * as NS`), `alias` (whole-module alias, e.g. Solidity `import "./X.sol" as X`),
-`typeOnly` (TS), `modifiers` (statement modifiers such as Java/C# `static`, Swift `@testable`),
-and `importKind` (kind-specific imports such as PHP `function`/`const`, Swift `struct`/`func`).
-
-`op: "remove"` reports `removed: false` with a `reason` of `module_not_found` (the module
-was never imported) or `name_not_found` (the module is imported but the named symbol isn't
-in it) instead of pretending the removal succeeded. For languages whose grammar can't be
-safely regenerated (wildcard/group/rename forms), `organize` sorts verbatim and refuses
-rather than corrupting syntax; a generated line that fails to parse rolls back and reports
-`generated_invalid_syntax` instead of a false success.
 
 ---
 

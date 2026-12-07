@@ -53,9 +53,6 @@ fn backup_bookkeeping_is_conservative_for_mutations_and_tool_envelopes() {
         "hashline_edit",
         "delete_file",
         "move_file",
-        "add_import",
-        "remove_import",
-        "organize_imports",
         "move_symbol",
         "extract_function",
         "inline_symbol",
@@ -292,17 +289,13 @@ fn backup_bookkeeping_does_not_attach_a_concurrent_calls_skip() {
 }
 
 #[test]
-fn import_and_refactor_handlers_report_their_own_backup_skips() {
+fn refactor_handlers_report_their_own_backup_skips() {
     use crate::commands::{
-        add_import::handle_add_import, extract_function::handle_extract_function,
-        inline_symbol::handle_inline_symbol, move_symbol::handle_move_symbol,
-        organize_imports::handle_organize_imports, remove_import::handle_remove_import,
+        extract_function::handle_extract_function, inline_symbol::handle_inline_symbol,
+        move_symbol::handle_move_symbol,
     };
     type Handler = fn(&RawRequest, &AppContext) -> Response;
-    let cases: [(&str, Handler, &str, Value); 6] = [
-        ("add_import", handle_add_import, "export const x = 1;\n", json!({"module":"./dep","names":["dep"]})),
-        ("remove_import", handle_remove_import, "import { dep } from './dep';\nexport const x = 1;\n", json!({"module":"./dep"})),
-        ("organize_imports", handle_organize_imports, "import { z } from './z';\nimport { a } from './a';\nexport const x = 1;\n", json!({})),
+    let cases: [(&str, Handler, &str, Value); 3] = [
         ("extract_function", handle_extract_function, "function f(a: number) {\n  const x = a + 1;\n  return x;\n}\n", json!({"name":"makeX","start_line":2,"end_line":3})),
         ("inline_symbol", handle_inline_symbol, "export function double(n: number): number {\n  return n * 2;\n}\n\nexport function useIt(x: number): number {\n  return double(x);\n}\n", json!({"symbol":"double","call_site_line":6})),
         ("move_symbol", handle_move_symbol, "export function keep() { return 1; }\nexport function moveMe() { return 2; }\n", json!({"symbol":"moveMe","destination":"dest.ts"})),

@@ -763,7 +763,7 @@ fn counted_resolve_standing_root(
 ) -> Result<ResolvedStandingRoot, crate::scoped_key::ScopedKeyError> {
     #[cfg(any(test, feature = "test-support"))]
     ROOT_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-    crate::scoped_key::resolve_standing_root_with_recheck(path, storage, true, force)
+    crate::scoped_key::resolve_standing_root_with_recheck(path, storage, true, force, None)
 }
 
 fn resolve_entries(

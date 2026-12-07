@@ -28,7 +28,6 @@ export const CANONICAL_TOOLS = [
   "aft_callgraph",
   "aft_conflicts",
   "aft_delete",
-  "aft_import",
   "aft_inspect",
   "aft_move",
   "aft_outline",

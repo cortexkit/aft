@@ -28,7 +28,6 @@ import {
 import { createBashWriteTool } from "./tools/bash_write.js";
 import { conflictTools } from "./tools/conflicts.js";
 import { createReadTool, hoistedTools } from "./tools/hoisted.js";
-import { importTools } from "./tools/imports.js";
 import { inspectTools } from "./tools/inspect.js";
 import { navigationTools } from "./tools/navigation.js";
 import { readingTools } from "./tools/reading.js";
@@ -66,7 +65,6 @@ const BARE_TOOL_ORDER = [
   "ast_replace",
   "delete",
   "move",
-  "import",
   "safety",
   "bash_status",
   "bash_kill",
@@ -221,7 +219,6 @@ export function buildSubcToolSchemas(
   const ast = astTools(ctx);
   const astSearch = ast.ast_grep_search ?? ast.aft_ast_search;
   const astReplace = ast.ast_grep_replace ?? ast.aft_ast_replace;
-  const importTool = importTools(ctx).aft_import;
   const safety = safetyTools(ctx).aft_safety;
   if (
     !search ||
@@ -232,7 +229,6 @@ export function buildSubcToolSchemas(
     !conflicts ||
     !astSearch ||
     !astReplace ||
-    !importTool ||
     !safety
   ) {
     throw new Error("all subc manifest tools must expose an agent tool schema");
@@ -309,7 +305,6 @@ export function buildSubcToolSchemas(
     ast_replace: argsToJsonSchema(astReplace),
     delete: argsToJsonSchema(deleteTool),
     move: argsToJsonSchema(moveTool),
-    import: argsToJsonSchema(importTool),
     safety: argsToJsonSchema(safety),
     // Companions for the task ids `bash` hands back: its reply text tells the
     // model to call them, so a consumer that builds its surface from the catalog

@@ -19,7 +19,6 @@
  *   - aft_search     Unified lexical/semantic search
  *   - aft_callgraph   Call-graph navigation (callers, call_tree, impact, trace_to, trace_to_symbol, trace_data)
  *   - aft_conflicts  One-call merge conflict inspection
- *   - aft_import     Language-aware import add/remove/organize
  *   - aft_safety     Per-file undo, checkpoints, restore
  *   - aft_delete     Delete file with backup
  *   - aft_move       Move/rename file

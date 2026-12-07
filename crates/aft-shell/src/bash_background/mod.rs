@@ -26,6 +26,8 @@ pub mod notice_text;
 pub mod output;
 pub mod persistence;
 pub mod process;
+#[cfg(unix)]
+pub(crate) mod profile_steps;
 pub(crate) mod pty_input;
 #[cfg(unix)]
 pub(crate) mod pty_launch_gate;
@@ -169,6 +171,8 @@ struct StartupSteps {
     seen: u16,
     current: BashStartupStep,
     entered_at: std::time::Instant,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileSteps,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +182,8 @@ pub struct BashStartupStepSnapshot {
     seen: u16,
     current: BashStartupStep,
     running_for: std::time::Duration,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileStepSnapshot,
 }
 
 impl StartupSteps {
@@ -187,6 +193,8 @@ impl StartupSteps {
             seen: 1 << BashStartupStep::Admission.index(),
             current: BashStartupStep::Admission,
             entered_at: started_at,
+            #[cfg(unix)]
+            profile: profile_steps::ProfileSteps::default(),
         }
     }
 
@@ -196,6 +204,8 @@ impl StartupSteps {
         }
         let index = self.current.index();
         self.completed[index] += now.saturating_duration_since(self.entered_at);
+        #[cfg(unix)]
+        self.profile.startup_step_changed(self.current, step, now);
         self.current = step;
         self.entered_at = now;
         self.seen |= 1 << step.index();
@@ -207,6 +217,8 @@ impl StartupSteps {
             seen: self.seen,
             current: self.current,
             running_for: now.saturating_duration_since(self.entered_at),
+            #[cfg(unix)]
+            profile: self.profile.snapshot(now),
         }
     }
 }
@@ -238,6 +250,10 @@ impl BashStartupStepSnapshot {
             let _ = write!(formatted, "{}:{}ms", step.label(), elapsed.as_millis());
             if step == self.current {
                 formatted.push_str("(running)");
+            }
+            #[cfg(unix)]
+            if step == BashStartupStep::Profile {
+                self.profile.format_into(&mut formatted);
             }
         }
         formatted
@@ -328,6 +344,10 @@ impl SpawnReceipt {
 
     #[doc(hidden)]
     pub fn enter_startup_step(&self, step: BashStartupStep) {
+        self.update_startup_steps(|steps, now| steps.enter(step, now));
+    }
+
+    fn update_startup_steps(&self, update: impl FnOnce(&mut StartupSteps, std::time::Instant)) {
         let state = self
             .state
             .lock()
@@ -336,10 +356,11 @@ impl SpawnReceipt {
         {
             return;
         }
-        self.startup_steps
+        let mut steps = self
+            .startup_steps
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .enter(step, std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut steps, std::time::Instant::now());
     }
 
     #[doc(hidden)]
