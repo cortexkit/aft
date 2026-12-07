@@ -2141,6 +2141,7 @@ struct RefusalRelay {
     now: std::cell::Cell<Instant>,
     attempts: std::cell::RefCell<Vec<(Instant, Duration, Value)>>,
     sleeps: std::cell::RefCell<Vec<Duration>>,
+    sleep_overrun: Duration,
     reply: Value,
     recover: bool,
 }
@@ -2151,7 +2152,7 @@ impl ExchangeIo for RefusalRelay {
     }
     async fn sleep(&self, delay: Duration) {
         self.sleeps.borrow_mut().push(delay);
-        self.now.set(self.now() + delay);
+        self.now.set(self.now() + delay + self.sleep_overrun);
     }
     async fn request(&self, bytes: Vec<u8>, options: CallOptions) -> Result<Vec<u8>, CallError> {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -2224,6 +2225,7 @@ fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_
             now: std::cell::Cell::new(started),
             attempts: Default::default(),
             sleeps: Default::default(),
+            sleep_overrun: Duration::ZERO,
             reply,
             recover,
         };
@@ -2293,12 +2295,18 @@ fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_
         "This machine does not hold permission to send GitHub requests. ",
         "Nothing reached GitHub. An operator must fix the setup, grants, or policy."
     );
-    let cases: [(bool, bool, &[u64]); 3] = [
-        (false, true, &[]),
-        (true, true, &[5]),
-        (true, false, &[5, 10, 10]),
+    let short_budget = Duration::from_secs(26);
+    let cases = [
+        (false, true, short_budget, 0, 1, &[][..]),
+        (true, true, short_budget, 0, 2, &[5][..]),
+        (true, false, short_budget, 0, 4, &[5, 10, 10][..]),
+        // The next backoff fits the production deadline, but would leave less
+        // than the minimum write window.
+        (true, false, RELAY_BUDGET, 0, 4, &[5, 10, 10][..]),
+        // The first backoff fits when scheduled but oversleeps the write window.
+        (true, false, RELAY_BUDGET, 35, 1, &[5][..]),
     ];
-    for (retry_safe, recover, sleep_secs) in cases {
+    for (retry_safe, recover, budget, overrun_secs, expected_attempts, sleep_secs) in cases {
         let mut reply = plexus_refused(code);
         reply["data"]["result"]["transmission"] = json!("not_sent");
         reply["data"]["result"]["retry_same_nonce"] = json!(retry_safe);
@@ -2307,6 +2315,7 @@ fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_
             now: std::cell::Cell::new(started),
             attempts: Default::default(),
             sleeps: Default::default(),
+            sleep_overrun: Duration::from_secs(overrun_secs),
             reply,
             recover,
         };
@@ -2322,7 +2331,7 @@ fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_
             ticket: "test-ticket",
             stage: &stage,
             started,
-            budget: Duration::from_secs(26),
+            budget,
         };
         let body = json!({"op": BOT_REQUEST_OPERATION, "params": {"request_nonce": "connector-home-nonce"}});
         let outcome = tokio::runtime::Builder::new_current_thread()
@@ -2342,10 +2351,10 @@ fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_
                 assert_eq!(actual, code);
                 assert_eq!(text, refusal_text);
             }
-            other => panic!("retry_safe={retry_safe}, recover={recover}: unexpected {other:?}"),
+            other => panic!("retry_safe={retry_safe}, recover={recover}, budget={budget:?}, overrun={overrun_secs}s: unexpected {other:?}"),
         }
         let attempts = io.attempts.borrow();
-        assert_eq!(attempts.len(), sleep_secs.len() + 1);
+        assert_eq!(attempts.len(), expected_attempts);
         let expected_sleeps: Vec<_> = sleep_secs
             .iter()
             .copied()
