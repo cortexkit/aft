@@ -2,19 +2,9 @@ use super::*;
 
 /// Spawn a detached background bash child process.
 ///
-/// On Unix this is a single spawn against `/bin/sh`. On Windows it walks
-/// `WindowsShell::shell_candidates()` (pwsh.exe → powershell.exe →
-/// cmd.exe) and retries with the next candidate when the previous one
-/// fails to spawn with `NotFound` — the same runtime safety net the
-/// foreground bash path has, so callers landing on cmd.exe
-/// fallback can also use background bash. The wrapper script is
-/// regenerated per attempt because PowerShell wrappers embed the shell
-/// binary by name; the stdout/stderr capture handles are also reopened
-/// per attempt because `Command::spawn()` consumes them.
-///
-/// Errors other than `NotFound` (PermissionDenied, OutOfMemory, etc.)
-/// return immediately without retry — they indicate a problem with the
-/// resolved shell that retrying with a different shell won't fix.
+/// On Unix `/bin/sh` runs the wrapper and invokes the resolved payload shell.
+/// On Windows the wrapper uses the shell selected for permission scanning; a
+/// retry may drop the job breakaway flag, but never changes the shell.
 pub(super) fn spawn_detached_child(
     spawn_plan: &SpawnPlan,
     command: &str,
@@ -123,27 +113,12 @@ pub(super) fn spawn_detached_child(
     #[cfg(windows)]
     {
         let _ = (shell_path, scope);
-        use crate::windows_shell::shell_candidates;
         match spawn_plan {
             SpawnPlan::Unsandboxed | SpawnPlan::RelaxedUnenforced | SpawnPlan::Host { .. } => {}
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
             SpawnPlan::Launcher { .. } => return Err("sandbox_unavailable".to_string()),
         }
-        // Spawn priority: pwsh → powershell → git-bash → cmd. Same as the
-        // legacy foreground bash spawn path. v0.20 routes ALL bash through
-        // this background spawn helper, including foreground tool calls
-        // where the model writes PowerShell-syntax (`$var = ...`,
-        // `Start-Sleep`, `Add-Content`) — those fail outright under cmd.
-        // The earlier v0.18-era cmd-first override worked around a
-        // PowerShell detached-output bug; that bug is fixed at the
-        // process-flag layer (CREATE_NO_WINDOW instead of DETACHED_PROCESS,
-        // see flag block below), so we no longer need to misroute PS
-        // commands through cmd.
-        let candidates: Vec<crate::windows_shell::WindowsShell> = if shell.is_powershell() {
-            vec![crate::windows_shell::WindowsShell::Pwsh]
-        } else {
-            shell_candidates()
-        };
+        let candidates = crate::windows_shell::bash_tool_candidates(shell);
         // Win32 process creation flags. We try with CREATE_BREAKAWAY_FROM_JOB
         // first (so the bg child outlives the AFT process when AFT is killed),
         // then fall back without it for environments where the parent is in a
@@ -207,9 +182,7 @@ pub(super) fn spawn_detached_child(
                     cmd.env(key, value);
                 }
                 cmd.spawn().map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    crate::slog_warn!("background bash spawn: {} returned NotFound at runtime — trying next candidate", shell.binary());
-                } else if breakaway && error.raw_os_error() == Some(5) {
+                if breakaway && error.raw_os_error() == Some(5) {
                     crate::slog_warn!("background bash spawn: CREATE_BREAKAWAY_FROM_JOB rejected with Access Denied — retrying {} without breakaway", shell.binary());
                 }
                 PipedAttemptError::Spawn(error)
@@ -217,12 +190,7 @@ pub(super) fn spawn_detached_child(
             },
         );
         match attempt {
-            Ok((child, index, without_breakaway)) => {
-                if index > 0 {
-                    crate::slog_warn!("background bash spawn fell back to {} after {} earlier candidate(s) failed; \
-                        the cached PATH probe disagreed with runtime spawn — likely PATH \
-                        inheritance, antivirus / AppLocker / Defender ASR, or sandbox policy.", candidates[index].binary(), index);
-                }
+            Ok((child, _, without_breakaway)) => {
                 if without_breakaway {
                     crate::slog_warn!(
                         "background bash spawn: CREATE_BREAKAWAY_FROM_JOB rejected \

@@ -14,6 +14,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+mod launch_names;
+#[cfg(test)]
+pub(crate) use launch_names::bounded_bash_names;
+#[doc(hidden)]
+pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
+
 #[cfg(unix)]
 pub(crate) mod worker_shell;
 

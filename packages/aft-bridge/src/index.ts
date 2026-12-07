@@ -104,6 +104,7 @@ export {
   bashPermissionRetryGrants,
   escalationAskText,
   groupBashPermissionAsks,
+  hostWildcardMatches,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
 export {
