@@ -102,6 +102,7 @@ Area implementations and their unit tests live below the engine, in:
 | `crates/aft-edit/src/` | `edit/`, `format.rs`, `patch/`, `hashline/`, `backup/`, `checkpoint.rs` and `agent_data/` for session data; `imports/` re-exports the parser and keeps edit-side tests |
 | `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/` and `synapse_embed/` for embeddings; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
 | `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for alerts |
+| `crates/aft-lsp-install/src/` | `tables.rs` and `relevance.rs` for server discovery, `version.rs` for release selection, `cache_paths.rs` and `digest.rs` for installed artifacts |
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs` and the broker client in `gh_shim_worker_broker.rs` |
 | `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from the base crate |
 

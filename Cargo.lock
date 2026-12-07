@@ -445,6 +445,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aft-lsp-install"
+version = "0.70.0"
+dependencies = [
+ "aft-base",
+ "chrono",
+ "dirs",
+ "filetime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "aft-parse"
 version = "0.70.0"
 dependencies = [
