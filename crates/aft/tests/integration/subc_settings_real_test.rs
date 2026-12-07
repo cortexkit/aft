@@ -417,19 +417,26 @@ async fn subc_settings_real_dev_daemon_reviews_applies_and_serves_declaration_pe
     })
     .await;
 
-    // The schema permits an omitted model; AFT requires one for Synapse.
+    // Schema validation cannot enforce AFT's shell environment denylist.
     fs::write(
         daemon.user_file(),
-        r#"{"memory":"lean","semantic":{"backend":"synapse"}}"#,
+        r#"{"memory":"lean","bash":{"env":{"AFT_STORAGE_DIR":"forbidden-value"}}}"#,
     )
     .unwrap();
     let (kind, refused) = rpc(&mut operator, json!({"op":"config.plan"})).await;
     assert_eq!(kind, subc_protocol::FrameType::Error, "{refused}");
     assert_eq!(refused["code"], "module_review_refused", "{refused}");
-    assert!(refused.to_string().contains("/semantic/model"), "{refused}");
-    assert!(!refused.to_string().contains("synapse"), "{refused}");
+    assert!(refused.to_string().contains("/bash/env"), "{refused}");
+    assert!(
+        !refused.to_string().contains("forbidden-value"),
+        "{refused}"
+    );
 
-    fs::write(daemon.user_file(), r#"{"memory":"balanced"}"#).unwrap();
+    fs::write(
+        daemon.user_file(),
+        r#"{"memory":"balanced","semantic":{"backend":"synapse"}}"#,
+    )
+    .unwrap();
     let generation = approve(&mut operator, "config.plan").await;
     eventually(&daemon, "approved live generation activation", || async {
         consumer

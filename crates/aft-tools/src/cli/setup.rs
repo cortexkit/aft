@@ -357,7 +357,7 @@ mod tests {
         result.unwrap();
         let plan: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(plan["plan_version"], 1);
-        assert_eq!(plan["features"].as_array().unwrap().len(), 27);
+        assert_eq!(plan["features"].as_array().unwrap().len(), 26);
         assert_eq!(stderr.matches("unknown_disabled_tools").count(), 1);
         assert!(stderr.contains("typo_name"));
         let (_, _, quiet) = invoke(&fixture, &["--plan", "--no-load-warnings"], None, "");

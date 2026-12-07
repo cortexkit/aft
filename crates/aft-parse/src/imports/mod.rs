@@ -18,7 +18,7 @@ use crate::parser::LangId;
 test_support_visibility! {
     mod c;
 }
-pub use c::{c_insertion_block, classify_group_c_import_kind, normalize_include_module};
+pub use c::c_insertion_block;
 test_support_visibility! {
     mod csharp;
 }
@@ -35,15 +35,10 @@ pub mod perl;
 test_support_visibility! {
     mod php;
 }
-pub use php::{
-    php_grouped_use_matches_module, php_grouped_use_shares_prefix, php_import_matches_module,
-    rewrite_php_import_without_module,
-};
 pub mod ruby;
 test_support_visibility! {
     mod scala;
 }
-pub use scala::scala_block_uses_scala2_dialect;
 test_support_visibility! {
     mod swift;
 }
@@ -185,7 +180,7 @@ pub enum ImportForm {
 }
 
 /// Structured request to generate a single import line. Superset of the fields
-/// the public `aft_import` schema exposes; each engine reads only the subset it
+/// the language engines accept; each engine reads only the subset it
 /// supports. New languages add fields here rather than growing positional
 /// parameters on every generator signature.
 #[derive(Debug, Clone)]
@@ -363,8 +358,7 @@ pub fn specifier_imported_name(spec: &str) -> &str {
 
 /// Whether a stored specifier matches a target name. Matches against either
 /// the imported name or the local binding so callers can pass whichever name
-/// they observed in source. Useful for `remove_import` where the agent may
-/// reference an aliased import by either name.
+/// they observed in source, including either name of an aliased import.
 pub fn specifier_matches(spec: &str, target: &str) -> bool {
     specifier_imported_name(spec) == target || specifier_local_name(spec) == target
 }
@@ -376,8 +370,8 @@ pub fn specifier_matches(spec: &str, target: &str) -> bool {
 /// Per-language import engine. One impl per supported language; [`syntax_for`]
 /// maps a [`LangId`] to its `&'static dyn ImportSyntax`. This is the single
 /// plug-in point that replaces the scattered `match lang` dispatch in
-/// `parse_imports` / `generate_import_line_with_namespace` / `classify_group` /
-/// `is_supported`. Adding a language is a new impl + one registry arm.
+/// import parsing, generation and classification. Adding a language requires
+/// an implementation and a registry arm.
 ///
 /// The existing engines are thin wrappers over the free functions they already
 /// used, so routing through the trait is behavior-preserving (golden-gated).
@@ -449,7 +443,7 @@ impl ImportSyntax for GoSyntax {
         parse_go_imports(source, tree)
     }
     fn generate_line(&self, req: &ImportRequest) -> String {
-        generate_go_import_line(req.module_path, req.default_import, false)
+        generate_go_import_line(req.module_path, req.default_import)
     }
     fn classify_group(&self, module_path: &str) -> ImportGroup {
         classify_group_go(module_path)
@@ -475,26 +469,6 @@ impl ImportSyntax for SoliditySyntax {
 pub enum VueScriptRangeError {
     MissingScript,
     MultipleScripts,
-}
-
-impl VueScriptRangeError {
-    pub fn code(self) -> &'static str {
-        match self {
-            VueScriptRangeError::MissingScript => "missing_vue_script",
-            VueScriptRangeError::MultipleScripts => "ambiguous_vue_script",
-        }
-    }
-
-    pub fn message(self, command: &str) -> String {
-        match self {
-            VueScriptRangeError::MissingScript => format!(
-                "{command}: Vue import management requires exactly one <script> block; found none"
-            ),
-            VueScriptRangeError::MultipleScripts => format!(
-                "{command}: Vue import management requires exactly one <script> block; found multiple"
-            ),
-        }
-    }
 }
 
 /// Locate the byte range of the single `<script>` block's inner content in a
@@ -775,408 +749,6 @@ pub fn is_duplicate_with_namespace(
     }
 
     false
-}
-
-/// Check whether a fully structured add-import request is already present.
-///
-/// Legacy ES/Python/Rust/Go callers intentionally keep the historical
-/// subset/dominance semantics (`import { a, b }` satisfies adding `{ a }`). The
-/// newer engines carry language-specific shape in `ImportForm::Structured` (or
-/// Solidity's dedicated form), where module path alone is not enough: include
-/// delimiters, statement kinds, modifiers, aliases, and runtime import flavors
-/// all affect the generated source. Those languages deduplicate on a canonical
-/// full-form key so `#include <x>` does not block `#include "x"`, `load` does
-/// not block `require`, and side-effect Solidity imports do not block aliases.
-pub fn is_duplicate_import_request(
-    lang: LangId,
-    block: &ImportBlock,
-    req: &ImportRequest<'_>,
-) -> bool {
-    if lang == LangId::Php
-        && block
-            .imports
-            .iter()
-            .any(|imp| php::php_import_satisfies_request(imp, req))
-    {
-        return true;
-    }
-
-    if lang == LangId::Python && req.names.is_empty() && req.default_import.is_none() {
-        return block.imports.iter().any(|imp| {
-            matches!(
-                &imp.form,
-                ImportForm::Python {
-                    from_import: false,
-                    named,
-                } if named.iter().any(|specifier| {
-                    specifier_imported_name(specifier) == req.module_path
-                        && specifier_local_name(specifier) == req.module_path
-                })
-            )
-        });
-    }
-
-    if !uses_form_aware_dedup(lang) {
-        return is_duplicate_with_namespace(
-            block,
-            req.module_path,
-            req.names,
-            req.default_import,
-            req.namespace,
-            req.type_only,
-        );
-    }
-
-    let target = request_dedup_key(lang, req);
-    block
-        .imports
-        .iter()
-        .map(|imp| statement_dedup_key(lang, imp))
-        .any(|key| key == target)
-}
-
-fn uses_form_aware_dedup(lang: LangId) -> bool {
-    matches!(
-        lang,
-        LangId::Solidity
-            | LangId::C
-            | LangId::Cpp
-            | LangId::Java
-            | LangId::CSharp
-            | LangId::Php
-            | LangId::Kotlin
-            | LangId::Scala
-            | LangId::Swift
-            | LangId::Ruby
-            | LangId::Lua
-            | LangId::Perl
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ImportDedupKey {
-    module_path: String,
-    kind: ImportKind,
-    form: ImportForm,
-}
-
-fn statement_dedup_key(lang: LangId, imp: &ImportStatement) -> ImportDedupKey {
-    canonical_dedup_key(
-        lang,
-        ImportDedupKey {
-            module_path: imp.module_path.clone(),
-            kind: imp.kind,
-            form: imp.form.clone(),
-        },
-    )
-}
-
-fn request_dedup_key(lang: LangId, req: &ImportRequest<'_>) -> ImportDedupKey {
-    let key = match lang {
-        LangId::Solidity => {
-            let kind = if req.names.is_empty() && req.namespace.is_none() && req.alias.is_none() {
-                ImportKind::SideEffect
-            } else {
-                ImportKind::Value
-            };
-            ImportDedupKey {
-                module_path: req.module_path.to_string(),
-                kind,
-                form: ImportForm::Solidity {
-                    named: req.names.to_vec(),
-                    namespace: req.namespace.map(str::to_string),
-                    alias: req.alias.map(str::to_string),
-                },
-            }
-        }
-        LangId::C | LangId::Cpp => structured_dedup_key(
-            req.module_path,
-            ImportKind::SideEffect,
-            &[],
-            None,
-            None,
-            &[],
-            Some(req.import_kind.or(req.default_import).unwrap_or("system")),
-        ),
-        LangId::Java => {
-            let (mut module_path, modifiers) = wildcard_suffix_request(
-                req.module_path,
-                req.modifiers,
-                req.default_import == Some("*"),
-            );
-            let mut names = req.names.to_vec();
-            normalize_java_static_member_key(&mut module_path, &modifiers, &mut names);
-            structured_dedup_key(
-                &module_path,
-                ImportKind::Value,
-                &names,
-                None,
-                None,
-                &modifiers,
-                None,
-            )
-        }
-        LangId::CSharp => structured_dedup_key(
-            req.module_path,
-            ImportKind::Value,
-            &[],
-            None,
-            req.alias,
-            req.modifiers,
-            None,
-        ),
-        LangId::Php => structured_dedup_key(
-            req.module_path,
-            ImportKind::Value,
-            &[],
-            None,
-            req.alias,
-            req.modifiers,
-            req.import_kind,
-        ),
-        LangId::Kotlin => {
-            let wildcard = req.default_import == Some("*") || req.module_path.ends_with(".*");
-            let (module_path, modifiers) =
-                wildcard_suffix_request(req.module_path, req.modifiers, wildcard);
-            let alias = req
-                .alias
-                .or(req.default_import.filter(|value| *value != "*"));
-            structured_dedup_key(
-                &module_path,
-                ImportKind::Value,
-                &[],
-                None,
-                alias,
-                &modifiers,
-                None,
-            )
-        }
-        LangId::Scala => scala_request_dedup_key(req),
-        LangId::Swift => structured_dedup_key(
-            req.module_path,
-            ImportKind::Value,
-            &[],
-            None,
-            None,
-            req.modifiers,
-            req.import_kind,
-        ),
-        LangId::Ruby => {
-            let mut modifiers = req.modifiers.to_vec();
-            if !modifiers
-                .iter()
-                .any(|modifier| modifier == "quote:single" || modifier == "quote:double")
-            {
-                modifiers.push("quote:single".to_string());
-            }
-            structured_dedup_key(
-                req.module_path,
-                ImportKind::SideEffect,
-                &[],
-                None,
-                None,
-                &modifiers,
-                Some(req.import_kind.unwrap_or("require")),
-            )
-        }
-        LangId::Lua => {
-            let alias = req.default_import.or(req.alias);
-            let kind = if alias.is_some() {
-                ImportKind::Value
-            } else {
-                ImportKind::SideEffect
-            };
-            structured_dedup_key(req.module_path, kind, &[], None, alias, req.modifiers, None)
-        }
-        LangId::Perl => structured_dedup_key(
-            req.module_path,
-            ImportKind::SideEffect,
-            &[],
-            None,
-            None,
-            req.modifiers,
-            Some(req.import_kind.unwrap_or("use")),
-        ),
-        _ => structured_dedup_key(
-            req.module_path,
-            if req.type_only {
-                ImportKind::Type
-            } else {
-                ImportKind::Value
-            },
-            req.names,
-            req.namespace,
-            req.alias,
-            req.modifiers,
-            req.import_kind,
-        ),
-    };
-
-    canonical_dedup_key(lang, key)
-}
-
-fn structured_dedup_key(
-    module_path: &str,
-    kind: ImportKind,
-    named: &[String],
-    namespace: Option<&str>,
-    alias: Option<&str>,
-    modifiers: &[String],
-    import_kind: Option<&str>,
-) -> ImportDedupKey {
-    ImportDedupKey {
-        module_path: module_path.to_string(),
-        kind,
-        form: ImportForm::Structured {
-            named: named.to_vec(),
-            namespace: namespace.map(str::to_string),
-            alias: alias.map(str::to_string),
-            modifiers: modifiers.to_vec(),
-            import_kind: import_kind.map(str::to_string),
-        },
-    }
-}
-
-fn wildcard_suffix_request(
-    module_path: &str,
-    modifiers: &[String],
-    wildcard: bool,
-) -> (String, Vec<String>) {
-    let stripped = module_path.strip_suffix(".*").unwrap_or(module_path);
-    let mut modifiers = modifiers.to_vec();
-    if (wildcard || stripped.len() != module_path.len())
-        && !modifiers.iter().any(|modifier| modifier == "wildcard")
-    {
-        modifiers.push("wildcard".to_string());
-    }
-    (stripped.to_string(), modifiers)
-}
-
-fn normalize_java_static_member_key(
-    module_path: &mut String,
-    modifiers: &[String],
-    names: &mut Vec<String>,
-) {
-    let is_static = modifiers.iter().any(|modifier| modifier == "static");
-    let is_wildcard = modifiers.iter().any(|modifier| modifier == "wildcard");
-    if !is_static || is_wildcard || !names.is_empty() {
-        return;
-    }
-
-    if let Some((prefix, member)) = module_path.rsplit_once('.') {
-        if !prefix.is_empty() && !member.is_empty() {
-            names.push(member.to_string());
-            *module_path = prefix.to_string();
-        }
-    }
-}
-
-fn scala_request_dedup_key(req: &ImportRequest<'_>) -> ImportDedupKey {
-    let mut module_path = req.module_path.to_string();
-    let mut names: Vec<String> = req
-        .names
-        .iter()
-        .map(|name| normalize_scala_selector_for_dedup(name))
-        .collect();
-    let mut identity_modifiers: Vec<String> = req
-        .modifiers
-        .iter()
-        .filter(|modifier| modifier.as_str() != "scala2")
-        .cloned()
-        .collect();
-    let mut import_kind = req.import_kind.map(str::to_string);
-
-    if req.default_import == Some("given") || module_path.ends_with(".given") {
-        import_kind.get_or_insert_with(|| "given".to_string());
-        if let Some(stripped) = module_path.strip_suffix(".given") {
-            module_path = stripped.to_string();
-        }
-    }
-
-    if matches!(req.default_import, Some("*") | Some("_"))
-        || matches!(req.namespace, Some("*") | Some("_"))
-        || module_path.ends_with(".*")
-        || module_path.ends_with("._")
-    {
-        if !identity_modifiers
-            .iter()
-            .any(|modifier| modifier == "wildcard")
-        {
-            identity_modifiers.push("wildcard".to_string());
-        }
-        module_path = module_path
-            .strip_suffix(".*")
-            .or_else(|| module_path.strip_suffix("._"))
-            .unwrap_or(&module_path)
-            .to_string();
-    }
-
-    if names.is_empty() {
-        if let Some(alias) = req.alias.filter(|alias| !alias.is_empty()) {
-            if let Some((prefix, leaf)) = module_path.rsplit_once('.') {
-                names.push(format!("{leaf} as {alias}"));
-                module_path = prefix.to_string();
-            }
-        }
-    }
-
-    structured_dedup_key(
-        &module_path,
-        ImportKind::Value,
-        &names,
-        None,
-        None,
-        &identity_modifiers,
-        import_kind.as_deref(),
-    )
-}
-
-fn normalize_scala_selector_for_dedup(name: &str) -> String {
-    let trimmed = name.trim();
-    if let Some((from, to)) = trimmed.split_once("=>") {
-        format!("{} as {}", from.trim(), to.trim())
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn canonical_dedup_key(lang: LangId, mut key: ImportDedupKey) -> ImportDedupKey {
-    match &mut key.form {
-        ImportForm::Structured { named, .. } | ImportForm::Solidity { named, .. } => {
-            sort_named_specifiers(named);
-        }
-        ImportForm::Es { named, .. } | ImportForm::Python { named, .. } => {
-            sort_named_specifiers(named);
-        }
-        ImportForm::RustUse { named, .. } => {
-            sort_named_specifiers(named);
-        }
-        ImportForm::Go { .. } | ImportForm::Php { .. } => {}
-    }
-
-    if matches!(lang, LangId::Java | LangId::Kotlin) {
-        if let Some(stripped) = key.module_path.strip_suffix(".*") {
-            key.module_path = stripped.to_string();
-        }
-        if matches!(lang, LangId::Java) {
-            if let ImportForm::Structured {
-                named, modifiers, ..
-            } = &mut key.form
-            {
-                normalize_java_static_member_key(&mut key.module_path, modifiers, named);
-            }
-        }
-    } else if matches!(lang, LangId::Scala) {
-        key.module_path = key
-            .module_path
-            .strip_suffix(".given")
-            .or_else(|| key.module_path.strip_suffix(".*"))
-            .or_else(|| key.module_path.strip_suffix("._"))
-            .unwrap_or(&key.module_path)
-            .to_string();
-    }
-
-    key
 }
 
 test_support_visibility! {
@@ -1539,50 +1111,6 @@ pub fn generate_import_line(
     )
 }
 
-/// Generate an import line including namespace imports
-/// (`import * as ns from 'mod'`). Back-compat wrapper over [`generate_import`].
-pub fn generate_import_line_with_namespace(
-    lang: LangId,
-    module_path: &str,
-    names: &[String],
-    default_import: Option<&str>,
-    namespace_import: Option<&str>,
-    type_only: bool,
-) -> String {
-    generate_import_line_with_namespace_and_attribute_clause(
-        lang,
-        module_path,
-        names,
-        default_import,
-        namespace_import,
-        type_only,
-        None,
-    )
-}
-
-/// Generate a line while retaining an existing ES import-attribute clause.
-/// Other language engines ignore the clause because it has no meaning there.
-pub fn generate_import_line_with_namespace_and_attribute_clause(
-    lang: LangId,
-    module_path: &str,
-    names: &[String],
-    default_import: Option<&str>,
-    namespace_import: Option<&str>,
-    type_only: bool,
-    attribute_clause: Option<&str>,
-) -> String {
-    generate_import_line_with_namespace_and_attribute_clause_and_style(
-        lang,
-        module_path,
-        names,
-        default_import,
-        namespace_import,
-        type_only,
-        attribute_clause,
-        None,
-    )
-}
-
 /// Generate a line spelled with `style` (quote and terminator) for ES
 /// languages; `None` uses [`quotes::EsImportStyle::default`]. Other language
 /// engines ignore the style.
@@ -1621,11 +1149,6 @@ pub fn generate_import_line_with_namespace_and_attribute_clause_and_style(
             type_only,
         ),
     )
-}
-
-/// Check if the given language is supported by the import engine.
-pub fn is_supported(lang: LangId) -> bool {
-    syntax_for(lang).is_some()
 }
 
 /// Classify a module path into a group for TS/JS/TSX.
@@ -2035,13 +1558,9 @@ fn extract_import_clause(
 /// - `type Foo`               (per-specifier type-only)
 /// - `type Foo as Bar`        (per-specifier type-only with rename)
 ///
-/// **Why verbatim strings instead of a struct field per attribute:** dedup,
-/// sort, dropping a single import, and the regenerator are all driven by
-/// `Vec<String>` today. Encoding the alias inside the string preserves the
-/// shape so the rest of the pipeline (organize, remove_import, move_symbol)
-/// keeps working without a workspace-wide refactor. The cost is that callers
-/// who want the canonical name (e.g. dedup) must compare on the leading
-/// identifier only — see `extract_canonical_name` if you need that.
+/// Keep qualifiers and aliases in the stored text so symbol moves can
+/// regenerate the same binding. Use [`specifier_imported_name`] or
+/// [`specifier_local_name`] when comparing names rather than full specifiers.
 fn extract_named_imports(source: &str, node: &Node, names: &mut Vec<String>) {
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
@@ -2932,122 +2451,14 @@ fn parse_go_import_spec(source: &str, node: &Node) -> Option<ImportStatement> {
     })
 }
 
-/// Public API for Go import line generation (used by add_import handler).
-pub fn generate_go_import_line_pub(
-    module_path: &str,
-    alias: Option<&str>,
-    in_group: bool,
-) -> String {
-    generate_go_import_line(module_path, alias, in_group)
-}
-
 test_support_visibility! {
-/// Generate a Go import line (public API for command handler).
-///
-/// `in_group` controls whether to generate a spec for insertion into an
-/// existing grouped import (`\t"path"`) or a standalone import (`import "path"`).
-fn generate_go_import_line(module_path: &str, alias: Option<&str>, in_group: bool) -> String {
-    if in_group {
-        // Spec for grouped import block
-        match alias {
-            Some(a) => format!("\t{a} \"{module_path}\""),
-            None => format!("\t\"{module_path}\""),
-        }
-    } else {
-        // Standalone import
-        match alias {
-            Some(a) => format!("import {a} \"{module_path}\""),
-            None => format!("import \"{module_path}\""),
-        }
+/// Generate a standalone Go import line.
+fn generate_go_import_line(module_path: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(a) => format!("import {a} \"{module_path}\""),
+        None => format!("import \"{module_path}\""),
     }
 }
-}
-
-/// Check if a Go import block has a grouped import declaration.
-/// Returns the byte range of the full import_declaration if found.
-pub fn go_has_grouped_import(_source: &str, tree: &Tree) -> Option<Range<usize>> {
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    if !cursor.goto_first_child() {
-        return None;
-    }
-
-    loop {
-        let node = cursor.node();
-        if node.kind() == "import_declaration" && go_import_declaration_is_grouped(&node) {
-            return Some(node.byte_range());
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-    None
-}
-
-pub fn go_import_declarations_range(_source: &str, tree: &Tree) -> Option<Range<usize>> {
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let mut range: Option<Range<usize>> = None;
-    if !cursor.goto_first_child() {
-        return None;
-    }
-
-    loop {
-        let node = cursor.node();
-        if node.kind() == "import_declaration" {
-            let node_range = node.byte_range();
-            range = Some(match range {
-                Some(existing) => {
-                    existing.start.min(node_range.start)..existing.end.max(node_range.end)
-                }
-                None => node_range,
-            });
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-
-    range
-}
-
-pub fn go_offset_is_in_grouped_import(_source: &str, tree: &Tree, offset: usize) -> bool {
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    if !cursor.goto_first_child() {
-        return false;
-    }
-
-    loop {
-        let node = cursor.node();
-        if node.kind() == "import_declaration"
-            && node.start_byte() < offset
-            && offset < node.end_byte()
-            && go_import_declaration_is_grouped(&node)
-        {
-            return true;
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-
-    false
-}
-
-fn go_import_declaration_is_grouped(node: &Node) -> bool {
-    let mut c = node.walk();
-    if c.goto_first_child() {
-        loop {
-            if c.node().kind() == "import_spec_list" {
-                return true;
-            }
-            if !c.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------

@@ -1075,9 +1075,6 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
         "apply_patch" => aft::commands::apply_patch::handle_apply_patch(&req, ctx),
         "delete_file" => aft::commands::delete_file::handle_delete_file(&req, ctx),
         "move_file" => aft::commands::move_file::handle_move_file(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "glob" => aft::commands::glob::handle_glob(&req, ctx),
         "grep" => aft::commands::grep::handle_grep(&req, ctx),
         "outline" => aft::commands::outline::handle_outline(&req, ctx),
@@ -2510,84 +2507,49 @@ fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() 
 
 #[test]
 fn subc_bridge_discovered_status_line_publishes_over_consumer_connection() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_discovered_status_line_publishes_over_consumer_connection",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_without_discovered_status_line_surface_emits_no_status_requests() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_without_discovered_status_line_surface_emits_no_status_requests",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_without_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
-}
-
-fn fleet_consumer_env() -> Vec<EnvVarGuard> {
-    vec![
-        set_test_env("SUBC_MODULE_ID", "aft"),
-        set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-    ]
 }
 
 #[test]
 fn subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_live_holder_without_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_recent_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_returns_when_the_reader_goes_stale() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_returns_when_the_reader_goes_stale",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_reader_goes_stale_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_busy_status_counts_daemon,
-        |_, _, _| {},
     );
 }
 
@@ -13795,18 +13757,6 @@ async fn drive_manifest_reachability_daemon(input: FakeDaemonInput) {
         json!({ "filePath": "move-source.txt", "destination": "moved/move-target.txt" }),
     )
     .await;
-    expect_manifest_tool_success(
-        &mut stream,
-        304,
-        "import",
-        json!({
-            "op": "add",
-            "filePath": root1.join("src/import-target.ts").to_string_lossy(),
-            "module": "node:path",
-            "names": ["join"],
-        }),
-    )
-    .await;
     expect_manifest_tool_success(&mut stream, 305, "safety", json!({ "op": "list" })).await;
 
     send_connection_goodbye(&mut stream).await;
@@ -13824,8 +13774,6 @@ fn prepare_manifest_reachability_fixture(root: &std::path::Path) {
         "pub fn caller() { callee(); }\npub fn callee() {}\n",
     )
     .expect("write callgraph fixture");
-    std::fs::write(root.join("src/import-target.ts"), "const value = 1;\n")
-        .expect("write import fixture");
     std::fs::write(root.join("patch-target.txt"), "old\n").expect("write patch fixture");
     std::fs::write(root.join("delete-target.txt"), "delete me\n").expect("write delete fixture");
     std::fs::write(root.join("move-source.txt"), "move me\n").expect("write move fixture");

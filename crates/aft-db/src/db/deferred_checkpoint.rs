@@ -140,38 +140,45 @@ pub fn register_shared(pool: &Arc<Mutex<TrackedConnection>>) {
     }));
 }
 
+fn open_shared_checkpoint_connection(
+    path: &Path,
+    identity: FileIdentity,
+) -> rusqlite::Result<Option<TrackedConnection>> {
+    // Opening and the checks before it are serialized with AFT's own
+    // database removals and replacements.
+    let _guard = file_identity::filesystem_guard();
+    // A different file at the same path (the database was deleted and
+    // recreated) would share SQLite's per-path WAL-index with the file
+    // the asking connection still has open; opening it would truncate
+    // the index under that connection.
+    if file_identity::identity_of(path) != Some(identity) {
+        return Ok(None);
+    }
+    // Never be the only connection: there is no live WAL to checkpoint,
+    // and closing the last connection runs SQLite's own checkpoint.
+    if file_identity::open_connections(path) == 0 {
+        return Ok(None);
+    }
+    // No SQLITE_OPEN_CREATE: a database removed since the request is
+    // left removed.
+    TrackedConnection::open_path_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        SqliteStore::AftDb,
+    )
+    .map(Some)
+}
+
 fn checkpoint_shared(path: &Path, identity: FileIdentity, stats: &CheckpointStats) -> bool {
-    let connection = {
-        // Opening and the checks before it are serialized with AFT's own
-        // database removals and replacements.
-        let _guard = file_identity::filesystem_guard();
-        // A different file at the same path (the database was deleted and
-        // recreated) would share SQLite's per-path WAL-index with the file
-        // the asking connection still has open; opening it would truncate
-        // the index under that connection.
-        if file_identity::identity_of(path) != Some(identity) {
-            return true;
-        }
-        // Never be the only connection: there is no live WAL to checkpoint,
-        // and closing the last connection runs SQLite's own checkpoint.
-        if file_identity::open_connections(path) == 0 {
-            return true;
-        }
-        // No SQLITE_OPEN_CREATE: a database removed since the request is
-        // left removed.
-        match TrackedConnection::open_path_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            SqliteStore::AftDb,
-        ) {
-            Ok(connection) => connection,
-            Err(error) => {
-                crate::slog_warn!(
-                    "deferred WAL checkpoint of {} skipped: {error}",
-                    path.display()
-                );
-                return false;
-            }
+    let connection = match open_shared_checkpoint_connection(path, identity) {
+        Ok(Some(connection)) => connection,
+        Ok(None) => return true,
+        Err(error) => {
+            crate::slog_warn!(
+                "deferred WAL checkpoint of {} skipped: {error}",
+                path.display()
+            );
+            return false;
         }
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -254,6 +261,27 @@ fn run(queue: &'static Queue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_checkpoint_sqlite_sync_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let _resident = crate::db::open(&path).unwrap();
+        let identity = file_identity::identity_of(&path).unwrap();
+        let conn = open_shared_checkpoint_connection(&path, identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(file_identity::open_connections(&path), 2);
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
 
     #[test]
     fn shared_checkpoint_skips_unowned_replaced_and_removed_databases() {
