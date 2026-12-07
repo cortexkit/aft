@@ -3674,12 +3674,18 @@ fn resolve_lsp_config(raw: &RawAftConfig, config: &mut Config) {
     config.lsp_idle_shutdown = lsp.and_then(|lsp| lsp.idle_shutdown).unwrap_or(true);
     config.lsp_max_servers = lsp.and_then(|lsp| lsp.max_servers).unwrap_or(8);
     config.lsp_worker_rust_analyzers = worker_rust_analyzer_limit(lsp);
-    let mut disabled: HashSet<String> = lsp
+    config.lsp_auto_install = lsp.and_then(|lsp| lsp.auto_install).unwrap_or(true);
+    config.lsp_grace_days = lsp
+        .and_then(|lsp| lsp.grace_days)
+        .unwrap_or(crate::config::DEFAULT_LSP_GRACE_DAYS);
+    config.lsp_versions = lsp.and_then(|lsp| lsp.versions.clone()).unwrap_or_default();
+    config.lsp_install_disabled = lsp
         .and_then(|lsp| lsp.disabled.as_ref())
         .into_iter()
         .flatten()
         .map(|value| value.to_ascii_lowercase())
         .collect();
+    let mut disabled = config.lsp_install_disabled.clone();
     let mut experimental_ty = raw
         .experimental
         .as_ref()
@@ -6989,6 +6995,50 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn lsp_install_settings_are_user_only_and_reset_on_removal() {
+        let project = tier(
+            "project",
+            r#"{"lsp": {
+                "auto_install": false, "grace_days": 2,
+                "versions": {"clangd/clangd": "v9"}, "disabled": ["YAML"], "python": "ty"
+            }}"#,
+        );
+        let mut config = resolve_config(&[
+            tier(
+                "user",
+                r#"{"lsp": {
+                    "auto_install": false, "grace_days": 14,
+                    "versions": {"typescript": "5.9.3", "clangd/clangd": "v22"},
+                    "disabled": [" TypeScript "]
+                }}"#,
+            ),
+            project.clone(),
+        ])
+        .config;
+        assert!(!config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 14);
+        assert_eq!(
+            config.lsp_versions,
+            HashMap::from([
+                ("typescript".into(), "5.9.3".into()),
+                ("clangd/clangd".into(), "v22".into()),
+            ])
+        );
+        assert_eq!(
+            config.lsp_install_disabled,
+            HashSet::from(["typescript".into()])
+        );
+        assert!(config.disabled_lsp.contains("python"));
+
+        resolve_config_onto(&[project], &mut config);
+        assert!(config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 7);
+        assert!(config.lsp_versions.is_empty());
+        assert!(config.lsp_install_disabled.is_empty());
+        assert!(config.disabled_lsp.contains("python"));
     }
 
     #[test]

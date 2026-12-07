@@ -630,7 +630,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             live.applied.push("experimental.lsp_ty");
             live.deferred.retain(|key| *key != "experimental.lsp_ty");
         }
-        if live.applied.is_empty() && live.next.user_formatting == published.user_formatting {
+        if !live.should_publish(&published) {
             break (live.applied, live.deferred, dropped, held);
         }
         if let Some(next) = ctx.publish_config_if_current_retaining(&published, live.next) {
@@ -881,6 +881,14 @@ pub struct LiveApply {
     pub deferred: Vec<&'static str>,
 }
 
+impl LiveApply {
+    fn should_publish(&self, published: &Config) -> bool {
+        !self.applied.is_empty()
+            || self.next.user_formatting != published.user_formatting
+            || self.next.lsp_install_disabled != published.lsp_install_disabled
+    }
+}
+
 macro_rules! restart_settings {
     ($field:ident) => {
         $field!("edit_mode", hashline_enabled);
@@ -1033,6 +1041,12 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     );
     // LSP.
     live!("lsp.diagnostics_on_edit", diagnostics_on_edit);
+    live!("lsp.auto_install", lsp_auto_install);
+    live!("lsp.grace_days", lsp_grace_days);
+    live!("lsp.versions", lsp_versions);
+    // Installation honors the user list immediately. Language-server selection
+    // still defers `lsp.disabled`, so do not report the same key as applied.
+    next.lsp_install_disabled = candidate.lsp_install_disabled.clone();
     // Semantic search.
     live!("semantic.query_timeout_ms", semantic.query_timeout_ms);
     live!("semantic.query_instruction", semantic.query_instruction);
@@ -1124,6 +1138,10 @@ fn classification_is_exhaustive(config: &Config) {
         remote_exec,
         experimental_lsp_ty: _,
         lsp_servers: _,
+        lsp_auto_install: _,
+        lsp_grace_days: _,
+        lsp_versions: _,
+        lsp_install_disabled: _,
         invalid_lsp_initialization_options: _,
         disabled_lsp: _,
         diagnostics_on_edit: _,
@@ -1799,6 +1817,64 @@ pub(crate) fn staged_sources_empty_for_test() -> bool {
 #[cfg(test)]
 #[path = "config_live_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod lsp_install_settings_tests {
+    use super::*;
+
+    #[test]
+    fn installer_updates_are_live_but_server_disablement_is_deferred() {
+        let published = Config::default();
+        let candidate = Config {
+            lsp_auto_install: false,
+            lsp_grace_days: 14,
+            lsp_versions: [("typescript".into(), "5.9.3".into())].into(),
+            lsp_install_disabled: ["typescript".into()].into(),
+            disabled_lsp: ["typescript".into()].into(),
+            ..published.clone()
+        };
+        let live = apply_live_config(&published, &candidate, &published);
+
+        assert_eq!(
+            live.applied,
+            ["lsp.auto_install", "lsp.grace_days", "lsp.versions"]
+        );
+        assert_eq!(live.deferred, ["lsp.disabled"]);
+        assert!(!live.next.lsp_auto_install);
+        assert_eq!(live.next.lsp_grace_days, 14);
+        assert_eq!(live.next.lsp_versions, candidate.lsp_versions);
+        assert_eq!(
+            live.next.lsp_install_disabled,
+            candidate.lsp_install_disabled
+        );
+        assert!(live.next.disabled_lsp.is_empty());
+        assert!(live.should_publish(&published));
+    }
+
+    #[test]
+    fn raw_disabled_change_publishes_even_with_no_reported_key() {
+        let published = Config {
+            // Selecting ty already disables Pyright for language-server selection.
+            experimental_lsp_ty: true,
+            disabled_lsp: ["python".into()].into(),
+            ..Config::default()
+        };
+        let candidate = Config {
+            lsp_install_disabled: ["python".into()].into(),
+            ..published.clone()
+        };
+        let live = apply_live_config(&published, &candidate, &published);
+
+        assert!(live.applied.is_empty());
+        assert!(live.deferred.is_empty());
+        assert_eq!(
+            live.next.lsp_install_disabled,
+            candidate.lsp_install_disabled
+        );
+        assert!(live.should_publish(&published));
+        assert!(!apply_live_config(&candidate, &candidate, &published).should_publish(&candidate));
+    }
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_config_file {

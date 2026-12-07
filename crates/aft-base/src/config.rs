@@ -50,6 +50,7 @@ pub const MIN_IDLE_CHECKOUT_HOURS: u32 = 1;
 pub const MAX_IDLE_CHECKOUT_HOURS: u32 = 24 * 365;
 /// Language-server idle window, in minutes. Independent of artifact eviction.
 pub const DEFAULT_LSP_IDLE_MINUTES: u32 = 60;
+pub(crate) const DEFAULT_LSP_GRACE_DAYS: u64 = 7;
 pub const MIN_LSP_IDLE_MINUTES: u32 = 5;
 pub const MAX_LSP_IDLE_MINUTES: u32 = 1440;
 pub const DEFAULT_WORKER_RUST_ANALYZERS: usize = 2;
@@ -1092,6 +1093,14 @@ pub struct Config {
     pub invalid_lsp_initialization_options: Vec<String>,
     /// Lowercase LSP server IDs disabled by user config.
     pub disabled_lsp: HashSet<String>,
+    /// Automatically install language servers needed by bound projects.
+    pub lsp_auto_install: bool,
+    /// Minimum release age in days for unpinned language server installs.
+    pub lsp_grace_days: u64,
+    /// Exact language server version pins, keyed by npm package or GitHub repository.
+    pub lsp_versions: HashMap<String, String>,
+    /// User-disabled LSP IDs for installation, before Python server selection.
+    pub lsp_install_disabled: HashSet<String>,
     /// Whether the system should request inline diagnostics after a tool call edits or writes a file.
     #[serde(skip)]
     pub diagnostics_on_edit: bool,
@@ -1211,6 +1220,10 @@ impl Default for Config {
             lsp_servers: Vec::new(),
             invalid_lsp_initialization_options: Vec::new(),
             disabled_lsp: HashSet::new(),
+            lsp_auto_install: true,
+            lsp_grace_days: DEFAULT_LSP_GRACE_DAYS,
+            lsp_versions: HashMap::new(),
+            lsp_install_disabled: HashSet::new(),
             diagnostics_on_edit: false,
             lsp_idle_minutes: DEFAULT_LSP_IDLE_MINUTES,
             lsp_idle_shutdown: true,
