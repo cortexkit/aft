@@ -503,7 +503,34 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{executable_words, is_synthetic_load};
+    use super::{
+        collect_commands, command_words, executable_words, is_synthetic_load,
+        parse_tree_best_effort,
+    };
+
+    #[test]
+    fn bare_comparison_arguments_stay_in_load_guard_argv() {
+        for (source, expected) in [
+            (
+                "echo a == b",
+                &[Some("echo"), Some("a"), Some("=="), Some("b")][..],
+            ),
+            (
+                "(echo a =~ b )",
+                &[Some("echo"), Some("a"), Some("=~"), Some("b")],
+            ),
+            // A regex node spanning multiple shell words cannot prove the operator is literal.
+            ("(echo a =~ b c )", &[Some("echo"), Some("a"), None]),
+        ] {
+            let tree = parse_tree_best_effort(source).unwrap();
+            let mut commands = Vec::new();
+            collect_commands(tree.root_node(), &mut commands);
+            assert_eq!(commands.len(), 1, "{source}");
+            let words = command_words(source, commands[0]);
+            let argv: Vec<_> = words.iter().map(Option::as_deref).collect();
+            assert_eq!(argv, expected, "{source}");
+        }
+    }
 
     #[test]
     fn executable_case_peels_mixed_case_load_guard_launchers() {

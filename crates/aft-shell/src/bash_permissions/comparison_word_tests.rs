@@ -168,6 +168,24 @@ fn shapes_where_bash_splits_the_line_differently_stay_unreadable() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[test]
+fn incomplete_arithmetic_comparisons_stay_unreadable() {
+    // Bash can evaluate `x` before reporting the incomplete comparison, so
+    // parser recovery must not turn these into commands with a literal `==`.
+    for command in [
+        "((x ==))",
+        "echo $((x ==))",
+        "echo ${v:(x ==)}",
+        // Array subscripts evaluate arithmetic; the scanner only reads integer indexes.
+        "echo ${a[(x ==)]}",
+        // `let` evaluates its arguments as arithmetic without any `$((…))` wrapper.
+        "let x ==",
+    ] {
+        let asks = asks(command);
+        assert!(unreadable(&asks), "{command}: {asks:?}");
+    }
+}
+
 /// A bare `==` is a relative path for a file command, so after an unknown
 /// directory change it still needs a known base.
 #[test]
