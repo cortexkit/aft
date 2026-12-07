@@ -11395,10 +11395,10 @@ mod rust_initialization_options_tests {
             "CARGO_BUILD_BUILD_DIR".into(),
             "{workspace-root}/shared/{workspace-path-hash}".into(),
         );
-        assert_eq!(
-            rust_cargo_target_directory(root, &def.env).unwrap(),
-            root.join("base")
-        );
+        // The first `cargo metadata` on a cold runner can outlast its 2 s limit;
+        // this test checks the directory choice, so let a warm call answer.
+        let target_dir = (0..3).find_map(|_| rust_cargo_target_directory(root, &def.env).ok());
+        assert_eq!(target_dir, Some(root.join("base")));
         for (target, expected) in [
             (
                 serde_json::json!(true),
