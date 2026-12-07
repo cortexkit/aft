@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use cortexkit_role_tool_provider::{OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -17,7 +18,6 @@ use crate::config_live::ConfigFileWatch;
 pub(in crate::subc) mod tests;
 
 pub(in crate::subc) const PARAM: &str = "text_override";
-pub(super) const CAPABILITY: &str = "tool-catalog-text-override/v1";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -256,7 +256,7 @@ pub(super) fn request_name(value: &Value) -> Result<&str, ErrorBody> {
         .filter(|name| valid_name(name))
         .ok_or_else(|| {
             refusal(
-                "unknown_override",
+                UNKNOWN_OVERRIDE,
                 "params.text_override must name a configured catalog text override",
             )
         })
@@ -335,7 +335,8 @@ impl Registry {
             .iter()
             .map(|(name, path)| (name.clone(), load(name, path)))
             .collect();
-        let advertised = entries.values().any(|entry| entry.text.is_ok());
+        // A named override can be configured even when its file is broken.
+        let advertised = entries.keys().any(|name| valid_name(name));
         *self.snapshot.write() = Arc::new(Snapshot {
             entries,
             disabled_tools,
@@ -362,13 +363,13 @@ impl Registry {
             .filter(|_| snapshot.advertised)
             .ok_or_else(|| {
                 refusal(
-                    "unknown_override",
+                    UNKNOWN_OVERRIDE,
                     format!("no catalog text override {name:?} is available"),
                 )
             })?;
         let text = entry.text.as_ref().map_err(|reason| {
             refusal(
-                "override_invalid",
+                OVERRIDE_INVALID,
                 format!("catalog text override {name:?} is invalid: {reason}"),
             )
         })?;
