@@ -4267,7 +4267,7 @@ fn build_health_diagnostic_rollup(
 mod rollup_bench;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[path = "health/rollup_stage_profile.rs"]
+#[path = "health/rollup_stage_profile_tests.rs"]
 mod rollup_stage_profile;
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,3 +1,31 @@
+fn run_status_consumer_bridge_test<F, Fut>(name: &'static str, driver: F)
+where
+    F: FnOnce(FakeDaemonInput) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    // The Synapse reranker also starts a consumer with catalog.list at bind.
+    // Disable it here: the fake daemon cannot tell the two requests apart.
+    run_subc_bridge_test_inner(
+        name,
+        Duration::from_secs(30),
+        || {
+            vec![
+                set_test_env("SUBC_MODULE_ID", "aft"),
+                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
+            ]
+        },
+        driver,
+        |_, _, _| {},
+        true,
+        None,
+        bridge_dispatch,
+        bridge_executor_config(),
+        None,
+        Some(r#"{"search":{"rerank":{"backend":"off"}}}"#),
+        None,
+    );
+}
+
 async fn accept_status_consumer(
     listener: &TcpListener,
     key: &[u8],

@@ -2507,84 +2507,49 @@ fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() 
 
 #[test]
 fn subc_bridge_discovered_status_line_publishes_over_consumer_connection() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_discovered_status_line_publishes_over_consumer_connection",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_without_discovered_status_line_surface_emits_no_status_requests() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_without_discovered_status_line_surface_emits_no_status_requests",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_without_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
-}
-
-fn fleet_consumer_env() -> Vec<EnvVarGuard> {
-    vec![
-        set_test_env("SUBC_MODULE_ID", "aft"),
-        set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-    ]
 }
 
 #[test]
 fn subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_live_holder_without_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_recent_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_returns_when_the_reader_goes_stale() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_returns_when_the_reader_goes_stale",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_reader_goes_stale_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_busy_status_counts_daemon,
-        |_, _, _| {},
     );
 }
 
