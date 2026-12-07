@@ -1093,13 +1093,19 @@ pub struct Config {
     pub invalid_lsp_initialization_options: Vec<String>,
     /// Lowercase LSP server IDs disabled by user config.
     pub disabled_lsp: HashSet<String>,
+    // Installer settings come only from the Rust user-tier resolver, not the
+    // serialized configure parameters shared with the host plugins.
     /// Automatically install language servers needed by bound projects.
+    #[serde(skip)]
     pub lsp_auto_install: bool,
     /// Minimum release age in days for unpinned language server installs.
+    #[serde(skip)]
     pub lsp_grace_days: u64,
     /// Exact language server version pins, keyed by npm package or GitHub repository.
+    #[serde(skip)]
     pub lsp_versions: HashMap<String, String>,
     /// User-disabled LSP IDs for installation, before Python server selection.
+    #[serde(skip)]
     pub lsp_install_disabled: HashSet<String>,
     /// Whether the system should request inline diagnostics after a tool call edits or writes a file.
     #[serde(skip)]

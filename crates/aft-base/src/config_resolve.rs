@@ -7033,6 +7033,24 @@ mod tests {
         );
         assert!(config.disabled_lsp.contains("python"));
 
+        // The serialized configure shape is shared with plugins, which do not
+        // provide the Rust installer's settings.
+        let serialized = serde_json::to_value(&config).unwrap();
+        for key in [
+            "lsp_auto_install",
+            "lsp_grace_days",
+            "lsp_versions",
+            "lsp_install_disabled",
+        ] {
+            assert!(
+                serialized.get(key).is_none(),
+                "unexpected configure key {key}"
+            );
+        }
+        let round_trip: Config = serde_json::from_value(serialized).unwrap();
+        assert!(round_trip.lsp_auto_install);
+        assert_eq!(round_trip.lsp_grace_days, 7);
+
         resolve_config_onto(&[project], &mut config);
         assert!(config.lsp_auto_install);
         assert_eq!(config.lsp_grace_days, 7);
