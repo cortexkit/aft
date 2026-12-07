@@ -205,9 +205,15 @@ pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
     }
 }
 
-/// Read the original bytes, not text from a repaired parse. The shell may
-/// close a token before the grammar does, or join bytes the grammar keeps
-/// apart. Neither parse can then be used to list the shell's commands.
+/// Whether every token ends where bash ends it. tree-sitter-bash decides
+/// some token ends by rules bash does not share; when the two disagree,
+/// bash runs commands that sit inside one grammar token. Each check rescans
+/// the token's bytes in `source` (the tree may come from a repaired copy)
+/// with bash's rule, or refuses a shape that rule is not short enough to
+/// model: a double-quoted string holding a line continuation, an ANSI-C
+/// string bash closes before the grammar does, a `${…}` or backtick body
+/// that is not plain, and a line continuation inside or right after any
+/// other leaf token.
 fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
     let bytes = source.as_bytes();
     preorder(tree.root_node()).into_iter().all(|node| {

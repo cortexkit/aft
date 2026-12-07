@@ -55,7 +55,13 @@ fn assert_programs(line: &str, syntaxes: &[ShellSyntax], expected: &[&str]) {
             && asks
                 .iter()
                 .filter(|ask| ask.kind == PermissionKind::Bash && ask.reason.is_none())
-                .filter_map(|ask| ask.patterns.first()?.split_whitespace().next())
+                // Skip leading `NAME=value` words to reach the program.
+                .filter_map(|ask| {
+                    ask.patterns
+                        .first()?
+                        .split_whitespace()
+                        .find(|word| !word.contains('='))
+                })
                 .filter(|program| *program != "*")
                 .collect::<HashSet<_>>()
                 == expected.iter().copied().collect()
