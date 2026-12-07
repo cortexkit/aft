@@ -89,7 +89,7 @@ $ npx @cortexkit/aft@latest doctor lsp ./python/main.py
 
 Server attempts:
   ✗ ty
-    Binary: ty (NOT FOUND in workspace virtualenv, node_modules/.bin, or PATH)
+    Binary: ty (NOT FOUND in workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH)
     Workspace root: /repo/python (markers: requirements.txt)
     Status: binary not installed
     Action: Install with `uv tool install ty` or `pip install ty`.

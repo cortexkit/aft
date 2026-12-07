@@ -1,7 +1,7 @@
 /// <reference path="../bun-test.d.ts" />
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
@@ -69,7 +69,6 @@ function captureConsole(fn: () => void): string[] {
 }
 
 const tempRoots = new Set<string>();
-const originalCwd = process.cwd();
 let releaseEnv: (() => void) | undefined;
 
 function tempRoot(prefix: string): string {
@@ -79,7 +78,6 @@ function tempRoot(prefix: string): string {
 }
 
 afterEach(() => {
-  process.chdir(originalCwd);
   releaseEnv?.();
   releaseEnv = undefined;
   for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
@@ -133,7 +131,7 @@ describe("doctor lsp", () => {
           root_markers: ["package.json"],
           binary_name: "typescript-language-server",
           binary_path: "/cache/typescript-language-server",
-          binary_source: "lsp_paths_extra",
+          binary_source: "managed_install",
           workspace_root: projectRoot,
           spawn_status: "ok",
           args: ["--stdio"],
@@ -194,12 +192,19 @@ describe("doctor lsp", () => {
     });
 
     expect(output).toContain("LSP inspection — ./main.py");
+    expect(output).toContain("AFT's managed cache: /cache/bin");
     expect(output).toContain("✓ ty");
     expect(output).toContain("Binary: /usr/local/bin/ty (found via path)");
     expect(output).toContain("/repo/main.py:12:8 [error] Undefined name 'foo'");
   });
 
-  test("sends configure then lsp_inspect with the selected binary", async () => {
+  test("sends configure without retired install keys, then lsp_inspect", async () => {
+    const cacheRoot = tempRoot("aft-lsp-cache-");
+    releaseEnv = await acquireEnv({ AFT_CACHE_DIR: cacheRoot });
+    mkdirSync(join(cacheRoot, "lsp-packages", "pyright", "node_modules", ".bin"), {
+      recursive: true,
+    });
+
     const requests: AftRequest[][] = [];
     const responses: AftResponse[] = [
       { id: "doctor-lsp-configure", success: true },
@@ -242,6 +247,9 @@ describe("doctor lsp", () => {
     expect(code).toBe(0);
     expect(requests[0][0].command).toBe("configure");
     expect(requests[0][0].harness).toBe("opencode");
+    expect(requests[0][0]).not.toHaveProperty("lsp_paths_extra");
+    expect(requests[0][0]).not.toHaveProperty("lsp_auto_install_binaries");
+    expect(requests[0][0]).not.toHaveProperty("lsp_inflight_installs");
     expect(requests[0][1].command).toBe("lsp_inspect");
   });
 
@@ -273,44 +281,39 @@ describe("doctor lsp", () => {
     expect(requests[0][0].harness).toBe("pi");
   });
 
-  test("infers cached lsp_paths_extra even when lsp.auto_install is false", async () => {
-    const cacheRoot = tempRoot("aft-lsp-cache-");
-    releaseEnv = await acquireEnv({ AFT_CACHE_DIR: cacheRoot });
-    const cachedBinDir = join(cacheRoot, "lsp-packages", "pyright", "node_modules", ".bin");
-    mkdirSync(cachedBinDir, { recursive: true });
-
-    const projectRoot = tempRoot("aft-lsp-project-");
-    mkdirSync(join(projectRoot, ".opencode"), { recursive: true });
-    writeFileSync(
-      join(projectRoot, ".opencode", "aft.json"),
-      JSON.stringify({ lsp: { auto_install: false } }),
-    );
-    process.chdir(projectRoot);
-
-    let configure: AftRequest | undefined;
-    const code = await runLspDoctor({
-      argv: ["./main.py", "--harness", "opencode"],
-      findBinary: () => "/tmp/aft-bin",
-      resolveAdapters: async () => [makeAdapter()],
-      sendRequests: async (_binary, batch) => {
-        configure = batch[0];
-        return [
-          { id: "doctor-lsp-configure", success: true },
+  test.each([
+    [
+      "python",
+      "pyright-langserver",
+      "workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH",
+    ],
+    ["ty", "ty", "workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH"],
+    ["tinymist", "tinymist", "project node_modules/.bin, AFT's managed cache, or PATH"],
+  ])(
+    "reports the search locations in order for missing %s binaries",
+    (kind: string, binaryName: string, locations: string) => {
+      const output = renderLspInspection("./file", {
+        success: true,
+        matching_servers: [
           {
-            id: "doctor-lsp-inspect",
-            success: true,
-            file: join(projectRoot, "main.py"),
-            extension: "py",
-            project_root: projectRoot,
-            matching_servers: [],
-            diagnostics_count: 0,
-            diagnostics: [],
+            id: kind,
+            name: kind,
+            kind,
+            extensions: [],
+            root_markers: [],
+            binary_name: binaryName,
+            binary_path: null,
+            binary_source: "not_found",
+            workspace_root: "/repo",
+            spawn_status: "binary_not_installed",
+            args: [],
           },
-        ];
-      },
-    });
+        ],
+      });
 
-    expect(code).toBe(0);
-    expect(configure?.lsp_paths_extra).toContain(cachedBinDir);
-  });
+      expect(output.split("\n")).toContain(
+        `    Binary: ${binaryName} (NOT FOUND in ${locations})`,
+      );
+    },
+  );
 });
