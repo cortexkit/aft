@@ -20,7 +20,6 @@ fn request(task: &str, session: &str) -> RawRequest {
 
 #[test]
 fn carrier_status_never_renews_a_registered_workers_hard_kill() {
-    let _storage_env = crate::test_env::without_storage_override();
     let (_dir, ctx, task) = crate::tools_test_support::wait_fixture(None);
     let before = ctx
         .bash_background()
@@ -53,7 +52,6 @@ fn carrier_status_never_renews_a_registered_workers_hard_kill() {
 
 #[test]
 fn carrier_status_hides_erased_watch_tombstones_while_agent_keeps_task_erased() {
-    let _storage_env = crate::test_env::without_storage_override();
     let dir = tempfile::tempdir().unwrap();
     let ctx = crate::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),
@@ -89,7 +87,6 @@ fn carrier_status_hides_erased_watch_tombstones_while_agent_keeps_task_erased() 
 
 #[test]
 fn carrier_status_skips_head_worker_and_unscoped_project_fallbacks() {
-    let _storage_env = crate::test_env::without_storage_override();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let ctx = crate::test_context(

@@ -12,7 +12,7 @@ use aft_store::checkout::{PathKind, PathRecord};
 use super::DataGraph;
 use crate::callgraph_store::CallGraphRead;
 use crate::commands::callgraph_store_adapter::{response_with_admitted_view, serialized_response};
-use crate::context::AppContext;
+use crate::context::{AppContext, WorkerSearchTool};
 use crate::data_layer::checkout::{CheckoutView, PlaneStatus};
 use crate::data_layer::query::{AdmittedSlices, SliceReader, SliceSource};
 use crate::protocol::{RawRequest, Response};
@@ -37,6 +37,7 @@ struct ResultPolicy<'a> {
     root: PathBuf,
     view: CheckoutView,
     ready: bool,
+    folder_check: Option<WorkerSearchTool>,
     counts: Arc<ReadCountCache>,
     admission: OnceCell<Arc<ViewAdmission>>,
     /// Registered live database names inside the checkout, relative to it.
@@ -79,9 +80,23 @@ pub(super) fn live_decision(
     path: &Path,
     graph_member: Option<(u64, u64)>,
 ) -> Decision {
-    use crate::context::WorkerSearchTool;
+    live_decision_for(ctx, req_id, session, path, graph_member, None)
+}
+
+fn live_decision_for(
+    ctx: &AppContext,
+    req_id: &str,
+    session: &str,
+    path: &Path,
+    graph_member: Option<(u64, u64)>,
+    folder_check: Option<WorkerSearchTool>,
+) -> Decision {
     let checked = crate::bounded_io::with_private_read_diagnostics(|| {
-        ctx.validate_search_path(req_id, session, path, WorkerSearchTool::AftSearch)
+        if let Some(tool) = folder_check {
+            ctx.validate_index_member(req_id, session, path, tool)
+        } else {
+            ctx.validate_search_path(req_id, session, path, WorkerSearchTool::AftSearch)
+        }
     });
     let resolved = match checked {
         Ok(resolved) => resolved,
@@ -175,7 +190,7 @@ impl ResultPolicy<'_> {
         if let Some(decision) = self.live.borrow().get(path) {
             return *decision;
         }
-        let graph_has_file = self.view.callgraph_has_file(path);
+        let graph_has_file = self.folder_check.is_none() && self.view.callgraph_has_file(path);
         let graph_member = graph_has_file
             .then(|| {
                 self.view
@@ -190,12 +205,13 @@ impl ResultPolicy<'_> {
                 settled: false,
             }
         } else {
-            live_decision(
+            live_decision_for(
                 self.ctx,
                 &self.req.id,
                 self.req.session(),
                 &self.root.join(path),
                 graph_member,
+                self.folder_check,
             )
         };
         if !decision.settled {
@@ -403,6 +419,47 @@ impl ResultPolicy<'_> {
     }
 }
 
+pub(in crate::commands) fn folder_readable(
+    req: &RawRequest,
+    origin: &AppContext,
+    reader: &AppContext,
+    view: CheckoutView,
+    tool: WorkerSearchTool,
+) -> bool {
+    if view.rescanning() {
+        return false;
+    }
+    let _budget = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
+    let policy = ResultPolicy {
+        req,
+        ctx: origin,
+        root: view.root().to_path_buf(),
+        ready: true,
+        folder_check: Some(tool),
+        view,
+        counts: reader.session_callgraph_read_counts(),
+        admission: OnceCell::new(),
+        registered: OnceCell::new(),
+        live: RefCell::default(),
+        unsettled_live_check: Cell::new(false),
+        tally: OnceCell::new(),
+    };
+    let admission = policy.admission();
+    admission.static_denied == 0
+        && admission.uncheckable == 0
+        && admission
+            .dynamic
+            .iter()
+            .map(Vec::as_slice)
+            .chain(policy.registered().iter().map(String::as_bytes))
+            .all(|path| {
+                std::str::from_utf8(path).is_ok_and(|path| {
+                    let decision = policy.live(path);
+                    decision.admitted && decision.settled
+                })
+            })
+}
+
 fn file_identity(record: &PathRecord) -> (u64, u64) {
     (record.stat.device, record.stat.file_id)
 }
@@ -432,6 +489,7 @@ impl<'a> OpsGraph<'a> {
                 ctx,
                 root: view.root().to_path_buf(),
                 ready,
+                folder_check: None,
                 view: view.clone(),
                 counts,
                 admission: OnceCell::new(),

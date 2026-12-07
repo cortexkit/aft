@@ -40,6 +40,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Two runs over five repositories can use the full budget without making a
   # single slow repository consume an unbounded scheduled-run allocation.
   AFT_COST_GATE_BUDGET_MIN: "15"

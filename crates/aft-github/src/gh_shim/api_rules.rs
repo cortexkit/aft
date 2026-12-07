@@ -1,7 +1,9 @@
 use super::{
-    ApiRule, MERGE_ASYNC_PATH_GLOB, PRIVATE_REPORTING_PATH_GLOB, PULL_EDIT_PATH_GLOB,
-    REVIEW_REPLY_PATH_GLOB, STACK_ADD_PATH_GLOB, STACK_CREATE_PATH_GLOB, STACK_UNSTACK_PATH_GLOB,
+    command_head, ApiRule, MERGE_ASYNC_PATH_GLOB, PRIVATE_REPORTING_PATH_GLOB, PULL_EDIT_METHOD,
+    PULL_EDIT_PATH_GLOB, REVIEW_REPLY_PATH_GLOB, STACK_ADD_PATH_GLOB, STACK_CREATE_PATH_GLOB,
+    STACK_UNSTACK_PATH_GLOB,
 };
+use std::ffi::OsString;
 
 pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
     if matches!(
@@ -19,18 +21,22 @@ pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
     ) {
         // glob's `*` can span slashes. These reviewed endpoints need each `*`
         // to match one path segment, not a subtree.
-        let pattern = rule.path_glob.split('/').collect::<Vec<_>>();
-        let segments = path.split('/').collect::<Vec<_>>();
-        return pattern.len() == segments.len()
-            && pattern.iter().zip(&segments).all(|(expected, actual)| {
-                if *expected == "*" {
-                    !actual.is_empty()
-                } else {
-                    expected == actual
-                }
-            });
+        return matches_segment_glob(&rule.path_glob, path);
     }
     glob::Pattern::new(&rule.path_glob).is_ok_and(|pattern| pattern.matches(path))
+}
+
+fn matches_segment_glob(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.split('/').collect::<Vec<_>>();
+    let segments = path.split('/').collect::<Vec<_>>();
+    pattern.len() == segments.len()
+        && pattern.iter().zip(&segments).all(|(expected, actual)| {
+            if *expected == "*" {
+                !actual.is_empty()
+            } else {
+                expected == actual
+            }
+        })
 }
 
 /// Stable name for an API rule in bypass audits and governed requests.
@@ -44,4 +50,133 @@ pub(super) fn api_tuple(rule: &ApiRule) -> String {
 
 pub(super) fn is_api_tuple(tuple: &str) -> bool {
     tuple.starts_with("api:")
+}
+
+pub(super) fn targets_pull_patch(args: &[OsString]) -> bool {
+    let Some((verb, _, index)) = command_head(args) else {
+        return false;
+    };
+    if verb != "api" {
+        return false;
+    }
+    parse_api_request_shape(&args[index..], true).is_some_and(|shape| {
+        shape.method.as_deref() == Some(PULL_EDIT_METHOD)
+            && matches_segment_glob(
+                PULL_EDIT_PATH_GLOB,
+                shape.path.split(['?', '#']).next().unwrap_or(&shape.path),
+            )
+    })
+}
+
+/// A `gh api` call as the shim reads it (arguments from `api` on).
+pub(super) struct ApiRequestShape {
+    /// The method named by `--method`/`-X`, upper-cased; `None` when unnamed.
+    pub(super) method: Option<String>,
+    /// The endpoint, with the leading slash upstream `gh` treats as implied.
+    pub(super) path: String,
+    /// Whether any field or `--input` payload is given.
+    pub(super) has_fields: bool,
+}
+
+impl ApiRequestShape {
+    /// The method upstream `gh` sends: the named one, else POST when a field
+    /// or `--input` payload is given, else GET.
+    pub(super) fn effective_method(&self) -> String {
+        match &self.method {
+            Some(method) => method.clone(),
+            None if self.has_fields => "POST".to_string(),
+            None => "GET".to_string(),
+        }
+    }
+}
+
+pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
+    parse_api_request_shape(args, false)
+}
+
+fn parse_api_request_shape(
+    args: &[OsString],
+    skip_other_option_values: bool,
+) -> Option<ApiRequestShape> {
+    let mut method = None;
+    let mut path = None;
+    let mut has_fields = false;
+    let mut index = 1;
+    while index < args.len() {
+        let value = args[index].to_str()?;
+        if matches!(value, "--method" | "-X") {
+            method = Some(args.get(index + 1)?.to_str()?.to_ascii_uppercase());
+            index += 2;
+            continue;
+        }
+        if let Some(method_value) = value
+            .strip_prefix("--method=")
+            .or_else(|| value.strip_prefix("-X="))
+            .or_else(|| value.strip_prefix("-X").filter(|rest| !rest.is_empty()))
+        {
+            method = Some(method_value.to_ascii_uppercase());
+            index += 1;
+            continue;
+        }
+        if is_api_field_argument(value) {
+            has_fields = true;
+            if matches!(value, "--input" | "--raw-field" | "--field" | "-F" | "-f") {
+                args.get(index + 1)?.to_str()?;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        // For the operator guard, a hostname or header before the endpoint
+        // must not hide it. Leave governed classification's reader unchanged.
+        if skip_other_option_values
+            && matches!(
+                value,
+                "--hostname" | "--header" | "-H" | "--cache" | "--jq" | "-q" | "--template" | "-t"
+            )
+        {
+            args.get(index + 1)?;
+            index += 2;
+            continue;
+        }
+        if value.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if path.is_none() {
+            path = Some(value.to_string());
+        }
+        index += 1;
+    }
+    let path = path?;
+    if path == "-" {
+        return None;
+    }
+    // `gh api` accepts the endpoint with or without a leading slash
+    // (`repos/o/r/...` and `/repos/o/r/...` are the same request), and the
+    // slash-less spelling is the common one. Manifest globs are written with
+    // the leading slash, so normalize here; otherwise the everyday form of a
+    // declared admin endpoint reads as undeclared and refuses with the wrong
+    // reason.
+    let path = if path.starts_with('/') || path.starts_with("http") {
+        path
+    } else {
+        format!("/{path}")
+    };
+    Some(ApiRequestShape {
+        method,
+        path,
+        has_fields,
+    })
+}
+
+fn is_api_field_argument(value: &str) -> bool {
+    ["--input", "--raw-field", "--field"]
+        .iter()
+        .any(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
+        || value == "-F"
+        || value.starts_with("-F")
+        || value == "-f"
+        || value.starts_with("-f")
 }

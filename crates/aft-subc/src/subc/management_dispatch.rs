@@ -313,7 +313,8 @@ fn census_route_rows(
         .iter()
         .map(|(root_id, meta)| CensusRouteRow {
             root_id: root_id.clone(),
-            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len),
+            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len)
+                + meta.project_holds.len(),
             last_touched: meta.last_touched,
         })
         .collect()

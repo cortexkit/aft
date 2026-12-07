@@ -65,6 +65,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:
+  CARGO_INCREMENTAL: "0"
   # Keep the compiler cache server alive between build steps so its final
   # statistics cover the whole job instead of a newly started daemon.
   SCCACHE_IDLE_TIMEOUT: "0"
@@ -296,7 +297,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
@@ -359,7 +359,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -429,7 +428,7 @@ jobs:
     # Swatinem saves in post-job steps. Wait for the producers to finish and
     # keep cache deletion permission out of the build jobs.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}
-    needs: [unit, unit-windows-arm64, e2e, search-quality-binary]
+    needs: [unit, unit-windows-arm64, unit-linux-task-scopes, e2e, search-quality-binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
@@ -440,10 +439,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Retain two dependency caches or one workspace cache per lane
+      - name: Prune stale dependency and superseded workspace caches
         env:
           GH_TOKEN: ${{ github.token }}
-          RUST_CACHE_NAMESPACE: aft-rust-v1
         run: python3 scripts/prune-rust-cache.py
 
   search-quality-gate:

@@ -22,11 +22,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # The aft binary reports the commit it was built from when it registers
   # with the daemon. The crate has no build script, so the release sets it here;
   # cross runs the Linux builds in a container and needs it passed through.
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
-  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SCCACHE_IDLE_TIMEOUT: "0"
   # Tags restore the main baseline without creating tag-private compiler caches.
@@ -165,9 +166,12 @@ jobs:
     name: Publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # v0.62.0: 4 min; v0.63.3 reached crates.io's size refusal at 6.1 min.
-    # Allow over twice the latter duration for packaging and upload.
-    timeout-minutes: 15
+    # Since the crate split, every release publishes 15 crates in order and
+    # cargo verifies each one with a full build. v0.70.0 had published 14 of
+    # them when it hit the old 15-minute limit while verifying the last one.
+    # The script skips crates already at the target version, so a rerun
+    # resumes, but the job itself should finish in one run.
+    timeout-minutes: 45
     needs:
       - gate
       - build-js-packages
@@ -223,7 +227,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         id: checkout
@@ -260,7 +263,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         id: checkout
@@ -341,7 +343,7 @@ jobs:
         env:
           # ARM64 Linux kernels use 4K, 16K or 64K pages; build for the largest.
           JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA JEMALLOC_SYS_WITH_LG_PAGE
+          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
           # Cross runs this script inside the target build image, before Cargo.
           CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_PRE_BUILD: scripts/check-cmake.sh
           CROSS_BUILD_OPTS: --no-cache
@@ -446,8 +448,6 @@ jobs:
     runs-on: windows-11-arm
     # Hosted rehearsal took 55m 08s; allow extra time for a cold build.
     timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -670,8 +670,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -857,8 +855,6 @@ jobs:
     runs-on: macos-26
     # Existing E2E takes about 3 min; allow the isolated ONNX/model downloads too.
     timeout-minutes: 15
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -950,8 +946,6 @@ jobs:
     runs-on: windows-2025
     # Recent self-hosted Windows runs took under 4 min. Hosted setup and downloads are unmeasured.
     timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 

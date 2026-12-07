@@ -173,7 +173,9 @@ pub(super) fn handle(
     }
     // A bounded, ignore-aware walk reads the project's files into an
     // in-memory index; nothing is saved to the other project's storage.
-    let checked = external_disk_check::collect_bounded_corpus(root);
+    let checked = external_disk_check::collect_bounded_corpus(root, |path| {
+        super::folder_scope::can_read_external_member(req, ctx, path)
+    });
     let generation = GenerationToken::new_with_str(&format!(
         "external:walk:{}",
         checked.applied_digest.as_deref().unwrap_or("empty"),

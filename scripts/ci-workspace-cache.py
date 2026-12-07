@@ -16,7 +16,9 @@ import time
 
 OLD_TIME = 946684800  # 2000-01-01 UTC, not the timestamp of any Git commit.
 SHA = re.compile(r"[0-9a-f]{40}")
-FINGERPRINT = re.compile(r"(.+)-[0-9a-f]{16}")
+UNIT_HASH = r"[0-9a-f]{16}"
+FINGERPRINT = re.compile(rf"(.+)-({UNIT_HASH})")
+BUILD_PATH_HASH = re.compile(rf"(?:^|[/\\])build[/\\][^/\\]+[/\\]({UNIT_HASH})[/\\]")
 STAMP = ".aft-ci-cache-commit"
 
 
@@ -77,14 +79,25 @@ def restore_mtimes(tracked, changed):
         touch(path, now)
 
 
-def invalidate(target, names):
-    # A cached unit that isn't selected in this build must not survive as fresh
-    # after the next checkout resets today's changed files to the old timestamp.
+def fingerprints(target):
     for bucket in target.glob("**/.fingerprint"):
         for entry in bucket.iterdir():
             match = FINGERPRINT.fullmatch(entry.name)
-            if entry.is_dir() and match and match[1] in names:
-                shutil.rmtree(entry)
+            if match and entry.is_dir():
+                yield match[1], match[2], entry
+    # Cargo 1.100 moved fingerprints into each unit's build directory.
+    for entry in target.glob("**/build/*/*/fingerprint"):
+        unit = entry.parent
+        if re.fullmatch(UNIT_HASH, unit.name) and entry.is_dir():
+            yield unit.parent.name, unit.name, entry
+
+
+def invalidate(target, names):
+    # A cached unit that isn't selected in this build must not survive as fresh
+    # after the next checkout resets today's changed files to the old timestamp.
+    for name, _, entry in fingerprints(target):
+        if name in names:
+            shutil.rmtree(entry)
 
 
 def restore(target, cache_key, lib_only=False):
@@ -181,11 +194,13 @@ def stamp(target, log):
         if message["reason"] == "build-script-executed":
             paths = [message["out_dir"]]
         for path in paths:
-            hashes.update(re.findall(r"-([0-9a-f]{16})(?:[./\\]|$)", path))
-    for bucket in target.glob("**/.fingerprint"):
-        for entry in bucket.iterdir():
-            if entry.is_dir() and entry.name.rpartition("-")[2] not in hashes:
-                shutil.rmtree(entry)
+            hashes.update(re.findall(rf"-({UNIT_HASH})(?:[./\\]|$)", path))
+            # Build-script artifacts and output dirs may carry the hash only
+            # in their Cargo 1.100 unit directory, not in the filename.
+            hashes.update(BUILD_PATH_HASH.findall(path))
+    for _, unit_hash, entry in fingerprints(target):
+        if unit_hash not in hashes:
+            shutil.rmtree(entry)
     (target / STAMP).write_text(checkout_commit() + "\n", encoding="ascii")
     size = sum(path.stat().st_size for path in target.rglob("*") if path.is_file())
     print(f"Workspace cache target: {size:,} bytes before compression")

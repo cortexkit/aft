@@ -53,7 +53,7 @@ pub(super) fn test_git_family(
     let (main_dir, main) = test_root(&format!("{name}-main"));
     let (linked_dir, linked) = test_root(&format!("{name}-linked"));
     let git = |args: &[&str]| {
-        let result = std::process::Command::new("git")
+        let result = crate::git_test_support::git_command()
             .current_dir(main.as_path())
             .args(args)
             .output()

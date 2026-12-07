@@ -535,40 +535,6 @@ pub(crate) fn search_cancellation_requested() -> bool {
 /// verification (its durable flag that only a full `aft index` run clears)
 /// or files changed since the snapshot the checkout holds; the answer is then
 /// partial.
-fn external_data_layer_search(
-    req: &RawRequest,
-    ctx: &AppContext,
-    root: &Path,
-    external: &crate::commands::data_search::ExternalSearch,
-) -> Response {
-    let (mut response, drift) = external.search(req, ctx);
-    if !response.success {
-        return response;
-    }
-    let mut metadata = if ctx.daemonless_query_mode() {
-        standing_snapshot_metadata(root, Some(&ctx.storage_dir()))
-    } else {
-        ExternalBorrowMetadata::default()
-    };
-    metadata.record_drift(drift, false);
-    let stale = metadata.stale_cli_snapshot();
-    if let Some(body) = response.data.as_object_mut() {
-        body.insert(
-            "external_root".into(),
-            serde_json::json!(root.display().to_string()),
-        );
-        if stale {
-            let warnings = body
-                .entry("warnings")
-                .or_insert_with(|| serde_json::json!([]));
-            if let Some(warnings) = warnings.as_array_mut() {
-                warnings.push(serde_json::json!(STALE_CLI_SNAPSHOT_WARNING));
-            }
-        }
-    }
-    stale_cli_snapshot_partial_response(response, stale)
-}
-
 fn cancelled_search_response(req: &RawRequest) -> Response {
     cancelled_search_response_from_id(&req.id)
 }
@@ -2288,6 +2254,7 @@ fn handle_external_bounded_lexical_fallback(
             None,
             params.include_tests,
             Instant::now() + external_exact::SWEEP_BUDGET,
+            |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
             return cancelled_search_response(req);
@@ -10793,14 +10760,22 @@ mod tests {
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        let (exited, exit) = std::sync::mpsc::channel();
+        EXITED.set(Some(exited));
         let started = Instant::now();
         let _budget = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(80),
         )));
         let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
         assert_eq!(response.data["code"], "search_lanes_unavailable");
-        assert!(started.elapsed() >= Duration::from_millis(80));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let (reason, exited_at) = exit.try_recv().expect("first-text wait exited");
+        assert_eq!(reason, FirstTextWaitExit::Timeout);
+        let waited = exited_at.duration_since(started);
+        assert!(waited >= Duration::from_millis(80), "{waited:?}");
+        // The wait's own limit is 8 s, so a timeout well before it can only
+        // come from the 80 ms request budget. A slow runner may add a lot to
+        // 80 ms, so this bound stays far from both.
+        assert!(waited < Duration::from_secs(4), "{waited:?}");
     }
 
     #[tokio::test]
@@ -12878,11 +12853,38 @@ mod tests {
     /// than calling the runtime missing.
     #[test]
     fn waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting() {
+        const CHILD: &str = "AFT_TEST_ONNX_DOWNLOAD_DISCLOSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An explicit runtime path bypasses the download check. A storage
+            // override points it at a different directory, even if another test
+            // clears the override after the checkout binds. Run this fixture alone
+            // with neither override instead of changing the parent process's env.
+            let name = concat!(
+                module_path!(),
+                "::waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting"
+            );
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                    .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("ORT_DYLIB_PATH")
+                    .env_remove("AFT_STORAGE_DIR")
+                    .output()
+                    .expect("run ONNX download fixture in a separate process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "ONNX download fixture exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let project = tempfile::tempdir().expect("create project dir");
         let storage = tempfile::tempdir().expect("create storage dir");
         let (root, ctx) = data_layer_context(project.path(), storage.path());
-        // The plugin's installer holds this lock, with its pid, while it
-        // downloads.
+        // The plugin holds this lock with its own PID until the download ends.
         let lock = storage
             .path()
             .join("onnxruntime")
@@ -12892,10 +12894,15 @@ mod tests {
         let _failing =
             aft_engine::test_bridge::display_data::data_layer::meaning::fail_model_loads_for_test(
                 &root,
-                "ONNX Runtime not found. dlopen('libonnxruntime.so') failed: no such file.",
+                "ONNX Runtime not found. Simulated model load failure.",
             );
         wait_for_data_semantic(&ctx, |data| {
-            matches!(data.status(), SemanticIndexStatus::Building { stage, .. }
+            let status = data.status();
+            assert!(
+                !matches!(status, SemanticIndexStatus::Failed(_)),
+                "the meaning plane failed instead of waiting: {status:?}"
+            );
+            matches!(status, SemanticIndexStatus::Building { stage, .. }
                 if stage == crate::semantic_index::WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE)
         });
 

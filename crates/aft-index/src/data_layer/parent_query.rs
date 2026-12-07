@@ -304,7 +304,10 @@ pub fn grep_fan_out(
     let mut scope_has_files = false;
     for root in &scope.roots {
         let search_root = &root.search_root;
-        if search_root.is_file() || !search_root.starts_with(session.root()) {
+        if root.uses_held_checkout()
+            || search_root.is_file()
+            || !search_root.starts_with(session.root())
+        {
             let single = GrepScope {
                 roots: vec![root.clone()],
                 multi_root: false,

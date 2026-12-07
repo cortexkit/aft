@@ -33,7 +33,7 @@ fn unanswered_metrics_only_track_ingress_admitted_requests() {
     let reader = include_str!("reader.rs");
     assert!(!reader.contains("tool_received"));
     let loop_source = source
-        .split("async fn run_module_loop_with_task_scopes<")
+        .split("async fn run_module_loop_with_task_scopes(")
         .nth(1)
         .unwrap()
         .split("fn classify_connection_end")

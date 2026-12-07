@@ -117,7 +117,9 @@ mod health;
 mod installed_routes;
 #[cfg(test)]
 use installed_routes::{insert_route_channel, remove_root_channel};
-use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
+use installed_routes::{
+    register_actor_for_bind, remove_route_channel, RootChannels, RouteIdentity,
+};
 mod legacy_root;
 mod management;
 use management::{ManagementIdentity, ShellsRouteLifetime};
@@ -163,6 +165,7 @@ mod permissions;
 mod persistence;
 #[cfg(test)]
 mod prepared_bind_tests;
+mod project_folders;
 mod push;
 mod queued_call;
 use queued_call::AdmissionWait;
@@ -250,7 +253,9 @@ use root_presence::{RootPresence, RootPresenceProbe};
 /// none of it runs on the frame loop.
 mod maintenance_probes;
 
-use installed_routes::{process_route_bind_completion, RouteBindCompletion};
+use installed_routes::{
+    process_route_bind_completion, start_post_ack_configure_services, RouteBindCompletion,
+};
 
 #[path = "task_scope_runtime.rs"]
 mod task_scope_runtime;

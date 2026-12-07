@@ -255,22 +255,14 @@ pub(super) fn reap_idle_roots_with_presence(
     for (root_id, meta) in live_roots.iter_mut() {
         let deleted = presence.update_absence(root_id, meta);
         let deletion_confirmed = meta.consecutive_missing_sweeps >= 2;
-        let has_bound_route = root_channels
-            .get(root_id)
-            .is_some_and(|channels| !channels.is_empty());
+        let has_bound_route = !meta.project_holds.is_empty()
+            || root_channels
+                .get(root_id)
+                .is_some_and(|channels| !channels.is_empty());
         let has_pending_bind = pending_bind_roots.contains(root_id);
 
-        if deletion_confirmed
-            && meta.goodbye_quiesce_at.is_some()
-            && !root_quiesce::has_live_route_bind(root_id, pending_binds)
-        {
-            root_quiesce::quiesce_root(
-                root_id,
-                meta,
-                executor,
-                QuiescedLsp::ReapInBackground,
-                "root_reclaim",
-            );
+        if deletion_confirmed {
+            project_folders::reclaim_deleted_root(root_id, meta, pending_binds, executor);
         }
 
         // A connected route is not activity. Release only resident handles;

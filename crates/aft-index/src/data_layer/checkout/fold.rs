@@ -274,7 +274,7 @@ impl Checkout {
                 Err(error) => return Err(DataError::store(error)),
             }
         }
-        let mut plan = match self.plan(state, planes, &segments)? {
+        let mut plan = match Self::plan(state, planes, &segments)? {
             Ok(plan) => plan,
             Err(why) => return Ok(Err(why)),
         };
@@ -448,7 +448,6 @@ impl Checkout {
     /// segment holds is one the publication serves without, and so does the
     /// fold.
     fn plan(
-        &self,
         state: &CheckoutState,
         planes: Planes,
         segments: &[Arc<Segment>],
@@ -512,6 +511,36 @@ impl Checkout {
             }
         }
         Ok(Ok(plan))
+    }
+
+    pub(super) fn project_graph(
+        published: &Published,
+        writer: &mut aft_store::segment::SegmentWriter,
+    ) -> Result<(), DataError> {
+        let known = known_sections();
+        let cache = Arc::new(BlockCache::new(COPY_CACHE));
+        let snapshot = &published._snapshot;
+        let segments = snapshot
+            .manifest()
+            .segments()
+            .iter()
+            .map(|entry| {
+                snapshot
+                    .open_segment(entry.id, &known, Arc::clone(&cache))
+                    .map(Arc::new)
+                    .map_err(DataError::store)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = Self::plan(
+            &published.state,
+            Planes {
+                text: false,
+                callgraph: true,
+            },
+            &segments,
+        )?
+        .map_err(DataError::Damaged)?;
+        write(writer, &segments, &plan).map_err(DataError::store)
     }
 
     /// Leaves out of `plan`, the units of checkout `checkout`, what the

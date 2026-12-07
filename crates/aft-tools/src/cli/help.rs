@@ -35,6 +35,8 @@ macro_rules! value {
 const HELP: OptionSpec = OptionSpec::flag(&["--help", "-h"], "Show this help.");
 const JSON: OptionSpec = OptionSpec::flag(&["--json"], "Print JSON.");
 
+const DOCTOR_DETAILS: &str = "These are the commands that ck doctor runs.\n";
+
 const PRUNE_LEGACY_DETAILS: &str =
     "Deletes the index folders AFT used before version 0.64. AFT 0.64 and later
 keep all indexes in the data/ folder and never read the old ones.
@@ -206,6 +208,26 @@ pub const COMMANDS: &[Command] = &[
         value!("--plan-version", "version", "Require a specific feature plan version.", true),
         OptionSpec::flag(&["--no-load-warnings"], "Do not repeat configuration load warnings.").with_inline(true),
     ], json_flag: Some("--plan")),
+    command!(
+        "doctor",
+        "<manifest|check|fix> [--help|-h]",
+        "Check AFT for problems or apply a fix.",
+        details: DOCTOR_DETAILS,
+    ),
+    command!("doctor check", "[--full] --json", "Check AFT for problems.", options: &[
+        OptionSpec::flag(&["--json"], "Print the problems found as JSON."),
+        OptionSpec::flag(&["--full"], "Run a full check instead of the default quick check."),
+    ], details: DOCTOR_DETAILS),
+    command!("doctor fix", "<id> --digest <sha256:…> [--full]", "Apply a fix that check offered.", options: &[
+        value!("--digest", "sha256:…", "Use the digest of the selected fix plan."),
+        OptionSpec::flag(&["--full"], "Recheck in full mode before fixing."),
+    ], details: DOCTOR_DETAILS),
+    command!(
+        "doctor manifest",
+        "[--help|-h]",
+        "Print the module manifest.",
+        details: DOCTOR_DETAILS,
+    ),
     command!(
         "fix-config",
         "[--help|-h]",
@@ -404,6 +426,10 @@ impl<'a> Invocation<'a> {
         self.level.path
     }
 
+    pub fn is_doctor(&self) -> bool {
+        self.path() == "doctor" || self.path().starts_with("doctor ")
+    }
+
     pub fn version_requested(&self) -> bool {
         match self.path() {
             "--version" => true,
@@ -490,7 +516,8 @@ impl<'a> Invocation<'a> {
                 ));
             }
         }
-        if version {
+        // The doctor/v1 parser owns argument order and protocol diagnostics.
+        if version || self.is_doctor() {
             return Ok(());
         }
         let mut operands = usize::from(self.inline_selector.is_some());

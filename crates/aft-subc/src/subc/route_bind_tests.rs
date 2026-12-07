@@ -1190,9 +1190,12 @@ fn measure_configure_tail_burst(label: &str, tail_limits: ConfigureTailLimits) {
                 "initial",
             ][..],
         ] {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-            assert!(command.args(args).status().unwrap().success());
+            assert!(crate::git_test_support::git_command()
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         }
         let root = ProjectRootId::from_path(dir.path()).unwrap();
         let ctx = Arc::new(crate::test_context(
@@ -1385,9 +1388,12 @@ impl ConfiguredRoot {
                 "initial",
             ][..],
         ] {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-            assert!(command.args(args).status().unwrap().success());
+            assert!(crate::git_test_support::git_command()
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         }
         let root = ProjectRootId::from_path(dir.path()).unwrap();
         let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2451,7 +2457,7 @@ fn every_root_gets_its_database_within_seconds_of_bind_during_a_restart_storm() 
             // mark the root bound and dispatch its database open.
             acked_at[index] = Some(Instant::now());
             root.ctx.mark_subc_bound();
-            start_post_ack_database_open(&executor, &root.root);
+            start_post_ack_configure_services(&executor, &root.root);
             // Queue the root's configure tail; the executor admits only
             // a few maintenance jobs, and admitted tails hold at process_flags.
             tails.push(executor.submit_maintenance_async(
@@ -2783,7 +2789,7 @@ fn rebind_never_leaves_a_root_initializing_indefinitely() {
     // assertions. Run before child cleanup on unwind.
     let _diagnostics = RebindWaitDiagnostics(&executor, &fixture);
     fixture.ctx.mark_subc_bound();
-    start_post_ack_database_open(&executor, &fixture.root);
+    start_post_ack_configure_services(&executor, &fixture.root);
     assert!(
         wait_for_database_ready(&fixture.ctx, Duration::from_secs(5)).is_some(),
         "first bind's database opened without the configure tail"

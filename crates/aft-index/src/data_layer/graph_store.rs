@@ -11,6 +11,7 @@
 //! slice records has each slice assembled from the content record and the
 //! fragment instead.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ use super::checkout::DataError;
 use super::content::blob_from_record;
 use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
+use crate::callgraph_store::fact_answers::FactQuestion;
 use crate::callgraph_store::join::CallgraphBlob;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -91,22 +93,28 @@ pub(crate) fn fragment_key(
     FragmentKey::from_digest(Digest128::from_hash(&hasher.finalize()))
 }
 
+type Term<'r> = (TermKind, Cow<'r, [u8]>);
+type FactSubjects<'r> = HashMap<&'r FactQuestion, Vec<Vec<u8>>>;
+
 /// The terms queries find a slice's fragment by.
-fn slice_terms(slice: &FileSlice) -> Vec<(TermKind, Vec<u8>)> {
-    let mut terms = vec![(TermKind::Language, slice.language().as_bytes().to_vec())];
+fn slice_terms(slice: &FileSlice) -> Vec<Term<'static>> {
+    let mut terms = vec![(
+        TermKind::Language,
+        slice.language().as_bytes().to_vec().into(),
+    )];
     for edge in slice.edges() {
         terms.push((
             TermKind::CallTarget,
-            call_target(edge.target_file(), edge.target_symbol()),
+            call_target(edge.target_file(), edge.target_symbol()).into(),
         ));
     }
     for reference in slice.references() {
         if let Some(name) = reference.short_name() {
-            terms.push((TermKind::ReferenceName, name.as_bytes().to_vec()));
+            terms.push((TermKind::ReferenceName, name.as_bytes().to_vec().into()));
         }
     }
     for name in symbol_keys(slice) {
-        terms.push((TermKind::SymbolName, name.into_bytes()));
+        terms.push((TermKind::SymbolName, name.into_bytes().into()));
     }
     terms
 }
@@ -116,18 +124,18 @@ fn slice_terms(slice: &FileSlice) -> Vec<(TermKind, Vec<u8>)> {
 /// fragment. Each kind matches what the incremental engine keeps in memory
 /// for the same resolution. `subjects` memoises what each recorded read
 /// consulted, since many files record the same reads.
-fn input_terms(
-    resolution: &FileResolution,
+fn input_terms<'r>(
+    resolution: &'r FileResolution,
     facts: &super::callgraph::CheckoutFacts<'_>,
-    subjects: &mut HashMap<crate::callgraph_store::fact_answers::FactQuestion, Vec<Vec<u8>>>,
-) -> Vec<(TermKind, Vec<u8>)> {
+    subjects: &mut FactSubjects<'r>,
+    terms: &mut Vec<Term<'r>>,
+) {
     let binding = &resolution.binding;
-    let mut terms = Vec::new();
     for key in binding.binding_keys() {
-        terms.push((TermKind::BindingKey, key.into_bytes()));
+        terms.push((TermKind::BindingKey, key.into_bytes().into()));
     }
     for key in &binding.dependencies {
-        terms.push((TermKind::ResolutionKey, key.as_bytes().to_vec()));
+        terms.push((TermKind::ResolutionKey, key.as_bytes().into()));
     }
     let mut questions = binding
         .answers()
@@ -140,49 +148,58 @@ fn input_terms(
             .into_iter()
             .chain(trace.probes().iter().cloned())
         {
-            terms.push((TermKind::DispatchKey, key.into_bytes()));
+            terms.push((TermKind::DispatchKey, key.into_bytes().into()));
         }
         questions.extend(trace.answers.keys());
     }
-    for key in &resolution.site_dependencies {
-        terms.push((TermKind::SiteKey, key.as_bytes().to_vec()));
-    }
+    // The resolution outlives the term writer, so its keys need not be copied.
+    terms.extend(
+        resolution
+            .site_dependencies
+            .iter()
+            .map(|key| (TermKind::SiteKey, Cow::Borrowed(key.as_bytes()))),
+    );
     let mut seen = BTreeSet::new();
     if binding.unattributed {
         terms.push((
             TermKind::FactSubject,
-            super::incremental::UNATTRIBUTED_TERM.to_vec(),
+            super::incremental::UNATTRIBUTED_TERM.into(),
         ));
     }
     for question in questions {
-        let filed = subjects.entry(question.clone()).or_insert_with(|| {
+        let filed = subjects.entry(question).or_insert_with(|| {
             super::subjects::subjects(question, facts)
                 .iter()
                 .map(super::subjects::Subject::term)
                 .collect()
         });
         for term in filed.iter() {
-            if seen.insert(term.clone()) {
-                terms.push((TermKind::FactSubject, term.clone()));
+            if !seen.contains(term) {
+                seen.insert(term.clone());
             }
         }
     }
-    terms
+    // Both the fragment key and the posting writers order these terms before
+    // storing them, so the set can hand off its owned bytes directly.
+    terms.extend(
+        seen.into_iter()
+            .map(|term| (TermKind::FactSubject, term.into())),
+    );
 }
 
 /// The terms that find a file by the methods it declares and, for Go, by
 /// the methods its interfaces require: what the method-call resolver looks
 /// files up by (see `callgraph::MethodCallInputs`).
-fn method_terms(parse: &crate::callgraph_store::join::ParseBlob) -> Vec<(TermKind, Vec<u8>)> {
+fn method_terms(parse: &crate::callgraph_store::join::ParseBlob) -> Vec<Term<'static>> {
     let mut terms = Vec::new();
     for method in &parse.dispatch.methods {
-        terms.push((TermKind::MethodName, method.name.as_bytes().to_vec()));
+        terms.push((TermKind::MethodName, method.name.as_bytes().to_vec().into()));
     }
     if let Some(facts) = &parse.dispatch.static_facts {
         terms.extend(
             facts
                 .type_keys(&parse.language)
-                .map(|key| (TermKind::StaticType, key.into_bytes())),
+                .map(|key| (TermKind::StaticType, key.into_bytes().into())),
         );
     }
     if parse.language == "go" {
@@ -193,7 +210,7 @@ fn method_terms(parse: &crate::callgraph_store::join::ParseBlob) -> Vec<(TermKin
                 .iter()
                 .any(|ty| ty.interface && ty.name == method.owner)
             {
-                terms.push((TermKind::GoRequired, method.name.as_bytes().to_vec()));
+                terms.push((TermKind::GoRequired, method.name.as_bytes().to_vec().into()));
             }
         }
     }
@@ -256,12 +273,12 @@ pub(crate) fn write_sections<R: std::borrow::Borrow<FileResolution>>(
 }
 
 /// One file's fragment, built and not yet added to a [`SectionsWriter`].
-struct BuiltFragment {
+struct BuiltFragment<'r> {
     fragment: FragmentKey,
     bytes: Vec<u8>,
     /// The file's slice as a record ([`FileSlice::encode`]).
     slice: Vec<u8>,
-    terms: Vec<(TermKind, Vec<u8>)>,
+    terms: Vec<Term<'r>>,
 }
 
 /// [`write_sections`] one file at a time: each file's fragment is built as
@@ -370,6 +387,20 @@ impl GraphOutput {
             Self::Streamed(graph) => graph.get_mut().expect("graph spill lock").retain(keep),
         }
     }
+}
+
+macro_rules! slice_span {
+    ($part:ident, $work:expr) => {{
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        {
+            use super::checkout::refresh_cost_measure::slice_measure;
+            slice_measure::span(&slice_measure::$part, || $work)
+        }
+        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+        {
+            $work
+        }
+    }};
 }
 
 impl<'i> SectionsWriter<'i> {
@@ -481,49 +512,70 @@ impl<'i> SectionsWriter<'i> {
             .par_iter()
             .map_init(HashMap::new, |subjects, (file, resolution)| {
                 let _label = carry.enter();
-                this.built(inputs, file, resolution, subjects)
+                let build = || this.built(inputs, file, resolution, subjects);
+                #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+                return super::checkout::refresh_cost_measure::slice_measure::worker(build);
+                #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+                {
+                    let mut build = build;
+                    build()
+                }
             })
             .collect::<Result<Vec<_>, DataError>>()?;
-        for ((file, _), built) in files.iter().zip(built) {
-            self.insert(inputs, file, built)
-                .map_err(DataError::Damaged)?;
-        }
-        Ok(())
+        let insert = || {
+            for ((file, _), built) in files.iter().zip(built) {
+                self.insert(inputs, file, built)
+                    .map_err(DataError::Damaged)?;
+            }
+            Ok(())
+        };
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        return super::checkout::refresh_cost_measure::slice_measure::insert(insert);
+        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+        insert()
     }
 
     /// `file`'s fragment key, bytes and terms.
-    fn built(
+    fn built<'r>(
         &self,
         inputs: &CheckoutInputs,
         file: &String,
-        resolution: &FileResolution,
-        subjects: &mut HashMap<crate::callgraph_store::fact_answers::FactQuestion, Vec<Vec<u8>>>,
-    ) -> Result<BuiltFragment, DataError> {
+        resolution: &'r FileResolution,
+        subjects: &mut FactSubjects<'r>,
+    ) -> Result<BuiltFragment<'r>, DataError> {
         let facts = super::callgraph::CheckoutFacts { inputs };
         // Publication reads each fragment's parse once. Keeping newly decoded
         // parses in the shared input slots would retain them in the kept engine,
         // even after a broad refresh had released its decoded parses.
         // A failed stored read returns an empty parse with an empty key. It
         // must fail publication, not serialize that fallback as a valid graph.
-        let (key, parse) = inputs
-            .parses
-            .read(file)
-            .filter(|(key, _)| !key.is_empty())
-            .ok_or_else(|| {
-                DataError::Damaged(format!(
-                    "parse of {file}: the stored parse could not be read"
-                ))
-            })?;
-        let slice = FileSlice::build(file, &key, &parse, resolution);
-        let mut terms = slice_terms(&slice);
-        let inputs_terms = {
+        let (key, parse) = slice_span!(
+            PARSE_READ,
+            inputs
+                .parses
+                .read(file)
+                .filter(|(key, _)| !key.is_empty())
+                .ok_or_else(|| {
+                    DataError::Damaged(format!(
+                        "parse of {file}: the stored parse could not be read"
+                    ))
+                })
+        )?;
+        let slice = slice_span!(
+            SLICE_BUILD,
+            FileSlice::build(file, &key, &parse, resolution)
+        );
+        let mut terms: Vec<Term<'r>> = slice_span!(SLICE_TERMS, slice_terms(&slice));
+        {
             #[cfg(test)]
             let _phase = super::checkout::publication_tests::phase("sections.input_terms");
-            input_terms(resolution, &facts, subjects)
-        };
-        terms.extend(inputs_terms);
-        terms.extend(method_terms(&parse));
-        let bytes = super::fragment::encode(resolution);
+            slice_span!(
+                INPUT_TERMS,
+                input_terms(resolution, &facts, subjects, &mut terms)
+            );
+        }
+        terms.extend(slice_span!(METHOD_TERMS, method_terms(&parse)));
+        let bytes = slice_span!(FRAGMENT_ENCODE, super::fragment::encode(resolution));
         #[cfg(test)]
         let bytes = if self.legacy {
             super::fragment::encode_legacy(resolution)
@@ -538,37 +590,41 @@ impl<'i> SectionsWriter<'i> {
         } else {
             bytes
         };
-        let mut fact_subjects = terms
-            .iter()
-            .filter(|(kind, _)| *kind == TermKind::FactSubject)
-            .map(|(_, term)| term.as_slice())
-            .collect::<Vec<_>>();
-        fact_subjects.sort_unstable();
-        fact_subjects.dedup();
-        let fragment = fragment_key(&key, file, &bytes, &fact_subjects);
+        let fragment = slice_span!(FRAGMENT_KEY, {
+            let mut fact_subjects = terms
+                .iter()
+                .filter(|(kind, _)| *kind == TermKind::FactSubject)
+                .map(|(_, term)| term.as_ref())
+                .collect::<Vec<_>>();
+            fact_subjects.sort_unstable();
+            fact_subjects.dedup();
+            fragment_key(&key, file, &bytes, &fact_subjects)
+        });
         let mut built = BuiltFragment {
             fragment,
             bytes,
-            slice: slice.encode(),
+            slice: slice_span!(SLICE_ENCODE, slice.encode()),
             terms,
         };
         if let GraphOutput::Streamed(spill) = &self.graph {
-            let packed = PackedFragment::new(
-                &built.bytes,
-                &built.slice,
-                built
-                    .terms
-                    .iter()
-                    .map(|(kind, term)| (*kind, term.as_slice())),
+            let packed = slice_span!(
+                PACK,
+                PackedFragment::new(
+                    &built.bytes,
+                    &built.slice,
+                    built
+                        .terms
+                        .iter()
+                        .map(|(kind, term)| (*kind, term.as_ref())),
+                )
             );
-            built.bytes = Vec::new();
-            built.slice = Vec::new();
-            built.terms = Vec::new();
-            spill
-                .lock()
-                .expect("graph spill lock")
-                .add(fragment, packed)
-                .map_err(DataError::store)?;
+            slice_span!(PACK, {
+                built.bytes = Vec::new();
+                built.slice = Vec::new();
+                built.terms = Vec::new();
+            });
+            let mut spill = slice_span!(SPILL_LOCK, spill.lock().expect("graph spill lock"));
+            slice_span!(SPILL_ADD, spill.add(fragment, packed)).map_err(DataError::store)?;
         }
         Ok(built)
     }
@@ -579,7 +635,7 @@ impl<'i> SectionsWriter<'i> {
         &mut self,
         inputs: &CheckoutInputs,
         file: &String,
-        built: BuiltFragment,
+        built: BuiltFragment<'_>,
     ) -> Result<(), String> {
         // A segment holding only what changed since a publication writes
         // the records of changed contents; an unchanged one stays where the
@@ -603,7 +659,7 @@ impl<'i> SectionsWriter<'i> {
                 built
                     .terms
                     .iter()
-                    .map(|(kind, term)| (*kind, term.as_slice())),
+                    .map(|(kind, term)| (*kind, term.as_ref())),
             );
         }
         Ok(())

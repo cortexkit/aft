@@ -88,8 +88,8 @@ pub(super) fn run_subc_mode_on_runtime_thread(
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
             run_module_loop_with_task_scopes(
-                read_half,
-                write_half,
+                Box::new(read_half),
+                Box::new(write_half),
                 connection_file_path,
                 shared_app,
                 executor_for_loop,

@@ -19,10 +19,11 @@ OWNER = "94532+ualtinok@users.noreply.github.com"
 COAUTHOR = "Co-authored-by: alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>"
 
 FAKE_GH = r'''
-import datetime, io, json, os, pathlib, re, subprocess, sys, zipfile
+import datetime, io, json, os, pathlib, re, subprocess, sys, urllib.parse, zipfile
 a = sys.argv[1:]
 p = pathlib.Path(os.environ['PR_TEST_STATE'])
 s = json.loads(p.read_text())
+repo = s.get('repo', 'example/repo')
 with p.with_suffix('.calls').open('a') as f:
     f.write(json.dumps({'args': a, 'bypass': os.environ.get('GH_SHIM_BYPASS', '')}) + '\n')
 def persist(): p.write_text(json.dumps(s))
@@ -37,11 +38,16 @@ def answer(v, exit_code=0):
     else: print(data)
     sys.exit(exit_code)
 def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
+def commits():
+    oids = g('rev-list', '--reverse', s.get('pr_base', 'main')+'..'+head()).splitlines()
+    return [{'sha': oid, 'commit': {'message': g('show', '-s', '--format=%B', oid)}} for oid in oids]
 def pr():
     return {'number': 7, 'state': 'closed' if s.get('merged') else 'open',
+            'draft': s.get('draft', False),
             'merged_at': now() if s.get('merged') else None, 'merge_commit_sha': s.get('merge_oid'),
-            'head': {'sha': head(), 'ref': s['branch'], 'repo': {'full_name': 'example/repo'}},
-            'base': {'ref': 'main', 'repo': {'full_name': 'example/repo'}}}
+            'head': {'sha': head(), 'ref': s['branch'], 'label': s.get('head_label', 'example:'+s['branch']),
+                     'repo': {'full_name': s.get('source_repo', repo)}},
+            'base': {'ref': s.get('pr_base', 'main'), 'repo': {'full_name': repo}}}
 if s.get('release_pr_unreadable'):
     raise SystemExit('HTTP 503: GitHub unavailable')
 if a == ['--status']:
@@ -51,6 +57,8 @@ if a == ['--status']:
     answer({'executing_image': image,
             'last_rung': {'rung': s.get('rung', 'R3'), 'determination_inputs': inputs}})
 if a[:2] == ['repo', 'view']: answer({'nameWithOwner': 'example/repo'})
+if a[:2] in (['pr', 'view'], ['pr', 'checks'], ['pr', 'merge']) and '--repo' in a:
+    assert a[a.index('--repo')+1] == repo, a
 if a[:2] == ['pr', 'view']: answer({'headRefOid': 'f'*40 if s.get('wrong_head') else head()})
 if a[:3] == ['pr', 'checks', '7']:
     assert '--required' in a
@@ -125,6 +133,54 @@ if a[:2] == ['run', 'view']:
                       'conclusion': 'failure' if s.get('failed_required') or (queue and s.get('queue_red')) else 'success'}]})
 if not a or a[0] != 'api': raise SystemExit('unhandled fake gh: '+str(a))
 endpoint = next((x for x in a[1:] if x.startswith('repos/')), '')
+if endpoint:
+    assert endpoint == f'repos/{repo}' or endpoint.startswith(f'repos/{repo}/'), a
+    endpoint = 'repos/example/repo' + endpoint[len(f'repos/{repo}'):]
+if '/contents/.github/merge-pr.json' in endpoint:
+    assert a[a.index('--method')+1] == 'GET'
+    ref = a[a.index('-f')+1].removeprefix('ref=')
+    if s.get('config_failure'): raise SystemExit('HTTP 503: config unavailable')
+    configs = s.get('config_by_ref', {})
+    if ref not in configs: raise SystemExit('HTTP 404: file not found')
+    answer(configs[ref])
+def findings_run():
+    return {'id': 87, 'check_suite_id': 74, 'head_sha': s['findings_base'],
+            'event': 'pull_request_target', 'run_attempt': 1,
+            'pull_requests': [{'number': s.get('findings_pr', 7), 'head': {'sha': head()}}],
+            'status': 'completed', 'conclusion': 'failure'}
+if '/actions/runs?check_suite_id=74' in endpoint:
+    answer([{'workflow_runs': [findings_run()]}])
+if endpoint.endswith('/actions/runs/87/rerun'):
+    assert a[a.index('--method')+1] == 'POST'
+    s['findings_reruns'] = s.get('findings_reruns', 0) + 1
+    persist(); sys.exit(0)
+if endpoint.endswith('/actions/runs/87'):
+    s['findings_polls'] = s.get('findings_polls', 0) + 1
+    run = findings_run()
+    if s['findings_polls'] > 1:
+        run.update(run_attempt=2, status='in_progress', conclusion=None)
+    if s['findings_polls'] > 2:
+        run.update(status='completed', conclusion=s.get('rerun_conclusion', 'success'))
+    persist(); answer(run)
+if '/actions/runs?' in endpoint and 'event=push' in endpoint:
+    params = urllib.parse.parse_qs(endpoint.split('?')[1])
+    branch = params['branch'][0]
+    sha = g('--git-dir', s['origin'], 'rev-parse', 'refs/heads/'+branch)
+    assert params['head_sha'] == [sha]
+    s['trial_sha'] = sha
+    s['trial_polls'] = s.get('trial_polls', 0) + 1
+    if s.get('move_base'):
+        g('--git-dir', s['origin'], 'update-ref', 'refs/heads/main', s['movement_oid'])
+    if s.get('move_head'):
+        g('--git-dir', s['origin'], 'update-ref', 'refs/heads/'+s['branch'], s['movement_oid'])
+        g('--git-dir', s['origin'], 'update-ref', 'refs/pull/7/head', s['movement_oid'])
+    persist()
+    runs = [{'id': i, 'name': name, 'head_sha': sha, 'head_branch': branch, 'event': 'push',
+             'status': 'completed', 'conclusion': s.get('trial_conclusion', 'success')}
+            for i, name in enumerate(s.get('trial_workflows', ['Tests']), 1)]
+    if s.get('trial_pending') and s['trial_polls'] == 1:
+        runs[-1].update(status='in_progress', conclusion=None)
+    answer([{'total_count': len(runs), 'workflow_runs': runs}])
 if '/actions/runs?' in endpoint:
     sha = head()
     assert endpoint == f'repos/example/repo/actions/runs?head_sha={sha}&per_page=100', a
@@ -135,11 +191,27 @@ if '/actions/runs?' in endpoint:
     answer([{'total_count': total, 'workflow_runs': [{'head_sha': sha, **run} for run in page]}
             for page in pages], s.get('legacy_listing_exit_code', 0))
 if endpoint.endswith('/check-runs?per_page=100'):
+    check_head = endpoint.split('/')[4]
+    if '--slurp' in a:
+        status = 'completed'
+        conclusion = s.get('findings_conclusion', 'failure')
+        if s.get('findings_pending_polls') and (not s.get('findings_pending_after_trial') or s.get('trial_polls')):
+            s['findings_check_polls'] = s.get('findings_check_polls', 0) + 1
+            if s['findings_check_polls'] <= s['findings_pending_polls']:
+                status = 'in_progress'
+                conclusion = s.get('findings_pending_conclusion')
+            else:
+                conclusion = s.get('findings_finished_conclusion', conclusion)
+            persist()
+        if s.get('findings_polls', 0) > 2: conclusion = s.get('rerun_conclusion', 'success')
+        answer([{'check_runs': [{'name': 'review-findings', 'app': {'slug': 'github-actions'},
+                                'head_sha': check_head, 'status': status, 'conclusion': conclusion,
+                                'check_suite': {'id': 74}}]}])
     s['greptile_polls'] = s.get('greptile_polls', 0) + 1
     pending = s.get('greptile_never_completes', False) or s['greptile_polls'] <= s.get('greptile_pending_polls', 0)
     persist()
     answer({'check_runs': [{'name': 'Greptile Review', 'app': {'slug': 'greptile-apps'},
-                            'head_sha': head(), 'status': 'in_progress' if pending else 'completed',
+                             'head_sha': check_head, 'status': 'in_progress' if pending else 'completed',
                             'conclusion': None if pending else s.get('greptile_conclusion', 'success')}]})
 # Fields this fake can answer, all real fields of GitHub's PullRequest type.
 PULL_REQUEST_FIELDS = {'id', 'number', 'state', 'headRefOid', 'baseRefName', 'isMergeQueueEnabled',
@@ -169,6 +241,7 @@ if 'graphql' in a:
             if field not in PULL_REQUEST_FIELDS:
                 print(f"gh: Field '{field}' doesn't exist on type 'PullRequest'", file=sys.stderr)
                 sys.exit(1)
+        assert f'owner={repo.split("/")[0]}' in a and f'repo={repo.split("/")[1]}' in a, a
     if 'reviewThreads' in q:
         unresolved = s.get('unresolved', 0)
         if s.get('unresolved_after_admission') and s.get('admitted'): unresolved = 1
@@ -178,6 +251,8 @@ if 'graphql' in a:
         if after_reads is not None and s.get('mergeable_reads', 0) >= after_reads: unresolved = 1
         after_merges = s.get('unresolved_after_merge_calls')
         if after_merges is not None and s.get('merge_calls', 0) >= after_merges: unresolved = 1
+        if s.get('thread_after_rerun') and s.get('findings_polls', 0) > 2: unresolved = 1
+        if s.get('thread_after_trial') and s.get('trial_polls'): unresolved = 1
         after = next((a[i+1].split('=', 1)[1] for i, arg in enumerate(a[:-1])
                       if arg == '-F' and a[i+1].startswith('after=')), None)
         page = 1 if after == 'cursor-1' else 0
@@ -227,7 +302,7 @@ if 'graphql' in a:
                 'isInMergeQueue': s.get('queued', False),
                 'autoMergeRequest': {'enabledAt': now()} if s.get('auto_merge_armed') else None}}}})
     if 'mergeQueueEntry' not in q:
-        answer({'data': {'repository': {'pullRequest': {'baseRefName': 'main',
+        answer({'data': {'repository': {'pullRequest': {'baseRefName': s.get('pr_base', 'main'),
                 'isMergeQueueEnabled': s.get('queue', True)}}}})
     if s.get('null_admission_then_merge'):
         s['queue_snapshot_polls'] = s.get('queue_snapshot_polls', 0) + 1
@@ -266,14 +341,24 @@ if 'graphql' in a:
     answer({'data': {'repository': {'pullRequest': value}}})
 slurp = '--slurp' in a
 if endpoint == 'repos/example/repo/pulls/7':
-    answer({'user': s.get('author', {'login': 'aft-alfonso[bot]', 'type': 'Bot', 'id': 318960130})})
+    answer({**pr(), 'user': s.get('author', {'login': 'aft-alfonso[bot]', 'type': 'Bot', 'id': 318960130}),
+            'title': s.get('title', 'Fixture change'), 'body': s.get('body'),
+            'changed_files': s.get('file_count', len(s.get('files', []))), 'commits': len(commits())})
 if endpoint == 'repos/example/repo':
-    answer({'allow_auto_merge': s.get('auto_merge', False)})
+    answer({'allow_auto_merge': s.get('auto_merge', False), 'default_branch': s.get('default_branch', 'main')})
+if endpoint.endswith('/pulls/7/files?per_page=100'):
+    assert slurp and '--paginate' in a
+    answer(s.get('file_pages', [s.get('files', [])]))
+if endpoint.endswith('/pulls/7/commits?per_page=100'):
+    assert slurp and '--paginate' in a
+    answer([commits()])
+if '/collaborators/' in endpoint and endpoint.endswith('/permission'):
+    answer({'permission': s.get('author_permission', 'read')})
 if '/protection/required_status_checks' in endpoint:
     if s.get('protection_not_found'): raise SystemExit('HTTP 404: branch protection not found')
     if s.get('protection_failure'): raise SystemExit('HTTP 403: protection unavailable')
     answer(s.get('required_status_checks', {'contexts': s.get('required_contexts', ['Landing policy'])}))
-if endpoint.endswith('/rules/branches/main'):
+if endpoint.endswith('/rules/branches/'+urllib.parse.quote(s.get('pr_base', 'main'), safe='')):
     if s.get('rules_failure'): raise SystemExit('HTTP 403: rules unavailable')
     answer(s.get('branch_rules', []))
 if '/rules/branches/release%2F' in endpoint:
@@ -288,7 +373,7 @@ if '/pulls?' in endpoint:
 if endpoint.endswith('/comments'):
     if s.get('fail_comments'): raise SystemExit('HTTP 502')
     answer([{'created_at': '2025-01-01T00:00:00Z'}] if s.get('findings') else [])
-if endpoint.endswith('/reviews'): answer([])
+if '/pulls/7/reviews' in endpoint: answer(s.get('reviews', []))
 if '/commits/' in endpoint and '/git/commits/' not in endpoint:
     answer({'commit': {'committer': {'date': now() if s.get('recent') else '2000-01-01T00:00:00Z'}}})
 if '/git/commits/' in endpoint:
@@ -340,7 +425,7 @@ class PRFixture(unittest.TestCase):
         for file in ("merge-pr.sh", "land-pr.sh", "landing-policy.py", "merge-queue-search.py",
                      "release.sh", "release-ci-gate.sh", "lib/land_pr.py", "lib/landing_policy.py",
                      "lib/release_queue.py", "lib/release_retry.py", "lib/operator-gh.sh",
-                     "lib/legacy-ci-gate.py"):
+                     "lib/legacy-ci-gate.py", "lib/merge_pr_gates.py", "lib/merge_pr_tree.py"):
             dest = self.repo / "scripts" / file
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts" / file, dest)
@@ -450,12 +535,482 @@ else:
         return self.git("rev-parse", "HEAD")
 
 
+class FleetMergeTests(PRFixture):
+    def policy(self, **fields):
+        self.write_state(config_by_ref={"refs/heads/main": fields})
+
+    def test_explicit_repository_and_default_branch_policy_ignore_head(self):
+        self.git("branch", "stable/v1", "main")
+        self.write_state(repo="fleet/reviewed", default_branch="trunk", pr_base="stable/v1",
+                         queue_on_merge=True, recent=True,
+                         config_by_ref={"refs/heads/trunk": {"base": "stable/v1", "review_bots": ["other[bot]"],
+                                                            "review_absent_grace_seconds": 0, "settle_minutes": 0},
+                                        "refs/heads/land/delivery": {"base": "main", "settle_minutes": 100}},
+                         reviews=[{"id": 88, "commit_id": self.git("rev-parse", "HEAD"),
+                                   "user": {"login": "other[bot]"}, "state": "APPROVED",
+                                   "submitted_at": "2025-01-01T00:00:00Z"}])
+        result = self.run_script("merge-pr.sh", "-R", "fleet/reviewed", "7", "--review-wait-seconds", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [call["args"] for call in self.calls()]
+        self.assertFalse(any(call[:2] == ["repo", "view"] for call in args))
+        self.assertEqual([call for call in args if any("/contents/" in part for part in call)], [[
+            "api", "repos/fleet/reviewed/contents/.github/merge-pr.json", "--method", "GET",
+            "-f", "ref=refs/heads/trunk", "-H", "Accept: application/vnd.github.raw+json"]])
+        self.assertIn("--repo", self.merges()[0]["args"])
+        self.assertIn("fleet/reviewed", self.merges()[0]["args"])
+        self.assertTrue(any("other[bot]" in part for call in args for part in call))
+        self.assertFalse(any("/check-runs?" in part for call in args for part in call))
+
+    def test_unavailable_policy_is_not_treated_as_missing(self):
+        self.write_state(config_failure=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED - GitHub request failed: HTTP 503", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_ack_findings_flag_takes_precedence_over_the_old_environment_variable(self):
+        self.write_state(findings=True)
+        result = self.merge("--ack-findings", "resolved in review", env={"AFT_MERGE_PR_ACK_FINDINGS": "old reason"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("acknowledged by maintainer: resolved in review", result.stdout)
+        self.assertNotIn("old reason", result.stdout)
+
+    def test_outside_workflow_rename_requires_named_acknowledgement(self):
+        self.write_state(source_repo="fork/repo", author_permission="admin", file_count=2, file_pages=[
+            [{"filename": "src/main.rs"}], [{"filename": "ci.yml", "previous_filename": ".github/workflows/ci.yml"}]])
+        result = self.merge("--ack-github-changes", "no reviewer named", "--force-reason", "other gates only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED - outside PR #7 changes .github/", result.stderr)
+        self.assertEqual(self.merges(), [])
+        result = self.merge("--ack-github-changes", "Pat: checked the workflow rename")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reviewed by Pat: checked the workflow rename", result.stdout)
+
+    def test_same_repo_without_write_is_outside(self):
+        self.write_state(files=[{"filename": ".github/merge-pr.json"}], author_permission="triage")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED - outside PR #7 changes .github/", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.write_state(author_permission="write")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def set_findings(self, **state):
+        self.policy(findings_check="review-findings")
+        self.write_state(findings_base=self.base, **state)
+
+    def test_findings_already_green_does_not_rerun(self):
+        self.set_findings(findings_conclusion="success")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_run_for_another_pr_refuses_with_run_id(self):
+        self.set_findings(findings_pr=42)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot prove 'review-findings' run 87 belongs to PR #7", result.stderr)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+        self.assertEqual(self.merges(), [])
+
+    def test_findings_reruns_own_suite_and_waits_for_new_attempt(self):
+        self.set_findings()
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [call["args"] for call in self.calls()]
+        self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/87/rerun"] for call in args), 1)
+        self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/87"] for call in args), 3)
+        last_poll = max(i for i, call in enumerate(args) if call[1:2] == ["repos/example/repo/actions/runs/87"])
+        self.assertTrue(any("reviewThreads" in " ".join(call) for call in args[last_poll+1:]))
+        self.assertGreater(args.index(self.merges()[0]["args"]), last_poll)
+
+    def test_failing_findings_rerun_refuses(self):
+        self.set_findings(rerun_conclusion="failure")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("'review-findings' run 87 rerun concluded 'failure'", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_new_thread_during_findings_wait_refuses(self):
+        self.set_findings(thread_after_rerun=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1 unresolved review thread(s)", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_configured_legacy_workflow_and_squash(self):
+        self.policy(merge_method="squash", required_workflows=["Fleet QA"])
+        self.write_state(queue=False)
+        result = self.merge("--legacy-merge")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no 'Fleet QA' workflow run found", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.write_state(legacy_run_pages=[[{"id": 22, "name": "Fleet QA", "status": "completed",
+                                            "conclusion": "success"}]])
+        result = self.merge("--legacy-merge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.merges()[0]["args"][-1], "--squash")
+
+
+class ClosingKeywordTests(PRFixture):
+    def test_keyword_spellings_and_reference_forms(self):
+        from merge_pr_gates import check_message
+
+        for text in ("fix #1", "FIXES: #2", "fixed owner/repo#3", "close #4", "closes #5", "closed #6",
+                     "resolve owner/repo#7", "resolves https://github.com/owner/repo/issues/8", "resolved #9"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "closing keyword in fixture"):
+                check_message(text, "fixture")
+        for text in ("prefix #1", "Fixes an issue (#2)", "Resolve https://github.com/owner/repo/pull/3", "(#4)"):
+            check_message(text, "fixture")
+
+    def test_refusal_names_title_description_and_combined_merge_message(self):
+        for title, body, location in (("Fixes: #1", "", "title"), ("Update the tool", "closes owner/repo#2", "description"),
+                                      ("Resolved", "#3", "merge message")):
+            with self.subTest(location=location):
+                self.write_state(title=title, body=body)
+                result = self.merge()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"REFUSED - closing keyword in PR #7 {location}", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_repository_can_explicitly_allow_closing_keywords(self):
+        self.write_state(title="Fixes #6", config_by_ref={"refs/heads/main": {"refuse_closing_keywords": False}})
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_generated_merge_subject_is_checked_with_pr_text(self):
+        self.write_state(head_label="example:fixes", title="#6")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED - closing keyword in PR #7 merge message", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+
+class MergedTreeTests(PRFixture):
+    def setUp(self):
+        super().setUp()
+        root = self.repo.parent
+        self.env.update(TMPDIR=str(root), GIT_CONFIG_GLOBAL=str(root / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_ALLOW_PROTOCOL="file")
+        self.git("config", "--global", "user.name", "Trial author")
+        self.git("config", "--global", "user.email", "trial@example.test")
+        self.git("config", "--global", f"url.{self.origin.as_uri()}.insteadOf", "https://github.com/example/repo.git")
+        self.git("push", "-q", "origin", "HEAD:refs/pull/7/head")
+        self.head = self.git("rev-parse", "HEAD")
+        self.write_state(queue=False, config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree"}})
+
+    def remote_ref(self, ref):
+        return self.git("--git-dir", str(self.origin), "for-each-ref", "--format=%(objectname)", ref)
+
+    def assert_cleaned(self, prefix="train/check-pr-"):
+        self.assertEqual(self.remote_ref(f"refs/heads/{prefix}7"), "")
+        self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
+        self.assertEqual(self.merges(), [])
+
+    def trial_candidate(self, *, tree=None, parents=None, message="Merge pull request #7", identity=()):
+        tree = tree or self.git("merge-tree", "--write-tree", self.base, self.head)
+        parents = (self.base, self.head) if parents is None else parents
+        return self.git(*identity, "commit-tree", tree, "-m", message,
+                        *(arg for parent in parents for arg in ("-p", parent)))
+
+    def maintainer_commit(self, parent, *, message="Regenerate checked-in list", identity=()):
+        self.git("read-tree", parent)
+        self.repo.joinpath("generated-list").write_text(parent + "\n")
+        self.git("add", "generated-list")
+        sha = self.git(*identity, "commit-tree", self.git("write-tree"), "-p", parent, "-m", message)
+        self.git("push", "-q", "origin", f"{sha}:refs/heads/maintainer-update/{sha}")
+        return sha
+
+    def assert_maintainer_refused(self, *commits, reason, check_tip=""):
+        result = self.merge(*(arg for sha in commits for arg in ("--with-commit", sha)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assertEqual(self.remote_ref("refs/heads/train/check-pr-7"), check_tip)
+        self.assertFalse(json.loads(self.state_path.read_text()).get("trial_polls"))
+        self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
+
+    def assert_landed_maintainer_chain(self, *commits):
+        result = self.merge(*(arg for sha in commits for arg in ("--with-commit", sha)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tip = self.remote_ref("refs/heads/main")
+        self.assertEqual(tip, commits[-1])
+        self.assertEqual(json.loads(self.state_path.read_text())["trial_sha"], tip)
+        self.assertEqual(self.git("merge-base", tip, self.head), self.head)
+        self.assertIn(f"maintainer commits: {', '.join(commits)}", result.stdout)
+        self.assert_cleaned()
+
+    def diverge(self, *, conflict=False):
+        for parent, branch in ((self.base, "main"), (self.head, "head")):
+            path = "conflict" if conflict else f"from-{branch}"
+            self.git("read-tree", parent)
+            self.repo.joinpath(path).write_text(branch + "\n")
+            self.git("add", path)
+            sha = self.git("commit-tree", self.git("write-tree"), "-p", parent, "-m", f"Change {branch}")
+            if branch == "main":
+                self.base = sha
+                self.git("push", "-q", "origin", f"{sha}:refs/heads/main")
+            else:
+                self.head = sha
+                self.git("push", "-q", "origin", f"{sha}:refs/pull/7/head", f"{sha}:refs/heads/land/delivery")
+
+    def test_prepare_only_then_lands_one_maintainer_commit(self):
+        self.diverge()
+        result = self.merge("--prepare-only", env={"GIT_AUTHOR_EMAIL": "ambient@example.test",
+                                                    "GIT_COMMITTER_EMAIL": "ambient@example.test"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trial = self.remote_ref("refs/heads/train/check-pr-7")
+        self.assertIn(f"pushed trial merge {trial}", result.stdout)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assertFalse(json.loads(self.state_path.read_text()).get("trial_polls"))
+        self.assertFalse(list(self.repo.parent.glob("merge-pr.*")))
+        self.git("fetch", "-q", "origin", trial)
+        update = self.maintainer_commit(trial)
+        self.assert_landed_maintainer_chain(update)
+        self.assertEqual(self.git("show", f"{update}:from-main"), "main")
+        self.assertEqual(self.git("show", f"{update}:from-head"), "head")
+        self.assertEqual(self.git("show", f"{update}:generated-list"), trial)
+
+    def test_lands_two_maintainer_commits_with_no_prepared_branch(self):
+        first = self.maintainer_commit(self.trial_candidate())
+        self.assert_landed_maintainer_chain(first, self.maintainer_commit(first))
+
+    def test_check_branch_can_point_at_a_different_verified_trial(self):
+        prepared = self.trial_candidate(identity=("-c", "user.name=Different display name"))
+        self.git("push", "-q", "origin", f"{prepared}:refs/heads/train/check-pr-7")
+        self.assert_landed_maintainer_chain(self.maintainer_commit(self.trial_candidate()))
+
+    def test_check_branch_at_an_unverified_commit_is_not_overwritten(self):
+        self.git("push", "-q", "origin", f"{self.head}:refs/heads/train/check-pr-7")
+        sha = self.maintainer_commit(self.trial_candidate())
+        self.assert_maintainer_refused(sha, reason="check branch train/check-pr-7", check_tip=self.head)
+
+    def test_wrong_parent_for_later_commit_refuses_with_exact_expected_parent(self):
+        trial = self.trial_candidate()
+        first = self.maintainer_commit(trial)
+        sibling = self.git("commit-tree", self.git("write-tree"), "-p", trial, "-m", "Sibling update")
+        self.git("push", "-q", "origin", f"{sibling}:refs/heads/sibling-update")
+        self.assert_maintainer_refused(first, sibling, reason=f"expected single parent {first}")
+
+    def test_wrong_maintainer_author_or_committer_refuses(self):
+        trial = self.trial_candidate()
+        for role in ("author", "committer"):
+            with self.subTest(role=role):
+                sha = self.maintainer_commit(trial, identity=("-c", f"{role}.email=other@example.test"))
+                self.assert_maintainer_refused(sha, reason=f"maintainer commit {sha} {role} email")
+
+    def test_closing_keyword_in_maintainer_commit_refuses(self):
+        sha = self.maintainer_commit(self.trial_candidate(), message="Regenerate list\n\nCloses #42")
+        self.assert_maintainer_refused(sha, reason=f"closing keyword in maintainer commit {sha}")
+
+    def test_maintainer_commit_and_prepare_only_refuse_head_gate(self):
+        self.write_state(config_by_ref={})
+        for options in (("--with-commit", self.head, "--legacy-merge"), ("--prepare-only",)):
+            with self.subTest(options=options):
+                result = self.merge(*options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{options[0]} requires ci_gate 'merged-tree'", result.stderr)
+                self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+                self.assert_cleaned()
+
+    def test_with_commit_refuses_partial_or_invalid_sha(self):
+        for sha in (self.head[:12], "g" * 40, ""):
+            with self.subTest(sha=sha):
+                result = self.merge("--with-commit", sha)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--with-commit requires a full 40-hex SHA", result.stderr)
+
+    def test_maintainer_commit_must_be_fetchable_from_the_remote(self):
+        sha = self.git("commit-tree", self.git("write-tree"), "-p", self.trial_candidate(), "-m", "Local update")
+        self.assert_maintainer_refused(sha, reason=f"could not fetch maintainer commit {sha}")
+
+    def test_base_moving_during_maintainer_ci_refuses_without_overwriting_new_base(self):
+        sha = self.maintainer_commit(self.trial_candidate())
+        new_base = self.git("commit-tree", "main^{tree}", "-p", "main", "-m", "Move base during CI")
+        self.git("push", "-q", "origin", f"{new_base}:refs/heads/movement")
+        self.write_state(move_base=True, movement_oid=new_base)
+        result = self.merge("--with-commit", sha)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("base branch 'main' moved", result.stderr)
+        self.assertEqual(json.loads(self.state_path.read_text())["trial_sha"], sha)
+        self.assertEqual(self.remote_ref("refs/heads/main"), new_base)
+        self.assert_cleaned()
+
+    def test_candidate_trial_refuses_wrong_parent_order(self):
+        trial = self.trial_candidate(parents=(self.head, self.base))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"expected parents {self.base} {self.head}")
+
+    def test_candidate_trial_refuses_wrong_tree(self):
+        self.repo.joinpath("unexpected").write_text("not in the merge\n")
+        self.git("add", "unexpected")
+        trial = self.trial_candidate(tree=self.git("write-tree"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} tree")
+
+    def test_candidate_trial_refuses_wrong_message(self):
+        trial = self.trial_candidate(message="Different message")
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} message")
+
+    def test_candidate_trial_refuses_wrong_identity(self):
+        trial = self.trial_candidate(identity=("-c", "committer.email=other@example.test"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason=f"trial merge {trial} committer email")
+
+    def test_candidate_trial_cannot_hide_a_conflict(self):
+        self.diverge(conflict=True)
+        trial = self.trial_candidate(tree=self.git("write-tree"))
+        self.assert_maintainer_refused(self.maintainer_commit(trial), reason="could not verify a clean merged tree")
+
+    def test_lands_exact_trial_after_all_workflows_and_rechecks_reviews(self):
+        self.write_state(config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "check_branch_prefix": "trials/pr-",
+                                                           "required_workflows": ["Tests", "Integration"]}},
+                         trial_workflows=["Tests", "Integration"], trial_pending=True)
+        sleep = Path(self.env["AFT_GH_SHIMS_DIR"]) / "sleep"
+        sleep.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+with pathlib.Path(os.environ['PR_TEST_STATE']).with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'args': ['sleep', sys.argv[1]]}) + '\n')
+''')
+        sleep.chmod(0o755)
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(self.state_path.read_text())
+        self.assertEqual(state["trial_polls"], 2)
+        self.assertEqual(self.remote_ref("refs/heads/main"), state["trial_sha"])
+        self.assertEqual(self.git("--git-dir", str(self.origin), "show", "-s", "--format=%P", state["trial_sha"]),
+                         f"{self.base} {self.head}")
+        args = [call["args"] for call in self.calls()]
+        self.assertEqual([call for call in args if call[0] == "sleep"], [["sleep", "300"]])
+        ci_poll = max(i for i, call in enumerate(args) if "event=push" in " ".join(call))
+        self.assertTrue(any("reviewThreads" in " ".join(call) for call in args[ci_poll+1:]))
+        self.assert_cleaned("trials/pr-")
+
+    def test_moved_pr_head_refuses_and_cleans_up(self):
+        self.git("commit", "--allow-empty", "-qm", "Move head during CI")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/movement")
+        self.write_state(move_head=True, movement_oid=self.git("rev-parse", "HEAD"))
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PR head changed", result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_moved_base_refuses_and_does_not_overwrite_new_tip(self):
+        new_base = self.git("commit-tree", "main^{tree}", "-p", "main", "-m", "Move base during CI")
+        self.git("push", "-q", "origin", f"{new_base}:refs/heads/movement")
+        self.write_state(move_base=True, movement_oid=new_base)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("base branch 'main' moved", result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), new_base)
+        self.assert_cleaned()
+
+    def test_red_trial_ci_refuses_and_cleans_up(self):
+        self.write_state(trial_conclusion="failure")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("trial merge workflow 'Tests' run 1 concluded 'failure'", result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_running_findings_check_times_out_before_trial_push(self):
+        self.write_state(
+            config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "findings_check": "review-findings"}},
+            findings_pending_polls=2, findings_pending_conclusion="skipped", findings_conclusion="skipped")
+        result = self.merge("--review-wait-seconds", "0")
+        self.assertIn("timed out waiting for 'review-findings' check on PR #7", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("pushed trial merge", result.stdout)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_findings_running_after_trial_ci_are_waited_for_and_rechecked(self):
+        self.write_state(
+            config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "findings_check": "review-findings"}},
+            findings_base=self.base, findings_conclusion="success", findings_pending_after_trial=True,
+            findings_pending_polls=1, findings_finished_conclusion="failure", rerun_conclusion="failure")
+        result = self.merge()
+        self.assertIn("'review-findings' run 87 rerun concluded 'failure'", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        calls = [" ".join(call["args"]) for call in self.calls()]
+        ci_poll = next(i for i, call in enumerate(calls) if "event=push" in call)
+        pending, failed = [i for i, call in enumerate(calls) if i > ci_poll and "/check-runs?" in call and "--slurp" in call]
+        self.assertTrue(any("reviewThreads" in call for call in calls[pending + 1:failed]))
+        self.assert_cleaned()
+
+    def test_trial_uses_checkout_local_identity_without_global_identity(self):
+        self.git("config", "--global", "--unset", "user.name")
+        self.git("config", "--global", "--unset", "user.email")
+        self.git("config", "--local", "user.name", "Fleet Operator")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = self.remote_ref("refs/heads/main")
+        self.assertEqual(self.git("--git-dir", str(self.origin), "show", "-s", "--format=%an <%ae>%n%cn <%ce>", landed),
+                         f"Fleet Operator <{OWNER}>\nFleet Operator <{OWNER}>")
+        self.assert_cleaned()
+
+    def test_trial_refuses_missing_checkout_identity_before_push(self):
+        for scope in ("--local", "--global"):
+            for key in ("user.name", "user.email"):
+                self.git("config", scope, "--unset", key)
+        result = self.merge()
+        self.assertIn("set user.name and user.email in the operator checkout", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("pushed trial merge", result.stdout)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_new_thread_during_trial_ci_refuses_and_cleans_up(self):
+        self.write_state(thread_after_trial=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1 unresolved review thread(s)", result.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_keyword_in_a_non_head_commit_refuses_before_push(self):
+        self.git("commit", "--allow-empty", "-qm", "Implement change", "-m", "Closes example/repo#42")
+        offending = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "Adjust tests")
+        self.git("push", "-q", "origin", "HEAD:refs/pull/7/head", "HEAD:refs/heads/land/delivery")
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"closing keyword in commit {offending} on PR #7", result.stderr)
+        self.assertFalse(any("event=push" in " ".join(call["args"]) for call in self.calls()))
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_squash_cannot_be_combined_with_trial_ci(self):
+        self.write_state(config_by_ref={"refs/heads/main": {"ci_gate": "merged-tree", "merge_method": "squash"}})
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("merged-tree CI cannot be combined with merge_method 'squash'", result.stderr)
+        self.assert_cleaned()
+
+    def test_trial_ci_cannot_bypass_enabled_queue(self):
+        self.write_state(queue=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("merged-tree CI cannot bypass enabled queue protection", result.stderr)
+        self.assert_cleaned()
+
+    def test_draft_refuses_before_creating_trial_branch(self):
+        self.write_state(draft=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PR #7 is a draft", result.stderr)
+        self.assertNotIn("pushed trial merge", result.stdout)
+        self.assertFalse(any("event=push" in " ".join(call["args"]) for call in self.calls()))
+        self.assert_cleaned()
+
+
 class MergeAdmissionTests(PRFixture):
     def test_queue_admission_preserves_head_pin_and_operator_boundary(self) -> None:
         head = self.git("rev-parse", "HEAD")
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--match-head-commit", head])
+        self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--repo", "example/repo",
+                                                  "--match-head-commit", head])
         self.assertEqual(self.merges()[0]["bypass"], "operator")
         self.assertFalse(any("/actions/runs?" in " ".join(call["args"]) for call in self.calls()))
 
@@ -864,7 +1419,8 @@ class LegacyMergeCITests(PRFixture):
         ]])
         result = self.legacy_merge()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--match-head-commit", self.head, "--merge"])
+        self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--repo", "example/repo",
+                                                  "--match-head-commit", self.head, "--merge"])
 
     def test_red_advisory_on_later_page_refuses_even_with_a_successful_run_and_force_reason(self) -> None:
         self.write_state(legacy_run_pages=[
@@ -956,7 +1512,7 @@ with path.with_suffix('.calls').open('a') as log:
         head = self.git("rev-parse", "HEAD")
         calls = [call["args"] for call in self.calls()]
         listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
-        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        merge = ["pr", "merge", "7", "--repo", "example/repo", "--match-head-commit", head, "--merge"]
         self.assertEqual([args for args in calls if args in (listing, ["sleep", "300"], merge)],
                          [listing, ["sleep", "300"], listing, merge])
         first, second = [i for i, args in enumerate(calls) if args == listing]
@@ -987,7 +1543,7 @@ with path.with_suffix('.calls').open('a') as log:
         head = self.git("rev-parse", "HEAD")
         calls = [call["args"] for call in self.calls()]
         listing = ["api", f"repos/example/repo/actions/runs?head_sha={head}&per_page=100", "--paginate", "--slurp"]
-        merge = ["pr", "merge", "7", "--match-head-commit", head, "--merge"]
+        merge = ["pr", "merge", "7", "--repo", "example/repo", "--match-head-commit", head, "--merge"]
         kept = [args for args in calls if args in (listing, merge) or args[0] == "sleep"]
         self.assertEqual([args[0] for args in kept], ["api", "sleep", "api", "pr"])
         self.assertEqual(kept[-1], merge)

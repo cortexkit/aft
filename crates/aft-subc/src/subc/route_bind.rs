@@ -97,72 +97,6 @@ pub(super) async fn drain_pending_route_bind_completions(
     Ok(drained)
 }
 
-/// `storage_dir` is the storage root the module selected at startup, the one
-/// its daemon storage lease covers. A new actor starts from it so that the
-/// bind's configure opens aft.db and the actor's other durable state in that
-/// same root. Starting from an empty `storage_dir` would let the actor fall
-/// back to the default data home and split the module's data in two whenever
-/// the module was started with an explicit storage path.
-fn register_actor_for_bind(
-    shared_app: &Arc<App>,
-    executor: &Arc<Executor>,
-    push_senders: &PushSenders,
-    bind_root_id: &ProjectRootId,
-    route_channel: u16,
-    root_was_live: bool,
-    storage_dir: &Path,
-) -> bool {
-    if executor.actor_registered(bind_root_id) {
-        log::debug!(
-            "subc attach: reusing actor for route {} root {}",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-        return false;
-    }
-
-    if root_was_live {
-        log::warn!(
-            "subc attach: recreating missing actor for live root {} on route {}",
-            bind_root_id.as_path().display(),
-            route_channel
-        );
-    }
-
-    let actor_ctx = Arc::new(AppContext::from_app(
-        Arc::clone(shared_app),
-        Config {
-            storage_dir: Some(storage_dir.to_path_buf()),
-            ..Config::default()
-        },
-    ));
-    install_bash_compressor(&actor_ctx);
-    actor_ctx.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
-    actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
-        push_senders.clone(),
-        bind_root_id.clone(),
-    )));
-    let inserted = executor.register_actor(bind_root_id.clone(), Arc::clone(&actor_ctx));
-    drop(actor_ctx);
-    if inserted {
-        // Do not insert into live_roots until configure succeeds: live_roots
-        // drives maintenance, and a half-configured new actor must not be
-        // maintenance-eligible before its route/session identity exists.
-        log::debug!(
-            "subc attach: registered actor for route {} root {}",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-    } else {
-        log::debug!(
-            "subc attach: actor appeared while binding route {} root {}; reusing it",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-    }
-    inserted
-}
-
 fn rollback_pending_bind_actor(
     executor: &Arc<Executor>,
     live_roots: &HashMap<ProjectRootId, RootMeta>,
@@ -212,16 +146,6 @@ pub(super) fn route_bind_error_code_for_configure_response(response: &Response) 
         // instead of treating the root as permanently refused.
         Some("retention_binding_unavailable") => "actor_not_ready",
         _ => "config_divergence",
-    }
-}
-
-/// Open the root's database on the dedicated database-open thread now that the
-/// bind reply is out, instead of waiting for the root's configure tail. Tails
-/// are admitted a few at a time across all roots, so after a restart a root's
-/// tail can start minutes after its bind.
-pub(super) fn start_post_ack_database_open(executor: &Executor, root_id: &ProjectRootId) {
-    if let Some(ctx) = executor.actor_context(root_id) {
-        crate::database_open::dispatch(&ctx);
     }
 }
 
@@ -466,8 +390,9 @@ pub(super) async fn handle_route_bind_completion(
         meta.diagnostics_on_edit = completion.diagnostics_on_edit;
         meta.maintenance_poisoned = false;
     }
+    debug_assert!(ack_written);
+    start_post_ack_configure_services(executor, &completion.bind_root_id);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
-        debug_assert!(ack_written);
         if ctx.watcher_gap_pending() {
             crate::commands::configure::restore_subc_watcher(ctx.clone());
         }
@@ -476,8 +401,6 @@ pub(super) async fn handle_route_bind_completion(
         }
     }
 
-    debug_assert!(ack_written);
-    start_post_ack_database_open(executor, &completion.bind_root_id);
     if let Some(identity) = routes.get(&route_id) {
         persistence::register_bound_scope(executor, route_id, identity);
     }

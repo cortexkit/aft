@@ -8,7 +8,7 @@ fn compact(source: &str) -> String {
 fn frame_loop_contains_no_direct_stderr_io() {
     let source = include_str!("frame_loop.rs");
     let body = source
-        .split_once("async fn run_module_loop_with_task_scopes<")
+        .split_once("async fn run_module_loop_with_task_scopes(")
         .unwrap()
         .1
         .split_once("fn classify_connection_end(")

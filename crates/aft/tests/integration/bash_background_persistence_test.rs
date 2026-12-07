@@ -709,6 +709,21 @@ fn read_json(storage: &Path, session: &str, task_id: &str) -> Value {
         .unwrap()
 }
 
+fn wait_for_persisted_timeout(storage: &Path, session: &str, task_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let metadata = read_json(storage, session, task_id);
+        if metadata["status"] == "timed_out" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog did not persist a timeout for {task_id}: {metadata:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn registry() -> BgTaskRegistry {
     BgTaskRegistry::new(Arc::new(Mutex::new(None)))
 }
@@ -2905,8 +2920,10 @@ fn two_project_foreign_session_replay_does_not_deliver_erased_watch_tombstone() 
         HARNESS,
     );
 
-    // Watchdog evaluation runs every 500ms. Waiting confirms no late push frame leaks to session B.
-    std::thread::sleep(Duration::from_millis(800));
+    // Replay can retire the orphaned row before the watchdog runs. Wait for
+    // the watchdog to time out a task in session B before checking for leaks.
+    let probe_id = spawn_bg(&mut session_b, FOREIGN_SESSION, "sleep 60", Some(1000));
+    wait_for_persisted_timeout(storage.path(), FOREIGN_SESSION, &probe_id);
 
     let foreign_drain = drain(&mut session_b, FOREIGN_SESSION);
     assert!(
@@ -3574,8 +3591,9 @@ fn watchdog_deadline_enforcement_without_status_query() {
     let storage = spawn_storage_dir("storage");
     let mut aft = AftProcess::spawn();
     configure_background(&mut aft, project.path(), storage.path(), SESSION);
-    let task_id = spawn_bg(&mut aft, SESSION, "sleep 5", Some(1000));
-    std::thread::sleep(Duration::from_millis(1800));
+    let task_id = spawn_bg(&mut aft, SESSION, "sleep 60", Some(1000));
+    // The timeout must already be on disk before the first status query.
+    wait_for_persisted_timeout(storage.path(), SESSION, &task_id);
     let timed_out = status(&mut aft, SESSION, &task_id);
     assert_eq!(
         timed_out["status"], "timed_out",

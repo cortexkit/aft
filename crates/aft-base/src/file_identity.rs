@@ -112,7 +112,7 @@ pub(crate) fn metadata_with_link_count(path: &Path) -> io::Result<(Metadata, Fil
 
 /// Like [`symlink_metadata`], plus how many names the file has. A reader
 /// that judges a file by its path alone needs both: a link or a second name
-/// can lead to a file the path does not describe.
+/// can lead to a file the path does not describe. Zero means unknown.
 pub fn symlink_metadata_with_link_count(path: &Path) -> io::Result<(Metadata, u64)> {
     stat(path, false).map(|(metadata, _, links)| (metadata, links))
 }
@@ -167,7 +167,7 @@ fn stat(path: &Path, follow_symlinks: bool) -> io::Result<(Metadata, FileIdentit
             } else {
                 std::fs::symlink_metadata(path)?
             };
-            Ok((metadata, FileIdentity::Unavailable, 1))
+            Ok((metadata, FileIdentity::Unavailable, 0))
         }
     }
 }
@@ -179,7 +179,7 @@ fn stat(path: &Path, follow_symlinks: bool) -> io::Result<(Metadata, FileIdentit
     } else {
         std::fs::symlink_metadata(path)?
     };
-    Ok((metadata, FileIdentity::Unavailable, 1))
+    Ok((metadata, FileIdentity::Unavailable, 0))
 }
 
 #[cfg(windows)]
@@ -193,7 +193,7 @@ fn windows_identity(file: &File) -> (FileIdentity, u64) {
     // successful call initializes the structure before it is read below.
     let info = unsafe {
         if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return (FileIdentity::Unavailable, 1);
+            return (FileIdentity::Unavailable, 0);
         }
         info.assume_init()
     };

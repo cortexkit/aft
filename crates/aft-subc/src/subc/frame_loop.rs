@@ -13,9 +13,9 @@ pub(super) const RELIABLE_PUSH_DRAIN_BUDGET: usize = 32;
 
 /// Runs the `ModuleHello` → `HelloAck` sequence and the control/route loop.
 /// Stops on connection EOF, channel-0 Goodbye, or an executor response that requests whole-connection teardown.
-pub(super) async fn run_module_loop_with_task_scopes<R, W>(
-    mut read: R,
-    mut write: W,
+pub(super) async fn run_module_loop_with_task_scopes(
+    mut read: Box<dyn AsyncRead + Unpin + Send>,
+    mut write: Box<dyn AsyncWrite + Unpin + Send>,
     connection_file_path: &Path,
     shared_app: Arc<App>,
     executor: Arc<Executor>,
@@ -31,11 +31,7 @@ pub(super) async fn run_module_loop_with_task_scopes<R, W>(
     using_registration: bool,
     #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
     #[cfg(test)] mut watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
-) -> Result<ModuleLoopExit, SubcError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<ModuleLoopExit, SubcError> {
     let spawn_role = readiness::SpawnRole::from_process_env();
     let manage_settings = startup_ctx.is_some();
     let hello = settings::negotiate(
@@ -311,6 +307,7 @@ where
         HashMap::new();
     let mut bg_unacked_keys_by_root: HashMap<ProjectRootId, HashSet<String>> = HashMap::new();
     let mut root_channels = RootChannels::default();
+    let mut project_folders = project_folders::Projects::default();
     let mut settings_waits = settings::BindWaits::default();
     let mut session_identity = SessionIdentities::default();
     let mut push_buffer = PushBuffer::default();
@@ -1820,6 +1817,7 @@ where
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
+                let mut holds = project_folders.observe(&routes, &live_roots, connection_file_path);
                 let reap = reap_idle_roots_with_presence(
                     now,
                     &mut live_roots,
@@ -1831,6 +1829,8 @@ where
                 );
                 root_presence.request(&live_roots);
                 for root_id in &reap.forgotten_deleted_roots {
+                    project_folders.forget(root_id);
+                    holds.remove(root_id);
                     dispatch_path_metrics.mark_frame_loop_step("purge_deleted_root_residents", "", 0);
                     bg_unacked_keys_by_root.remove(root_id);
                     let reclaim_frames = purge_deleted_root_residents(
@@ -1875,6 +1875,11 @@ where
                 if reap.evicted > 0 {
                     log::debug!("subc attach: reaped {} idle root(s)", reap.evicted);
                 }
+                project_folders.reconcile(project_folders::Runtime {
+                    app: &shared_app, executor: &executor, dispatch, push: &push_senders,
+                    standing: &standing_actor, storage: storage_dir,
+                    user_config: user_config_path.as_deref(), settings: session.as_deref(),
+                }, holds, &routes, &mut live_roots, &mut root_channels, &pending_binds);
                 dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
                 record_bg_runtime_from_snapshots(
                     &dispatch_path_metrics,
@@ -1923,6 +1928,7 @@ where
         }
     };
 
+    shared_app.publish_project_folder_readers(Default::default());
     drop(claim_lifetime);
     crate::secret::consent::shutdown().await;
     shells_service.drain().await;

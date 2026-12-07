@@ -264,13 +264,17 @@ pub(super) async fn teardown_installed_route(
         let has_pending_bind = pending_binds
             .values()
             .any(|pending| pending.bind_root_id == identity.root);
-        if route_removal_will_quiesce_root(
-            &identity.root,
-            channel,
-            root_channels,
-            has_pending_bind,
-            replacement_root,
-        ) {
+        if !live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| !meta.project_holds.is_empty())
+            && route_removal_will_quiesce_root(
+                &identity.root,
+                channel,
+                root_channels,
+                has_pending_bind,
+                replacement_root,
+            )
+        {
             if let Some(ctx) = executor.actor_context(&identity.root) {
                 // Fence deferred admissions before the final route disappears
                 // from the loop-owned routing tables.
@@ -282,9 +286,20 @@ pub(super) async fn teardown_installed_route(
     // cannot run before the route is removed and a completion is recorded for replay.
     delay_route_detach_for_test(lifecycle_probe).await;
     if let Some(identity) = remove_route_channel(routes, &mut root_channels.channels, channel) {
+        project_folders::remove_route_hold(
+            channel,
+            live_roots,
+            root_channels,
+            pending_binds,
+            executor,
+        );
         metrics.completion_delivery.route_closed(channel);
         metrics.close_shell_reply_route(channel);
-        let defer_quiesce = goodbye_grace && !root_channels.contains_key(&identity.root);
+        let has_project_hold = live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| !meta.project_holds.is_empty());
+        let defer_quiesce =
+            goodbye_grace && !has_project_hold && !root_channels.contains_key(&identity.root);
         if defer_quiesce {
             // Publish the route removal without enabling extra background
             // refresh for a root whose only routes were workers.
@@ -350,6 +365,7 @@ pub(super) async fn teardown_installed_route(
             );
         }
         if !defer_quiesce
+            && !has_project_hold
             && root_channels.release_if_unbound(&identity.root, pending_binds, replacement_root)
         {
             quiesce_unbound_root(&identity.root, live_roots, executor);

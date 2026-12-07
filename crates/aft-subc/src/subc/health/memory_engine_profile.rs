@@ -8,7 +8,7 @@ use aft_engine::test_bridge::display_data::memory_profile::{
 };
 
 fn copy_sources(source: &Path, root: &Path) {
-    let tracked = std::process::Command::new("git")
+    let tracked = crate::git_test_support::git_command()
         .args(["ls-files", "-z"])
         .current_dir(source)
         .output()
