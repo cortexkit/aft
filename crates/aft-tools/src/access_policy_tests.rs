@@ -674,7 +674,6 @@ artifact_read_tool_test!(
 
 #[test]
 fn artifact_read_search_plain_storage_matches_main_bytes() {
-    let _storage_override = crate::test_env::without_storage_override();
     let (_directory, ctx, artifact) = artifact_read_context();
     assert_artifact_search_main_bytes(&ctx, &artifact);
 }
@@ -711,7 +710,6 @@ fn assert_artifact_search_main_bytes(ctx: &AppContext, path: &Path) {
 #[cfg(unix)]
 #[test]
 fn artifact_read_search_symlinked_storage_matches_main_bytes() {
-    let _storage_override = crate::test_env::without_storage_override();
     let (directory, original, artifact) = artifact_read_context();
     let alias = directory.path().join("parent-alias");
     std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
@@ -866,9 +864,6 @@ fn artifact_read_ast_replace_still_requires_write_access() {
 
 #[test]
 fn artifact_read_search_does_not_authorize_containing_git_store() {
-    // Storage resolution gives AFT_STORAGE_DIR precedence over configuration.
-    // Keep other tests' process-wide overrides out of this private-store fixture.
-    let _storage_override = crate::test_env::without_storage_override();
     let (_directory, ctx, artifact) = artifact_read_context();
     let storage = ctx.config().storage_dir.clone().unwrap();
     let initialized = std::process::Command::new("git")

@@ -2098,7 +2098,8 @@ impl VectorPlane {
                 }
             }
 
-            // Embed the rest, each distinct text once.
+            // Embed each remaining text once. Only fills take the family fill
+            // lock, so it can span the backend call without blocking readers.
             report.chunks_imported += imported.len();
             let mut vectors: HashMap<TextDigest, Vec<f32>> = imported;
             let mut refused: HashMap<TextDigest, String> = HashMap::new();

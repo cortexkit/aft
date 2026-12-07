@@ -156,7 +156,7 @@ fn within_depth(tree: &Tree) -> bool {
 
 /// Every node of the tree under `root`, parents before children, walked
 /// without recursion.
-fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
     let mut nodes = Vec::new();
     let mut cursor = root.walk();
     loop {

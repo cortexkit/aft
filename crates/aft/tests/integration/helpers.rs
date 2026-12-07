@@ -132,13 +132,27 @@ pub fn inspect_retrying_cold_deadline(
 /// producer and the panic includes the last report.
 #[allow(dead_code)] // Shared with watcher_integration, which has no inspect tests.
 pub fn poll_inspect_until(
+    inspect: impl FnMut() -> serde_json::Value,
+    expectation: &str,
+    ready: impl FnMut(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    poll_inspect_for(
+        inspect,
+        expectation,
+        std::time::Duration::from_secs(180),
+        ready,
+    )
+}
+
+pub fn poll_inspect_for(
     mut inspect: impl FnMut() -> serde_json::Value,
     expectation: &str,
+    timeout: std::time::Duration,
     mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     use std::time::{Duration, Instant};
 
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + timeout;
     let mut response = inspect();
     loop {
         if ready(&response) {

@@ -242,6 +242,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         &req.id,
         req.session(),
         &ctx.search_read_policy(crate::context::WorkerSearchTool::Grep),
+        &|path| held_text_source(req, ctx, path),
     ) {
         Ok(scope) => scope,
         Err(response) => return response,
@@ -574,6 +575,32 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &roots, &mut response);
     }
     response
+}
+
+fn held_text_source(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+) -> Option<(PathBuf, crate::data_layer::host::TextSource)> {
+    let (root, reader) = ctx.held_project_folder(req.session(), path)?;
+    ctx.validate_index_member(
+        &req.id,
+        req.session(),
+        &root,
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .ok()?;
+    let checkout = reader.project_folder_checkout()?;
+    let (status, view) = checkout.checkout().status_view();
+    let view = view.filter(|_| status.text == crate::data_layer::checkout::PlaneStatus::Ready)?;
+    super::data_callgraph::folder_readable(
+        req,
+        ctx,
+        &reader,
+        view.clone(),
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .then_some((root, crate::data_layer::host::TextSource { view, checkout }))
 }
 
 fn checkout_status_for_named_file(
@@ -1937,6 +1964,111 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn external_grep_fallback_only_reads_admitted_members() {
+        check_external_grep(0);
+    }
+
+    #[test]
+    #[ignore = "manual external grep timing comparison"]
+    fn external_grep_fenced_vs_unfenced_timing() {
+        check_external_grep(5);
+    }
+
+    fn check_external_grep(timing_runs: usize) {
+        use std::time::Instant;
+
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path().canonicalize().unwrap();
+        // A consent grant carries the path the ask showed, which has no Windows
+        // `\\?\` prefix; canonicalize adds one there.
+        #[cfg(windows)]
+        let root = crate::windows_path::normalize_windows_path(&root);
+        let blocked = root.join("blocked.rs");
+        std::fs::write(root.join("allowed.rs"), "grep_witness_token\n").unwrap();
+        std::fs::write(&blocked, "grep_witness_token\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(project.path().canonicalize().unwrap()),
+            ..Default::default()
+        };
+        config.sandbox.read_deny.push(blocked);
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        let _approval =
+            crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+                once: vec![crate::access_policy::AccessGrant {
+                    path: root.clone(),
+                    kind: crate::access_policy::GrantKind::Subtree,
+                    operation: crate::access_policy::AccessOperation::Read,
+                }],
+                launch: None,
+            }));
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "external-grep-member-check", "command": "grep",
+            "path": root, "pattern": "grep_witness_token",
+        }))
+        .unwrap();
+
+        let response = if timing_runs == 0 {
+            handle_grep(&req, &ctx)
+        } else {
+            for index in 0..2048 {
+                std::fs::write(root.join(format!("source-{index}.rs")), "fn filler() {}\n")
+                    .unwrap();
+            }
+            let CompileResult::Ok(pattern) =
+                pattern_compile::compile("grep_witness_token", CompileOpts::default())
+            else {
+                panic!("the witness pattern must compile");
+            };
+            let mut unfenced = Vec::new();
+            let mut fenced = Vec::new();
+            let mut last = None;
+            for _ in 0..timing_runs {
+                let started = Instant::now();
+                let result = grep_executor::fallback_grep_with_limits(
+                    project.path(),
+                    &root,
+                    &root,
+                    &pattern,
+                    &Default::default(),
+                    100,
+                    IndexStatus::Fallback,
+                    None,
+                    grep_executor::fallback_walk_limit(),
+                    grep_executor::FALLBACK_WALK_BUDGET,
+                );
+                unfenced.push(started.elapsed());
+                assert_eq!(result.files_searched, 2050);
+                assert_eq!(result.matches.len(), 2);
+
+                let started = Instant::now();
+                let response = handle_grep(&req, &ctx);
+                fenced.push(started.elapsed());
+                assert!(response.success, "{response:?}");
+                assert_eq!(response.data["total_matches"], 1, "{response:?}");
+                last = Some(response);
+            }
+            unfenced.sort_unstable();
+            fenced.sort_unstable();
+            let (unfenced, fenced) = (unfenced[timing_runs / 2], fenced[timing_runs / 2]);
+            let ratio = fenced.as_secs_f64() / unfenced.as_secs_f64();
+            eprintln!("external grep median of {timing_runs}: {unfenced:?} unfenced, {fenced:?} fenced ({ratio:.2}x)");
+            assert!(ratio <= 1.5, "fenced grep exceeded 1.5x unfenced grep");
+            last.unwrap()
+        };
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["total_matches"], 1, "{response:?}");
+        assert!(
+            response.data.to_string().contains("allowed.rs"),
+            "{response:?}"
+        );
+        assert!(
+            !response.data.to_string().contains("blocked.rs"),
+            "{response:?}"
+        );
+    }
 
     #[test]
     fn grep_ignore_disclosure_wording_is_centralized() {

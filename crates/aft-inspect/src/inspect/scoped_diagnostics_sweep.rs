@@ -268,6 +268,9 @@ pub(crate) fn sweep_scoped_files(
         .map(|(file, _)| file.clone())
         .chain(sweep.not_examined.keys().cloned())
         .collect();
+    if sweep.eligible_files.is_empty() {
+        return sweep;
+    }
     if selected.iter().flat_map(|(_, keys)| keys).any(|key| {
         matches!(key.kind, ServerKind::Python)
             || matches!(&key.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright")

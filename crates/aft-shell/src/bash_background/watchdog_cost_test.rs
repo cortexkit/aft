@@ -2,6 +2,9 @@ use super::super::persistence::{work_counts, write_task_at};
 use super::*;
 
 use super::test_support::watchdog_fixture as fixture;
+#[path = "store_sweeps_test.rs"]
+mod store_sweeps;
+
 #[test]
 fn watchdog_cost_gc_teardown_does_not_enumerate_or_resolve_sibling_history() {
     let storage = tempfile::tempdir().unwrap();

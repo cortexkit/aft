@@ -17,6 +17,7 @@ use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
 use crate::protocol::RawRequest;
 
 mod answer;
+pub(super) use answer::folder_readable;
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.
@@ -186,7 +187,8 @@ pub(super) fn ops_graph<'a>(
         }
     }
     let graph = match &target.side {
-        Some(side) => access_side_copy(ctx, side),
+        Some(scope::External::SideCopy(side)) => access_side_copy(ctx, side),
+        Some(scope::External::Held { reader, .. }) => access_held(reader),
         None => access(ctx),
     };
     match graph {
@@ -248,6 +250,27 @@ pub(super) fn ops_graph<'a>(
             };
             Err(index_refusal_response(req_id, operation, ctx, &access))
         }
+    }
+}
+
+fn access_held(reader: &AppContext) -> Access {
+    if !reader.config().indexes.callgraph {
+        return Access::Off;
+    }
+    let Some(checkout) = reader.project_folder_checkout() else {
+        return Access::Building;
+    };
+    match fresh_graph(&checkout) {
+        Access::Ready(graph, view, _) => Access::Ready(
+            graph,
+            view,
+            Some(Arc::new(SideCallgraph {
+                checkout,
+                read_counts: reader.session_callgraph_read_counts(),
+            })),
+        ),
+        Access::Failed(..) => Access::SideUnavailable,
+        state => state,
     }
 }
 

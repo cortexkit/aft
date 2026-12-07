@@ -130,6 +130,16 @@ fn cache_root_change_is_fresh_and_doctor_reclaims_only_marked_inactive_domains()
         !new.join("index/old-artifact").exists(),
         "startup must not migrate caches"
     );
+    // This duplicate holds the same Unix flock as a child between fork and exec.
+    #[cfg(unix)]
+    let _inherited = ctx
+        .config()
+        .cache_lease
+        .as_ref()
+        .unwrap()
+        ._file
+        .try_clone()
+        .unwrap();
     drop(ctx);
     let report = remove_inactive_cache_roots(&storage, &[new.clone()]);
     assert!(report.error.is_none(), "{report:?}");
@@ -184,14 +194,30 @@ fn cache_root_doctor_ignores_harness_redirects_and_keeps_user_base() {
     let tiers = [crate::config_resolve::ConfigTier { tier: "user".into(), source: "user".into(), doc: serde_json::json!({
         "storage": {"cache_dir": parent}, "harnesses": {"pi": {"storage": {"cache_dir": "/unavailable-harness-root"}}}
     }).to_string() }];
-    // Cleanup excludes live storage owners, including this fixture's context.
-    drop(ctx);
     // Cleanup refuses while it can't rule out an older daemon. Without a
     // supplied snapshot it scans every process on the host, so another test's
     // exiting `aft` child, whose arguments can no longer be read, refuses it
     // here. An empty snapshot skips the scan.
     let report =
         aft_base::cache_location::with_legacy_daemon_processes_for_test(String::new(), || {
+            let in_use = reclaim_configured_inactive_caches(&tiers, &storage);
+            assert!(
+                in_use
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("storage lease contention")),
+                "{in_use:?}"
+            );
+            let config = ctx.config();
+            let lease = config.storage_lease.as_ref().unwrap();
+            let owner = std::sync::Arc::downgrade(lease);
+            // A forked child can keep the descriptor after the last Rust owner
+            // drops. A duplicate keeps that same flock without forking here.
+            #[cfg(unix)]
+            let _inherited = lease.try_clone_lock_file_for_test().unwrap();
+            drop(config);
+            drop(ctx);
+            assert!(owner.upgrade().is_none(), "a live Arc still owns storage");
             reclaim_configured_inactive_caches(&tiers, &storage)
         });
     assert!(report.error.is_none(), "{report:?}");

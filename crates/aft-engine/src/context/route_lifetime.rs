@@ -24,6 +24,39 @@ impl Drop for MeaningOpenerGuard {
 }
 
 impl AppContext {
+    /// Standing ownership exempts a root from idle artifact eviction only. It
+    /// does not bypass strict verification, budgets, breaker checks, or leases.
+    pub fn set_standing_artifact_exempt(&self, exempt: bool) {
+        self.standing_artifact_exempt
+            .store(exempt, Ordering::Release);
+        self.sync_background_callgraph_refresh();
+    }
+
+    pub fn set_worker_only_routes(&self, worker_only: bool) {
+        self.worker_only_routes
+            .store(worker_only, Ordering::Release);
+        self.sync_background_callgraph_refresh();
+    }
+
+    pub(crate) fn background_callgraph_refresh_allowed(&self) -> bool {
+        !self.worker_only_routes.load(Ordering::Acquire)
+            || self.standing_artifact_exempt.load(Ordering::Acquire)
+            || self.project_folder_index_held.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn set_project_folder_index_held(&self, held: bool) {
+        self.project_folder_index_held
+            .store(held, Ordering::Release);
+        self.sync_background_callgraph_refresh();
+    }
+
+    fn sync_background_callgraph_refresh(&self) {
+        if let Some(checkout) = self.data_checkout.lock().as_ref() {
+            checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
+        }
+    }
+
     #[doc(hidden)]
     pub fn track_meaning_opener(&self) -> MeaningOpenerGuard {
         self.meaning_openers.fetch_add(1, Ordering::AcqRel);

@@ -1,7 +1,10 @@
 //! Narrow, syntax-based detection of obvious synthetic CPU load.
 
+use std::borrow::Cow;
+
 use tree_sitter::Node;
 
+use super::executable_case::{basename, fold_basename, FOLD_EXECUTABLE_CASE};
 use super::scan::{collect_commands, parse_tree_best_effort};
 
 type Words = [Option<String>];
@@ -18,10 +21,10 @@ pub fn is_synthetic_load(source: &str) -> bool {
     collect_commands(tree.root_node(), &mut commands);
     commands.into_iter().any(|node| {
         let words = command_words(source, node);
-        let Some((words, indirect)) = executable_words(&words) else {
+        let Some((words, indirect)) = executable_words(&words, FOLD_EXECUTABLE_CASE) else {
             return false;
         };
-        match command_name(&words) {
+        match command_name(&words, FOLD_EXECUTABLE_CASE).as_deref() {
             Some("stress" | "stress-ng") => true,
             // Only a directly connected, tiny head is an exception for yes.
             // One gigabyte is bounded too, but is still substantial CPU load.
@@ -97,17 +100,22 @@ fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
     words
 }
 
-fn command_name(words: &Words) -> Option<&str> {
-    words.first()?.as_deref()?.rsplit('/').next()
+fn command_name(words: &Words, fold_executable_case: bool) -> Option<Cow<'_, str>> {
+    let name = basename(words.first()?.as_deref()?);
+    Some(fold_basename(name, fold_executable_case))
 }
 
 /// Peel only known execution wrappers and launcher options. In particular,
 /// `command -v yes` is a lookup, and `xargs -Iyes echo yes` executes echo.
-fn executable_words(words: &Words) -> Option<(Vec<Option<String>>, bool)> {
+fn executable_words(
+    words: &Words,
+    fold_executable_case: bool,
+) -> Option<(Vec<Option<String>>, bool)> {
     let mut words = words.to_vec();
     let mut indirect = false;
     'wrappers: loop {
-        let name = command_name(&words)?;
+        let name = command_name(&words, fold_executable_case)?;
+        let name = name.as_ref();
         let index = match name {
             "env" | "nice" | "timeout" | "command" | "xargs" | "parallel" | "exec" | "nohup"
             | "setsid" | "stdbuf" | "time" | "caffeinate" => {
@@ -160,7 +168,7 @@ fn executable_words(words: &Words) -> Option<(Vec<Option<String>>, bool)> {
                         name,
                         "exec" | "nohup" | "setsid" | "stdbuf" | "time" | "caffeinate"
                     ) {
-                        index = execution_wrapper_option_end(&words, index)?;
+                        index = execution_wrapper_option_end(&words, index, name)?;
                         continue;
                     }
                     index += 1;
@@ -188,14 +196,17 @@ fn executable_words(words: &Words) -> Option<(Vec<Option<String>>, bool)> {
 /// Return the index after a known wrapper option and its value, if any. Return
 /// None for unknown options or non-literal values rather than guessing which
 /// later argument is the executable and falsely refusing an unrelated command.
-fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
-    let wrapper = words.first()?.as_deref()?;
+/// `wrapper` is the launcher's basename as matched, already folded to lower case
+/// where program names are case-insensitive.
+fn execution_wrapper_option_end(words: &Words, index: usize, wrapper: &str) -> Option<usize> {
+    // The exact word tells Bash's `time` keyword apart from an external time.
+    let word = words.first()?.as_deref()?;
     let option = words.get(index)?.as_deref()?;
     let (flag, attached) = if option.starts_with("--") {
         let (flag, value) = option
             .split_once('=')
             .map_or((option, None), |(flag, value)| (flag, Some(value)));
-        if !execution_wrapper_option_takes_value(wrapper, flag)? {
+        if !execution_wrapper_option_takes_value(wrapper, word, flag)? {
             return value.is_none().then_some(index + 1);
         }
         (flag, value)
@@ -204,7 +215,7 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
         let mut value_flag = None;
         for (offset, _) in flags.char_indices() {
             let flag = flags.get(offset..offset + 1)?;
-            if execution_wrapper_option_takes_value(wrapper, flag)? {
+            if execution_wrapper_option_takes_value(wrapper, word, flag)? {
                 value_flag = Some((flag, &flags[offset + 1..]));
                 break;
             }
@@ -218,7 +229,7 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
         Some(value) => (value, index + 1),
         None => (words.get(index + 1)?.as_deref()?, index + 2),
     };
-    let valid = match wrapper.rsplit('/').next()? {
+    let valid = match wrapper {
         "stdbuf" => {
             let suffix = value.trim_start_matches(|ch: char| ch.is_ascii_digit());
             value == "L"
@@ -259,8 +270,8 @@ fn execution_wrapper_option_end(words: &Words, index: usize) -> Option<usize> {
     valid.then_some(next)
 }
 
-fn execution_wrapper_option_takes_value(wrapper: &str, option: &str) -> Option<bool> {
-    match (wrapper.rsplit('/').next()?, option) {
+fn execution_wrapper_option_takes_value(wrapper: &str, word: &str, option: &str) -> Option<bool> {
+    match (wrapper, option) {
         ("exec", "a") => Some(true),
         ("exec", "c" | "l") => Some(false),
         ("setsid", "f" | "w" | "c" | "--fork" | "--wait" | "--ctty") => Some(false),
@@ -271,8 +282,8 @@ fn execution_wrapper_option_takes_value(wrapper: &str, option: &str) -> Option<b
         (
             "time",
             "a" | "v" | "q" | "l" | "--portability" | "--append" | "--verbose" | "--quiet",
-        ) if wrapper != "time" => Some(false),
-        ("time", "f" | "o" | "--format" | "--output") if wrapper != "time" => Some(true),
+        ) if word != "time" => Some(false),
+        ("time", "f" | "o" | "--format" | "--output") if word != "time" => Some(true),
         ("caffeinate", "d" | "i" | "m" | "s" | "u") => Some(false),
         ("caffeinate", "t" | "w") => Some(true),
         _ => None,
@@ -378,8 +389,12 @@ fn pipes_to_device_reader(source: &str, node: Node<'_>) -> bool {
         return false;
     };
     let words = command_words(source, next);
-    executable_words(&words)
-        .is_some_and(|(words, _)| matches!(command_name(&words), Some("cat" | "dd" | "pv")))
+    executable_words(&words, FOLD_EXECUTABLE_CASE).is_some_and(|(words, _)| {
+        matches!(
+            command_name(&words, FOLD_EXECUTABLE_CASE).as_deref(),
+            Some("cat" | "dd" | "pv")
+        )
+    })
 }
 
 /// Visit redirects on the command and enclosing groups, but not those on a
@@ -445,10 +460,12 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
         return false;
     }
     let words = command_words(source, head);
-    let Some((words, indirect)) = executable_words(&words) else {
+    // Keep the exception exact: an uppercase launcher or consumer could be
+    // a different executable on a case-sensitive volume.
+    let Some((words, indirect)) = executable_words(&words, false) else {
         return false;
     };
-    if indirect || command_name(&words) != Some("head") {
+    if indirect || command_name(&words, false).as_deref() != Some("head") {
         return false;
     }
     // Allow at most 100 lines or 64 KiB, with a literal positive decimal
@@ -486,7 +503,31 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_synthetic_load;
+    use super::{executable_words, is_synthetic_load};
+
+    #[test]
+    fn executable_case_peels_mixed_case_load_guard_launchers() {
+        let words = ["/Tools/Env", "MODE=UP", "XARGS", "printf", "UP"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[3..].to_vec(), true)),
+        );
+        assert_eq!(
+            executable_words(&words, false),
+            Some((words.to_vec(), false))
+        );
+        // A mixed-case launcher's own options are read under the folded name.
+        let words = ["Caffeinate", "-i", "yes"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[2..].to_vec(), false)),
+        );
+        let words = ["STDBUF", "-o", "L", "yes"].map(|s| Some(s.to_string()));
+        assert_eq!(
+            executable_words(&words, true),
+            Some((words[3..].to_vec(), false)),
+        );
+    }
 
     #[test]
     fn synthetic_load_refuses_obvious_load_forms() {

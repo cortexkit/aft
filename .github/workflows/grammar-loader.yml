@@ -21,6 +21,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   default-build:
     runs-on: ubuntu-24.04

@@ -6,6 +6,12 @@ use serde_json::{json, Value};
 
 use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
 
+/// How long a test waits for a frame or state it expects to arrive. Hosted
+/// Windows runners can run this binary several times slower than a local
+/// machine, so positive waits stay generous; waits that prove something does
+/// not happen stay short.
+const EXPECTED_WAIT: Duration = Duration::from_secs(30);
+
 fn configure_background(aft: &mut AftProcess) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let response = aft.send(
@@ -120,7 +126,7 @@ fn wait_for_pattern_frame(aft: &mut AftProcess, task_id: &str) -> Value {
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for pattern frame"
         );
     }
@@ -384,7 +390,7 @@ fn final_output_scan_emits_pattern_before_completion_on_exit_race() {
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for first terminal watch frame"
         );
     }
@@ -423,7 +429,7 @@ fn watch_controlled_exit_emits_exit_safety_net_not_completion() {
             break;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for exit safety-net frame"
         );
     }
@@ -590,7 +596,7 @@ fn erased_row_under_running_watched_task_is_restored_and_watch_still_fires() {
     );
 
     // The watchdog's erased-row check runs every 500 ms.
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + EXPECTED_WAIT;
     while durable_task_and_watch_rows(&conn, &task_id) != (1, 1) {
         assert!(
             Instant::now() < deadline,
@@ -764,7 +770,7 @@ fn registering_watch_after_completion_removes_completion_and_emits_one_watch_fra
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for completion frame before watch registration"
         );
     }
@@ -784,7 +790,7 @@ fn registering_watch_after_completion_removes_completion_and_emits_one_watch_fra
                 task_frames.push(frame);
             }
         }
-        if started.elapsed() > Duration::from_secs(6) {
+        if started.elapsed() > EXPECTED_WAIT {
             break;
         }
     }

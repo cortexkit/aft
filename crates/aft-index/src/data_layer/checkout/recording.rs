@@ -14,6 +14,50 @@ fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// `base` with every change's record in place of the base's.
+pub(super) fn with_changes(
+    base: &CheckoutState,
+    changes: &BTreeMap<Vec<u8>, Change>,
+) -> CheckoutState {
+    let mut records = base
+        .paths()
+        .iter()
+        .filter(|record| !changes.contains_key(&record.path))
+        .cloned()
+        .collect::<Vec<_>>();
+    records.extend(changes.values().filter_map(|change| change.record.clone()));
+    CheckoutState::new(base.git.clone(), base.conversion, records)
+        .expect("base paths without the changed ones, plus the changed ones")
+        .with_root_of(base)
+}
+
+/// Paths whose member differs between two states of one checkout: added,
+/// removed, or changed in content, kind, mode or link target.
+pub(super) fn changed_members(before: &CheckoutState, after: &CheckoutState) -> Vec<Vec<u8>> {
+    let same = same_member;
+    let mut changed = BTreeSet::new();
+    for record in before.paths() {
+        match after.get(&record.path) {
+            Some(now) if same(record, now) => {}
+            _ => {
+                changed.insert(record.path.clone());
+            }
+        }
+    }
+    for record in after.paths() {
+        if before.get(&record.path).is_none() {
+            changed.insert(record.path.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
+/// Whether two records of one path describe the same member: the same
+/// content, kind, mode and link target, whatever their stat says.
+pub(super) fn same_member(a: &PathRecord, b: &PathRecord) -> bool {
+    a.kind == b.kind && a.content == b.content && a.mode == b.mode && a.link == b.link
+}
+
 impl Checkout {
     /// Gets the state to scan against, or queues the paths for the first publication.
     pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {

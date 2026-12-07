@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) const RUST_CHECK_RUNNING_LEAD: &str =
+    "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check ";
+
+/// True when `text` reports a running Rust check. The reason reads "still
+/// running" until a full check has finished in this checkout; after that it
+/// names the elapsed time and the last full check's duration instead.
+pub(super) fn names_running_rust_check(text: &str) -> bool {
+    text.split("diagnostics unknown: rust-analyzer @ .: cargo check ")
+        .skip(1)
+        .any(|rest| {
+            rest.starts_with("still running")
+                || (rest.starts_with("running for ")
+                    && rest.contains("; the last full check here took "))
+        })
+}
+
 pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u64) {
     let diagnostics = &response["summary"]["diagnostics"];
     assert_eq!(response["complete"], true, "{response:#}");

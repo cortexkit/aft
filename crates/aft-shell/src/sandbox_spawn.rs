@@ -5493,13 +5493,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
         let duplicate = unsafe { libc::dup(readable_fd.as_raw_fd()) };
         if duplicate < 0 {
             let error = std::io::Error::last_os_error();
+            let parent = parent.display();
             return Err(std::io::Error::new(
                 error.kind(),
-                format!(
-                    "failed to duplicate directory fd for {}: {}",
-                    parent.display(),
-                    error
-                ),
+                format!("failed to duplicate directory fd for {parent}: {error}"),
             ));
         }
         let directory = unsafe { libc::fdopendir(duplicate) };
@@ -5530,7 +5527,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
                         format!("failed while enumerating {}: {error}", parent.display()),
                     ));
                 }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                // Like std, use a byte offset because readdir entries may be unaligned.
+                let offset = std::mem::offset_of!(libc::dirent, d_name);
+                let name = unsafe { CStr::from_ptr(entry.cast::<u8>().add(offset).cast()) };
+                let name = name.to_bytes();
                 if name == b"." || name == b".." {
                     continue;
                 }
