@@ -1389,19 +1389,13 @@ impl LiveCheckout {
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
-        for (path, kept, dependencies) in
+        for (path, (encoded, dependencies)) in
             self.calls
-                .resolve_sites_checked(inputs, &self.resolved, &paths, guard)?
+                .resolve_sites_encoded(inputs, &self.resolved, &paths, guard)?
         {
             guard.file()?;
-            let file = self.resolved.get_mut(&path).ok_or_else(|| {
-                ManifestJoinError::Parse(format!("stored resolution of {path} could not be read"))
-            })?;
-            file.sites = kept;
-            file.site_dependencies = dependencies;
-            self.reverse
-                .sites
-                .set(&path, file.site_dependencies.clone());
+            self.resolved.set_encoded_sites(&path, encoded);
+            self.reverse.sites.set(&path, dependencies);
         }
         stats.sites_resolved = paths.len();
         stats.sites_ms = started.elapsed().as_secs_f64() * 1000.0;

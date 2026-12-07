@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::Tier1FileMemo;
-use crate::parser::{detect_language, LangId};
+use crate::parser::{detect_language, FileParser, LangId};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct MetricCounts {
@@ -43,7 +43,7 @@ struct FileMetric {
     path: PathBuf,
     language: &'static str,
     symbol_count: usize,
-    /// False when the parse cache had no current entry for this file.
+    /// False when no current symbol table could be obtained for the file.
     symbols_counted: bool,
     loc: usize,
 }
@@ -64,9 +64,16 @@ const TOP_FILES_LIMIT: usize = 20;
 static FILE_READS: super::read_counts::FileReadCounts = super::read_counts::FileReadCounts::new();
 
 pub fn run_metrics_scan(job: &crate::inspect::InspectJob) -> crate::inspect::InspectResult {
+    run_metrics_scan_until(job, None)
+}
+
+pub(crate) fn run_metrics_scan_until(
+    job: &crate::inspect::InspectJob,
+    deadline: Option<Instant>,
+) -> crate::inspect::InspectResult {
     #[cfg(debug_assertions)]
     wait_at_metrics_gate_for_debug(&job.project_root);
-    run_metrics_scan_with_memo(job, metrics_memo())
+    run_metrics_scan_with_memo(job, metrics_memo(), deadline)
 }
 
 #[cfg(debug_assertions)]
@@ -96,14 +103,24 @@ fn wait_at_metrics_gate_for_debug(project_root: &Path) {
 fn run_metrics_scan_with_memo(
     job: &crate::inspect::InspectJob,
     memo: &Tier1FileMemo<CachedFileMetric>,
+    deadline: Option<Instant>,
 ) -> crate::inspect::InspectResult {
     let started = Instant::now();
     memo.reserve_for_scan(job.scope_files.len());
     let progress = crate::tool_progress::FileProgress::current();
+    let generation = job.symbol_cache.read().ok().map(|cache| cache.generation());
     let cached_files = job
         .scope_files
         .par_iter()
         .map(|path| memo.get_or_insert_with(path, scan_file))
+        .map(|cached| {
+            let symbols = if cached.vanished || cached.skipped_reason.is_some() {
+                None
+            } else {
+                symbol_count(&cached.path, job, generation, deadline)
+            };
+            (cached, symbols)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();
@@ -116,7 +133,7 @@ fn run_metrics_scan_with_memo(
     let mut skipped_files = Vec::new();
     let per_file = cached_files
         .into_iter()
-        .filter_map(|cached| {
+        .filter_map(|(cached, symbol_count)| {
             if cached.vanished {
                 return None;
             }
@@ -124,7 +141,12 @@ fn run_metrics_scan_with_memo(
                 skipped_files.push((display_path(&job.project_root, &cached.path), reason));
                 return None;
             }
-            let symbol_count = cached_symbol_count(&cached.path, job);
+            if symbol_count.is_none() {
+                skipped_files.push((
+                    display_path(&job.project_root, &cached.path),
+                    "analysis did not finish".to_string(),
+                ));
+            }
             Some(FileMetric {
                 symbol_count: symbol_count.unwrap_or(0),
                 symbols_counted: symbol_count.is_some(),
@@ -135,6 +157,9 @@ fn run_metrics_scan_with_memo(
         })
         .collect::<Vec<_>>();
     let mut aggregate = aggregate_metrics(&job.project_root, &per_file);
+    if !skipped_files.is_empty() {
+        aggregate["symbols_complete"] = serde_json::Value::Bool(false);
+    }
     super::source_text::write_skipped_files(&mut aggregate, skipped_files, None);
     let success = crate::inspect::InspectScanSuccess {
         scanned_files: per_file.iter().map(|file| file.path.clone()).collect(),
@@ -219,13 +244,61 @@ fn read_file_bytes(path: &Path) -> MetricRead {
     }
 }
 
-/// Symbols come from the session's parse cache, so a file nobody has parsed
-/// yet has no count. `None` keeps that apart from a file with zero symbols.
-fn cached_symbol_count(path: &Path, job: &crate::inspect::InspectJob) -> Option<usize> {
+/// Prefer the session's outline table. On a miss, use the same extractor and
+/// keep each completed table so another request can pick up where this one left off.
+fn symbol_count(
+    path: &Path,
+    job: &crate::inspect::InspectJob,
+    generation: Option<u64>,
+    deadline: Option<Instant>,
+) -> Option<usize> {
     let metadata = fs::metadata(path).ok()?;
-    let mtime = metadata.modified().ok()?;
-    let cache = job.symbol_cache.read().ok()?;
-    cache.symbol_count_if_metadata_matches(path, mtime, metadata.len())
+    let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let count = job
+        .symbol_cache
+        .read()
+        .ok()?
+        .symbol_count_if_metadata_matches(path, mtime, metadata.len());
+    if let Some(count) = count {
+        return Some(count);
+    }
+    let dynamic = cfg!(feature = "wasm-grammars");
+    if crate::parser::language_for_extension(path).is_none()
+        && crate::parser::dynamic_language_for_extension(path, dynamic).is_none()
+    {
+        // Files without an outline grammar have no navigation symbols.
+        return Some(0);
+    }
+    let parse = || {
+        let _permit = super::source_text::source_scan_permit(metadata.len());
+        if aft_base::work_deadline::expired() {
+            return None;
+        }
+        FileParser::with_symbol_cache_generation(job.symbol_cache.clone(), Some(generation?))
+            .with_dynamic_languages(dynamic)
+            .count_symbols_with_reader(path, read_symbol_source)
+            .ok()
+    };
+    match deadline {
+        Some(deadline) => aft_base::work_deadline::run(deadline, parse).ok().flatten(),
+        None => parse(),
+    }
+}
+
+fn read_symbol_source(path: &Path) -> std::io::Result<String> {
+    use super::source_text::{read_source_bytes, SourceBytes};
+    use std::io::{Error, ErrorKind};
+
+    match read_source_bytes(path)? {
+        SourceBytes::Bytes(bytes) => {
+            String::from_utf8(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+        }
+        SourceBytes::TooLarge => Err(Error::new(
+            ErrorKind::InvalidData,
+            super::source_text::TOO_LARGE,
+        )),
+        SourceBytes::Vanished => Err(ErrorKind::NotFound.into()),
+    }
 }
 
 /// Same rule as `source_text::count_lines_bounded`: a trailing newline ends
@@ -265,8 +338,7 @@ fn aggregate_metrics(project_root: &Path, per_file: &[FileMetric]) -> serde_json
     serde_json::json!({
         "files": totals.file_count,
         "symbols": totals.symbol_count,
-        // `symbols` is a lower bound unless every counted file had a current
-        // parse-cache entry.
+        // `symbols` is a lower bound unless every file had a current table.
         "symbols_complete": symbols_counted_files == per_file.len(),
         "symbols_counted_files": symbols_counted_files,
         "loc": totals.loc,
@@ -551,12 +623,56 @@ mod tests {
         fs::write(&present, "fn present() {}\n").unwrap();
         let gone = project.path().join("gone.rs");
         let job = metrics_job(project.path(), vec![present.clone(), gone]);
-        let success = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default())
+        let success = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default(), None)
             .outcome
             .unwrap();
         assert_eq!(success.scanned_files, vec![present]);
         assert_eq!(success.aggregate["files"], 1);
         assert!(success.aggregate.get("skipped_files").is_none());
+    }
+
+    #[test]
+    fn metrics_expired_deadline_names_the_uncounted_file_until_retry() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let warm = root.join("warm.ts");
+        fs::write(&warm, "export function alpha() {}\n").unwrap();
+        let mut job = metrics_job(root, vec![warm]);
+        let memo = Tier1FileMemo::default();
+        let scan = |job: &InspectJob, deadline: Instant| {
+            run_metrics_scan_with_memo(job, &memo, Some(deadline))
+                .outcome
+                .unwrap()
+                .aggregate
+        };
+        let time_left = || Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(scan(&job, time_left())["symbols"], 1);
+
+        let cold = root.join("cold.ts");
+        fs::write(
+            &cold,
+            "export function beta() {}\nexport function gamma() {}\n",
+        )
+        .unwrap();
+        job.scope_files.push(cold);
+        let expired = scan(&job, Instant::now());
+        assert_eq!(expired["loc"], 3);
+        assert_eq!(expired["symbols"], 1);
+        assert_eq!(expired["symbols_counted_files"], 1);
+        assert_eq!(expired["symbols_complete"], false);
+        assert_eq!(expired["complete"], false);
+        assert_eq!(expired["skipped_files"][0]["file"], "cold.ts");
+        assert_eq!(
+            expired["skipped_files"][0]["reason"],
+            "analysis did not finish"
+        );
+
+        let retry = scan(&job, time_left());
+        assert_eq!(retry["symbols"], 3);
+        assert_eq!(retry["symbols_complete"], true);
+        assert!(retry.get("skipped_files").is_none());
+        // Even a scan without time to parse can now use both tables.
+        assert_eq!(scan(&job, Instant::now()), retry);
     }
 
     #[cfg(unix)]
@@ -572,7 +688,9 @@ mod tests {
         let job = metrics_job(project.path(), vec![readable.clone(), unreadable.clone()]);
         let memo = Tier1FileMemo::default();
 
-        let success = run_metrics_scan_with_memo(&job, &memo).outcome.unwrap();
+        let success = run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .unwrap();
         assert_eq!(success.scanned_files, vec![readable.clone()]);
         assert_eq!(success.aggregate["files"], 1);
         assert_eq!(success.aggregate["loc"], 1);
@@ -591,7 +709,9 @@ mod tests {
         // counts its lines.
         fs::remove_file(&unreadable).unwrap();
         fs::write(&unreadable, "a\nb\nc\n").unwrap();
-        let success = run_metrics_scan_with_memo(&job, &memo).outcome.unwrap();
+        let success = run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .unwrap();
         assert_eq!(success.aggregate["files"], 2);
         assert_eq!(success.aggregate["loc"], 4);
         assert!(success.aggregate.get("skipped_files").is_none());
@@ -613,9 +733,13 @@ mod tests {
         let job = metrics_job(project.path(), files);
         let memo = Tier1FileMemo::default();
 
-        assert!(run_metrics_scan_with_memo(&job, &memo).outcome.is_ok());
+        assert!(run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .is_ok());
         reset_file_read_count_for_debug(project.path());
-        assert!(run_metrics_scan_with_memo(&job, &memo).outcome.is_ok());
+        assert!(run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .is_ok());
 
         assert_eq!(
             file_read_count_for_debug(project.path()),

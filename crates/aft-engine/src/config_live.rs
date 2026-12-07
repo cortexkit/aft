@@ -25,6 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod schema;
+mod watch_sync;
+
+pub use watch_sync::start_post_ack_config_watches;
 
 use crate::watcher_filter::config_events::is_config_file_name;
 pub use crate::watcher_filter::config_events::{
@@ -96,8 +99,15 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
             .project_hold_active
             .store(false, Ordering::Release);
     }
-    ctx.begin_configure_ack_step("config_watches");
-    sync_config_watches(ctx);
+    if crate::semantic_admission::daemon_bind_scope().is_some() {
+        // The daemon schedules reconciliation only after writing the bind ack.
+        ctx.config_live()
+            .daemon_watches
+            .get_or_init(Default::default);
+    } else {
+        ctx.begin_configure_ack_step("config_watches");
+        sync_config_watches(ctx);
+    }
 }
 
 /// Per-root live reload state, owned by the root's `AppContext`.
@@ -105,8 +115,9 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
 pub struct ConfigLiveState {
     applied_bind_snapshot: AtomicU64,
     signal: Arc<ConfigReloadSignal>,
-    sources: parking_lot::Mutex<Option<ConfigSources>>,
+    sources: Arc<parking_lot::Mutex<Option<ConfigSources>>>,
     watches: parking_lot::Mutex<ContextWatches>,
+    daemon_watches: std::sync::OnceLock<watch_sync::DaemonWatchSync>,
     /// Whether the running project watcher covers `<root>/.cortexkit/`.
     project_watcher_sees_config: AtomicBool,
     /// The last reload error logged, so a file that stays broken is reported once.
@@ -150,6 +161,28 @@ impl ConfigLiveState {
     /// Whether a reload is due now (debounce elapsed).
     pub fn reload_due(&self) -> bool {
         self.signal.is_due()
+    }
+
+    #[doc(hidden)]
+    pub fn project_config_attach_check(&self) -> Option<impl FnOnce() + Send + 'static> {
+        self.daemon_watches.get().map(|_| self.attach_check(true))
+    }
+
+    fn attach_check(&self, project: bool) -> impl FnOnce() + Send + 'static {
+        let sources = Arc::clone(&self.sources);
+        let signal = self.signal();
+        move || {
+            let tier = sources.lock().as_ref().map(|sources| {
+                if project {
+                    sources.project.clone()
+                } else {
+                    sources.user.clone()
+                }
+            });
+            if let Some(tier) = tier {
+                check_config_tier(&tier, &signal);
+            }
+        }
     }
 
     pub fn sources(&self) -> Option<ConfigSources> {
@@ -209,16 +242,19 @@ impl ConfigLiveState {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn wait_for_watch_attachment(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let watches = self.watches.lock();
-        for watch in [watches.user.as_ref(), watches.project_fallback.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            let (attached, _) = watch
-                .attached
+        let attachments: Vec<_> = {
+            let watches = self.watches.lock();
+            [watches.user.as_ref(), watches.project_fallback.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|watch| (watch.file.clone(), Arc::clone(&watch.attached)))
+                .collect()
+        };
+        for (file, attachment) in attachments {
+            let (attached, _) = attachment
                 .1
                 .wait_timeout_while(
-                    watch.attached.0.lock().unwrap(),
+                    attachment.0.lock().unwrap(),
                     deadline.saturating_duration_since(Instant::now()),
                     |attached| !*attached,
                 )
@@ -226,7 +262,7 @@ impl ConfigLiveState {
             assert!(
                 *attached,
                 "config watch did not attach to {}",
-                watch.file.display()
+                file.display()
             );
         }
     }
@@ -241,6 +277,15 @@ pub fn sync_config_watches(ctx: &AppContext) {
     if config_watches_disabled(ctx) {
         return;
     }
+    if let Some(dispatch) = ctx.config_live().daemon_watches.get() {
+        let _ = dispatch.request(false);
+    } else {
+        sync_config_watches_now(ctx, false, false);
+    }
+}
+
+fn sync_config_watches_now(ctx: &AppContext, daemon: bool, catch_up: bool) {
+    let generation = ctx.configure_generation();
     let state = ctx.config_live();
     let Some(sources) = state.sources() else {
         return;
@@ -257,23 +302,59 @@ pub fn sync_config_watches(ctx: &AppContext) {
             .path
             .as_ref()
             .is_some_and(|path| config_path_is_symlink(path));
-    let mut watches = state.watches.lock();
-
     let wanted_user = sources
         .owns_user_watch
         .then_some(sources.user.path.clone())
         .flatten();
-    if watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref() {
-        watches.user = wanted_user.map(|path| {
-            ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters())
-        });
-    }
-
     let wanted_project = (!covered).then_some(sources.project.path.clone()).flatten();
-    if watches.project_fallback.as_ref().map(ConfigFileWatch::file) != wanted_project.as_deref() {
-        watches.project_fallback = wanted_project.map(|path| {
-            ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters())
-        });
+    let start = |path, project| {
+        let check =
+            daemon.then(|| Box::new(state.attach_check(project)) as Box<dyn FnOnce() + Send>);
+        ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters(), check)
+    };
+    if !daemon {
+        let mut watches = state.watches.lock();
+        if watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref() {
+            watches.user = wanted_user.map(|path| start(path, false));
+        }
+        if watches.project_fallback.as_ref().map(ConfigFileWatch::file) != wanted_project.as_deref()
+        {
+            watches.project_fallback = wanted_project.map(|path| start(path, true));
+        }
+        return;
+    }
+    let (replace_user, replace_project) = {
+        let watches = state.watches.lock();
+        (
+            watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref(),
+            watches.project_fallback.as_ref().map(ConfigFileWatch::file)
+                != wanted_project.as_deref(),
+        )
+    };
+    // Neither the watch slots nor the lifecycle gate may be held while the OS
+    // starts threads. A concurrent unbind must be able to take the old handles.
+    let user = replace_user.then(|| wanted_user.map(|path| start(path, false)));
+    let project = replace_project.then(|| wanted_project.map(|path| start(path, true)));
+    let check_user = sources.owns_user_watch && !matches!(&user, Some(Some(_)));
+    let check_project = !matches!(&project, Some(Some(_)));
+    let installed = ctx.run_if_subc_bound_generation(generation, || {
+        let mut watches = state.watches.lock();
+        if let Some(user) = user {
+            watches.user = user;
+        }
+        if let Some(project) = project {
+            watches.project_fallback = project;
+        }
+    });
+    if catch_up && installed.is_some() {
+        // Existing watches may not have seen an edit between the bind's file
+        // read and publication. New watches check when they attach instead.
+        if check_user {
+            check_config_tier(&sources.user, &state.signal);
+        }
+        if check_project {
+            check_config_tier(&sources.project, &state.signal);
+        }
     }
 }
 
@@ -366,6 +447,12 @@ fn read_tier(recorded: &TierSource) -> TierRead {
             }
         }
         Err(error) => TierRead::Error(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
+fn check_config_tier(recorded: &TierSource, signal: &ConfigReloadSignal) {
+    if !matches!(read_tier(recorded), TierRead::Use(current) if &current == recorded) {
+        signal.request_now();
     }
 }
 
@@ -1252,21 +1339,23 @@ impl ConfigFileWatch {
     /// Watch `file` and call `on_change` for each relevant event.
     pub fn start_with(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
-        Self::start_with_counters(file, on_change, counters)
+        Self::start_with_counters(file, on_change, counters, None)
     }
 
     fn start_for_root(
         file: PathBuf,
         signal: Arc<ConfigReloadSignal>,
         counters: Arc<crate::context::WatcherCounters>,
+        catch_up: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
-        Self::start_with_counters(file, Arc::new(move || signal.request()), counters)
+        Self::start_with_counters(file, Arc::new(move || signal.request()), counters, catch_up)
     }
 
     fn start_with_counters(
         file: PathBuf,
         on_change: Arc<dyn Fn() + Send + Sync>,
         counters: Arc<crate::context::WatcherCounters>,
+        catch_up: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
@@ -1285,6 +1374,7 @@ impl ConfigFileWatch {
                     on_change,
                     thread_shutdown,
                     counters,
+                    catch_up,
                     #[cfg(any(test, feature = "test-support"))]
                     thread_attached,
                     #[cfg(any(test, feature = "test-support"))]
@@ -1527,6 +1617,7 @@ fn run_config_file_watch(
     on_change: Arc<dyn Fn() + Send + Sync>,
     shutdown: Arc<AtomicBool>,
     counters: Arc<crate::context::WatcherCounters>,
+    catch_up: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(any(test, feature = "test-support"))] attached: Arc<(
         std::sync::Mutex<bool>,
         std::sync::Condvar,
@@ -1565,6 +1656,13 @@ fn run_config_file_watch(
     let mut target = None;
     if refresh_config_target_watch(&file, &mut target, &attachment, &tx, &counters, true) {
         on_change();
+    }
+    if let Some(check) = catch_up {
+        // A watch cannot report edits made before native registration. The
+        // attachment check compares the current file with the applied text.
+        if !shutdown.load(Ordering::Acquire) {
+            check();
+        }
     }
     let mut next_target_check = Instant::now() + CONFIG_TARGET_RECHECK;
     #[cfg(any(test, feature = "test-support"))]

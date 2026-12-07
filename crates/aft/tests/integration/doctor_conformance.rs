@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -127,5 +127,22 @@ fn doctor_documents_map_existing_checks_and_preserve_wire_framing() {
     assert_eq!(
         manifest.stdout,
         include_bytes!("../../doctor-manifest.json")
+    );
+}
+
+#[test]
+fn doctor_conformance_reports_unwritable_stdout() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let read_only = fs::File::open(file.path()).unwrap();
+    let output = Command::new(aft_binary::source_binary())
+        .args(["doctor", "manifest"])
+        .stdout(Stdio::from(read_only))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        output.stderr,
+        b"aft doctor: could not validate the manifest or produce output\n"
     );
 }

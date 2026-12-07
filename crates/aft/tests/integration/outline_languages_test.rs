@@ -1,4 +1,4 @@
-use super::helpers::AftProcess;
+use super::helpers::{user_config, AftProcess};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,7 +89,33 @@ fn h_header_plain_c_outline_is_byte_identical_to_c() {
     let header = write_file(dir.path(), "plain.h", source);
     let c_file = write_file(dir.path(), "plain.c", source);
     let mut aft = AftProcess::spawn();
-    assert_eq!(aft.configure(dir.path())["success"], true);
+    // Disable the status bar: its separator shares the outline body's final newline.
+    aft.opt_into_status_bar();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "cfg", "command": "configure", "harness": "opencode",
+            "project_root": dir.path(),
+            "config": user_config(json!({
+                "inspect": {"categories": {"diagnostics": false, "todos": false}},
+            })),
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured:#}");
+    let status = send(
+        &mut aft,
+        json!({"id": "outline-status", "command": "status"}),
+    );
+    let disabled = status["status_bar_values"]["disabled_categories"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing disabled categories: {status:#}"));
+    for category in ["diagnostics", "todos"] {
+        assert!(
+            disabled.iter().any(|value| value == category),
+            "{category} should be disabled: {status:#}"
+        );
+    }
+
     // The .c path always uses the original C grammar and symbol extractor.
     let original = outline_text(&mut aft, &c_file).replace("plain.c", "plain.h");
     assert_eq!(
