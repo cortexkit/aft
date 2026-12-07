@@ -92,6 +92,12 @@ impl Shell {
         transcript
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn deny_read(&self, path: PathBuf) {
+        self.ctx
+            .update_config(|config| config.sandbox.read_deny.push(path));
+    }
+
     pub(super) fn run_task(
         &self,
         mode: SandboxMode,
