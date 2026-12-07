@@ -114,14 +114,14 @@ def check_pr_commits(base: str, pr: dict, also_known: tuple[str, ...] = ()) -> i
                          email_exempt=lambda sha: own_fork_commit(pr, sha, lookup_authors))
 
 
-def train_member_heads(base: str, head: str) -> dict[str, str]:
+def train_members(base: str, head: str) -> dict[str, tuple[str, str]]:
     merges = []
     for record in git("rev-list", "--first-parent", "--parents", head).splitlines():
         sha, *parents = record.split()
         if sha == base:
             break
         if len(parents) == 2:
-            merges.append(parents)
+            merges.append((sha, *parents))
     else:
         # Without a first-parent path back to main, the merge sequence cannot
         # identify which PRs were added to the train.
@@ -131,27 +131,46 @@ def train_member_heads(base: str, head: str) -> dict[str, str]:
     # a previous train member or made directly on the train are already in
     # the first parent's history, even if a later PR also contains them.
     members = {}
-    for previous, member_head in merges:
-        members.update(dict.fromkeys(commits_between(previous, member_head), member_head))
+    for merge, previous, member_head in merges:
+        members.update(dict.fromkeys(commits_between(previous, member_head), (merge, member_head)))
     return members
 
 
+def recorded_train_pr(merge: str) -> int | None:
+    message = git("show", "-s", "--format=%B", merge)
+    trailers = git("interpret-trailers", "--parse", input=message).splitlines()
+    records = [line.partition(":")[2].strip() for line in trailers
+               if line.partition(":")[0].lower() == "train-pr"]
+    if not records:
+        return None
+    if len(records) != 1 or re.fullmatch(r"[1-9][0-9]*", records[0]) is None:
+        raise ValueError("invalid Train-PR trailer")
+    return int(records[0])
+
+
 def check_train_commits(base: str, head: str, branch: str, repository: str) -> int:
-    member_heads = cache(train_member_heads)
+    lookup_members = cache(train_members)
     lookup_authors = cache(pr_commit_authors)
 
     @cache
-    def matching_prs(member_head: str) -> list[dict]:
+    def matching_prs(merge: str, member_head: str) -> list[dict]:
         queue = import_module("merge-queue-search")
+        number = recorded_train_pr(merge)
+        if number is not None:
+            # The base repository's commit lookup can omit fork PRs. When the
+            # merge names a PR, verify it without falling back to another PR.
+            pr = queue.lookup_queue_ref_pr(repository, number)
+            return [pr] if pr.get("number") == number and queue.is_member_pr(pr, repository, member_head) else []
         return [pr for pr in queue.lookup_member_prs(repository, member_head)
                 if queue.is_member_pr(pr, repository, member_head)]
 
     def email_exempt(sha: str) -> bool:
-        member_head = member_heads(base, head).get(sha)
-        if member_head is None:
+        member = lookup_members(base, head).get(sha)
+        if member is None:
             return False
+        merge, member_head = member
         try:
-            prs = matching_prs(member_head)
+            prs = matching_prs(merge, member_head)
         except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             # GitHub errors may include response data; only log local SHAs.
             raise ValueError(f"{sha}: GitHub train PR lookup failed for merged head {member_head}") from None
