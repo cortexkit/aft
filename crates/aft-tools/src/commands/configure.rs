@@ -9368,11 +9368,6 @@ mod tests {
         std::os::unix::fs::symlink(src, dst).unwrap();
     }
 
-    #[cfg(windows)]
-    fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::windows::fs::symlink_dir(src, dst).unwrap();
-    }
-
     #[test]
     fn validate_storage_dir_requires_absolute_paths() {
         assert!(validate_storage_dir("relative/cache").is_err());
