@@ -105,6 +105,23 @@ fn review_ten_launcher_before_dash_word_is_unreadable() {
     }
 }
 
+/// The grammar also drops a lone `-` before a redirect. As a launcher's
+/// command or as the program itself it names a program `-` the scan never
+/// sees.
+#[test]
+fn review_ten_dash_program_before_a_redirect_is_unreadable() {
+    for line in [
+        "PATH=.:$PATH; nohup - <<EOF\nx\nEOF",
+        "nohup - <<EOF\nx\nEOF",
+        "true; - <<EOF\nx\nEOF",
+        "- <<EOF\nx\nEOF",
+        "nohup - < /dev/null",
+        "ls; - x=1 <<EOF\nx\nEOF",
+    ] {
+        assert!(unreadable(line), "{line:?}");
+    }
+}
+
 /// The `time` keyword takes only the exact word `-p`; any other word that
 /// starts with `-` is the program it runs.
 #[test]
