@@ -333,6 +333,61 @@ class BunSetupWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", second, "a failed retry must fail the job")
 
 
+class ReleaseMacMiniWindowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
+
+    def test_scheduled_gate_samples_utc_once_and_reports_skipped_checks(self) -> None:
+        gate = self.jobs["mac-mini-window"]
+        self.assertNotIn("if", gate)
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertNotIn("needs", gate)
+        self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
+        script = next(step["run"] for step in gate["steps"] if step.get("id") == "window")
+        fake_date = '''date() {
+  printf '%s\\n' "$*" >> "$DATE_CALLS"
+  printf '%s\\n' "$STARTED_AT"
+}
+'''
+        cases = [
+            ("schedule", "00:59", "false"),
+            ("schedule", "01:00", "true"),
+            ("schedule", "05:59", "true"),
+            ("schedule", "06:00", "false"),
+            ("schedule", "19:34", "false"),
+            ("push", "19:34", "true"),
+            ("workflow_dispatch", "19:34", "true"),
+        ]
+        for event, timestamp, expected in cases:
+            with self.subTest(event=event, timestamp=timestamp), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output, summary, calls = (root / name for name in ("output", "summary", "calls"))
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp, DATE_CALLS=str(calls),
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_date + script], env=env, check=True)
+                if event == "schedule":
+                    self.assertEqual(calls.read_text().splitlines(), ["-u +%H:%M"])
+                else:
+                    self.assertFalse(calls.exists())
+                self.assertEqual(output.read_text(), f"allowed={expected}\n")
+                if expected == "true":
+                    self.assertFalse(summary.exists())
+                else:
+                    line, = summary.read_text().splitlines()
+                    self.assertTrue(line.startswith(
+                        f"Mac mini builds skipped: scheduled run started at {timestamp}Z, outside 01:00-06:00 UTC."
+                    ))
+                    self.assertIn("macOS E2E and the full packaging rehearsal", line)
+
+    def test_both_mac_mini_builds_need_the_window_result(self) -> None:
+        for name in ("build-darwin-arm64", "build-darwin-x64"):
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(job["needs"], "mac-mini-window")
+                self.assertEqual(job["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+
+
 class ReleaseNarliWindowTests(unittest.TestCase):
     def setUp(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
