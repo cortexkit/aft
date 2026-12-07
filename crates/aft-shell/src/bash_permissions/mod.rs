@@ -13,6 +13,8 @@ pub(crate) mod writes;
 
 #[cfg(test)]
 mod arithmetic_review_tests;
+#[cfg(test)]
+mod comparison_word_tests;
 mod executable_case;
 mod heredoc;
 mod heredoc_args;
