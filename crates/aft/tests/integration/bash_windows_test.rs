@@ -43,7 +43,7 @@ fn windows_bash_prefers_git_bash_for_posix_pipe() {
     let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
 
     let frames = aft.send_until(
-        r#"{"id":"win-pipe","method":"bash","params":{"command":"printf '%s\\n' hello | grep -Fx hello"}}"#,
+        r#"{"id":"win-pipe","method":"bash","params":{"command":"[[ -n ${BASH_VERSION:-} ]] && printf '%s\\n' hello | grep -Fx hello"}}"#,
         |value| value["id"] == "win-pipe",
     );
 
