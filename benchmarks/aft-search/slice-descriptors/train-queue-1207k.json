@@ -1,0 +1,27 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-index/tests/fixtures/synapse/models-list-default-v1",
+    "crates/aft/tests/fixtures/tool_provider_catalog.json",
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "slices": [
+    "pin/sqlite-checkpoint-fullfsync",
+    "pin/gh-read-final-refusal",
+    "pin/gh-connector-home-retry",
+    "pin/bash-kill-reader-lane",
+    "pin/bash-profile-pin-lock",
+    "pin/health-rollup-cost",
+    "pin/synapse-search-defaults",
+    "pin/remove-aft-import",
+    "pin/capability-guides",
+    "pin/params-direct",
+    "pin/cache-prune-grace",
+    "pin/scope-tasks-walk-deadline-test",
+    "pin/train-fork-landing"
+  ],
+  "note": "Train of #1707; strictest member class, from #1707."
+}
