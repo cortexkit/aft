@@ -452,10 +452,14 @@ dependencies = [
  "chrono",
  "dirs",
  "filetime",
+ "getrandom 0.3.4",
+ "libc",
+ "log",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
