@@ -742,9 +742,20 @@ fn scanner_keeps_native_program_lookup_case_and_canonicalizes_rule_heads() {
             asks.iter().all(|ask| !ask.unreadable),
             "{command}: {asks:?}"
         );
+        // On a case-insensitive host the folded rule head may share an ask
+        // with the other spellings of the same command; the bridge groups
+        // plain bash asks into one host request either way.
         assert_eq!(
-            asks.iter().any(|ask| ask.patterns == [pattern]),
+            asks.iter()
+                .any(|ask| ask.patterns.iter().any(|p| p == pattern)),
             fold,
+            "{command}: {asks:?}"
+        );
+        // The host also checks the spelling as written, so a deny rule that
+        // matches only that spelling still applies.
+        assert!(
+            asks.iter()
+                .any(|ask| ask.patterns.iter().any(|p| p == command)),
             "{command}: {asks:?}"
         );
     }
