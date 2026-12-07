@@ -2967,16 +2967,17 @@ fn handle_configure_inner(
         }
     };
     ctx.begin_configure_ack_step("tier_merge");
+    use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let config_diagnostics = if recovery {
         crate::config_resolve::ResolveDiagnostics::default()
     } else {
-        use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
-        let connection = ctx.app().subc_connection_file();
         resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             Some(&harness),
             &mut next_config,
-            ConfigMode::from_daemon_connection(connection.as_deref()),
+            mode,
         )
     };
     let config_dropped_keys = config_diagnostics.dropped;
@@ -3009,6 +3010,7 @@ fn handle_configure_inner(
             _ => crate::config::UserFormatting::resolve(
                 tiers.iter().find(|tier| tier.tier == "user"),
                 Some(&harness),
+                mode,
             ),
         };
         let sources = if let Some(snapshot) = bind_config.as_ref() {

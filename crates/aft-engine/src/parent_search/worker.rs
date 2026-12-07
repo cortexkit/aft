@@ -49,6 +49,7 @@ pub(super) fn run(weak: Weak<ParentSession>) {
         }
         let paused = session.paused.load(Ordering::SeqCst);
         if !paused {
+            start_semantic(&session);
             let now = Instant::now();
             if now >= next_pointer_check {
                 refresh_publications(&session);
@@ -102,9 +103,7 @@ fn discover(session: &Arc<ParentSession>) -> bool {
 /// The first round after discovery: the query model, then each child's
 /// inspect results.
 fn initial_load(session: &ParentSession) {
-    if session.planes.semantic {
-        start_semantic(session);
-    }
+    start_semantic(session);
     for child in session.children() {
         if session.stopped() {
             return;
@@ -149,24 +148,38 @@ fn refresh_inspect(session: &ParentSession, child: &Child) {
 }
 
 fn start_semantic(session: &ParentSession) {
-    let config = &session.semantic_config;
+    let embedding = session.embedding();
+    if matches!(embedding.semantic(), Plane::Loading) {
+        let semantic = open_semantic(session.root(), &embedding.config, None);
+        *write(&embedding.semantic) = semantic;
+    }
+}
+
+pub(super) fn open_semantic(
+    root: &std::path::Path,
+    config: &crate::config::SemanticBackendConfig,
+    fingerprint: Option<&crate::semantic_index::SemanticIndexFingerprint>,
+) -> Plane<ParentSemantic> {
     let started = (|| -> Result<ParentSemantic, String> {
         let mut model = crate::semantic_index::EmbeddingModel::from_config(config)?;
-        let fingerprint = model.fingerprint(config)?;
+        let fingerprint = match fingerprint {
+            Some(fingerprint) => fingerprint.clone(),
+            None => model.fingerprint(config)?,
+        };
         Ok(ParentSemantic {
             model: std::sync::Mutex::new(Some(model)),
             fingerprint,
         })
     })();
-    *write(&session.semantic) = match started {
+    match started {
         Ok(semantic) => Plane::Ready(Arc::new(semantic)),
         Err(error) => {
             crate::slog_warn!(
                 "parent folder embedding model unavailable root={} error={}",
-                session.root.display(),
+                root.display(),
                 error
             );
             Plane::Gap(format!("embedding model unavailable: {error}"))
         }
-    };
+    }
 }

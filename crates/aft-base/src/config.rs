@@ -967,13 +967,17 @@ impl UserFormatting {
     pub fn resolve(
         user: Option<&crate::config_resolve::ConfigTier>,
         harness: Option<&crate::harness::Harness>,
+        mode: crate::config_resolve::ConfigMode<'_>,
     ) -> Self {
         let Some(user) = user else {
             return Self::default();
         };
-        let config =
-            crate::config_resolve::resolve_config_for_harness(std::slice::from_ref(user), harness)
-                .config;
+        let config = crate::config_resolve::resolve_config_for_mode(
+            std::slice::from_ref(user),
+            harness,
+            mode,
+        )
+        .config;
         Self {
             format_on_edit: config.format_on_edit,
             formatter: config.formatter,

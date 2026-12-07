@@ -131,6 +131,15 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
 }
 
 #[test]
+fn config_settings_provider_api_keys_apply_live() {
+    let declaration = settings_declaration();
+    for path in ["/semantic/api_key", "/search/rerank/api_key"] {
+        let schema_path = format!("{}/x-ck-apply", path.replace('/', "/properties/"));
+        assert_eq!(declaration.pointer(&schema_path), Some(&json!("live")));
+    }
+}
+
+#[test]
 fn config_settings_editor_keeps_plugin_preferences() {
     let editor = editor_schema();
     for path in PLUGIN_ONLY_KEYS.iter().copied().chain([
