@@ -1,14 +1,13 @@
-use crate::config_resolve::resolve_config;
+use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
 use serde_json::{json, Value};
 
 /// Project runtime defaults into the file's spelling. Null means there is no
 /// default of the declared type. The compatibility keys that only the plugins
 /// consume use the plugins' defaults.
 pub(super) fn values() -> Value {
-    let config = resolve_config(&[]).config;
+    let config = resolve_config_for_mode(&[], None, ConfigMode::Subc(None)).config;
     let mut semantic = json!(config.semantic);
-    // The Rust resolver supplies the local model when omitted. Synapse needs
-    // an explicit choice, so leave the model unset in the effective view.
+    // Let the selected backend choose its model when the setting is absent.
     semantic.as_object_mut().unwrap().remove("model");
     let mut bash = json!(config.bash);
     for (key, value) in [

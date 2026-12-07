@@ -95,6 +95,11 @@ impl DataMeaning {
         (self.snapshot.chunks() > 0).then(|| self.snapshot.dimensions())
     }
 
+    #[doc(hidden)]
+    pub fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
+        self.snapshot.synapse_default_pin()
+    }
+
     /// The summary today's index gives for chunks the embedder refused, in
     /// the same words, with how many there are and why; `None` when the
     /// embedder refused none.

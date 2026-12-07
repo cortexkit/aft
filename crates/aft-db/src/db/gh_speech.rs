@@ -93,6 +93,10 @@ pub fn connect_with_busy_timeout(
     conn.close_in_background();
     conn.busy_timeout(timeout)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
+    // macOS fsync can leave data in the drive cache. Use F_FULLFSYNC so
+    // commits granting or revoking permission to speak survive power loss.
+    #[cfg(target_os = "macos")]
+    conn.pragma_update(None, "fullfsync", true)?;
     Ok(conn)
 }
 

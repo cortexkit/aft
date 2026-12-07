@@ -138,7 +138,7 @@ const fn bash_setting(
 /// The bash companions (`bash_status`, `bash_write`, `bash_watch`,
 /// `bash_kill`) are not rows: they follow the `bash` row, and setup never
 /// writes them to `disabled_tools`. Existing entries naming them are kept.
-pub const CATALOG: [CatalogEntry; 27] = [
+pub const CATALOG: [CatalogEntry; 26] = [
     tool(
         "aft_search",
         SEARCH,
@@ -233,14 +233,6 @@ pub const CATALOG: [CatalogEntry; 27] = [
         12,
         "apply_patch",
         "AFT takes over the host apply_patch tool.",
-        &[],
-    ),
-    tool(
-        "aft_import",
-        EDITING,
-        13,
-        "aft_import",
-        "Language-aware import add/remove/organize.",
         &[],
     ),
     tool(
