@@ -47,7 +47,7 @@ export function isPiWorkerSession(
 
 /**
  * Whether extension load should skip its eager work (warmup bridge, ONNX
- * Runtime preparation, LSP auto-install) and start the bridge on the first
+ * Runtime preparation) and start the bridge on the first
  * AFT tool call instead.
  *
  * Only a delegated child skips. Those children are short-lived and mostly
