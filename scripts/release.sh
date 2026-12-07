@@ -285,18 +285,21 @@ if [[ -f "$gate_script" ]]; then
 fi
 
 # The test suites run in CI, not here. A release needs a completed, successful
-# Tests run (Linux, macOS and Windows, unit and end-to-end) on exactly this
-# commit. Re-running them on a developer machine added no coverage, and on a
-# busy Mac it failed on timing-sensitive tests that pass in CI.
+# Tests run (Linux, macOS and Windows, unit and end-to-end) on the main commit
+# it starts from. Re-running them on a developer machine added no coverage, and
+# on a busy Mac it failed on timing-sensitive tests that pass in CI. The check
+# reads the saved release base rather than HEAD: a resumed preparation can sit
+# on a version-bump commit that never reached GitHub, and the release PR's own
+# CI and the exact-SHA gate before tagging cover that commit.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/operator-gh.sh" || exit 1
-head_sha=$(git rev-parse HEAD)
-ci_ok=$("$OPERATOR_GH" run list --commit "$head_sha" --workflow Tests --json status,conclusion \
+base_sha=$(python3 "$RELEASE_QUEUE" base "$VERSION") || exit 1
+ci_ok=$("$OPERATOR_GH" run list --commit "$base_sha" --workflow Tests --json status,conclusion \
   --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo 0)
 if [ "${ci_ok:-0}" -ge 1 ]; then
-  echo "  CI is green on $head_sha"
+  echo "  CI is green on the release base $base_sha"
 else
-  echo "Error: no completed successful Tests run found for $head_sha"
-  echo "  ↳ push the commit, let CI finish green, then retry."
+  echo "Error: no completed successful Tests run found for the release base $base_sha"
+  echo "  ↳ let main's CI finish green on that commit, then retry."
   exit 1
 fi
 
