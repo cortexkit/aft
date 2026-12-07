@@ -253,11 +253,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
       const sessionID = "e2e-session";
       const bridge = pool.getBridge(h.tempDir);
-      const alreadyFinishedTaskId = await spawnBackground(
-        h,
-        bash,
-        "sleep 2; printf older-promote",
-      );
+      const alreadyFinishedTaskId = await spawnBackground(h, bash, "sleep 2; printf older-promote");
       expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
       await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
 
