@@ -137,6 +137,11 @@ def train_members(base: str, head: str) -> dict[str, tuple[str, str]]:
 
 
 def recorded_train_pr(merge: str) -> int | None:
+    # A train merge names the PR it adds with a `Train-PR: <number>` trailer.
+    # The maintainers' train-assembly script writes it on every member merge;
+    # by hand, merge with `git merge --no-ff -m "Merge PR #N" -m "Train-PR: N"`.
+    # Without it, members are found through the commit-to-PR lookup, which
+    # misses fork PRs.
     message = git("show", "-s", "--format=%B", merge)
     trailers = git("interpret-trailers", "--parse", input=message).splitlines()
     records = [line.partition(":")[2].strip() for line in trailers
