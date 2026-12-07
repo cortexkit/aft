@@ -302,6 +302,7 @@ fn build_remote(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String>
         endpoint,
         model.clone(),
         config.api_key_env.clone(),
+        config.api_key.as_ref(),
         None,
     )
     .map_err(|error| error.skip_reason())?;

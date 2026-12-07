@@ -628,10 +628,16 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
+        mac_mini_builds = {"build-darwin-arm64", "build-darwin-x64"}
+        self.assertTrue(mac_mini_builds <= required)
+        self.assertEqual(self.jobs["e2e-darwin-arm64"]["needs"], "build-darwin-arm64")
         for name in required:
             with self.subTest(job=name):
-                self.assertNotIn("if", self.jobs[name])
-                self.assertNotIn("continue-on-error", self.jobs[name])
+                job = self.jobs[name]
+                if name not in mac_mini_builds:
+                    self.assertNotIn("if", job)
+                    self.assertNotIn("mac-mini-window", job.get("needs", ()))
+                self.assertNotIn("continue-on-error", job)
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
 

@@ -11,6 +11,24 @@ pub(super) struct WatcherGap {
 }
 
 impl App {
+    /// Create the shared process `App` handle required by the actor split.
+    pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
+        Arc::new(Self::new(provider_factory))
+    }
+
+    pub fn default_shared() -> Arc<Self> {
+        Self::shared(default_language_provider_factory)
+    }
+
+    pub fn create_provider(&self) -> Box<dyn LanguageProvider> {
+        (self.provider_factory)()
+    }
+
+    #[doc(hidden)]
+    pub fn install_provider_vault(&self, vault: aft_base::provider_vault::ProviderVault) {
+        let _ = self.provider_vault.set(vault);
+    }
+
     #[doc(hidden)]
     pub fn set_subc_connection_file(&self, path: PathBuf) {
         *self.subc_connection_file.write() = Some(path);

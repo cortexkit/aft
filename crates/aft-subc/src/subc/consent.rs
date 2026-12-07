@@ -315,16 +315,22 @@ impl Drop for TestTransportGuard {
 }
 
 /// Install the production transport for this process's daemon connection.
-pub(super) fn install_subc_transport(connection_file: &Path) {
+pub(super) fn install_subc_transport(connection_file: &Path, app: &aft_engine::context::App) {
     crate::secret::transport::install_connection_file(connection_file);
-    let transport: Arc<dyn ConsentTransport> = Arc::new(SharedSubcConsent(Arc::new(
-        SubcConsentTransport::new(connection_file.to_path_buf()),
-    )));
+    let daemon = Arc::new(SubcConsentTransport::new(connection_file.to_path_buf()));
+    app.install_provider_vault(aft_base::provider_vault::ProviderVault::new(
+        Arc::new(provider_vault::ClaustrumSource::new(Arc::clone(&daemon))),
+        tokio::runtime::Handle::current(),
+    ));
+    let transport: Arc<dyn ConsentTransport> = Arc::new(SharedSubcConsent(daemon));
     *TRANSPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&transport));
     super::secret_consent::install_subc_transport(transport);
 }
+
+#[path = "consent/provider_vault.rs"]
+mod provider_vault;
 
 /// Replace the test transport while holding `CONSENT_TEST_LOCK`. The module
 /// loop's production install never overrides it.

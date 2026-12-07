@@ -258,6 +258,8 @@ pub fn read_local_cortexkit_config_tiers_for_harness(
 /// differ per route) cannot shape it. A config the resolver rejects yields the
 /// default list, the same one a missing file gives.
 pub fn catalog_disabled_tools(user_config_path: Option<&Path>) -> Vec<String> {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+
     let tiers: Vec<ConfigTier> = user_config_path
         .and_then(|path| {
             migrate_user_file(path);
@@ -272,7 +274,7 @@ pub fn catalog_disabled_tools(user_config_path: Option<&Path>) -> Vec<String> {
         })
         .into_iter()
         .collect();
-    let resolved = crate::config_resolve::resolve_config(&tiers);
+    let resolved = resolve_config_for_mode(&tiers, None, ConfigMode::Subc(None));
     if !resolved.errors.is_empty() {
         log::warn!(
             "subc catalog: user config rejected ({}); filtering by the default disabled_tools",

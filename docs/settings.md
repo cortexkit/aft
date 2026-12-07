@@ -220,7 +220,7 @@ Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytes
 
 ## bash.background
 
-Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 8s) regardless of this flag. Applies to sessions that start after the change.
+Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 15s) regardless of this flag. Applies to sessions that start after the change.
 
 ## bash.host_fallback
 
@@ -362,9 +362,13 @@ Model identifier passed to the backend. Omit it to use Synapse's default embeddi
 
 Base URL of the backend API endpoint. Required for openai_compatible. Default for ollama: http://localhost:11434.
 
+## semantic.api_key
+
+Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
+
 ## semantic.api_key_env
 
-Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Project-scoped configs cannot set this field — only user-scoped configs can.
+Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Standalone mode only. Project-scoped configs cannot set this field — only user-scoped configs can.
 
 ## semantic.timeout_ms
 
@@ -406,9 +410,13 @@ Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-
 
 Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ for a TEI server. User config only.
 
+## search.rerank.api_key
+
+Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
+
 ## search.rerank.api_key_env
 
-Environment variable holding the remote rerank endpoint's API key. User config only.
+Environment variable holding the remote rerank endpoint's API key. Standalone mode only. User config only.
 
 ## search.rerank.top_n
 
@@ -452,7 +460,7 @@ Offer bash's runon argument, which runs a command line on the remote Linux build
 
 ## remote_exec.default_demand
 
-The runner demand a runon call without specifics runs under (today only "linux"). Never makes a call remote by itself. User-scoped only.
+Choose the remote build runner ("linux", "windows" or "macos") and its options when a `bash` call requests a remote run with an empty `runon` argument. Omitting `runon` does not use this default. User settings only.
 
 ## harnesses
 
