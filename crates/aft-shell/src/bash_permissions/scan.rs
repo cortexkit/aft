@@ -322,6 +322,7 @@ fn scan_at_depth(
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
+    let mut unreadable_head = false;
     for node in command_nodes {
         let mut parts = command_parts(command, node);
         let recovered = heredoc_args.get(&node);
@@ -397,6 +398,13 @@ fn scan_at_depth(
         }
 
         unknown_cwd |= initially_known_cwd && scan_cwd.is_none();
+        // macOS and Windows match names with Unicode case folding, so a
+        // non-ASCII name such as `ſh` can run `sh`. Which program it runs
+        // can't be told from the spelling, so the line is unreadable. The
+        // command's redirects and the line's other commands keep their own
+        // asks, so folder and deny rules still match them.
+        let non_ascii_head = fold_executable_case && !basename(decoded).is_ascii();
+        unreadable_head |= non_ascii_head;
         if let Some(project_root) = local_project {
             if FILE_COMMANDS.contains(&head) {
                 let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
@@ -460,6 +468,10 @@ fn scan_at_depth(
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
         // command starting with `echo` bypass deny rules.
+        if non_ascii_head {
+            // The unreadable ask added below stands for this command.
+            continue;
+        }
         let mut patterns = if recovered.is_some() {
             // The heredoc is not an argument. Use the recovered argv instead.
             let raw_head = super::indirect::quote(decoded);
@@ -535,6 +547,9 @@ fn scan_at_depth(
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
         return vec![parse_failed_ask(true)];
+    }
+    if unreadable_head {
+        asks.push(parse_failed_ask(true));
     }
     if unknown_cwd {
         // A relative folder approval has no stable identity after a dynamic cd.
@@ -2241,6 +2256,21 @@ mod tests {
             let asks = scan_with_read_exemption(command, root, root, None, false);
             assert!(asks.iter().all(|ask| !ask.unreadable), "{command}");
         }
+        // Readable commands on the same line keep their asks, so a deny rule
+        // such as `git push*` still applies to them.
+        let asks = scan_with_read_exemption("git push --force; \u{e9}", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks.iter().any(|ask| ask
+            .patterns
+            .iter()
+            .any(|pattern| pattern == "git push --force")));
+        // Its redirects are still checked, so a folder rule applies to them.
+        let asks =
+            scan_with_read_exemption("\u{e9} > /etc/aft-case-fold-probe", root, root, None, true);
+        assert!(asks.iter().any(|ask| ask.unreadable));
+        assert!(asks
+            .iter()
+            .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
     }
 
     #[test]

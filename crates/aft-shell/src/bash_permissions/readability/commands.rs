@@ -144,8 +144,15 @@ impl Checker<'_> {
             return None;
         }
         // Unicode case-insensitive lookup can resolve a non-ASCII spelling to
-        // a different executable. Neither the parser nor the host can tell which.
-        if self.fold_executable_case && !basename(&head).is_ascii() {
+        // a different executable. Neither the parser nor the host can tell
+        // which, so the scan marks the line unreadable. The command's words
+        // and redirects are still checked here, so the scan can keep the asks
+        // for its redirect targets and for the line's other commands, which
+        // deny and folder rules match. A shell function runs in this shell,
+        // where its body may change state the scan models, so calling one by
+        // such a name leaves the whole line unreadable.
+        let unknown_program = self.fold_executable_case && !basename(&head).is_ascii();
+        if unknown_program && self.functions.contains(head.as_str()) {
             return None;
         }
         let mut args = fields(node, "argument");
@@ -176,6 +183,11 @@ impl Checker<'_> {
         for arg in heredoc_args::after_opener(node) {
             self.word(arg, local)?;
             args.push(arg);
+        }
+        if unknown_program {
+            // The program is unknown, so its arguments have no model.
+            self.readable.heads.insert(node.id(), head);
+            return Some(());
         }
         // The `time` keyword runs its command in this shell, but the scanner
         // checks that command as a separate script, so an assignment, `cd`,

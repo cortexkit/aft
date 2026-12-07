@@ -83,7 +83,7 @@ export function hostWildcardMatches(
     .replace(/\?/g, ".");
   if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
   // Mirror the host: it ignores case only on Windows. On macOS the scanner
-  // already sends lower-case executable names as additional resources.
+  // already sends a lower-case program-name variant of each part.
   return new RegExp(`^${escaped}$`, platform === "win32" ? "si" : "s").test(normalized);
 }
 

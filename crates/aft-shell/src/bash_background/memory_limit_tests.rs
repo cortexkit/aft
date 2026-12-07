@@ -603,12 +603,20 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
-        for process in &handles.0[1..] {
-            assert_eq!(
-                unsafe { WaitForSingleObject(*process, 5000) },
-                WAIT_OBJECT_0,
-                "{form}: a capped process survived"
-            );
+        // A job-object kill ends the tree at once, but a loaded hosted runner can
+        // take seconds to tear processes down, so this positive wait is long. A
+        // process that really escaped the job still fails, with its membership.
+        for (pid, process) in pids.iter().zip(&handles.0[1..]) {
+            let wait = unsafe { WaitForSingleObject(*process, 30_000) };
+            if wait != WAIT_OBJECT_0 {
+                let mut included = 0;
+                let queried = unsafe { IsProcessInJob(*process, job, &mut included) };
+                panic!(
+                    "{form}: a capped process survived: pid={pid} wait={wait} in_job={included} \
+                     query_ok={queried} {}",
+                    windows_memory_job_diagnostic(&id)
+                );
+            }
         }
         trace_step("descendants_exited", "");
     }
