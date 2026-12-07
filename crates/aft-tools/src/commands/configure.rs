@@ -3372,6 +3372,7 @@ fn handle_configure_inner(
                 );
             }
             let app = ctx.app();
+            app.cancel_lsp_install_warning_route(canonical_root, &log_ctx::current_session());
             if let Some(sequence) = installer_read_sequence {
                 app.post_lsp_install_settings(sequence, &next_config);
             }
@@ -3581,6 +3582,7 @@ fn handle_configure_inner(
         }
 
         let app = ctx.app();
+        app.cancel_lsp_install_warning_route(&canonical_cache_root, &log_ctx::current_session());
         if let Some(sequence) = installer_read_sequence {
             app.post_lsp_install_settings(sequence, &next_config);
         }
@@ -4068,6 +4070,9 @@ fn handle_configure_inner(
     slog_info!("project root set: {}", root_path.display());
 
     let app = ctx.app();
+    let session_id_for_bg = log_ctx::current_session();
+    let warning_route =
+        app.lsp_install_warning_route(canonical_cache_root.clone(), session_id_for_bg.clone());
     if let Some(sequence) = installer_read_sequence {
         app.post_lsp_install_settings(sequence, &next_config);
     }
@@ -4082,9 +4087,6 @@ fn handle_configure_inner(
     // On a normal project this finishes in <1 s and pushes a
     // `ConfigureWarningsFrame` for the plugin to surface; on a huge directory
     // it may take seconds-to-minutes, but configure itself returns now.
-    let session_id_for_bg = log_ctx::current_session();
-    let warning_route =
-        app.lsp_install_warning_route(canonical_cache_root.clone(), session_id_for_bg.clone());
     let warning_ticket =
         bind_ticket.filter(|_| !reconciling_indexes && ctx.progress_sender_handle().is_some());
     let warnings_pending = warning_ticket.is_some();

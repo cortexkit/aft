@@ -330,7 +330,16 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
         ("NO_PROXY", OsStr::new("")),
         ("no_proxy", OsStr::new("")),
     ]);
-    let reply = aft.configure(project.path());
+    let reply = aft.send(
+        &json!({
+            "id": "configure-texlab",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": project.path(),
+            "config": user_config(json!({"lsp": {"servers": {"texlab": {"binary": "texlab"}}}})),
+        })
+        .to_string(),
+    );
     assert_eq!(reply["success"], true, "{reply:#}");
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -360,9 +369,10 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
     );
 
     connection
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .unwrap();
-    let matching = collect_lsp_binary_warnings(&mut aft, "texlab", Duration::from_secs(3));
+    drop(connection);
+    let matching = collect_lsp_binary_warnings(&mut aft, "texlab", Duration::from_secs(5));
     assert_eq!(matching.len(), 1, "{matching:#?}");
     assert_eq!(matching[0]["server"], "texlab");
     assert!(aft.shutdown().success());
@@ -383,14 +393,20 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
         let peer = fs::File::create(pkg.join(".aft-installing.guard")).unwrap();
         peer.lock().unwrap();
 
-        for _ in 0..=u8::from(rebind) {
+        let reply = aft.configure(project.path());
+        assert_eq!(reply["success"], true, "{reply:#}");
+        let frame = aft.wait_for_configure_warnings_frame();
+        assert!(
+            warning_with_kind(&frame, "lsp_binary_missing", "binary", "pyright-langserver")
+                .is_none(),
+            "{frame:#}"
+        );
+        if rebind {
             let reply = aft.configure(project.path());
             assert_eq!(reply["success"], true, "{reply:#}");
-            let frame = aft.wait_for_configure_warnings_frame();
-            assert!(
-                warning_with_kind(&frame, "lsp_binary_missing", "binary", "pyright-langserver")
-                    .is_none(),
-                "{frame:#}"
+            assert_eq!(
+                reply["warnings_pending"], false,
+                "expected an equivalent rebind: {reply:#}"
             );
         }
 
@@ -409,11 +425,19 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
             collect_lsp_binary_warnings(&mut aft, "pyright-langserver", Duration::from_secs(3));
         assert_eq!(
             matching.len(),
-            usize::from(!success),
+            usize::from(!success && !rebind),
             "success={success}, rebind={rebind}: {matching:#?}"
         );
         if let Some(warning) = matching.first() {
-            assert_eq!(warning["server"], "pyright-langserver");
+            assert_eq!(
+                *warning,
+                json!({
+                    "kind": "lsp_binary_missing",
+                    "server": "pyright-langserver",
+                    "binary": "pyright-langserver",
+                    "hint": "Install: `npm install -g pyright`",
+                })
+            );
         }
         assert!(aft.shutdown().success());
     }

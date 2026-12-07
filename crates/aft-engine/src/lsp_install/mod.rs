@@ -243,6 +243,12 @@ impl InstallCoordinator {
         receiver
     }
 
+    pub(crate) fn cancel_warning_route(&self, root: &Path, session: &Option<String>) {
+        if let Some(routes) = self.posts.lock().warning_routes.get_mut(root) {
+            routes.remove(session);
+        }
+    }
+
     pub(crate) fn observe(&self, work: impl Future<Output = ()> + Send + 'static) {
         let _ = self.tx.send(Request::Observe(Box::pin(work)));
     }

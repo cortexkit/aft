@@ -66,6 +66,10 @@ impl App {
         self.installer.warning_route(root, session)
     }
 
+    pub fn cancel_lsp_install_warning_route(&self, root: &Path, session: &Option<String>) {
+        self.installer.cancel_warning_route(root, session);
+    }
+
     pub fn observe_lsp_install(
         &self,
         work: impl std::future::Future<Output = ()> + Send + 'static,
