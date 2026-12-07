@@ -1,13 +1,9 @@
-#[path = "alert_render.rs"]
-pub mod alert_render;
 #[path = "repeat_breaker.rs"]
 pub mod repeat_breaker;
 
-use std::path::Path;
-
 use serde_json::Value;
 
-use crate::bash_rewrite::notices::{self, Notice};
+use crate::bash_rewrite::notices;
 use crate::context::AppContext;
 use crate::protocol::Response;
 
@@ -15,6 +11,34 @@ use crate::protocol::Response;
 pub const IDENTICAL: &str = "aft.repeat_call.identical";
 /// Registered runner notice ID for repeated calls whose output drifts.
 pub const DRIFTING: &str = "aft.repeat_call.drifting";
+
+/// Commands in this closed list are transport or maintenance traffic, not agent-visible tool
+/// responses. They skip the status-bar change gate and the background-completion drain, so
+/// keep additions explicit: a new transport command left off this list would publish or
+/// consume bar and completion state reserved for agent-visible replies.
+pub const EXCLUDED_FINALIZATION_COMMANDS: &[&str] = &[
+    "configure",
+    "ping",
+    "version",
+    "status",
+    "bash_abort_inflight",
+    "bash_status",
+    "bash_write",
+    "bash_promote",
+    "bash_wait_detach",
+    "bash_regex_match",
+    "bash_artifact_owned",
+    "bash_owned_tasks",
+    "bash_drain_completions",
+    "bash_notify",
+    "bash_unnotify",
+    "bash_ack_completions",
+];
+
+#[must_use]
+pub fn is_excluded_finalization_command(command: &str) -> bool {
+    EXCLUDED_FINALIZATION_COMMANDS.contains(&command)
+}
 
 fn cap_response_text(response: &mut Response, ctx: &AppContext, session: &str, tool: &str) {
     if response.data.get("text").is_some_and(Value::is_string) {
@@ -95,9 +119,7 @@ fn ordinal(count: u64) -> String {
     format!("{count}{suffix}")
 }
 
-/// Finalize a direct protocol response that has no dispatch-root provenance. Agent-visible
-/// finalization must use [`finalize_response_for_dispatch_root`] so alert delivery never infers
-/// a root from the session context.
+/// Finalize a direct protocol response.
 pub fn finalize_response(
     response: &mut Response,
     ctx: &AppContext,
@@ -327,57 +349,6 @@ pub(crate) fn append_cancelled_call_notices(
 }
 
 use crate::shell_format::append_trailing_line;
-
-/// Finalize an agent-visible response using the root selected by dispatch. The finalizer owns
-/// the alert transition and never reads `ctx.config().project_root` for alert state.
-pub fn finalize_response_for_dispatch_root(
-    response: &mut Response,
-    ctx: &AppContext,
-    alerts: &mut alert_render::AlertEngine,
-    session_id: &str,
-    dispatch_root: &Path,
-    attach_command: &str,
-    allow_bg_completions: bool,
-) {
-    let _ = finalize_prefix(
-        response,
-        ctx,
-        session_id,
-        attach_command,
-        allow_bg_completions,
-    );
-    attach_alert_block(response, alerts, session_id, dispatch_root, attach_command);
-    cap_response_text(response, ctx, session_id, attach_command);
-}
-
-fn attach_alert_block(
-    response: &mut Response,
-    alerts: &mut alert_render::AlertEngine,
-    session_id: &str,
-    dispatch_root: &Path,
-    command: &str,
-) {
-    let Some(text) = response
-        .data
-        .as_object_mut()
-        .and_then(|data| data.get_mut("text"))
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-    else {
-        return;
-    };
-
-    // A response can pass through a structured transport as well as its terminal adapter.
-    // Refuse a second server reminder rather than consuming an alert behind a duplicate block.
-    if text.contains("<system-reminder>") {
-        return;
-    }
-    let Some(alert) = alerts.finalize(session_id, dispatch_root, command) else {
-        return;
-    };
-    response.notices.items.push(Notice::diagnostic(alert.text));
-    notices::deliver(response, None);
-}
 
 pub enum DispatchOutcome {
     Immediate(Response),
@@ -818,7 +789,7 @@ fn status_bar_line(
     session_id: &str,
     counts: Option<crate::context::StatusBarCountValues>,
 ) -> Option<String> {
-    if alert_render::is_excluded_finalization_command(attach_command) {
+    if is_excluded_finalization_command(attach_command) {
         return None;
     }
     match publish {

@@ -662,36 +662,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_comment_cannot_use_operator_gh_when_the_shim_is_disabled() {
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::worker_comment_cannot_use_operator_gh_when_the_shim_is_disabled"
+            ),
+            |root, command| {
+                let mut search_path = vec![root.to_path_buf()];
+                if let Some(path) = std::env::var_os("PATH") {
+                    search_path.extend(std::env::split_paths(&path));
                 }
-            }
-        }
-        let _lock = crate::test_env::process_env_lock();
-        let root = tempfile::tempdir().unwrap();
-        let restore = Restore(
-            ["PATH", "AFT_STORAGE_DIR"]
-                .into_iter()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect(),
-        );
-        // Put the fake gh first but keep the rest of PATH: tests running in
-        // parallel that do not take the env lock still need to find git.
-        let mut search_path = vec![root.path().to_path_buf()];
-        search_path.extend(std::env::split_paths(
-            &restore.0[0].1.clone().unwrap_or_default(),
-        ));
-        std::env::set_var("PATH", std::env::join_paths(search_path).unwrap());
-        std::env::set_var("AFT_STORAGE_DIR", root.path().join("storage"));
-        let gh = root.path().join("gh");
+                command.env("PATH", std::env::join_paths(search_path).unwrap());
+            },
+        ) else {
+            return;
+        };
+        let gh = root.join("gh");
         crate::executable_cache::write_executable(&gh,b"#!/bin/sh\nwhile IFS= read -r line; do :; done\nprintf invoked > \"$0.ran\"\nprintf 'https://github.com/cortexkit/aft/issues/7#issuecomment-1\\n'\n").unwrap();
         let mut config = Config::default();
+        config.storage_dir = Some(root.join("storage"));
         config.github.shim = false;
         config.git.co_author = "off".into();
         let ctx = crate::test_context(default_language_provider_factory(), config);
@@ -705,28 +694,26 @@ mod tests {
         assert!(run_governed_gh(
             &ctx,
             &request,
-            root.path(),
+            &root,
             &["issue".into(), "comment".into(), "7".into()],
             "hello"
         )
         .unwrap()
         .status
         .success());
-        assert!(root.path().join("gh.ran").exists());
-        std::fs::remove_file(root.path().join("gh.ran")).unwrap();
+        assert!(root.join("gh.ran").exists());
+        std::fs::remove_file(root.join("gh.ran")).unwrap();
         request.params[crate::protocol::WORKER_SESSION_FIELD] = json!(true);
         let error = run_governed_gh(
             &ctx,
             &request,
-            root.path(),
+            &root,
             &["issue".into(), "comment".into(), "7".into()],
             "hello",
         )
         .unwrap_err();
         assert!(error.contains("gh_shim_worker_native_gh"), "{error}");
-        assert!(!root.path().join("gh.ran").exists());
-        drop(ctx);
-        drop(restore);
+        assert!(!root.join("gh.ran").exists());
     }
 
     #[cfg(unix)]

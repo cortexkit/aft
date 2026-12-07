@@ -1273,6 +1273,7 @@ fn collect_with_revisions(
             continue;
         };
         let mut agents = root_agents.remove(root).unwrap_or_default();
+        agents.extend(ctx.project_folder_agent_ids());
         agents.sort();
         agents.dedup();
         let text_index = readiness(&snapshot["search_index"]);

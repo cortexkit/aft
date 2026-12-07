@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::segment::BLOCK_LEN;
 
+mod byte_lru;
+pub use byte_lru::ByteLru;
+
 /// A process-wide id for one open segment file. Blocks are keyed by it, so a
 /// closed and reopened segment never sees another file's blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

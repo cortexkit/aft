@@ -43,6 +43,7 @@ pub use format::{
 };
 pub use open_files::{MAX_OPEN_SEGMENT_FILES, open_segment_files};
 pub use reader::{KnownSection, SectionHandle, SectionInfo, Segment};
+pub(crate) use writer::copy_with_meta;
 pub use writer::{SectionSpec, SegmentMeta, SegmentSummary, SegmentWriter};
 
 /// The refusal [`Segment::open`] would give the file at `path` because a

@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{path_error_response, AppContext, WorkerSearchTool};
 use crate::access_policy::{self, AccessGrant, AccessOperation, AskRoute, GrantKind};
@@ -71,6 +71,31 @@ pub fn missing_read_response(
 }
 
 impl AppContext {
+    pub(super) fn check_existing_member_grant(
+        &self,
+        req_id: &str,
+        original: &Path,
+        identity: PathBuf,
+        purpose: super::ReadPathPurpose,
+    ) -> Result<PathBuf, Response> {
+        // Reuse a plugin's existing approval for a directory, but never ask
+        // for approval to read a member the caller did not name.
+        if matches!(purpose, super::ReadPathPurpose::IndexMember(_)) {
+            if let AskRoute::Plugin { once, .. } = access_policy::current_ask_route() {
+                if once.iter().any(|grant| {
+                    grant.covers(AccessOperation::Read, &identity)
+                        && (grant.kind == GrantKind::Subtree
+                            || crate::bounded_io::metadata(&identity)
+                                .is_ok_and(|meta| meta.is_file()))
+                }) {
+                    return crate::bounded_io::probe_access(req_id, &identity).map(|()| identity);
+                }
+            }
+        }
+        let root = self.config().project_root.clone().unwrap_or_default();
+        Err(path_error_response(req_id, original, &root))
+    }
+
     /// Handle a policy `Ask` decision. Legacy CLI/library calls can proceed,
     /// but a host must either supply approval for the exact grant or receive
     /// a response carrying the path, operation and grant kind to request.

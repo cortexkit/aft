@@ -60,6 +60,56 @@ fn sibling_files(f: &Fixture) -> (PathBuf, PathBuf) {
 }
 
 #[tokio::test]
+async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let _probe = DirectoryScopeProbeBudgetOverride::generous();
+    let f = fixture(FakeCingulate::up());
+    // Let the test's event waits fail first. This race is about the recorded
+    // denial, not expiry of the hold or the I/O budget.
+    set_hold_budget_for_test(Some(Duration::from_secs(60)));
+    let _budgets = [CallOverrides(921), CallOverrides(922)];
+    crate::subc::PLAIN_RUN_IO_BUDGET_FOR_TEST
+        .lock()
+        .unwrap()
+        .extend([921, 922].map(|corr| (corr, Duration::from_secs(120))));
+
+    let (a, b) = sibling_files(&f);
+    let first = f.send_read(&f.worker, &a, 921).await;
+    let denied = f.send_read(&f.worker, &b, 922).await;
+    let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
+    let first_key = call_key_for_file(&requests, "a.txt");
+    let denied_key = call_key_for_file(&requests, "b.txt");
+    let denied_id = f.fake.state.lock().unwrap().asks[&denied_key].clone();
+
+    // Pause the denial after its receipt but before the held ask is removed.
+    let gate = FinishGateOverride::install("subc-41-922", false);
+    f.fake
+        .answer(&denied_key, json!({"state": "settled", "outcome": "deny"}));
+    wait_for(|| gate.0.entered.load(Ordering::SeqCst)).await;
+    allow_folder(&f.fake, &first_key);
+    let allowed = receive_tool_reply(first).await;
+    assert!(text(&allowed).contains("a contents"), "{allowed}");
+    // The covering call waits for its sweep before replying. Its exact
+    // withdraw must reach the sibling while the recorded denial is held.
+    assert_eq!(
+        f.fake.calls("consent.withdraw"),
+        vec![json!({"elicitation_id": denied_id})],
+        "covering offer was {:?}",
+        requests
+            .iter()
+            .find(|ask| ask["call_key"] == first_key)
+            .unwrap()["pattern"]
+    );
+    gate.release();
+    let denied = receive_tool_reply(denied).await;
+    assert_eq!(
+        code(&denied),
+        "access_declined",
+        "recorded denial wins: {denied}"
+    );
+}
+
+#[tokio::test]
 async fn consent_folder_grant_releases_held_read_in_another_session_of_the_same_scope() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let _probe = DirectoryScopeProbeBudgetOverride::generous();

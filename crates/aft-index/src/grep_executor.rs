@@ -640,6 +640,25 @@ pub struct ResolvedRoot {
     pub is_external: bool,
     pub ignored_target: bool,
     authorized_task_artifact: bool,
+    held_source: Option<HeldTextSource>,
+    external_read_request: Option<(String, String, Option<PathBuf>)>,
+}
+
+#[derive(Clone)]
+struct HeldTextSource(crate::data_layer::host::TextSource);
+
+impl ResolvedRoot {
+    pub(crate) fn uses_held_checkout(&self) -> bool {
+        self.held_source.is_some()
+    }
+}
+
+impl std::fmt::Debug for HeldTextSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeldTextSource")
+            .field(&self.0.view.root())
+            .finish()
+    }
 }
 
 pub fn project_root(ctx: &impl IndexHost) -> PathBuf {
@@ -711,6 +730,7 @@ pub fn resolve_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
+        &|_| None,
         None,
     )
 }
@@ -725,6 +745,7 @@ pub fn resolve_partial_grep_scope(
     req_id: &str,
     session_id: &str,
     policy: &dyn ReadPolicy,
+    held_source: &dyn Fn(&Path) -> Option<(PathBuf, crate::data_layer::host::TextSource)>,
 ) -> Result<(GrepScope, Vec<PathBuf>), Response> {
     let mut missing_roots = Vec::new();
     let scope = resolve_grep_scope_for_root(
@@ -735,6 +756,7 @@ pub fn resolve_partial_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
+        held_source,
         Some(&mut missing_roots),
     )?;
     Ok((scope, missing_roots))
@@ -749,16 +771,21 @@ fn resolve_grep_scope_for_root(
     session_id: &str,
     policy: &dyn ReadPolicy,
     explicit_task_artifacts: &dyn Fn(&str, &Path) -> Option<Vec<PathBuf>>,
+    held_source: &dyn Fn(&Path) -> Option<(PathBuf, crate::data_layer::host::TextSource)>,
     missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<GrepScope, Response> {
-    let search_roots = resolve_roots(
-        paths,
-        &project_root,
-        req_id,
-        session_id,
-        policy,
-        missing_roots,
-    )?;
+    let validated_roots = std::cell::RefCell::new(HashSet::new());
+    let validate = |candidate: &Path| {
+        let path = policy.validate_read_path(req_id, session_id, candidate)?;
+        // Some policy routes keep the caller's spelling. Only remember a
+        // resolved path when canonicalization succeeded, not a lexical fallback.
+        if let Ok(resolved) = crate::bounded_io::canonicalize(&path) {
+            validated_roots.borrow_mut().insert(resolved);
+        }
+        Ok(path)
+    };
+    let search_roots = resolve_roots(paths, &project_root, req_id, validate, missing_roots)?;
+    let validated_roots = validated_roots.into_inner();
 
     let mut explicit_single_file = false;
     for root in &search_roots {
@@ -807,6 +834,14 @@ fn resolve_grep_scope_for_root(
                 && !is_same_directory(&scope.root, &project_root)
                 && target_is_ignored(&scope.root);
             let authorized_task_artifact = task_filter_root.is_some();
+            let held = (!confined
+                && !explicit_single_file
+                && !ignored_target
+                && !authorized_task_artifact
+                && paths.is_some_and(|paths| !paths.is_null()))
+            .then(|| held_source(&scope.root))
+            .flatten()
+            .filter(|(root, _)| policy.validate_read_path(req_id, session_id, root).is_ok());
             let filter_root = if let Some(filter_root) = task_filter_root {
                 filter_root
             } else if ignored_target {
@@ -817,6 +852,13 @@ fn resolve_grep_scope_for_root(
             } else {
                 compute_filter_root(&project_root, &scope.root, scope.use_index, is_external)
             };
+            let external_read_request = is_external.then(|| {
+                (
+                    req_id.to_owned(),
+                    session_id.to_owned(),
+                    validated_roots.get(&scope.root).cloned(),
+                )
+            });
             ResolvedRoot {
                 search_root: scope.root,
                 filter_root,
@@ -824,6 +866,8 @@ fn resolve_grep_scope_for_root(
                 is_external,
                 ignored_target,
                 authorized_task_artifact,
+                held_source: held.map(|(_, source)| HeldTextSource(source)),
+                external_read_request,
             }
         })
         .collect::<Vec<_>>();
@@ -864,6 +908,8 @@ pub fn grep_root_for_test(ctx: &impl IndexHost, search_root: &Path, pattern: &st
             is_external: true,
             ignored_target: false,
             authorized_task_artifact: false,
+            held_source: None,
+            external_read_request: None,
         }],
         multi_root: false,
         per_root_max: 16,
@@ -1110,8 +1156,7 @@ fn resolve_roots(
     paths: Option<&serde_json::Value>,
     project_root: &Path,
     req_id: &str,
-    session_id: &str,
-    policy: &dyn ReadPolicy,
+    validate: impl Fn(&Path) -> Result<PathBuf, Response>,
     missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, Response> {
     let Some(paths) = paths else {
@@ -1121,12 +1166,7 @@ fn resolve_roots(
         return Ok(vec![resolve_search_scope(project_root, None).root]);
     }
     if let Some(path) = paths.as_str() {
-        return match resolve_path_or_multi(
-            path,
-            project_root,
-            |candidate| policy.validate_read_path(req_id, session_id, candidate),
-            req_id,
-        )? {
+        return match resolve_path_or_multi(path, project_root, validate, req_id)? {
             SearchPathResolution::Single(root) => Ok(vec![root]),
             SearchPathResolution::Multi(roots) => Ok(roots),
         };
@@ -1143,7 +1183,7 @@ fn resolve_roots(
                     "grep: path array entries must be strings",
                 ));
             };
-            let validated = match policy.validate_read_path(req_id, session_id, Path::new(path)) {
+            let validated = match validate(Path::new(path)) {
                 Ok(validated) => validated,
                 Err(response) => {
                     let Some(missing) = missing_roots
@@ -1287,17 +1327,16 @@ fn execute_root_profiled(
 
     if crate::data_layer::read_fence::active() {
         let mut counts = ScopeFileCounts::default();
-        let result = fallback_grep_counted(
+        let result = fallback_for_root(
+            ctx,
             project_root,
-            &root.search_root,
-            &root.filter_root,
+            root,
             pattern,
             filters,
             max_results,
             IndexStatus::Fallback,
             params.path_exclusion,
             &mut counts,
-            root.ignored_target,
             order,
         );
         return (
@@ -1309,8 +1348,12 @@ fn execute_root_profiled(
         );
     }
 
-    let index_status = if root.use_index && !root.ignored_target {
-        match crate::data_layer::text_scope::text_view(ctx) {
+    let index_status = if (root.use_index || root.held_source.is_some()) && !root.ignored_target {
+        let view = root.held_source.as_ref().map_or_else(
+            || crate::data_layer::text_scope::text_view(ctx),
+            |source| TextView::Ready(source.0.clone()),
+        );
+        match view {
             TextView::Ready(source) => {
                 if let Some(answer) = execute_root_from_view(
                     ctx,
@@ -1336,24 +1379,22 @@ fn execute_root_profiled(
     };
 
     let snapshot_started = Instant::now();
-    let ignored_target = root.ignored_target;
     #[cfg(feature = "test-support")]
     if let Some(before_walk) = BEFORE_DIRECTORY_WALK.with_borrow_mut(Option::take) {
         before_walk();
     }
     let snapshot_acquire = snapshot_started.elapsed();
     let mut counts = ScopeFileCounts::default();
-    let result = fallback_grep_counted(
+    let result = fallback_for_root(
+        ctx,
         project_root,
-        &root.search_root,
-        &root.filter_root,
+        root,
         pattern,
         filters,
         max_results,
         index_status,
         params.path_exclusion,
         &mut counts,
-        ignored_target,
         order,
     );
     (
@@ -1363,6 +1404,42 @@ fn execute_root_profiled(
             walk_counts: Some(counts),
             ..GrepExecutionPhaseTimings::default()
         },
+    )
+}
+
+fn fallback_for_root(
+    ctx: &impl IndexHost,
+    project_root: &Path,
+    root: &ResolvedRoot,
+    pattern: &CompiledPattern,
+    filters: &PathFilters,
+    max_results: usize,
+    index_status: IndexStatus,
+    path_exclusion: Option<GrepPathExclusion>,
+    counts: &mut ScopeFileCounts,
+    order: GrepScanOrder,
+) -> GrepResult {
+    let check = root
+        .external_read_request
+        .as_ref()
+        .map(|(request, session, resolved)| {
+            ctx.external_grep_member_check(request, session, resolved.as_deref())
+        });
+    fallback_grep_with_limits_counted(
+        project_root,
+        &root.search_root,
+        &root.filter_root,
+        pattern,
+        filters,
+        max_results,
+        index_status,
+        path_exclusion,
+        fallback_walk_limit(),
+        FALLBACK_WALK_BUDGET,
+        counts,
+        root.ignored_target,
+        order,
+        check.as_deref(),
     )
 }
 
@@ -1389,17 +1466,16 @@ fn execute_root_from_view(
         // The checkout holds no file under this explicitly named directory,
         // so walk it, as below when today's index lacks the directory.
         let mut counts = ScopeFileCounts::default();
-        let result = fallback_grep_counted(
+        let result = fallback_for_root(
+            ctx,
             project_root,
-            &root.search_root,
-            &root.filter_root,
+            root,
             pattern,
             filters,
             max_results,
             IndexStatus::Fallback,
             params.path_exclusion,
             &mut counts,
-            false,
             order,
         );
         return Some((
@@ -1427,6 +1503,13 @@ fn execute_root_from_view(
         }
     };
     let snapshot_acquire = snapshot_started.elapsed();
+    let held_filters;
+    let filters = if root.held_source.is_some() {
+        held_filters = filters.clone().with_filter_root(&root.filter_root);
+        &held_filters
+    } else {
+        filters
+    };
     let (result, query_timings) = match snapshot
         .search_grep_profiled_with_filters_and_query_in_order(
             pattern,
@@ -2616,9 +2699,10 @@ fn for_each_bounded_fallback_walk_file_with_limits<F>(
     budget: Duration,
     on_file: &mut F,
     ignored_target: bool,
+    classify_members: bool,
 ) -> FallbackWalkProgress
 where
-    F: FnMut(&PathBuf),
+    F: FnMut(&PathBuf, bool),
 {
     let started = Instant::now();
     let filter_root = filter_root.to_path_buf();
@@ -2629,7 +2713,10 @@ where
     let (walked, partial) = crate::bounded_io::run_walk(
         search_root,
         Some(Instant::now() + budget),
-        (Vec::<PathBuf>::new(), FallbackWalkProgress::default()),
+        (
+            Vec::<(PathBuf, bool)>::new(),
+            FallbackWalkProgress::default(),
+        ),
         move |search_root, snapshot| {
             let mut files = Vec::new();
             let progress = walk_each_file_unbounded(
@@ -2641,8 +2728,15 @@ where
                 max_files,
                 budget,
                 &mut |path| {
-                    files.push(path.clone());
-                    snapshot.update(|state| state.0.push(path.clone()));
+                    // This walker does not follow linked directories. A
+                    // regular file with one name can be judged by path alone.
+                    let single_name = classify_members
+                        && matches!(
+                            aft_base::file_identity::symlink_metadata_with_link_count(path),
+                            Ok((metadata, 1)) if metadata.is_file()
+                        );
+                    files.push((path.clone(), single_name));
+                    snapshot.update(|state| state.0.push((path.clone(), single_name)));
                     if !entry_delay.is_zero() {
                         std::thread::sleep(entry_delay);
                     }
@@ -2669,8 +2763,8 @@ where
         time_limit: progress.bound == Some(WalkBound::TimeBudget),
         count: 1,
     });
-    for file in files {
-        on_file(&file);
+    for (file, single_name) in files {
+        on_file(&file, single_name);
     }
     progress
 }
@@ -2686,7 +2780,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
     on_file: &mut F,
     ignored_target: bool,
     cancellation: Option<&crate::executor::JobCancellation>,
-    snapshot: &crate::bounded_io::WalkProgress<(Vec<PathBuf>, FallbackWalkProgress)>,
+    snapshot: &crate::bounded_io::WalkProgress<(Vec<(PathBuf, bool)>, FallbackWalkProgress)>,
 ) -> FallbackWalkProgress {
     let started = Instant::now();
     let mut files_seen = 0usize;
@@ -2872,6 +2966,7 @@ pub(crate) fn fallback_grep_counted(
         counts,
         ignored_target,
         order,
+        None,
     )
 }
 
@@ -2905,6 +3000,7 @@ pub fn fallback_grep_with_limits(
         &mut ScopeFileCounts::default(),
         false,
         GrepScanOrder::Arrival,
+        None,
     )
 }
 
@@ -2923,6 +3019,7 @@ fn fallback_grep_with_limits_counted(
     counts: &mut ScopeFileCounts,
     ignored_target: bool,
     order: GrepScanOrder,
+    can_read: Option<&dyn Fn(&Path, bool) -> bool>,
 ) -> GrepResult {
     #[cfg(any(test, feature = "test-support"))]
     note_fallback_walk_for_test();
@@ -3015,8 +3112,11 @@ fn fallback_grep_with_limits_counted(
         path_exclusion,
         max_files,
         budget,
-        &mut |path: &PathBuf| {
-            if stop_scan.load(Ordering::Relaxed) {
+        &mut |path: &PathBuf, single_name| {
+            if stop_scan.load(Ordering::Relaxed)
+                || (can_read.is_some() && Instant::now() >= scan_deadline)
+                || can_read.is_some_and(|check| !check(path, single_name))
+            {
                 return;
             }
             if order == GrepScanOrder::Path {
@@ -3029,6 +3129,7 @@ fn fallback_grep_with_limits_counted(
             }
         },
         ignored_target,
+        can_read.is_some(),
     );
     flush_batch(&mut batch, &mut matches);
     // A path-ordered scan searches the walked files sorted by path, in
@@ -4211,6 +4312,7 @@ mod tests {
             &mut ScopeFileCounts::default(),
             false,
             GrepScanOrder::Path,
+            None,
         );
         let peak = crate::search_index::path_order_held_rows_for_test::take(&root);
         // Every file of a batch keeping all 100,100 lines the cap needs would
@@ -4328,6 +4430,8 @@ mod tests {
                 is_external: false,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
+                external_read_request: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -4350,6 +4454,8 @@ mod tests {
                 is_external: false,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
+                external_read_request: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -4488,6 +4594,7 @@ mod tests {
             "test",
             &PathsWithin(project.path()),
             &|_, _| None,
+            &|_| None,
             None,
         )
         .expect("scope");
@@ -4832,6 +4939,8 @@ mod tests {
                 is_external: true,
                 ignored_target: false,
                 authorized_task_artifact: false,
+                held_source: None,
+                external_read_request: None,
             }],
             multi_root: false,
             per_root_max: 10,

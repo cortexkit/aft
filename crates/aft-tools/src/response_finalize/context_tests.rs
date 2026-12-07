@@ -81,29 +81,10 @@ mod callgraph_store_for_ops_tests {
         );
     }
 
-    fn with_fake_home_env<R>(home: &Path, f: impl FnOnce() -> R) -> R {
-        let _guard = crate::test_env::process_env_lock();
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        match result {
-            Ok(value) => value,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+    fn isolated_home_fixture(name: &str) -> Option<std::path::PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            command.env("HOME", dir).env("USERPROFILE", dir);
+        })
     }
 
     fn configure_request_with_params(params: serde_json::Value) -> RawRequest {
@@ -152,9 +133,14 @@ mod callgraph_store_for_ops_tests {
 
     #[test]
     fn home_root_callers_name_the_home_root_as_the_cause() {
-        let home = TempDir::new().expect("home tempdir");
+        let Some(home) = isolated_home_fixture(concat!(
+            module_path!(),
+            "::home_root_callers_name_the_home_root_as_the_cause"
+        )) else {
+            return;
+        };
         let storage = TempDir::new().expect("storage tempdir");
-        let source_dir = home.path().join("src");
+        let source_dir = home.join("src");
         std::fs::create_dir_all(&source_dir).expect("source dir");
         std::fs::write(
             source_dir.join("lib.rs"),
@@ -162,62 +148,63 @@ mod callgraph_store_for_ops_tests {
         )
         .expect("source file");
 
-        with_fake_home_env(home.path(), || {
-            let ctx = configure_context(home.path(), storage.path());
-            let navigation = RawRequest {
-                id: "home-callers".to_string(),
-                command: "callers".to_string(),
-                lsp_hints: None,
-                session_id: None,
-                params: json!({
-                    "file": source_dir.join("lib.rs"),
-                    "symbol": "caller",
-                }),
-            };
-            let response = crate::commands::callers::handle_callers(&navigation, &ctx);
-            assert!(!response.success);
-            // HOME is an unavailable callgraph with a named cause, never a
-            // retryable build.
-            assert_eq!(response.data["code"], "callgraph_unavailable");
-            assert_eq!(
-                response.data["index"],
-                json!({"callgraph": {"status": "unavailable", "reason": "home_root"}})
-            );
-            assert!(response.data["results"].is_null());
-            assert!(response.data["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("disabled for home roots")));
-        });
+        let ctx = configure_context(&home, storage.path());
+        let navigation = RawRequest {
+            id: "home-callers".to_string(),
+            command: "callers".to_string(),
+            lsp_hints: None,
+            session_id: None,
+            params: json!({
+                "file": source_dir.join("lib.rs"),
+                "symbol": "caller",
+            }),
+        };
+        let response = crate::commands::callers::handle_callers(&navigation, &ctx);
+        assert!(!response.success);
+        // HOME is an unavailable callgraph with a named cause, never a
+        // retryable build.
+        assert_eq!(response.data["code"], "callgraph_unavailable");
+        assert_eq!(
+            response.data["index"],
+            json!({"callgraph": {"status": "unavailable", "reason": "home_root"}})
+        );
+        assert!(response.data["results"].is_null());
+        assert!(response.data["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("disabled for home roots")));
     }
 
     #[test]
     fn home_root_gate_blocks_inspect_manager_submit_paths() {
-        let home = TempDir::new().expect("home tempdir");
+        let Some(home) = isolated_home_fixture(concat!(
+            module_path!(),
+            "::home_root_gate_blocks_inspect_manager_submit_paths"
+        )) else {
+            return;
+        };
         let storage = TempDir::new().expect("storage tempdir");
-        let source_dir = home.path().join("src");
+        let source_dir = home.join("src");
         std::fs::create_dir_all(&source_dir).expect("source dir");
         std::fs::write(source_dir.join("lib.rs"), "pub fn one() {}\n").expect("source file");
 
-        with_fake_home_env(home.path(), || {
-            let ctx = configure_context(home.path(), storage.path());
-            let snapshot = inspect_snapshot(&ctx);
-            let scope = JobScope::for_project(snapshot.project_root.clone());
-            let manager = ctx.inspect_manager();
+        let ctx = configure_context(&home, storage.path());
+        let snapshot = inspect_snapshot(&ctx);
+        let scope = JobScope::for_project(snapshot.project_root.clone());
+        let manager = ctx.inspect_manager();
 
-            assert!(matches!(
-                manager.submit_category(snapshot.clone(), InspectCategory::Metrics, scope.clone()),
-                JobOutcome::Failed { .. }
-            ));
+        assert!(matches!(
+            manager.submit_category(snapshot.clone(), InspectCategory::Metrics, scope.clone()),
+            JobOutcome::Failed { .. }
+        ));
 
-            assert!(matches!(
-                manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::DeadCode, scope),
-                JobOutcome::Failed { .. }
-            ));
-            assert!(
-                !manager.tier2_any_in_flight(),
-                "HOME root gate must reject Tier-2 submission before any job is queued"
-            );
-        });
+        assert!(matches!(
+            manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::DeadCode, scope),
+            JobOutcome::Failed { .. }
+        ));
+        assert!(
+            !manager.tier2_any_in_flight(),
+            "HOME root gate must reject Tier-2 submission before any job is queued"
+        );
     }
 }
 

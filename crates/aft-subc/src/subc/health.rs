@@ -9145,16 +9145,12 @@ mod tests {
             (Duration::from_millis(20), None),
         ] {
             let findings = scan(elapsed, budget);
-            let rows = findings.as_array().unwrap();
-            assert_eq!(rows.len(), 200, "{findings}");
-            for row in rows {
-                assert_eq!(row["check"], "root_health");
-                assert_eq!(row["severity"], "error");
-                assert!(row["key"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("/root_scan_deadline"));
-            }
+            assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+            let row = &findings[0];
+            assert_eq!(row["check"], "root_health");
+            assert_eq!(row["severity"], "warn");
+            assert_eq!(row["key"], "unavailable/root_scan_deadline");
+            assert_eq!(row["count"], 200);
         }
         let findings = scan(Duration::from_millis(19), None);
         assert!(findings.as_array().unwrap().is_empty(), "{findings}");

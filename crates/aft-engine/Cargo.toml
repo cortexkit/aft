@@ -136,7 +136,6 @@ cortexkit-paths = "0.1"
 glob = "0.3"
 which = "7"
 url = "2"
-unicode-normalization = "0.1"
 content_inspector = "0.2.4"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
