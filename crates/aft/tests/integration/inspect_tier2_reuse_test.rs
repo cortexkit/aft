@@ -819,6 +819,122 @@ fn inspect_tier2_reuse_skips_fresh_files_and_rescans_stale_file() {
 }
 
 #[test]
+fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
+    use aft_engine::test_bridge::display_data::data_layer::runtime::DataCheckout;
+
+    let temp = tempfile::tempdir().expect("fixture");
+    let root = aft::path_identity::canonicalize_normalized(temp.path());
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::create_dir(&a).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&a)
+            .args([
+                "-c",
+                "user.name=Inspect Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    write_file(&a, "src/first.ts", &duplicate_source());
+    write_file(&a, "src/second.ts", "export const second = 2;\n");
+    git(&["add", "src"]);
+    git(&["commit", "-qm", "fixture"]);
+    let bind = |manager: &InspectManager, path: &Path, storage: &Path| {
+        let checkout = DataCheckout::open(path, storage, None).expect("bind checkout");
+        assert!(matches!(
+            checkout.fresh_view(Duration::from_secs(30)),
+            aft_engine::test_bridge::display_data::data_layer::runtime::Fresh::Ready(_)
+        ));
+        manager.bind_data_checkout(path, &checkout);
+        checkout
+    };
+    let storage = root.join("storage");
+    let a_mgr = InspectManager::new();
+    let a_checkout = bind(&a_mgr, &a, &storage);
+    let categories = [
+        InspectCategory::DeadCode,
+        InspectCategory::UnusedExports,
+        InspectCategory::Duplicates,
+        InspectCategory::Cycles,
+        InspectCategory::Complexity,
+    ];
+    for category in categories {
+        let (first, _) =
+            run_reuse_category(&a_mgr, snapshot(&a, &root.join("inspect-a")), category);
+        assert_eq!(first.scanned_files.len(), 2, "cold A {category}");
+    }
+
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        b.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let b_mgr = InspectManager::new();
+    let b_checkout = bind(&b_mgr, &b, &storage);
+    assert_eq!(
+        a_checkout.checkout().family_dir(),
+        b_checkout.checkout().family_dir()
+    );
+    let cold_mgr = InspectManager::new();
+    let cold_checkout = bind(&cold_mgr, &b, &root.join("cold-storage"));
+    for category in categories {
+        let (reused, _) =
+            run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
+        assert!(
+            reused.scanned_files.is_empty(),
+            "sibling B {category}: {:?}",
+            reused.scanned_files
+        );
+        let (cold, _) =
+            run_reuse_category(&cold_mgr, snapshot(&b, &root.join("cold-before")), category);
+        assert_eq!(cold.scanned_files.len(), 2, "cold B {category}");
+        assert_eq!(reused.aggregate, cold.aggregate, "sibling B {category}");
+    }
+
+    let edited = write_file(
+        &b,
+        "src/first.ts",
+        "export function newer() { return 'edited'; }\n",
+    );
+    cold_checkout.note_paths(std::slice::from_ref(&edited));
+    for category in categories {
+        let (reused, _) =
+            run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
+        assert_eq!(
+            reused.scanned_files,
+            [edited.clone()],
+            "edited sibling B {category}"
+        );
+        let (cold, _) =
+            run_reuse_category(&cold_mgr, snapshot(&b, &root.join("cold-after")), category);
+        assert_eq!(
+            reused.aggregate, cold.aggregate,
+            "edited sibling B {category}"
+        );
+        assert!(
+            !reused.aggregate.to_string().contains("calculate"),
+            "stale finding for {category}"
+        );
+    }
+}
+
+#[test]
 fn inspect_cycles_reports_import_sccs_once_and_excludes_type_only_edges() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let root = temp_dir.path().join("project-cycles");

@@ -67,17 +67,9 @@
     "lines": 5645,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },
-  "crates/aft-inspect/src/inspect/manager.rs": {
-    "lines": 5769,
-    "reason": "Split inspection scheduling and coordination pending; AFT crate split lane."
-  },
   "crates/aft-parse/src/callgraph_store/mod.rs": {
     "lines": 5255,
     "reason": "Split callgraph storage operations pending; AFT crate split lane."
-  },
-  "crates/aft-tools/src/commands/inspect.rs": {
-    "lines": 5207,
-    "reason": "Split inspect command assembly by area pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/health.rs": {
     "lines": 5024,
