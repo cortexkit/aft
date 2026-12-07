@@ -359,7 +359,7 @@ mod unix {
 
     #[test]
     fn app_installer_withdraws_own_npm_folder_before_update_and_republishes_after_validation() {
-        use crate::lsp::manager::{LanguageServerManager, ServerAttemptResult};
+        use crate::lsp::manager::{LspManager, ServerAttemptResult};
 
         let cache = tempfile::tempdir().unwrap();
         let tool = tempfile::tempdir().unwrap();
@@ -395,7 +395,7 @@ mod unix {
             folder.join(binary).is_file(),
             "the payload has not moved yet"
         );
-        let mut manager = LanguageServerManager::with_installer_state(state.clone());
+        let mut manager = LspManager::with_installer_state(state.clone());
         let project_config = Config {
             project_root: Some(root.clone()),
             lsp_servers: vec![crate::config::UserServerDef {

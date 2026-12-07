@@ -5183,7 +5183,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut connect = [0; 31];
-        stalled.read_exact(&mut connect).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(connect.starts_with(b"CONNECT api.github.com:443 "));
         assert!(app.installer_state().snapshot().inflight_by_root[&root_a].contains("texlab"));
 
