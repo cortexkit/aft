@@ -197,7 +197,9 @@ impl Checker<'_> {
         // Quoting, an assignment or a redirect before `time` makes it an
         // ordinary program name rather than a reserved word.
         let bare_time = raw_head == "time" && node.start_byte() == head_node.start_byte();
-        let time_keyword = bare_time && self.syntax == ShellSyntax::Bash;
+        let time_keyword = bare_time
+            && self.syntax == ShellSyntax::Bash
+            && time_keyword_position(node, self.source);
         if bare_time && matches!(self.syntax, ShellSyntax::Bash | ShellSyntax::Posix) {
             // A keyword can change this shell, but the delegated scan can't
             // carry those changes back. Bash 3.2 can still use the keyword
@@ -205,21 +207,8 @@ impl Checker<'_> {
             if self.timed_command_changes_shell(&args) {
                 return None;
             }
-            if self.syntax == ShellSyntax::Posix {
-                // Both readings select the same command only if no option
-                // other than the exact word `-p` can precede it.
-                let mut operands = args.iter();
-                if args
-                    .first()
-                    .is_some_and(|arg| text(*arg, self.source) == "-p")
-                {
-                    operands.next();
-                }
-                if let Some(arg) = operands.next() {
-                    if fixed(*arg, self.source)?.starts_with(['-', '!']) {
-                        return None;
-                    }
-                }
+            if !time_keyword {
+                time_operands_agree(&args, self.source, self.syntax)?;
             }
         }
         self.readable.heads.insert(node.id(), head.clone());
@@ -580,6 +569,67 @@ impl Checker<'_> {
         }
         Some(())
     }
+}
+
+// Bash 3.2 and newer Bash releases accept the keyword after different tokens.
+// Use it only after tokens where their rules agree.
+fn time_keyword_position(mut node: Node<'_>, source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut after_newline = false;
+    loop {
+        if let Some(before) = node.prev_sibling() {
+            let end = before.end_byte();
+            let Some(gap) = bytes.get(end..node.start_byte()) else {
+                return false;
+            };
+            after_newline |= gap.iter().enumerate().any(|(offset, &byte)| {
+                byte == b'\n'
+                    && (end + offset).checked_sub(1).and_then(|at| bytes.get(at)) != Some(&b'\\')
+            });
+            match before.kind() {
+                "comment" | "\n" => {
+                    after_newline |= before.kind() == "\n";
+                    node = before;
+                }
+                // A newline or comment after a pipe continues the pipeline.
+                "|" | "|&" => return false,
+                ";" | "&" | "&&" | "||" | "{" | "(" | "then" | "do" | "else" | "$(" | "`"
+                | "<(" | ">(" => return true,
+                _ => return after_newline,
+            }
+        } else {
+            let Some(parent) = node.parent() else {
+                return true;
+            };
+            // A pipeline's first command or a redirect's body can share its
+            // start with the parent. Walk out to find the preceding token.
+            if parent.kind() != "program" && node.start_byte() != parent.start_byte() {
+                return false;
+            }
+            node = parent;
+        }
+    }
+}
+
+fn time_operands_agree(args: &[Node<'_>], source: &str, syntax: ShellSyntax) -> Option<()> {
+    // Both readings consume one exact `-p`. Where Bash versions disagree on
+    // the keyword position, the newer keyword and the utility also share `--`.
+    // POSIX keeps the narrower rule because Bash 3.2 can read the keyword there.
+    let starts_with =
+        |args: &[Node<'_>], option| args.first().is_some_and(|arg| text(*arg, source) == option);
+    let args = if starts_with(args, "-p") {
+        &args[1..]
+    } else {
+        args
+    };
+    let end_of_options = syntax == ShellSyntax::Bash && starts_with(args, "--");
+    if let Some(operand) = args.get(usize::from(end_of_options)) {
+        let operand = fixed(*operand, source)?;
+        if operand.starts_with('!') || (!end_of_options && operand.starts_with('-')) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn test_leaves<'tree>(node: Node<'tree>, words: &mut Vec<Node<'tree>>) {
