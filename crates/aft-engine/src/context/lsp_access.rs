@@ -56,6 +56,23 @@ impl App {
         self.installer.bind(root)
     }
 
+    /// Cancel held warnings from an earlier configure for this route, even when
+    /// equivalent binds share a configure generation.
+    pub fn lsp_install_warning_route(
+        &self,
+        root: PathBuf,
+        session: Option<String>,
+    ) -> tokio::sync::watch::Receiver<()> {
+        self.installer.warning_route(root, session)
+    }
+
+    pub fn observe_lsp_install(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.installer.observe(work);
+    }
+
     pub fn post_lsp_install_settings(&self, sequence: u64, config: &Config) {
         self.installer.settings(sequence, config);
     }
@@ -159,6 +176,7 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp_install::write_cache_fixture;
     use aft_lsp_install::{
         cache_paths::CachePaths, digest::DigestCache, lock::InstallLock, validate::NpmMetadata,
     };
@@ -166,8 +184,8 @@ mod tests {
     fn seed_npm(cache: &CachePaths, package: &str, executable: &str, version: &str) -> PathBuf {
         let folder = cache.npm_bin(package);
         std::fs::create_dir_all(&folder).unwrap();
-        let binary = folder.join(executable);
-        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let binary = folder.join(format!("{executable}{}", std::env::consts::EXE_SUFFIX));
+        write_cache_fixture(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
         NpmMetadata {
             version: version.into(),
             installed_at: String::new(),
@@ -231,8 +249,11 @@ mod tests {
 
         let paths = CachePaths::new(cache.path());
         let folder = seed_npm(&paths, "pyright", "pyright-langserver", "1.2.3");
-        crate::executable_cache::write_executable(&folder.join(binary), b"#!/bin/sh\nexit 0\n")
-            .unwrap();
+        write_cache_fixture(
+            &folder.join(format!("{binary}{}", std::env::consts::EXE_SUFFIX)),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
         let first = probe_app(&app, &root);
         assert_eq!(first.folders, [folder.clone()]);
         assert!(probe_app(&independent, &root).folders.is_empty());
@@ -240,7 +261,10 @@ mod tests {
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
 
-        let executable = folder.join("pyright-langserver");
+        let executable = folder.join(format!(
+            "pyright-langserver{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         std::fs::write(&executable, b"#!/bin/sh\nexit 1\n").unwrap();
         let mut metadata = NpmMetadata::read(&paths.package("pyright")).unwrap();
         metadata.sha256 = Some(DigestCache::default().sha256(&executable).unwrap());

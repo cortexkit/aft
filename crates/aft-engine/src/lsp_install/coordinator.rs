@@ -71,6 +71,7 @@ pub(super) async fn run(
                 Some(Request::Bind(root, ticket)) => coordinator.bind(root, ticket),
                 Some(Request::Settings(sequence, settings)) => coordinator.change_settings(sequence, settings),
                 Some(Request::Unbind(root)) => coordinator.unbind(root),
+                Some(Request::Observe(work)) => { tokio::spawn(work); }
                 #[cfg(test)]
                 Some(Request::PassCounts(reply)) => {
                     let _ = reply.send((*coordinator.generation.lock(), coordinator.pass_count));
@@ -411,9 +412,9 @@ impl Coordinator {
             }
         }
         if !self.roots.is_empty() {
-            if matches!(outcome, Outcome::Success(_)) {
-                self.finishing.insert(spec.id, generation);
-            }
+            // The cache probe, not the installer exit status, determines whether
+            // readers have a usable binary after the attempt.
+            self.finishing.insert(spec.id, generation);
             self.probe(spec, false, false);
         }
     }
@@ -546,8 +547,9 @@ impl Coordinator {
         let inflight = self
             .roots
             .iter()
-            .filter(|(_, root)| !root.discovery_pending)
             .filter_map(|(path, root)| {
+                // A rebind keeps its last known relevance until the new walk
+                // returns. Rediscovery alone must not end an existing flight.
                 let binaries: HashSet<_> = ordered()
                     .filter(|spec| {
                         root.relevant.contains(spec.id)

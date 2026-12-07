@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Order observations before reading user-level settings, including reads
 /// prepared before a configure request enters the executor.
@@ -46,10 +47,21 @@ impl State {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     state: Mutex<State>,
     bind_changed: Condvar,
+    publications: watch::Sender<u64>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            bind_changed: Condvar::new(),
+            publications: watch::channel(0).0,
+        }
+    }
 }
 
 /// Read-only access to installer publications. A default handle always stays empty.
@@ -61,6 +73,25 @@ pub struct InstallerStateHandle {
 impl InstallerStateHandle {
     pub fn snapshot(&self) -> Arc<InstallerSnapshot> {
         Arc::clone(&self.shared.state.lock().snapshot)
+    }
+
+    /// Subscribe before taking a snapshot so a concurrent publication cannot be missed.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.publications.subscribe()
+    }
+
+    /// Wait for a root's pending bind validation, including a replacement bind,
+    /// without scheduling a scan or waiting for background installations.
+    pub fn wait_root_validated(&self, root: &Path, deadline: Instant) -> bool {
+        let mut state = self.shared.state.lock();
+        while state.pending_binds.contains_key(root) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            self.shared.bind_changed.wait_for(&mut state, remaining);
+        }
+        true
     }
 
     /// Wait until the coordinator finishes or retires this request, or the caller's
@@ -148,8 +179,10 @@ impl InstallerStateWriter {
         {
             next.revision = current.revision + 1;
             next.folders_epoch = current.folders_epoch + u64::from(folders_changed);
+            let revision = next.revision;
             state.snapshot = Arc::new(next);
             state.folder_digests = draft.folder_digests;
+            self.handle.shared.publications.send_replace(revision);
         }
         true
     }

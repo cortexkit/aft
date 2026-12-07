@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -7,6 +8,10 @@ use crate::lsp::diagnostics::StoredDiagnostic;
 use crate::lsp::manager::{PullFileOutcome, ServerAttempt, ServerAttemptResult};
 use crate::lsp::registry::{resolve_server_binary, servers_for_file, ServerDef};
 use crate::protocol::{RawRequest, Response};
+
+// Hashing a large cached server can take several seconds on a slow disk, but
+// an interactive inspection must return even if validation has stalled.
+const CACHE_VALIDATION_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 struct LspInspectParams {
@@ -37,6 +42,10 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_default()
         .to_string();
 
+    let installer = ctx.app().installer_state();
+    let cache_validation_timed_out = ctx.canonical_cache_root_opt().is_some_and(|root| {
+        !installer.wait_root_validated(&root, Instant::now() + CACHE_VALIDATION_WAIT)
+    });
     let config = ctx.config().clone();
     let matching_defs = servers_for_file(&canonical, &config);
     let outcomes = crate::lsp::manager::ensure_server_for_file_detailed_unlocked(
@@ -56,6 +65,12 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
             })),
         })
         .collect::<Vec<_>>();
+    if cache_validation_timed_out {
+        diagnostics_gaps.push(serde_json::json!({
+            "server_id": "managed_cache",
+            "reason": "cache_validation_timeout",
+        }));
+    }
     let mut pull_results = Vec::new();
     if !outcomes.successful.is_empty() {
         pull_results = {
@@ -111,7 +126,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
     // diagnostics stay stored.
     ctx.lsp()
         .close_documents_opened_for_pulls(&canonical, &pull_results);
-    let installer = ctx.app().installer_state().snapshot();
+    let installer = installer.snapshot();
     let matching_servers: Vec<serde_json::Value> = matching_defs
         .iter()
         .map(|def| {

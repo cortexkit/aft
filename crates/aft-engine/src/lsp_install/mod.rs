@@ -10,7 +10,10 @@ pub(crate) use cancel::unbind_context;
 #[path = "../../tests/lsp_install_coordinator.rs"]
 mod coordinator_tests;
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,7 +30,7 @@ use aft_lsp_install::{
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
 use schedule::Settings;
@@ -54,6 +57,7 @@ enum Request {
     Bind(PathBuf, BindTicket),
     Settings(u64, Settings),
     Unbind(PathBuf),
+    Observe(Pin<Box<dyn Future<Output = ()> + Send>>),
     #[cfg(test)]
     PassCounts(std::sync::mpsc::SyncSender<(u64, u64)>),
     Shutdown,
@@ -98,8 +102,13 @@ pub(crate) struct InstallCoordinator {
     writer: Arc<InstallerStateWriter>,
     tx: mpsc::UnboundedSender<Request>,
     // Order ticket creation with posting, including a concurrent last-route unbind.
-    posts: Mutex<()>,
+    posts: Mutex<Posts>,
     owner: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Posts {
+    warning_routes: HashMap<PathBuf, HashMap<Option<String>, watch::Sender<()>>>,
 }
 
 impl InstallCoordinator {
@@ -197,7 +206,7 @@ impl InstallCoordinator {
         Self {
             writer,
             tx,
-            posts: Mutex::new(()),
+            posts: Mutex::default(),
             owner: Mutex::new(Some(owner)),
         }
     }
@@ -221,8 +230,26 @@ impl InstallCoordinator {
             .send(Request::Settings(sequence, Settings::from(config)));
     }
 
+    pub(crate) fn warning_route(
+        &self,
+        root: PathBuf,
+        session_id: Option<String>,
+    ) -> watch::Receiver<()> {
+        let (sender, receiver) = watch::channel(());
+        let mut posts = self.posts.lock();
+        let routes = posts.warning_routes.entry(root).or_default();
+        routes.retain(|_, previous| !previous.is_closed());
+        routes.insert(session_id, sender);
+        receiver
+    }
+
+    pub(crate) fn observe(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let _ = self.tx.send(Request::Observe(Box::pin(work)));
+    }
+
     pub(crate) fn unbind(&self, root: PathBuf) {
-        let _post = self.posts.lock();
+        let mut posts = self.posts.lock();
+        posts.warning_routes.remove(&root);
         self.writer.unbind(&root);
         let _ = self.tx.send(Request::Unbind(root));
     }
@@ -249,6 +276,14 @@ impl Drop for InstallCoordinator {
 
 fn installs_disabled() -> bool {
     std::env::var("AFT_TEST_DISABLE_LSP_AUTO_INSTALL").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+pub(crate) fn write_cache_fixture(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return crate::executable_cache::write_executable(path, contents);
+    #[cfg(not(unix))]
+    std::fs::write(path, contents)
 }
 
 #[cfg(test)]

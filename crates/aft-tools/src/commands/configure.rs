@@ -1676,13 +1676,23 @@ impl LspWarningCandidates {
         }
     }
 
+    #[cfg(test)]
     fn warnings(&self, root: &Path, config: &Config, installer: &InstallerSnapshot) -> Vec<Value> {
+        self.warnings_matching(config, installer, |binary| {
+            !installer_warnings::is_inflight(installer, root, binary)
+        })
+    }
+
+    fn warnings_matching(
+        &self,
+        config: &Config,
+        installer: &InstallerSnapshot,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<Value> {
         let mut warnings = Vec::new();
         let mut seen_explicit_servers = HashSet::new();
         let mut warned_binaries = HashSet::new();
         let project_root = config.project_root.as_deref();
-        let inflight = installer.inflight_by_root.get(root);
-        let is_inflight = |binary: &str| inflight.is_some_and(|binaries| binaries.contains(binary));
         let missing_from_any_workspace = |workspaces: &HashMap<LspWarningWorkspace, ServerDef>| {
             workspaces.iter().any(|(workspace, server)| {
                 resolve_server_binary(server, workspace.as_deref(), config, &installer.folders)
@@ -1692,7 +1702,7 @@ impl LspWarningCandidates {
 
         for ((_, binary), workspaces) in &self.builtins {
             if !installer.auto_install_binaries.contains(binary)
-                || is_inflight(binary)
+                || !include(binary)
                 || warned_binaries.contains(binary)
             {
                 continue;
@@ -1719,7 +1729,7 @@ impl LspWarningCandidates {
 
             let identity = (server.id.clone(), server.binary.clone());
             if server.disabled
-                || is_inflight(&server.binary)
+                || !include(&server.binary)
                 || !seen_explicit_servers.insert(identity.clone())
                 || warned_binaries.contains(&server.binary)
             {
@@ -1955,14 +1965,29 @@ struct ConfigureWarningWork {
     session_id: Option<String>,
 }
 
+#[path = "configure/installer_warnings.rs"]
+mod installer_warnings;
+
 impl ConfigureWarningWork {
+    fn is_current(&self) -> bool {
+        self.generation_flag.load(Ordering::SeqCst) == self.generation
+    }
+
+    #[cfg(test)]
+    fn run(self, boundary: impl FnMut(WarningBoundary)) {
+        let _ = self.run_with_follow_up(boundary);
+    }
+
     // Per-call observers let tests supersede a worker at real work boundaries;
     // production supplies a no-op observer rather than a process-wide delay.
-    fn run(self, mut boundary: impl FnMut(WarningBoundary)) {
-        let current = || self.generation_flag.load(Ordering::SeqCst) == self.generation;
+    fn run_with_follow_up(
+        self,
+        mut boundary: impl FnMut(WarningBoundary),
+    ) -> Option<installer_warnings::HeldWarnings> {
+        let current = || self.is_current();
         boundary(WarningBoundary::Discovery);
         if !current() {
-            return;
+            return None;
         }
         boundary(WarningBoundary::Walking);
         signal_configure_deferred_walk_start_for_test();
@@ -1980,7 +2005,7 @@ impl ConfigureWarningWork {
         );
         boundary(WarningBoundary::Tools);
         if !current() {
-            return;
+            return None;
         }
         boundary(WarningBoundary::ParsingTools);
         let mut warnings = detect_missing_tools_for_languages(&languages, &self.config)
@@ -1990,27 +2015,40 @@ impl ConfigureWarningWork {
         let (installer, ticket) = &self.installer;
         installer.wait_settled(ticket, current);
         if !current() {
-            return;
+            return None;
         }
         let snapshot = installer.snapshot();
         boundary(WarningBoundary::Lsp);
         if !current() {
-            return;
+            return None;
         }
         boundary(WarningBoundary::ResolvingLsp);
-        warnings.extend(lsp.warnings(&self.installer_root, &self.config, &snapshot));
+        let mut held = HashMap::new();
+        for warning in lsp.warnings_matching(&self.config, &snapshot, |_| true) {
+            let binary = installer_warnings::binary(&warning);
+            if installer_warnings::is_inflight(&snapshot, &self.installer_root, binary) {
+                held.insert(binary.to_owned(), warning);
+            } else {
+                warnings.push(warning);
+            }
+        }
         boundary(WarningBoundary::Publication);
         // The consumer still filters the check/send race; obsolete discovery
         // must not knowingly queue a frame.
         if !current() {
-            return;
+            return None;
         }
+        self.send(warnings).ok()?;
+        (!held.is_empty()).then_some(installer_warnings::HeldWarnings::new(self, lsp, held))
+    }
+
+    fn send(&self, warnings: Vec<Value>) -> Result<(), ()> {
         let frame = crate::protocol::ConfigureWarningsFrame::new_with_session_id(
-            self.session_id,
+            self.session_id.clone(),
             self.root.display().to_string(),
             warnings,
         );
-        let _ = self.tx.send((self.generation, frame));
+        self.tx.send((self.generation, frame)).map_err(|_| ())
     }
 
     /// The root's source files, which the warnings need by path only (their
@@ -4044,12 +4082,14 @@ fn handle_configure_inner(
     // On a normal project this finishes in <1 s and pushes a
     // `ConfigureWarningsFrame` for the plugin to surface; on a huge directory
     // it may take seconds-to-minutes, but configure itself returns now.
+    let session_id_for_bg = log_ctx::current_session();
+    let warning_route =
+        app.lsp_install_warning_route(canonical_cache_root.clone(), session_id_for_bg.clone());
     let warning_ticket =
         bind_ticket.filter(|_| !reconciling_indexes && ctx.progress_sender_handle().is_some());
     let warnings_pending = warning_ticket.is_some();
     if let Some(ticket) = warning_ticket {
         let warning_tx = ctx.configure_warnings_sender();
-        let session_id_for_bg = log_ctx::current_session();
         let work = ConfigureWarningWork {
             root: root_path.clone(),
             installer_root: canonical_cache_root,
@@ -4063,7 +4103,9 @@ fn handle_configure_inner(
         let run_deferred_walk = move || {
             log_ctx::with_session(session_id_for_bg, || {
                 delay_configure_deferred_walk_for_test();
-                work.run(|_| {});
+                if let Some(held) = work.run_with_follow_up(|_| {}) {
+                    app.observe_lsp_install(held.deliver(warning_route));
+                }
             });
         };
         if run_configure_deferred_walk_synchronously_for_test() {

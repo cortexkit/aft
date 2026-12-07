@@ -1,7 +1,9 @@
 use super::*;
 use aft_base::lsp_install_state::InstallerSnapshot;
+#[cfg(unix)]
+use aft_lsp_install::cache_paths::FAILED_FILE;
 use aft_lsp_install::{
-    cache_paths::{FAILED_FILE, INSTALLED_FILE},
+    cache_paths::INSTALLED_FILE,
     digest::DigestCache,
     lock::InstallLock,
     tables::{server, Host, InstallSource, Layout},
@@ -68,7 +70,7 @@ fn seed_npm(paths: &CachePaths, package: &str, binary: &str, version: &str) -> P
     fs::create_dir_all(&folder).unwrap();
     let name = Host::detect().unwrap().platform.executable_name(binary);
     let binary = folder.join(name);
-    crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+    write_cache_fixture(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
     NpmMetadata {
         version: version.into(),
         installed_at: now().to_rfc3339(),
@@ -165,7 +167,7 @@ fn app_installer_guard_only_writer_is_observed_before_github_payload_exists() {
     let binary = paths.github_binary(TEXLAB, TEXLAB, github, platform, Some("v1"));
     let folder = binary.parent().unwrap().to_path_buf();
     fs::create_dir_all(&folder).unwrap();
-    crate::executable_cache::write_executable(&binary, b"fixture github payload\n").unwrap();
+    write_cache_fixture(&binary, b"fixture github payload\n").unwrap();
     let digest = DigestCache::default().sha256(&binary).unwrap();
     GithubMetadata::certified(
         now(),
