@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -7,6 +8,10 @@ use crate::lsp::diagnostics::StoredDiagnostic;
 use crate::lsp::manager::{PullFileOutcome, ServerAttempt, ServerAttemptResult};
 use crate::lsp::registry::{resolve_server_binary, servers_for_file, ServerDef};
 use crate::protocol::{RawRequest, Response};
+
+// Hashing a large cached server can take several seconds on a slow disk, but
+// an interactive inspection must return even if validation has stalled.
+const CACHE_VALIDATION_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 struct LspInspectParams {
@@ -37,6 +42,10 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_default()
         .to_string();
 
+    let installer = ctx.app().installer_state();
+    let cache_validation_timed_out = ctx.canonical_cache_root_opt().is_some_and(|root| {
+        !installer.wait_root_validated(&root, Instant::now() + CACHE_VALIDATION_WAIT)
+    });
     let config = ctx.config().clone();
     let matching_defs = servers_for_file(&canonical, &config);
     let outcomes = crate::lsp::manager::ensure_server_for_file_detailed_unlocked(
@@ -56,6 +65,12 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
             })),
         })
         .collect::<Vec<_>>();
+    if cache_validation_timed_out {
+        diagnostics_gaps.push(serde_json::json!({
+            "server_id": "managed_cache",
+            "reason": "cache_validation_timeout",
+        }));
+    }
     let mut pull_results = Vec::new();
     if !outcomes.successful.is_empty() {
         pull_results = {
@@ -111,6 +126,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
     // diagnostics stay stored.
     ctx.lsp()
         .close_documents_opened_for_pulls(&canonical, &pull_results);
+    let installer = installer.snapshot();
     let matching_servers: Vec<serde_json::Value> = matching_defs
         .iter()
         .map(|def| {
@@ -122,6 +138,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
                     .find(|a| a.server_id == def.kind.id_str()),
                 &canonical,
                 &config,
+                &installer.folders,
             )
         })
         .collect();
@@ -134,8 +151,8 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
             "project_root": config.project_root.as_ref().map(|root| root.display().to_string()),
             "experimental_lsp_ty": config.experimental_lsp_ty,
             "disabled_lsp": sorted_disabled_lsp(&config.disabled_lsp),
-            "lsp_paths_extra": config
-                .lsp_paths_extra
+            "lsp_paths_extra": installer
+                .folders
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>(),
@@ -155,6 +172,7 @@ fn inspect_server(
     attempt: Option<&ServerAttempt>,
     canonical: &Path,
     config: &crate::config::Config,
+    folders: &[PathBuf],
 ) -> serde_json::Value {
     let workspace_root = match attempt.map(|attempt| &attempt.result) {
         Some(ServerAttemptResult::Ok { server_key }) => Some(server_key.root.clone()),
@@ -162,12 +180,12 @@ fn inspect_server(
             def.workspace_root_for_file_with_project_root(canonical, config.project_root.as_deref())
         }
     };
-    let binary_path = resolve_server_binary(def, workspace_root.as_deref(), config);
+    let binary_path = resolve_server_binary(def, workspace_root.as_deref(), config, folders);
     let binary_source = classify_binary_source(
         &binary_path,
         workspace_root.as_deref(),
         config.project_root.as_deref(),
-        &config.lsp_paths_extra,
+        folders,
     );
     let spawn_status = attempt
         .map(|attempt| spawn_status(&attempt.result))
@@ -193,7 +211,7 @@ fn classify_binary_source(
     binary_path: &Option<PathBuf>,
     workspace_root: Option<&Path>,
     project_root: Option<&Path>,
-    extra_paths: &[PathBuf],
+    folders: &[PathBuf],
 ) -> &'static str {
     let Some(path) = binary_path else {
         return "not_found";
@@ -212,8 +230,8 @@ fn classify_binary_source(
             return "project_node_modules";
         }
     }
-    if extra_paths.iter().any(|extra| path.starts_with(extra)) {
-        return "lsp_paths_extra";
+    if folders.iter().any(|folder| path.starts_with(folder)) {
+        return "managed_install";
     }
     "path"
 }
@@ -332,12 +350,34 @@ mod tests {
             None,
             Path::new("/tmp/app.dockerfile"),
             &Config::default(),
+            &[],
         );
 
         assert_eq!(
             inspection["binary_names"],
             serde_json::json!(["docker-language-server", "docker-langserver"])
         );
+    }
+
+    #[test]
+    fn inspection_reports_managed_binary_source() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::Bash)
+            .unwrap();
+        let binary = cache.path().join(&server.binary);
+        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let inspection = inspect_server(
+            &server,
+            None,
+            Path::new("/tmp/app.sh"),
+            &Config::default(),
+            &[cache.path().to_path_buf()],
+        );
+        assert_eq!(inspection["binary_source"], "managed_install");
+        assert_eq!(inspection["binary_path"], binary.to_str().unwrap());
     }
 
     #[test]

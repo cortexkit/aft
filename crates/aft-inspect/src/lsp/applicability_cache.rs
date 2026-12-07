@@ -779,16 +779,10 @@ impl ApplicabilityCache {
         // Configuration controls custom markers, disabled servers and ignores.
         // Key the full snapshot so no future selector can silently escape the key.
         let mut config_key = serde_json::to_value(config).expect("config serializes");
-        // Only these fields are sets. Server arguments, marker priority and
+        // Disabled servers are a set. Server arguments, marker priority and
         // other ordered lists must retain their configured order.
-        for field in [
-            "disabled_lsp",
-            "lsp_auto_install_binaries",
-            "lsp_inflight_installs",
-        ] {
-            if let Some(serde_json::Value::Array(values)) = config_key.get_mut(field) {
-                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
+        if let Some(serde_json::Value::Array(values)) = config_key.get_mut("disabled_lsp") {
+            values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         }
         config_key.sort_all_objects();
         let key = (

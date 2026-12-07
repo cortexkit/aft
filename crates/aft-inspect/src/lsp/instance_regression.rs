@@ -500,6 +500,7 @@ fn startup_replay_preserves_reader_instance() {
             removed_during_replay: Default::default(),
             deferred_events: Vec::new(),
             clients_generation: manager.clients_generation,
+            folders_epoch: 0,
             signal: Arc::new(StartSignal::default()),
         },
     );

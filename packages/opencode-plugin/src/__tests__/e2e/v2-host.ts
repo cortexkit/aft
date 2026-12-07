@@ -267,6 +267,7 @@ export async function bootV2Host(hostBinary: string, options: V2HostOptions) {
       AFT_BINARY_PATH: aftBinary,
       ...(options.defaultAftStorage ? {} : { AFT_STORAGE_DIR: dirs["aft-storage"] }),
       AFT_CACHE_DIR: dirs["aft-cache"],
+      AFT_TEST_DISABLE_LSP_AUTO_INSTALL: "1",
       // AFT's own log goes to stderr, and so into a failure's host output.
       AFT_LOG_STDERR: "1",
     },

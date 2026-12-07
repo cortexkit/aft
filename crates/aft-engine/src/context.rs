@@ -49,6 +49,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use crate::lsp_install::InstallCoordinator;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
@@ -2049,6 +2050,7 @@ pub struct App {
     open_routes: AtomicUsize,
     lsp_child_registry: crate::lsp::child_registry::LspChildRegistry,
     lsp_capacity: Arc<parking_lot::Mutex<crate::lsp::manager::ServerCapacity>>,
+    installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
     /// Weak actor references let status attribute process RSS across roots
@@ -2060,26 +2062,6 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self {
-            db: parking_lot::Mutex::new(None),
-            subc_connection_file: parking_lot::RwLock::new(None),
-            route_delivery_sessions: Arc::default(),
-            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
-            active_watchers: AtomicUsize::new(0),
-            active_actor_roots: AtomicUsize::new(0),
-            open_routes: AtomicUsize::new(0),
-            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
-            lsp_capacity: Arc::default(),
-            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
-            provider_factory,
-            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
-            project_folder_readers: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            test_storage: crate::test_storage::storage_for_context(),
-        }
-    }
-
     /// Create the shared process `App` handle required by the actor split.
     pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
         Arc::new(Self::new(provider_factory))
@@ -2114,10 +2096,6 @@ impl App {
         }
         crate::test_storage::assert_context(&config);
         config
-    }
-
-    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
-        self.lsp_child_registry.clone()
     }
 
     pub fn publish_lifecycle_census(
@@ -3012,11 +2990,10 @@ impl AppContext {
             .downcast_ref::<TreeSitterProvider>()
             .map(|provider| provider.symbol_cache())
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SymbolCache::new())));
-        let mut lsp_manager = LspManager::new();
+        let mut lsp_manager = LspManager::with_installer_state(app.installer_state());
         let lsp_pending_change_slot = lsp_manager.pending_change_slot();
         lsp_manager.set_server_capacity(Arc::clone(&app.lsp_capacity));
         lsp_manager.set_child_registry(app.lsp_child_registry());
-        lsp_manager.set_search_paths(config.lsp_paths_extra.clone());
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
@@ -4076,7 +4053,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 
