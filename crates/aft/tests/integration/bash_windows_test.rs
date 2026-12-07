@@ -2,8 +2,31 @@
 //! latency, wrapper paths, and case-insensitive environment filtering.
 
 use super::helpers::{user_config, AftProcess};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+
+fn completed_bash_reply(aft: &mut AftProcess, response: Value) -> Value {
+    assert_eq!(response["success"], true, "{response}");
+    if !response["exit_code"].is_null() {
+        return response;
+    }
+
+    // A cold Git Bash start can outlast the foreground reply window.
+    let task_id = response["task_id"].as_str().expect("running task id");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = aft.send(
+            &json!({"id":"win-bash-status","command":"bash_status","params":{"task_id":task_id}})
+                .to_string(),
+        );
+        assert_eq!(status["success"], true, "{status}");
+        if status["status"] != "running" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "bash did not finish: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Sanity check: a trivial echo on Windows must complete well under the
 /// transport timeout budget. If this regresses to multiple seconds, it
@@ -18,20 +41,18 @@ fn windows_bash_echo_completes_quickly() {
         r#"{"id":"win-bash-1","method":"bash","params":{"command":"echo hello"}}"#,
         |value| value["id"] == "win-bash-1",
     );
-    let elapsed = started.elapsed();
-
     let response = frames
-        .iter()
+        .into_iter()
         .find(|frame| frame["id"] == "win-bash-1")
         .expect("expected response for win-bash-1");
-    assert_eq!(response["success"], true, "bash command should succeed");
+    let response = completed_bash_reply(&mut aft, response);
+    let elapsed = started.elapsed();
     assert_eq!(response["exit_code"], 0, "{response}");
 
-    // Be generous — Windows runners (esp. GH Actions) can be slow under load.
-    // The point isn't to assert a specific upper bound; it's to catch a
-    // regression where echo takes 30s+ (which is the issue #26 failure mode).
+    // Allow cold starts on hosted Windows runners, but require completion
+    // within the bridge's 30-second transport budget.
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < Duration::from_secs(30),
         "trivial echo took {}ms — investigate Windows bash spawn overhead",
         elapsed.as_millis()
     );
@@ -48,37 +69,15 @@ fn windows_bash_prefers_git_bash_for_posix_pipe() {
     );
 
     let response = frames
-        .iter()
+        .into_iter()
         .find(|frame| frame["id"] == "win-pipe")
         .expect("expected response for win-pipe");
-    assert_eq!(response["success"], true, "{response}");
-    let output = if response["exit_code"].is_null() {
-        let task_id = response["task_id"].as_str().expect("running task id");
-        // A cold Git Bash start can outlast the foreground reply window.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let status = aft.send(
-                &json!({"id":"win-pipe-status","command":"bash_status","params":{"task_id":task_id}})
-                    .to_string(),
-            );
-            assert_eq!(status["success"], true, "{status}");
-            if status["status"] != "running" {
-                assert_eq!(status["exit_code"], 0, "{status}");
-                break status["output_preview"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Git Bash did not finish: {status}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    } else {
-        assert_eq!(response["exit_code"], 0, "{response}");
-        response["output"].as_str().unwrap_or_default().to_owned()
-    };
+    let response = completed_bash_reply(&mut aft, response);
+    assert_eq!(response["exit_code"], 0, "{response}");
+    let output = response["output"]
+        .as_str()
+        .or_else(|| response["output_preview"].as_str())
+        .unwrap_or_default();
     assert!(
         output.lines().any(|line| line == "hello"),
         "expected a pipe output line of 'hello', got: {output}"

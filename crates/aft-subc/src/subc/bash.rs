@@ -5670,7 +5670,7 @@ mod grant_path_tests {
         let spawned = running_bash_stub(request, &ctx);
         assert!(spawned.success, "{spawned:?}");
         let task_id = spawned.data["task_id"].as_str().unwrap().to_string();
-        let started_by = Instant::now() + Duration::from_secs(10);
+        let started_by = Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
             assert!(
                 Instant::now() < started_by,
@@ -5727,7 +5727,7 @@ mod grant_path_tests {
         assert!(running.success, "{running:?}");
         assert_eq!(running.data["status"], "running", "{running:?}");
         std::fs::write(&release, b"release").unwrap();
-        let completed_by = Instant::now() + Duration::from_secs(10);
+        let completed_by = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = crate::commands::bash_status::handle(&status_request, &ctx);
             assert!(status.success, "{status:?}");

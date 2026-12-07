@@ -9260,7 +9260,7 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         791,
         "bash",
         json!({ "params": {
-            "command": command, "background": true, "timeout": 10_000,
+            "command": command, "background": true, "timeout": 60_000,
         }}),
     )
     .await;

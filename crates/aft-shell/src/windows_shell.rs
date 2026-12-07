@@ -494,14 +494,22 @@ where
     let git_dir = git.parent()?;
     let parent = git_dir.parent()?;
     // Outside Git Bash, PATH typically reaches <install>/cmd/git.exe.
-    // Inside Git Bash, PATH can reach <install>/mingw64/bin/git.exe first.
+    // Inside Git Bash, PATH can reach the runtime's bin directory first,
+    // such as <install>/clangarm64/bin/git.exe on Windows arm64.
     let install = if git_dir
         .file_name()?
         .eq_ignore_ascii_case(std::ffi::OsStr::new("bin"))
         && parent.file_name()?.to_str().is_some_and(|name| {
-            ["mingw64", "ucrt64", "clang64", "mingw32", "usr"]
-                .iter()
-                .any(|layout| name.eq_ignore_ascii_case(layout))
+            [
+                "mingw64",
+                "ucrt64",
+                "clang64",
+                "clangarm64",
+                "mingw32",
+                "usr",
+            ]
+            .iter()
+            .any(|layout| name.eq_ignore_ascii_case(layout))
         }) {
         parent.parent()?
     } else {
@@ -1770,7 +1778,14 @@ mod tests {
     fn git_bash_auto_detect_from_nested_git_for_windows_runtime_layouts() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, bash) = fake_git_for_windows(tmp.path());
-        for layout in ["mingw64", "ucrt64", "clang64", "mingw32", "usr"] {
+        for layout in [
+            "mingw64",
+            "ucrt64",
+            "clang64",
+            "clangarm64",
+            "mingw32",
+            "usr",
+        ] {
             let git_dir = tmp.path().join(layout).join("bin");
             std::fs::create_dir_all(&git_dir).unwrap();
             let git = git_dir.join("git.exe");

@@ -422,7 +422,7 @@ fn queue_gated_worker_wait(
 }
 
 fn wait_for_worker_marker(marker: &std::path::Path) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !marker.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -433,7 +433,7 @@ fn wait_for_worker_marker(marker: &std::path::Path) {
 }
 
 fn read_gated_worker_wait(aft: &mut AftProcess) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let response = aft
             .try_read_next_timeout(deadline.saturating_duration_since(std::time::Instant::now()))

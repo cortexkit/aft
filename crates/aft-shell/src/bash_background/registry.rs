@@ -25558,10 +25558,14 @@ mod tests {
         with_daemon_environment(
             "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
             || {
+                // Pass the cmd.exe switches unchanged through Git Bash without
+                // requiring a Bash-only environment assignment in the command.
+                let mut environment = request_environment();
+                environment.insert("MSYS2_ARG_CONV_EXCL".into(), "/d;/c".into());
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
-                    "MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c set",
-                    request_environment(),
+                    "cmd.exe /d /c set",
+                    environment,
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
                 assert_eq!(wait_for_file(&task.paths.exit).trim(), "0");
