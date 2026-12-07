@@ -100,11 +100,11 @@ export {
   BASH_PERMISSION_DENIED_KNOWN,
   BASH_PERMISSION_NOT_SETTLED,
   type BashPermissionAsk,
-  hostWildcardMatches,
   BashPermissionLoopError,
   bashPermissionRetryGrants,
   escalationAskText,
   groupBashPermissionAsks,
+  hostWildcardMatches,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
 export {
