@@ -1035,10 +1035,32 @@ pub fn resolve_config_for_mode(
     resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness, mode)
 }
 
+/// A setup plan can edit configuration for either runtime without starting a
+/// provider. Validate the reference syntax and tier, but not the runtime mode.
+#[doc(hidden)]
+pub fn resolve_config_for_setup(tiers: &[ConfigTier], harness: Option<&Harness>) -> ResolveResult {
+    let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
+    resolve_parsed_config(
+        tiers.iter().zip(&documents),
+        harness,
+        ConfigMode::Standalone,
+        false,
+    )
+}
+
 pub(crate) fn resolve_parsed_config_for_harness<'a>(
     tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
     harness: Option<&Harness>,
     mode: ConfigMode<'_>,
+) -> ResolveResult {
+    resolve_parsed_config(tiers, harness, mode, true)
+}
+
+fn resolve_parsed_config<'a>(
+    tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
+    harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+    check_provider_mode: bool,
 ) -> ResolveResult {
     let mut merged = RawAftConfig::default();
     let mut lsp_user_max_servers = 8;
@@ -1185,12 +1207,18 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
     }
 
     let mut config = cache_location_checked_config(tiers.clone(), &mut warnings);
-    if let Err(missing) = apply_resolved_config(&merged, &mut config, &mut warnings, mode) {
+    let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
+        .err()
+        .unwrap_or_default();
+    if errors.is_empty() && check_provider_mode {
+        errors = provider_key_mode_errors(&config, mode);
+    }
+    if !errors.is_empty() {
         return ResolveResult {
-            config: rejected_cache_config(tiers, config, &missing),
+            config: rejected_cache_config(tiers, config, &errors),
             dropped,
             warnings,
-            errors: missing,
+            errors,
         };
     }
     config.index = resolve_index_config(merged.index.as_ref(), &mut warnings);
@@ -3395,7 +3423,6 @@ fn apply_resolved_config(
     if let Some(value) = raw.url_fetch_allow_private {
         config.url_fetch_allow_private = value;
     }
-    let stack = matches!(mode, ConfigMode::Subc(_));
     let (embedding, rerank, connection) = match mode {
         ConfigMode::Standalone => (SemanticBackend::Fastembed, None, None),
         ConfigMode::Subc(connection) => (
@@ -3411,25 +3438,6 @@ fn apply_resolved_config(
         connection,
     );
     config.search = resolve_search_config(raw.search.as_ref(), rerank);
-    let rerank = config.search.rerank.as_ref();
-    let key_errors: Vec<_> = [
-        ("semantic", config.semantic.api_key.is_some(), config.semantic.api_key_env.is_some()),
-        ("search.rerank", rerank.is_some_and(|r| r.api_key.is_some()), rerank.is_some_and(|r| r.api_key_env.is_some())),
-    ]
-    .into_iter()
-    .filter_map(|(prefix, vault, env)| {
-        if vault && !stack {
-            Some(format!("{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"))
-        } else if env && !vault && stack {
-            Some(format!("{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"))
-        } else {
-            None
-        }
-    })
-    .collect();
-    if !key_errors.is_empty() {
-        return Err(key_errors);
-    }
     config.inspect = resolve_inspect_config(raw.inspect.as_ref());
     config.backup = resolve_backup_config(raw.backup.as_ref());
     config.github = resolve_github_config(raw.github.as_ref(), warnings);
@@ -3441,6 +3449,35 @@ fn apply_resolved_config(
     resolve_lsp_config(raw, config);
     resolve_bash_fields(raw, config, warnings);
     Ok(())
+}
+
+fn provider_key_mode_errors(config: &Config, mode: ConfigMode<'_>) -> Vec<String> {
+    let stack = matches!(mode, ConfigMode::Subc(_));
+    let mut errors = Vec::new();
+    let mut check = |prefix, vault, env| {
+        if !stack && vault {
+            errors.push(format!(
+                "{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"
+            ));
+        } else if stack && !vault && env {
+            errors.push(format!(
+                "{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"
+            ));
+        }
+    };
+    check(
+        "semantic",
+        config.semantic.api_key.is_some(),
+        config.semantic.api_key_env.is_some(),
+    );
+    if let Some(rerank) = &config.search.rerank {
+        check(
+            "search.rerank",
+            rerank.api_key.is_some(),
+            rerank.api_key_env.is_some(),
+        );
+    }
+    errors
 }
 
 fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning>) -> IndexConfig {
@@ -5529,6 +5566,9 @@ mod tests {
             "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
         }"#,
         );
+        let for_setup = resolve_config_for_setup(std::slice::from_ref(&reference), None);
+        assert!(for_setup.errors.is_empty());
+        assert!(for_setup.config.semantic.api_key.is_some());
         assert_eq!(resolve_config(&[reference]).errors, [
             "semantic.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
             "search.rerank.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
