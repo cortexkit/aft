@@ -1,11 +1,8 @@
 //! Native Windows coverage for bash shell selection, spawn and transport
 //! latency, wrapper paths, and case-insensitive environment filtering.
 
-#![allow(unused_imports)]
-
 use super::helpers::{user_config, AftProcess};
 use serde_json::json;
-use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// Sanity check: a trivial echo on Windows must complete well under the
@@ -13,7 +10,6 @@ use std::time::{Duration, Instant};
 /// would explain the issue #26 class of failures (every bash call paying
 /// real cost just for spawn overhead).
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_echo_completes_quickly() {
     let mut aft = AftProcess::spawn();
 
@@ -43,7 +39,6 @@ fn windows_bash_echo_completes_quickly() {
 
 /// With Git for Windows installed, Bash syntax must work without setting $SHELL.
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_prefers_git_bash_for_posix_pipe() {
     let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
 
@@ -82,7 +77,6 @@ fn windows_bash_prefers_git_bash_for_posix_pipe() {
 /// test is a faster local canary for the same failure mode.
 #[test]
 #[ignore]
-#[cfg(target_os = "windows")]
 fn windows_bash_30s_sleep_completes_under_transport_budget() {
     let mut aft = AftProcess::spawn();
 
@@ -121,7 +115,6 @@ fn windows_bash_30s_sleep_completes_under_transport_budget() {
 /// in — we don't want a future change that "fixes" the case sensitivity
 /// inconsistency without realizing it breaks Windows.
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_blocks_path_env_case_insensitively() {
     let mut aft = AftProcess::spawn();
 
@@ -159,7 +152,6 @@ fn windows_bash_blocks_path_env_case_insensitively() {
 }
 
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_background_wrapper_allows_bang_in_path() {
     let parent = tempfile::tempdir().unwrap();
     let project = parent.path().join("project!bang");
@@ -216,12 +208,4 @@ fn windows_bash_background_wrapper_allows_bang_in_path() {
     }
 
     assert!(aft.shutdown().success());
-}
-
-/// Compile-time stub for non-Windows builds so this file isn't empty in
-/// the test binary on Linux/macOS (avoids dead-test-file warnings).
-#[test]
-#[cfg(not(target_os = "windows"))]
-fn windows_bash_tests_skipped_on_non_windows() {
-    // Intentionally trivial — tests in this file only run on Windows.
 }
