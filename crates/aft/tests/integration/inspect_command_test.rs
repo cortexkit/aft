@@ -6352,6 +6352,22 @@ fn scoped_rust_inspect_recovers_after_cargo_update_with_real_rust_analyzer() {
     );
 }
 
+const RUST_CHECK_RUNNING_LEAD: &str =
+    "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check ";
+
+/// True when `text` reports a running Rust check. The reason reads "still
+/// running" until a full check has finished in this checkout; after that it
+/// names the elapsed time and the last full check's duration instead.
+fn names_running_rust_check(text: &str) -> bool {
+    text.split("diagnostics unknown: rust-analyzer @ .: cargo check ")
+        .skip(1)
+        .any(|rest| {
+            rest.starts_with("still running")
+                || (rest.starts_with("running for ")
+                    && rest.contains("; the last full check here took "))
+        })
+}
+
 /// A crate whose `src/user.rs` builds `S { a, b }` from `src/s.rs`. Returns
 /// the root and the path of `src/s.rs`.
 fn field_removal_crate() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -6412,9 +6428,7 @@ fn assert_removed_field_reported(response: &Value) {
     if still_checking {
         assert_eq!(response["complete"], false, "{response:#}");
         assert!(
-            text.starts_with(
-                "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running"
-            ),
+            text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
             "{text}"
         );
         return;
@@ -6736,9 +6750,7 @@ fn reported_check_still_running(response: &Value) -> bool {
         assert_eq!(response["complete"], false, "{response:#}");
         let text = response["text"].as_str().expect("rendered text");
         assert!(
-            text.starts_with(
-                "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running"
-            ),
+            text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
             "{text}"
         );
     }
@@ -7534,8 +7546,7 @@ fn unscoped_inspect_names_an_unfinished_cargo_check() {
         text.lines()
             .next()
             .is_some_and(|line| line.starts_with("PARTIAL — ")
-                && line
-                    .contains("diagnostics unknown: rust-analyzer @ .: cargo check still running")
+                && names_running_rust_check(line)
                 && line.ends_with("; retry aft_inspect.")),
         "{text}"
     );
