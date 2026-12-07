@@ -129,6 +129,10 @@ impl Delegation {
                         |value| {
                             if index > 0 {
                                 quote_argument(value)
+                            } else if value == "time" {
+                                // An argv launcher names the utility, not a
+                                // reserved word in the shell parsing this copy.
+                                "'time'".to_owned()
                             } else {
                                 quote(value)
                             }
@@ -184,6 +188,7 @@ pub(super) fn inspect(
     nested: bool,
     input_tail: bool,
     names: ExecutableNames,
+    time_keyword: bool,
 ) -> Delegation {
     let mut result = Delegation {
         environment_ignores_case: names.environment_ignores_case(),
@@ -207,15 +212,15 @@ pub(super) fn inspect(
     if let Some(last) = args.last_mut().filter(|_| input_tail) {
         last.input_placeholder = true;
     }
-    result.unreadable |= inspect_launcher(name, &head, &args, &mut result).is_err();
+    result.unreadable |= inspect_launcher(name, &args, &mut result, time_keyword).is_err();
     result
 }
 
 fn inspect_launcher(
     name: &str,
-    head: &str,
     mut args: Words<'_>,
     result: &mut Delegation,
+    time_keyword: bool,
 ) -> Known<()> {
     match name {
         "command" => {
@@ -238,7 +243,7 @@ fn inspect_launcher(
         }
         "fish" | "csh" | "tcsh" => return Err(()),
         "busybox" => match word(args, 0)? {
-            shell @ ("sh" | "ash") => return inspect_launcher(shell, shell, &args[1..], result),
+            shell @ ("sh" | "ash") => return inspect_launcher(shell, &args[1..], result, false),
             _ => return Err(()),
         },
         "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "ksh93" | "mksh" | "pdksh" | "rbash"
@@ -335,7 +340,7 @@ fn inspect_launcher(
         _ => {
             return match tool_options::Model::for_name(name) {
                 Some(model) => model.check(args, result),
-                None => direct(name, head, args, result),
+                None => direct(name, args, result, time_keyword),
             };
         }
     }
@@ -565,7 +570,12 @@ fn option_value<'a>(
     Ok(value)
 }
 
-fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
+fn direct(
+    name: &str,
+    mut args: Words<'_>,
+    result: &mut Delegation,
+    time_keyword: bool,
+) -> Known<()> {
     let flags = match name {
         "nohup" => options(&mut args, "", "", &["help", "version"], &[])?,
         "timeout" => options(
@@ -605,7 +615,7 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
             ],
             &["chdir", "chroot", "group", "host", "prompt", "user"],
         )?,
-        "time" if head == "time" => {
+        "time" if time_keyword => {
             // The keyword's own options are the exact words `-p` and then
             // `--`. Bash reads any other word, such as `-pp`, a second `-p`
             // or a quoted `'-p'`, as the name of the program to run.
@@ -618,20 +628,8 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
             }
             flags
         }
-        "time" => options(
-            &mut args,
-            "apvqlV",
-            "fo",
-            &[
-                "append",
-                "help",
-                "portability",
-                "quiet",
-                "verbose",
-                "version",
-            ],
-            &["format", "output"],
-        )?,
+        // GNU and macOS time agree only on `-a`, `-p` and `-o FILE`.
+        "time" => options(&mut args, "ap", "o", &[], &[])?,
         "stdbuf" => options(
             &mut args,
             "",
@@ -685,7 +683,7 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
     }
     let mut same_directory = true;
     match name {
-        "time" if head == "time" && args.first().is_some_and(|arg| arg.raw == "!") => {
+        "time" if time_keyword && args.first().is_some_and(|arg| arg.raw == "!") => {
             // A bare `!` after the shell keyword negates the following
             // pipeline; it is not an executable name.
             return result.argv(&args[1..], true);

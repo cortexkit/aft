@@ -1,6 +1,8 @@
 use super::super::{
     executable_case::{basename, program_name},
-    heredoc_args, indirect, indirect_word, locale,
+    heredoc_args,
+    indirect::{self, ShellSyntax},
+    indirect_word, locale,
 };
 use super::words::{name_operand, path_head};
 use super::{
@@ -192,11 +194,33 @@ impl Checker<'_> {
             self.readable.heads.insert(node.id(), head);
             return Some(());
         }
-        // The `time` keyword runs its command in this shell, but the scanner
-        // checks that command as a separate script, so an assignment, `cd`,
-        // `trap`, `source` or `unset` there would go unseen here.
-        if raw_head == "time" && self.timed_command_changes_shell(&args) {
-            return None;
+        // Quoting, an assignment or a redirect before `time` makes it an
+        // ordinary program name rather than a reserved word.
+        let bare_time = raw_head == "time" && node.start_byte() == head_node.start_byte();
+        let time_keyword = bare_time && self.syntax == ShellSyntax::Bash;
+        if bare_time && matches!(self.syntax, ShellSyntax::Bash | ShellSyntax::Posix) {
+            // A keyword can change this shell, but the delegated scan can't
+            // carry those changes back. Bash 3.2 can still use the keyword
+            // in POSIX mode, where dash always uses the external utility.
+            if self.timed_command_changes_shell(&args) {
+                return None;
+            }
+            if self.syntax == ShellSyntax::Posix {
+                // Both readings select the same command only if no option
+                // other than the exact word `-p` can precede it.
+                let mut operands = args.iter();
+                if args
+                    .first()
+                    .is_some_and(|arg| text(*arg, self.source) == "-p")
+                {
+                    operands.next();
+                }
+                if let Some(arg) = operands.next() {
+                    if fixed(*arg, self.source)?.starts_with(['-', '!']) {
+                        return None;
+                    }
+                }
+            }
         }
         self.readable.heads.insert(node.id(), head.clone());
         self.may_change_cwd |= self.functions.contains(head.as_str())
@@ -284,7 +308,7 @@ impl Checker<'_> {
                 if target.as_deref().is_none_or(|target| target == "trap") {
                     self.signal_trap();
                 }
-                self.launcher(node, &head, &args)?;
+                self.launcher(node, &head, &args, false)?;
             }
             "test" | "[" => self.test_words(&args, head == "[")?,
             "unset" => self.unset(args.iter().copied())?,
@@ -331,7 +355,7 @@ impl Checker<'_> {
                     "wait" => wait_names(&args, self.source, |_| false)?,
                     _ => {}
                 }
-                self.launcher(node, &head, &args)?
+                self.launcher(node, &head, &args, time_keyword)?
             }
         }
 
@@ -396,7 +420,13 @@ impl Checker<'_> {
             )
     }
 
-    fn launcher(&mut self, node: Node<'_>, head: &str, args: &[Node<'_>]) -> Option<()> {
+    fn launcher(
+        &mut self,
+        node: Node<'_>,
+        head: &str,
+        args: &[Node<'_>],
+        time_keyword: bool,
+    ) -> Option<()> {
         let head = indirect::quote(head);
         let raw: Vec<_> = std::iter::once(head)
             .chain(args.iter().map(|arg| text(*arg, self.source).to_owned()))
@@ -410,7 +440,14 @@ impl Checker<'_> {
                 arg.end_byte() == self.source.len()
                     && indirect::is_input_word(text(*arg, self.source))
             });
-        let result = indirect::inspect(&raw, scalar, true, passes_input_tail, self.names);
+        let result = indirect::inspect(
+            &raw,
+            scalar,
+            true,
+            passes_input_tail,
+            self.names,
+            time_keyword,
+        );
         if result.unreadable {
             return None;
         }

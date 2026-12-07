@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Run `check` on the scan of `line` in each syntax, with no known launch
 /// environment and with a bounded one, and report every mode it fails in.
-fn in_launch_modes(
+pub(super) fn in_launch_modes(
     line: &str,
     syntaxes: &[ShellSyntax],
     names: ExecutableNames,
@@ -41,7 +41,7 @@ fn in_launch_modes(
 
 const BOTH: &[ShellSyntax] = &[ShellSyntax::Bash, ShellSyntax::Posix];
 
-fn assert_unreadable(line: &str) {
+pub(super) fn assert_unreadable(line: &str) {
     for names in [ExecutableNames::EXACT, ExecutableNames::WINDOWS] {
         in_launch_modes(line, BOTH, names, |asks| {
             asks.iter()
@@ -53,7 +53,16 @@ fn assert_unreadable(line: &str) {
 /// Readable, and the programs named by the line's Bash asks are exactly
 /// `expected` (the `*` ask of an assignment or builtin is not a program).
 fn assert_programs(line: &str, syntaxes: &[ShellSyntax], expected: &[&str]) {
-    in_launch_modes(line, syntaxes, ExecutableNames::EXACT, |asks| {
+    assert_programs_with_names(line, syntaxes, expected, ExecutableNames::EXACT);
+}
+
+pub(super) fn assert_programs_with_names(
+    line: &str,
+    syntaxes: &[ShellSyntax],
+    expected: &[&str],
+    names: ExecutableNames,
+) {
+    in_launch_modes(line, syntaxes, names, |asks| {
         !asks.iter().any(|ask| ask.unreadable)
             && asks
                 .iter()

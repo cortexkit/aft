@@ -250,9 +250,19 @@ fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
                     .is_some_and(|parent| parent.kind() == "expansion")
                     || plain_pattern_ends_at_boundary(node, source)
             }
-            // Single-quoted strings and comments do not join lines. Heredoc
-            // text has its own continuation check when matching its end.
-            "raw_string" | "comment" | "heredoc_body" | "heredoc_content" => true,
+            // A hash starts a comment only at the start of a shell word.
+            // The grammar can emit a comment after a word byte such as `]`
+            // or `}`, where the shell instead reads the hash as word text.
+            "comment" => {
+                node.start_byte() == 0
+                    || matches!(
+                        bytes[node.start_byte() - 1],
+                        b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                    )
+            }
+            // Single quotes do not join lines. Heredoc text has its own
+            // continuation check when matching its end.
+            "raw_string" | "heredoc_body" | "heredoc_content" => true,
             // Coverage does not check inside leaves or across their ends.
             _ if node.child_count() == 0 => {
                 !has_line_continuation(text)

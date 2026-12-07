@@ -60,6 +60,7 @@ impl Readable {
 
 struct Checker<'a> {
     source: &'a str,
+    syntax: ShellSyntax,
     input_tail: bool,
     names: ExecutableNames,
     launch_names: Option<&'a HashSet<String>>,
@@ -92,6 +93,7 @@ pub(super) fn check(
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,
+            syntax,
             input_tail,
             names,
             launch_names,
