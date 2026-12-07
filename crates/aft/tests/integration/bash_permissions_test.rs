@@ -3,6 +3,39 @@ use super::helpers::AftProcess;
 use serde_json::json;
 use tempfile::TempDir;
 
+fn spawn_bash_fixture() -> AftProcess {
+    #[cfg(windows)]
+    {
+        // These cases assert Bash grammar and path handling. Windows otherwise
+        // prefers PowerShell, whose lines have no Bash permission patterns.
+        let output = std::process::Command::new("git")
+            .arg("--exec-path")
+            .output()
+            .expect("run git --exec-path to locate Git Bash");
+        assert!(
+            output.status.success(),
+            "git --exec-path failed: {output:?}"
+        );
+        let exec_path = String::from_utf8(output.stdout).expect("UTF-8 Git exec path");
+        let bash = std::path::Path::new(exec_path.trim())
+            .ancestors()
+            .map(|dir| dir.join("bin/bash.exe"))
+            .find(|path| path.is_file())
+            .expect("Git Bash is required for Bash permission integration tests");
+        AftProcess::spawn_with_env(&[("SHELL", bash.as_os_str())])
+    }
+    #[cfg(not(windows))]
+    AftProcess::spawn()
+}
+
+fn bash_path(path: &std::path::Path) -> String {
+    let path = path.to_str().expect("UTF-8 fixture path");
+    // Unquoted Windows separators are escapes in Bash, not literal backslashes.
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
 fn non_system_temp_dir(prefix: &str) -> TempDir {
     let base = std::env::current_dir()
         .expect("current dir")
@@ -97,7 +130,7 @@ fn simple_echo_requires_bash_permission() {
     // See packages/opencode/src/tool/bash.ts (which only excludes the
     // CWD set: cd / push-location / set-location).
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = bash(&mut aft, "echo", "echo hello");
@@ -124,11 +157,11 @@ fn simple_echo_requires_bash_permission() {
 #[test]
 fn system_temp_path_does_not_require_external_directory() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let temp_file = std::env::temp_dir().join("aft-bash-temp-exemption.txt");
-    let command = format!("cat {}", temp_file.display());
+    let command = format!("cat {}", bash_path(&temp_file));
     let response = bash(&mut aft, "cat-temp", &command);
     assert_eq!(response["success"], false, "response: {response:?}");
     assert_eq!(response["code"], "permission_required");
@@ -174,7 +207,7 @@ fn etc_hosts_still_requires_external_directory() {
 #[test]
 fn bash_permission_scan_collects_redirect_target() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let outside = non_system_temp_dir("aft-redirect-");
@@ -182,7 +215,7 @@ fn bash_permission_scan_collects_redirect_target() {
     let response = bash(
         &mut aft,
         "redirect",
-        &format!("echo hi > {}", redirect_target.display()),
+        &format!("echo hi > {}", bash_path(&redirect_target)),
     );
     assert_eq!(response["success"], false, "response: {response:?}");
     assert!(
@@ -215,7 +248,7 @@ fn bash_permission_scan_collects_redirect_target() {
 #[test]
 fn bash_permission_scan_collects_cd_redirect_target() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let outside = non_system_temp_dir("aft-cd-redirect-");
@@ -223,7 +256,7 @@ fn bash_permission_scan_collects_cd_redirect_target() {
     let response = bash(
         &mut aft,
         "cd-redirect",
-        &format!("cd /tmp > {}", redirect_target.display()),
+        &format!("cd /tmp > {}", bash_path(&redirect_target)),
     );
     assert_eq!(response["success"], false, "response: {response:?}");
     assert!(
@@ -240,7 +273,7 @@ fn dynamic_file_args_do_not_emit_external_directory_wildcard() {
     // match native OpenCode (which skips dynamic path args) and emit NO
     // external_directory ask — the bash approval still gates the command.
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = bash(&mut aft, "dynamic-file-arg", r#"rm "$DEST/file""#);
@@ -263,7 +296,7 @@ fn dynamic_file_args_do_not_emit_external_directory_wildcard() {
 fn relative_redirect_permission_grant_matches_absolute_cwd_pattern() {
     let root = TempDir::new().unwrap();
     let outside = non_system_temp_dir("aft-relative-redirect-");
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let external_dir = std::fs::canonicalize(outside.path()).unwrap();
@@ -306,7 +339,7 @@ fn relative_redirect_permission_grant_matches_absolute_cwd_pattern() {
 #[test]
 fn bash_permission_scan_handles_source() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let outside = non_system_temp_dir("aft-source-");
@@ -314,7 +347,7 @@ fn bash_permission_scan_handles_source() {
     let response = bash(
         &mut aft,
         "source",
-        &format!("source {}", source_target.display()),
+        &format!("source {}", bash_path(&source_target)),
     );
     assert_eq!(response["success"], false, "response: {response:?}");
     assert!(
@@ -326,7 +359,7 @@ fn bash_permission_scan_handles_source() {
     let dot = bash(
         &mut aft,
         "dot-source",
-        &format!(". {}", dot_target.display()),
+        &format!(". {}", bash_path(&dot_target)),
     );
     assert_eq!(dot["success"], false, "response: {dot:?}");
     assert!(has_external_directory_pattern_containing(
@@ -355,7 +388,7 @@ fn symlink_path_resolving_outside_project_requires_permission() {
     }
     std::fs::write(outside.join("secret.txt"), "secret").unwrap();
 
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure_path(&mut aft, &root);
 
     let response = bash(&mut aft, "symlink-outside", "rm link/secret.txt");
@@ -376,14 +409,14 @@ fn symlink_path_resolving_outside_project_requires_permission() {
 #[test]
 fn chained_cd_then_rm_uses_subcommand_directory() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let outside = non_system_temp_dir("aft-chain-");
     let response = bash(
         &mut aft,
         "chain",
-        &format!("cd {} && rm foo", outside.path().display()),
+        &format!("cd {} && rm foo", bash_path(outside.path())),
     );
     assert_eq!(response["success"], false, "response: {response:?}");
     assert!(
@@ -397,7 +430,7 @@ fn chained_cd_then_rm_uses_subcommand_directory() {
 #[test]
 fn git_status_returns_bash_ask_with_stable_prefix() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = bash(&mut aft, "git", "git status");
@@ -423,7 +456,7 @@ fn git_status_returns_bash_ask_with_stable_prefix() {
 #[test]
 fn pipe_returns_asks_for_each_subcommand() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = bash(&mut aft, "pipe", "find . | xargs grep foo");
@@ -448,7 +481,7 @@ fn pipe_returns_asks_for_each_subcommand() {
 #[test]
 fn granted_permission_allows_git_status_short() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = aft.send(
@@ -474,7 +507,7 @@ fn granted_permission_allows_git_status_short() {
 #[test]
 fn background_command_requires_permission_before_spawn() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = aft.send(
@@ -505,7 +538,7 @@ fn background_command_requires_permission_before_spawn() {
 #[test]
 fn no_command_shape_produces_zero_asks() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let cases = [
@@ -589,7 +622,7 @@ fn no_command_shape_produces_zero_asks() {
 #[test]
 fn malformed_bash_requires_full_permission_prompt() {
     let root = TempDir::new().unwrap();
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_bash_fixture();
     configure(&mut aft, &root);
 
     let response = bash(&mut aft, "malformed", "echo 'unterminated");
