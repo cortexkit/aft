@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// The language a changed file is parsed as: the one its path and bytes
+/// choose, for a text file.
+fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
+    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
+        return String::new();
+    }
+    std::str::from_utf8(&record.path)
+        .ok()
+        .and_then(|path| language_for(path, bytes))
+        .unwrap_or_default()
+}
+
 /// `base` with every change's record in place of the base's.
 pub(super) fn with_changes(
     base: &CheckoutState,
