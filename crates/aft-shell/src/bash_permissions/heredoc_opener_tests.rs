@@ -1,0 +1,260 @@
+//! A heredoc opener line with literal redirects before a pipe, such as
+//! `cat <<'EOF' 2>&1 | tail`. tree-sitter-bash cannot parse a pipe after the
+//! redirects that follow a heredoc delimiter, although bash runs the line
+//! like the same command with those redirects written before `<<`. These
+//! lines must read like that command, and every other shape on an opener
+//! line stays unreadable.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use super::{
+    executable_case::ExecutableNames, indirect::ShellSyntax, scan::scan_with_syntax_and_names,
+    PermissionAsk, PermissionKind,
+};
+
+fn asks_with(line: &str, syntax: ShellSyntax, bounded: bool) -> Vec<PermissionAsk> {
+    let project = tempfile::tempdir().unwrap();
+    let launch: HashSet<String> = ["PATH", "HOME"].into_iter().map(str::to_owned).collect();
+    scan_with_syntax_and_names(
+        line,
+        project.path(),
+        project.path(),
+        None,
+        syntax,
+        ExecutableNames::EXACT,
+        bounded.then_some(&launch),
+    )
+}
+
+/// The asks as comparable text, with every occurrence of `drop` removed from
+/// each pattern.
+fn rendered(asks: &[PermissionAsk], drop: &str) -> Vec<String> {
+    asks.iter()
+        .map(|ask| {
+            let patterns: Vec<String> = ask
+                .patterns
+                .iter()
+                .map(|pattern| pattern.replacen(drop, "", 1))
+                .collect();
+            format!(
+                "{:?} {patterns:?} always={:?} reason={:?} unreadable={}",
+                ask.kind, ask.always, ask.reason, ask.unreadable
+            )
+        })
+        .collect()
+}
+
+/// Unreadable with no known launch environment and with a known one.
+fn unreadable_with(line: &str, syntax: ShellSyntax) -> bool {
+    [false, true].into_iter().all(|bounded| {
+        asks_with(line, syntax, bounded)
+            .iter()
+            .any(|ask| ask.unreadable)
+    })
+}
+
+fn unreadable(line: &str) -> bool {
+    unreadable_with(line, ShellSyntax::Bash)
+}
+
+/// The bash asks: each one's patterns and `always` suggestions.
+fn bash_asks(asks: &[PermissionAsk]) -> Vec<(Vec<String>, Vec<String>)> {
+    asks.iter()
+        .filter(|ask| ask.kind == PermissionKind::Bash)
+        .map(|ask| (ask.patterns.clone(), ask.always.clone()))
+        .collect()
+}
+
+fn pair(patterns: &[&str], always: &[&str]) -> (Vec<String>, Vec<String>) {
+    (
+        patterns.iter().map(|p| (*p).to_owned()).collect(),
+        always.iter().map(|p| (*p).to_owned()).collect(),
+    )
+}
+
+/// `line` scans like the same line with `redirect` removed, in both launch
+/// modes, apart from the redirect's own text in the owner's pattern. The
+/// owner's pattern keeps the line as written.
+fn assert_reads_like_without(line: &str, redirect: &str, syntax: ShellSyntax) {
+    let without = line.replacen(redirect, "", 1);
+    for bounded in [false, true] {
+        let with = asks_with(line, syntax, bounded);
+        assert_eq!(
+            rendered(&with, redirect),
+            rendered(&asks_with(&without, syntax, bounded), ""),
+            "{line:?} against {without:?}, bounded={bounded}"
+        );
+    }
+}
+
+#[test]
+fn heredoc_opener_redirect_before_a_pipe_reads_each_command() {
+    for line in [
+        "cat <<'EOF' 2>&1 | tail -5\nbody\nEOF\n",
+        "cat <<'EOF' 2>&1 | tail\nbody\nEOF\n",
+        "python3 - <<'PY' 2>&1 | head\nprint(1)\nPY\n",
+    ] {
+        for bounded in [false, true] {
+            let asks = asks_with(line, ShellSyntax::Bash, bounded);
+            assert!(!asks.iter().any(|ask| ask.unreadable), "{line:?}: {asks:?}");
+            assert!(
+                asks.iter().all(|ask| ask.kind == PermissionKind::Bash),
+                "{line:?}: {asks:?}"
+            );
+        }
+    }
+    let asks = asks_with(
+        "cat <<'EOF' 2>&1 | tail -5\nbody\nEOF\n",
+        ShellSyntax::Bash,
+        false,
+    );
+    assert_eq!(
+        bash_asks(&asks),
+        [
+            pair(&["cat <<'EOF' 2>&1 | tail -5\nbody\nEOF"], &["cat *"]),
+            pair(&["tail -5"], &["tail *"]),
+        ]
+    );
+    let asks = asks_with(
+        "python3 - <<'PY' 2>&1 | head\nprint(1)\nPY\n",
+        ShellSyntax::Bash,
+        false,
+    );
+    assert_eq!(
+        bash_asks(&asks),
+        [
+            pair(
+                &["python3 - <<'PY' 2>&1 | head\nprint(1)\nPY"],
+                &["python3 *"]
+            ),
+            pair(&["head"], &["head *"]),
+        ]
+    );
+}
+
+#[test]
+fn heredoc_opener_file_redirect_before_a_pipe_reads_each_command() {
+    let line = "cat <<EOF >out.txt | cat\nbody\nEOF\n";
+    for bounded in [false, true] {
+        let asks = asks_with(line, ShellSyntax::Bash, bounded);
+        assert_eq!(
+            bash_asks(&asks),
+            [
+                pair(&["cat <<EOF >out.txt | cat\nbody\nEOF"], &["cat *"]),
+                pair(&["cat"], &["cat *"]),
+            ],
+            "{asks:?}"
+        );
+        // `out.txt` is inside the project, so no folder ask.
+        assert_eq!(asks.len(), 2, "{asks:?}");
+    }
+}
+
+/// Removing the redirects gives a line the grammar already reads; the
+/// repaired line must read the same, under bash and a POSIX shell.
+#[test]
+fn heredoc_opener_redirect_reads_like_the_line_without_it() {
+    for (line, redirect) in [
+        ("cat <<'EOF' 2>&1 | tail -5\nbody\nEOF\n", " 2>&1"),
+        ("cat <<'EOF' >&2 | tail -5\nbody\nEOF\n", " >&2"),
+        ("cat <<-'EOF' 2>&1|grep x\n\tbody\n\tEOF\n", " 2>&1"),
+        ("cat <<EOF 2>&1 | tail\nplain $HOME ${USER}\nEOF\n", " 2>&1"),
+        ("python3 - <<'PY' 2>&1 | head\nprint(1)\nPY\n", " 2>&1"),
+        (
+            "cat <<'EOF' >/dev/null 2>&1 | wc -l\nbody\nEOF\n",
+            " >/dev/null 2>&1",
+        ),
+        (
+            "git status && cat <<'EOF' 2>&1 | tail\nbody\nEOF\n",
+            " 2>&1",
+        ),
+        // The stream rules see the same pipe into a shell.
+        ("cat <<'EOF' 2>&1 | bash\ngit push\nEOF\n", " 2>&1"),
+        ("cat <<'EOF' 2>&1 | sh -s\ngit push\nEOF\n", " 2>&1"),
+    ] {
+        for syntax in [ShellSyntax::Bash, ShellSyntax::Posix] {
+            assert_reads_like_without(line, redirect, syntax);
+        }
+    }
+    // `|&` is bash syntax; a POSIX shell keeps refusing it.
+    let line = "cat <<'EOF' >/dev/null 2>&1 |& tail\nbody\nEOF\n";
+    assert_reads_like_without(line, " >/dev/null 2>&1", ShellSyntax::Bash);
+    assert!(unreadable_with(line, ShellSyntax::Posix), "{line:?}");
+    let line = "cat <<'EOF' &>/dev/null | tail\nbody\nEOF\n";
+    assert!(!unreadable(line), "{line:?}");
+    assert!(unreadable_with(line, ShellSyntax::Posix), "{line:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_opener_redirect_target_outside_the_project_is_listed() {
+    let resolve = |path: &Path| crate::system_temp::resolve_with_existing_ancestors(path);
+    for line in [
+        "cat <<'EOF' 2>/etc/zz7 | tail\nbody\nEOF\n",
+        "cat <<'EOF' >>/etc/zz7 2>&1 | tail\nbody\nEOF\n",
+        "cat <<'EOF' &>/etc/zz7 | tail\nbody\nEOF\n",
+    ] {
+        let asks = asks_with(line, ShellSyntax::Bash, false);
+        assert!(!asks.iter().any(|ask| ask.unreadable), "{line:?}: {asks:?}");
+        let expected = resolve(Path::new("/etc/zz7"));
+        assert!(
+            asks.iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory
+                    && ask
+                        .targets
+                        .iter()
+                        .any(|target| resolve(&target.path) == expected)),
+            "{line:?}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn heredoc_opener_lines_outside_the_repair_stay_unreadable() {
+    for line in [
+        // Bash opens these as sockets, not files.
+        "cat <<'EOF' >/dev/tcp/127.0.0.1/9 | tail\nbody\nEOF\n",
+        "cat <<'EOF' 2>/dev/udp/127.0.0.1/9 | tail\nbody\nEOF\n",
+        // A redirect target that runs a command.
+        "cat <<'EOF' >\"$(git push)\" | tail\nbody\nEOF\n",
+        "cat <<'EOF' >$(git push) | tail\nbody\nEOF\n",
+        "cat <<'EOF' >`git push` | tail\nbody\nEOF\n",
+        "cat <<'EOF' >$OUT | tail\nbody\nEOF\n",
+        // An unquoted body whose expansion runs a command: bash expands it
+        // when it performs the redirect, so its order against the moved
+        // redirects matters.
+        "cat <<EOF 2>&1 | tail\n$(git push)\nEOF\n",
+        "cat <<EOF >out.txt | tail\n`git push`\nEOF\n",
+        "cat <<EOF 2>&1 | tail\n${x:=$(git push)}\nEOF\n",
+        "cat <<EOF 2>&1 | tail\n$((x[$(git push)]))\nEOF\n",
+        // Redirects of stdin, or targets that name a descriptor: their
+        // order against the heredoc decides what the command reads.
+        "cat <<'EOF' >/dev/stdin | tail\nbody\nEOF\n",
+        "cat <<'EOF' >/dev/fd/0 | tail\nbody\nEOF\n",
+        "cat <<'EOF' >/proc/self/fd/0 | tail\nbody\nEOF\n",
+        "cat <<'EOF' >&0 | tail\nbody\nEOF\n",
+        "cat <<'EOF' 0>out.txt | tail\nbody\nEOF\n",
+        "cat <<'EOF' <in.txt | tail\nbody\nEOF\n",
+        "cat <<'EOF' 2>&- | tail\nbody\nEOF\n",
+        "cat <<'EOF' >&out.txt | tail\nbody\nEOF\n",
+        "cat 3<<'EOF' 2>&1 | tail\nbody\nEOF\n",
+        // Two heredocs on one opener line.
+        "cat <<A 2>&1 <<B | cat\na\nA\nb\nB\n",
+        "cat <<A <<B 2>&1 | cat\na\nA\nb\nB\n",
+        "cat <<A 2>&1 | cat <<B\na\nA\nb\nB\n",
+        "cat <<'EOF' 2>&1 | cat <<<x\nbody\nEOF\n",
+        // A heredoc-command argument before the redirect.
+        "cat <<'EOF' file.txt 2>&1 | tail\nbody\nEOF\n",
+        // Line continuations on the opener line.
+        "cat <<'EOF' 2>&1 \\\n| tail\nbody\nEOF\n",
+        "cat <<'EOF' 2>&\\\n1 | tail\nbody\nEOF\n",
+        // Other operators after the redirect are outside the repair.
+        "cat <<'EOF' 2>&1 ; git push\nbody\nEOF\n",
+        "cat <<'EOF' 2>&1 & git push\nbody\nEOF\n",
+        // A heredoc inside a substitution.
+        "echo $(cat <<'EOF' 2>&1 | tail\nbody\nEOF\n)",
+    ] {
+        assert!(unreadable(line), "{line:?}");
+    }
+}

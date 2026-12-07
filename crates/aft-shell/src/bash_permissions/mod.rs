@@ -16,6 +16,8 @@ mod arithmetic_review_tests;
 mod executable_case;
 mod heredoc;
 mod heredoc_args;
+#[cfg(test)]
+mod heredoc_opener_tests;
 mod host;
 mod indirect;
 #[cfg(test)]

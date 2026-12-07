@@ -676,11 +676,16 @@ fn unquoted_python_heredoc_with_plain_variable_can_be_masked() {
 }
 
 #[test]
-fn quoted_heredoc_then_fd_redirect_and_pipe_fails_closed() {
-    // The grammar can locate the body but cannot parse the combination of
-    // the following descriptor redirect and pipe on the opening line.
-    let unreadable = asks("cat <<'EOF' 2>&1 | grep text\nbody\nEOF\n");
-    assert!(matches!(unreadable.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]));
+fn quoted_heredoc_then_fd_redirect_and_pipe_reads_both_commands() {
+    // The grammar cannot parse a pipe after the descriptor redirect on the
+    // opening line; the scanner reads it like `cat 2>&1 <<'EOF' | grep text`
+    // (see `heredoc_opener_tests`).
+    let combined = "cat <<'EOF' 2>&1 | grep text\nbody\nEOF\n";
+    assert!(!asks(combined).iter().any(|ask| ask.unreadable));
+    assert_eq!(
+        patterns(combined),
+        ["cat <<'EOF' 2>&1 | grep text\nbody\nEOF", "grep text"]
+    );
     for suffix in [" 2>&1", " | grep text"] {
         let control = asks(&format!("cat <<'EOF'{suffix}\nbody\nEOF\n"));
         assert!(
