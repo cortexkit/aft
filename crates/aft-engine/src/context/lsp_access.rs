@@ -279,6 +279,8 @@ mod tests {
         app.post_lsp_install_settings(prepared.installer_read_sequence(), prepared.resolved());
         let pinned = probe_app(&app, project.path());
         assert_eq!(pinned.folders, [sdk, server.clone()]);
+        assert!(pinned.auto_install_binaries.contains("tsserver"));
+        assert!(!cache.path().join("last-lsp-autoinstall.json").exists());
 
         let lock = InstallLock::try_acquire(&cache_paths, "typescript", SystemTime::now().into())
             .unwrap()

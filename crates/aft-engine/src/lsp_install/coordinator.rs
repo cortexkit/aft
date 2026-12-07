@@ -154,8 +154,7 @@ impl Coordinator {
     }
 
     fn publish_settings(&self) {
-        self.publication
-            .settings_changed(&self.settings, self.auto());
+        self.publication.settings_changed(&self.settings);
     }
 
     fn change_settings(&mut self, sequence: u64, settings: Settings) {

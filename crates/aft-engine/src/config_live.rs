@@ -534,8 +534,19 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
                 crate::root_cache::prepare_cache_root(config);
             });
         }
-        ctx.app()
-            .post_lsp_install_settings(installer_read_sequence, &published);
+        // Use the settings we actually read, not a Config that a concurrent
+        // configure may have published from a different user observation.
+        let tiers: Vec<_> = tier_for(&user).into_iter().collect();
+        let mut observed = Config::default();
+        let diagnostics = crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+            &tiers,
+            published.harness.as_ref(),
+            &mut observed,
+        );
+        if diagnostics.errors.is_empty() {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &observed);
+        }
         return ReloadOutcome::Unchanged;
     }
     let project_changed = project.text != sources.project.text;

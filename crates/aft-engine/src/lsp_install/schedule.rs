@@ -118,7 +118,7 @@ impl Publication {
         }
     }
 
-    pub fn settings_changed(&self, settings: &Settings, auto: bool) {
+    pub fn settings_changed(&self, settings: &Settings) {
         let mut folders = self.folders.lock();
         for spec in ordered() {
             if folders
@@ -130,7 +130,7 @@ impl Publication {
         }
         self.publish_folders(&folders);
         let mut draft = self.writer.draft();
-        draft.snapshot.auto_install_binaries = if auto {
+        draft.snapshot.auto_install_binaries = if settings.auto {
             SERVERS.iter().map(|spec| spec.binary.to_owned()).collect()
         } else {
             HashSet::new()
