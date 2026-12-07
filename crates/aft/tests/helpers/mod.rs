@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 pub mod executable_cache;
 pub mod fake_lsp;
+pub mod lsp_cache;
 // The seeding hook is exported by aft-base only with test-hooks.
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub(crate) mod subc_pin;
@@ -129,6 +130,7 @@ const EXECUTABLE_WARM_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_TAIL_LINES: usize = 40;
 
 static DISABLE_IN_PROCESS_FILE_WATCHER: Once = Once::new();
+static DISABLE_IN_PROCESS_LSP_AUTO_INSTALL: Once = Once::new();
 
 /// Disable the real OS watcher for any test that calls `handle_configure`
 /// in-process. Those tests do not need a live FSEvents stream, and under heavy
@@ -145,8 +147,24 @@ static DISABLE_IN_PROCESS_FILE_WATCHER: Once = Once::new();
 /// `watcher_integration` binary or use spawned children.
 #[allow(unused_unsafe)]
 pub fn disable_in_process_file_watcher() {
+    disable_in_process_lsp_auto_install();
     DISABLE_IN_PROCESS_FILE_WATCHER.call_once(|| unsafe {
         std::env::set_var("AFT_TEST_DISABLE_FILE_WATCHER", "1");
+    });
+}
+
+/// Put fixture tools ahead of the host tools needed by their shebangs.
+pub fn prepend_path(dirs: &[PathBuf]) -> std::ffi::OsString {
+    let ambient = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(dirs.iter().cloned().chain(std::env::split_paths(&ambient)))
+        .expect("join fixture PATH")
+}
+
+/// Keep in-process integration tests from installing servers or reaching the network.
+#[allow(unused_unsafe)]
+pub fn disable_in_process_lsp_auto_install() {
+    DISABLE_IN_PROCESS_LSP_AUTO_INSTALL.call_once(|| unsafe {
+        std::env::set_var("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", "1");
     });
 }
 
@@ -579,6 +597,9 @@ impl AftProcess {
         for key in removed {
             command.env_remove(key);
         }
+        command
+            .env("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", "1")
+            .env_remove("GITHUB_TOKEN");
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
@@ -963,7 +984,7 @@ impl AftProcess {
     /// Read frames until a `configure_warnings` push frame arrives, then
     /// return it. Panics if a non-frame response (one with an `id`) arrives
     /// before the frame, or if EOF is hit, or if no frame arrives within 60s.
-    fn wait_for_configure_warnings_frame(&mut self) -> serde_json::Value {
+    pub(crate) fn wait_for_configure_warnings_frame(&mut self) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         let poll_interval = Duration::from_millis(100);
         loop {

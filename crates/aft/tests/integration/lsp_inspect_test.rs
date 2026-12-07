@@ -114,14 +114,16 @@ fn lsp_inspect_reports_custom_server_ok_with_diagnostics() {
     // The fake LSP has no CLI probe; closed stdin makes its protocol loop exit.
     warm_executable(&installed_fake_server, &[]);
 
-    let mut aft = AftProcess::spawn_with_env(&[("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1"))]);
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", fake_bin_dir.as_os_str()),
+        ("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1")),
+    ]);
     let configure = aft.send(
         &json!({
             "id": "cfg-custom-lsp",
             "command": "configure",
             "harness": "opencode",
             "project_root": root,
-            "lsp_paths_extra": [fake_bin_dir],
             "config": user_config(serde_json::json!({
                 "lsp": {
                     "servers": {
@@ -155,7 +157,7 @@ fn lsp_inspect_reports_custom_server_ok_with_diagnostics() {
     let servers = resp["matching_servers"].as_array().unwrap();
     assert_eq!(servers.len(), 1, "response: {resp:?}");
     assert_eq!(servers[0]["id"], "fake");
-    assert_eq!(servers[0]["binary_source"], "lsp_paths_extra");
+    assert_eq!(servers[0]["binary_source"], "path");
     assert_eq!(servers[0]["spawn_status"], "ok");
     assert_eq!(resp["diagnostics_count"], 1);
     assert_eq!(resp["diagnostics"][0]["message"], "test pull diagnostic");

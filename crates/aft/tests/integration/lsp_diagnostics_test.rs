@@ -577,6 +577,7 @@ fn custom_pull_only_server_reports_diagnostics_on_edit_and_inspect() {
         .expect("link cached fake custom server");
 
     let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", bin_dir.as_os_str()),
         ("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1")),
         ("AFT_FAKE_LSP_DISABLE_PUSH", std::ffi::OsStr::new("1")),
         (
@@ -590,7 +591,6 @@ fn custom_pull_only_server_reports_diagnostics_on_edit_and_inspect() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root,
-            "lsp_paths_extra": [bin_dir],
             "config": crate::helpers::user_config(serde_json::json!({
                 "lsp": {
                     "servers": {

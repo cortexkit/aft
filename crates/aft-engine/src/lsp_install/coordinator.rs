@@ -298,6 +298,8 @@ impl Coordinator {
             },
         );
         self.tasks.spawn(async move {
+            #[cfg(debug_assertions)]
+            pause_cache_validation_for_test(&cancel).await;
             let status = validator
                 .validate(spec, host, pin.as_deref(), now, move || cancel.requested())
                 .await;
@@ -690,5 +692,32 @@ impl Coordinator {
                 outcome.log(spec.id);
             }
         }
+    }
+}
+
+// Used by configure_waits_for_cache_validation_only_in_warning_work.
+#[cfg(debug_assertions)]
+async fn pause_cache_validation_for_test(cancel: &Cancel) {
+    let Some(delay_ms) = std::env::var("AFT_TEST_LSP_CACHE_VALIDATION_DELAY_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(release) =
+        std::env::var_os("AFT_TEST_LSP_CACHE_VALIDATION_RELEASE").map(PathBuf::from)
+    else {
+        return;
+    };
+    if let Some(signal) = std::env::var_os("AFT_TEST_LSP_CACHE_VALIDATION_SIGNAL") {
+        let _ = std::fs::write(signal, b"validating");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+    while !cancel.requested() && !release.exists() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
     }
 }
