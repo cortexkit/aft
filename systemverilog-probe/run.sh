@@ -25,7 +25,7 @@ probe() {
   ) && status=0 || status=$?
   printf 'entry=%s KiB default=%s KiB exit=%s\n' "$entry" "$defaults" "$status"
   python3 - "$logfile" "$logfile.probe" <<'PY'
-import collections, pathlib, re, subprocess, sys
+import collections, os, pathlib, re, subprocess, sys
 probe = pathlib.Path(sys.argv[2]).read_text(errors='replace').splitlines() if pathlib.Path(sys.argv[2]).exists() else []
 print('probe lines', len(probe), 'stack changes', sum('probe changed' in l for l in probe))
 image = next((l.split(' image=')[1].split(' ')[0] for l in probe if 'PROBE SPAWN' in l and ' image=/' in l), '')
@@ -50,9 +50,9 @@ def where(addresses):
             continue
         keep.append(f'{name[:160]} @ {loc.split("/crates/")[-1]}')
     return keep[:6]
-for tid, (peak, name, size) in sorted(tids.items(), key=lambda kv: -kv[1][0])[:8]:
+for tid, (peak, name, size) in sorted(tids.items(), key=lambda kv: -kv[1][0])[:12]:
     print(f'  tid {tid} peak {peak:6d} KiB of {size:6d} KiB  name={name}')
-    if peak >= 250:
+    if peak >= 250 and not os.environ.get('AFT_PROBE_NO_SYMBOLS'):
         for frame in where(spawn.get(tid, [])):
             print('      spawned at', frame)
         deep = [l for l in probe if f'PROBE DEEP tid={tid} ' in l]
