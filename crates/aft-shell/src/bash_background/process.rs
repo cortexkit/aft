@@ -789,11 +789,31 @@ mod tests {
                 // compared above) and nothing is published; bash runs that
                 // stage in a subshell and still publishes.
                 let command_replaces_status_trap = kind == "zsh" && payload.contains("trap");
-                assert_eq!(
-                    status_path.is_file(),
-                    !command_replaces_status_trap,
-                    "{shell}: {payload}: published"
-                );
+                if status_path.is_file() == command_replaces_status_trap {
+                    // Passes on developer Macs and the macOS build server but
+                    // failed once on a GitHub-hosted macOS runner, so name what
+                    // the payload shell sees there.
+                    let probe = Command::new(shell)
+                        .args([
+                            "-c",
+                            "builtin trap -p EXIT; echo \"trap_rc=$? pid=$$ child_ppid=$(exec /bin/sh -c 'echo $PPID')\"",
+                        ])
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap();
+                    let env_names: Vec<String> = std::env::vars_os()
+                        .filter_map(|(name, _)| name.into_string().ok())
+                        .filter(|name| name.contains("BASH") || name.contains("ENV"))
+                        .collect();
+                    panic!(
+                        "{shell}: {payload}: published={} expected={}; wrapper stderr={:?}; probe stdout={:?} stderr={:?}; env names={env_names:?}",
+                        status_path.is_file(),
+                        !command_replaces_status_trap,
+                        String::from_utf8_lossy(&captured.stderr),
+                        String::from_utf8_lossy(&probe.stdout),
+                        String::from_utf8_lossy(&probe.stderr),
+                    );
+                }
                 assert_eq!(
                     std::fs::read_to_string(exit_path).unwrap(),
                     reference.status.code().unwrap().to_string()
