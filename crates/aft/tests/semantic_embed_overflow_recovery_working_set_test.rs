@@ -369,6 +369,7 @@ fn run_build(base_url: &str, root: &Path, files: &[PathBuf]) -> BuildMeasurement
         model: "stub-embedding".to_string(),
         base_url: Some(base_url.to_string()),
         api_key_env: None,
+        api_key: None,
         timeout_ms: 30_000,
         max_batch_size: BATCH_SIZE,
         max_input_tokens: Some(MAX_INPUT_TOKENS),

@@ -19,6 +19,46 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
     assert!(validate_user(&tuple.effective).is_ok());
 }
 
+#[test]
+fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
+    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    let review = |layer, document| {
+        schema.review_tuple(
+            &[LayerValue::new(layer, document)],
+            &ValidationContext::default(),
+        )
+    };
+    let reference = json!({
+        "semantic": {"api_key": "{vault:apikey:embed}"},
+        "search": {"rerank": {"api_key": "{vault:apikey:rank}"}}
+    });
+    let user = review(Layer::User, reference.clone()).unwrap();
+    assert_eq!(
+        user.effective.pointer("/semantic/api_key"),
+        reference.pointer("/semantic/api_key")
+    );
+    assert_eq!(
+        user.effective.pointer("/search/rerank/api_key"),
+        reference.pointer("/search/rerank/api_key")
+    );
+    assert!(validate_user(&user.effective).is_ok());
+
+    let project = review(Layer::Project, reference).unwrap();
+    assert!(project.effective.pointer("/semantic/api_key").is_none());
+    assert!(project
+        .effective
+        .pointer("/search/rerank/api_key")
+        .is_none());
+
+    let literal = json!({"semantic": {"api_key": "canary-literal-api-key"}});
+    assert!(validate_user(&literal).is_err());
+    if let Ok(invalid) = review(Layer::User, literal) {
+        assert!(invalid.effective.pointer("/semantic/api_key").is_none());
+    }
+}
+
 macro_rules! golden {
     ($name:literal) => {
         include_str!(concat!(
