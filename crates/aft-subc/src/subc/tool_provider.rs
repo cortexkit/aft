@@ -1473,12 +1473,12 @@ fn render_catalog_answer(
         *tools = selected.into_iter().cloned().collect();
         Ok(narrowed)
     };
-    // Direct calls receive descriptions for their own tool set. The legacy
-    // tools selector filters the already-rendered entries without changing them.
-    let select_before_text = direct || text_override.is_some();
-    let mut narrowed = select_before_text && select(&mut answer.tools)?;
-    if let Some(text_override) = text_override {
-        narrowed |= text_override.hide_tools(&mut answer.tools);
+    let mut narrowed = text_override.is_some_and(|text| text.hide_tools(&mut answer.tools));
+    // Keep the existing direct catalog when no override is selected. With an
+    // override, render the full visible entries before filtering either list.
+    let select_before_text = direct && text_override.is_none();
+    if select_before_text {
+        narrowed |= select(&mut answer.tools)?;
     }
     let hashline_tags = if hashline_enabled {
         let serves = |plugin_name: &str| {
@@ -1501,20 +1501,22 @@ fn render_catalog_answer(
         None
     };
     render_tool_references(&mut answer.tools);
-    let served_names = text_override.map(|_| {
-        answer
-            .tools
+    let tool_names = |tools: &[CatalogTool]| {
+        tools
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>()
-    });
-    if let (Some(text_override), Some(served)) = (text_override, &served_names) {
-        text_override.replace_tool_text(&mut answer.tools, served);
+    };
+    if let Some(text_override) = text_override {
+        let visible = tool_names(&answer.tools);
+        text_override.replace_tool_text(&mut answer.tools, &visible);
     }
-    if request.params.contains_key("tools") {
-        if !select_before_text {
-            narrowed = select(&mut answer.tools)?;
-        }
+    let selects_tools = request.params.contains_key("tools");
+    if selects_tools && !select_before_text {
+        narrowed |= select(&mut answer.tools)?;
+    }
+    let served_names = text_override.map(|_| tool_names(&answer.tools));
+    if selects_tools {
         let mut guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
         if let (Some(text_override), Some(served)) = (text_override, &served_names) {
             for (id, guide) in &mut guides {
@@ -8433,7 +8435,7 @@ pub(in crate::subc) mod route_tests {
         Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
         let ctx = test_support::test_ctx();
         let reply = exchange_with_actor(
-            json!({"op":"tool.catalog","preset":"head","params":{"tools":["read","grep"],"text_override":"bench"}}),
+            json!({"op":"tool.catalog","preset":"head","params":{"tools":["read"],"text_override":"bench"}}),
             identity.clone(),
             ctx.clone(),
             &metrics,

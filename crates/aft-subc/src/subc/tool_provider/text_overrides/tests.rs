@@ -49,7 +49,7 @@ fn replacement_hiding_and_response_isolation() {
     const A: &str = r#"{"v":1,"tools":{"read":{"description":"Read for bench A. Use `bash` instead."},"edit":{"parameters":{"edits[].oldString":"Original text A"}},"bash":{"hidden":true},"powershell":{"description":"Not selected"}},"system_text":{"code":"Code for bench A.","commands":"Do not show this section.","scope":"Stay within the test fixture."},"guides":{"code.read/v1":"Read guide A."}}"#;
     const B: &str = r#"{"v":1,"tools":{"read":{"description":"Read for bench B."}}}"#;
     let overrides = configured(dir.path(), &[("a", A), ("b", B), ("alias-for-a", A)]);
-    let request = json!({"preset":"worker","params":{"tools":["read", "edit", "bash", "bash_watch"]},"system_text":{"preset":"worker"}});
+    let request = json!({"preset":"worker","params":{"tools":["read", "edit"]},"system_text":{"preset":"worker"}});
     let baseline = fetch(request.clone(), &Registry::default()).unwrap();
     let get = |name| {
         let mut request = request.clone();
@@ -70,8 +70,6 @@ fn replacement_hiding_and_response_isolation() {
         tool(&baseline, "edit")["schema_digest"]
     );
     assert_eq!(tool(&b, "read")["description"], "Read for bench B.");
-    assert_eq!(a["tools"].as_array().unwrap().len(), 2);
-    assert_eq!(b["tools"].as_array().unwrap().len(), 4);
     assert_eq!(
         a["capability_guides"]["code.read/v1"]["guide"],
         "Read guide A."
@@ -123,6 +121,53 @@ fn replacement_hiding_and_response_isolation() {
             .unwrap()
             .iter()
             .all(|tool| tool != "bash" && tool != "bash_watch"));
+    }
+}
+
+#[test]
+fn overridden_selection_uses_the_full_visible_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let overrides = configured(
+        dir.path(),
+        &[(
+            "bench",
+            r#"{"v":1,"tools":{"read":{"description":"Read for bench. Use `glob` to find paths."},"bash":{"hidden":true}}}"#,
+        )],
+    );
+    let fetch_with_params = |mut params: Value| {
+        params[PARAM] = json!("bench");
+        fetch(json!({"preset":"worker", "params":params}), &overrides)
+    };
+    let full = fetch_with_params(json!({})).unwrap();
+    let entry = tool(&full, "read");
+    assert_eq!(
+        entry["description"],
+        "Read for bench. Use `glob` to find paths."
+    );
+    for params in [
+        json!({"tools":["read"]}),
+        json!({"tools":["read","glob"],"direct":["read"]}),
+    ] {
+        let narrowed = fetch_with_params(params).unwrap();
+        assert_eq!(narrowed["tools"], json!([entry]));
+    }
+    for hidden in ["bash", "bash_watch"] {
+        assert!(full["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != hidden));
+        for params in [
+            json!({"tools":["read",hidden]}),
+            json!({"tools":["read",hidden],"direct":[hidden]}),
+        ] {
+            let error = fetch_with_params(params).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(
+                errors::invalid_request_field(&error),
+                Some("params.tools[1]")
+            );
+        }
     }
 }
 
