@@ -7,10 +7,6 @@ mod warnings;
 
 pub(crate) use cancel::unbind_context;
 
-#[cfg(test)]
-#[path = "../../tests/lsp_install_coordinator.rs"]
-mod coordinator_tests;
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};

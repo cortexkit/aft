@@ -1,17 +1,21 @@
 use super::*;
-use aft_base::lsp_install_state::InstallerSnapshot;
+use crate::config::Config;
+use crate::lsp_install::{write_cache_fixture, InstallCoordinator, LspInstallerInputs};
+use aft_base::lsp_install_state::{InstallerSnapshot, InstallerStateHandle};
 #[cfg(unix)]
 use aft_lsp_install::cache_paths::FAILED_FILE;
 use aft_lsp_install::{
     cache_paths::INSTALLED_FILE,
     digest::DigestCache,
+    http,
+    lease::PASS_WINDOW,
     lock::InstallLock,
     tables::{server, Host, InstallSource, Layout},
     validate::{GithubMetadata, NpmMetadata, SmokeVerdict},
 };
-use chrono::TimeDelta;
-use std::fs;
+use chrono::{DateTime, Utc};
 use std::time::Instant;
+use std::{fs, thread};
 
 const NPM: &str = "pyright";
 const NPM_BIN: &str = "pyright-langserver";
@@ -131,7 +135,7 @@ fn app_installer_rebind_does_not_repeat_policy_skip_logs() {
                     tx.send(Request::Shutdown).unwrap();
                 };
                 tokio::join!(
-                    coordinator::run(
+                    run(
                         Arc::clone(&writer),
                         None,
                         Installers::default(),
@@ -303,6 +307,7 @@ mod github_fixture;
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::lsp_install::{GithubInstaller, NpmCandidate, NpmInstaller};
     use aft_lsp_install::validate::GithubFailureMarker;
     use github_fixture::{Fixture, Reply, ASSET};
     use std::os::unix::fs::symlink;
@@ -344,6 +349,101 @@ mod unix {
             PASS_WINDOW,
             clock,
         )
+    }
+
+    #[tokio::test]
+    async fn install_retries_after_peer_releases_lock_with_cache_still_missing() {
+        async fn next_task(coordinator: &mut Coordinator) -> Event {
+            tokio::time::timeout(Duration::from_secs(5), coordinator.tasks.join_next())
+                .await
+                .expect("installer task did not finish")
+                .expect("installer task was not scheduled")
+                .unwrap()
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let tool = tempfile::tempdir().unwrap();
+        let (_project, root) = project("main.py");
+        let paths = CachePaths::new(cache.path());
+        let writer = Arc::new(InstallerStateWriter::new());
+        let state = writer.handle();
+        let (time, clock) = clock();
+        let spec = server("python").unwrap();
+        let mut coordinator = Coordinator::new(
+            Arc::clone(&writer),
+            Some(paths.clone()),
+            Installers {
+                npm: Some(npm(
+                    tool.path(),
+                    r#"
+                        test "$1" = install
+                        printf 'installed\n' >> runs
+                        mkdir -p node_modules/.bin
+                        printf '#!/bin/sh\nexit 0\n' > node_modules/.bin/pyright-langserver
+                        chmod +x node_modules/.bin/pyright-langserver
+                    "#,
+                )),
+                github: None,
+            },
+            PASS_WINDOW,
+            clock,
+        );
+        coordinator.change_settings(1, Settings::from(&config(&[(NPM, "1.0.0")])));
+        coordinator.bind(root.clone(), writer.bind(root.clone()).unwrap());
+        let (path, request, discovery) =
+            coordinator.discoveries.join_next().await.unwrap().unwrap();
+        coordinator.discovered(path, request, discovery);
+        coordinator.drive();
+        assert!(coordinator.pass.is_some());
+        while !coordinator.tasks.is_empty() {
+            let event = next_task(&mut coordinator).await;
+            coordinator.complete(event);
+        }
+
+        // A peer wins the package lock between the post-lease scan and install.
+        let peer = InstallLock::try_acquire(&paths, NPM, now())
+            .unwrap()
+            .unwrap();
+        coordinator.drive();
+        let event = next_task(&mut coordinator).await;
+        assert!(matches!(event, Event::Installed(s, Outcome::Busy) if s.id == spec.id));
+        coordinator.complete(event);
+
+        *time.lock() += LOCK_POLL;
+        coordinator.drive();
+        let event = next_task(&mut coordinator).await;
+        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Busy)) if s.id == spec.id));
+        coordinator.complete(event);
+        coordinator.drive();
+        assert!(coordinator.tasks.is_empty(), "must wait for the next poll");
+
+        drop(peer);
+        *time.lock() += LOCK_POLL;
+        coordinator.drive();
+        let event = next_task(&mut coordinator).await;
+        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Miss)) if s.id == spec.id));
+        coordinator.complete(event);
+        assert!(
+            coordinator.due(spec, *time.lock()),
+            "lock contention must not consume the install attempt"
+        );
+
+        coordinator.drive();
+        let event = next_task(&mut coordinator).await;
+        assert!(matches!(event, Event::Installed(s, Outcome::Success(_)) if s.id == spec.id));
+        coordinator.complete(event);
+        let event = next_task(&mut coordinator).await;
+        assert!(
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Hit(_))) if s.id == spec.id)
+        );
+        coordinator.complete(event);
+        coordinator.drive();
+        assert_eq!(state.snapshot().folders, [paths.npm_bin(NPM)]);
+        assert_eq!(
+            fs::read_to_string(paths.package(NPM).join("runs")).unwrap(),
+            "installed\n"
+        );
+        assert!(coordinator.tasks.is_empty());
     }
 
     fn pass_counts(coordinator: &InstallCoordinator) -> (u64, u64) {

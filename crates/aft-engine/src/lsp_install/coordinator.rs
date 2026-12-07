@@ -23,6 +23,10 @@ use super::schedule::{ordered, At, Attempts, Outcome, Publication, Server, Setti
 use super::warnings::Warnings;
 use super::{Clock, Installers, Request};
 
+#[cfg(test)]
+#[path = "../../tests/lsp_install_coordinator.rs"]
+mod coordinator_tests;
+
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
 const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
 
@@ -34,34 +38,7 @@ pub(super) async fn run(
     clock: Clock,
     mut rx: mpsc::UnboundedReceiver<Request>,
 ) {
-    let mut coordinator = Coordinator {
-        publication: Arc::new(Publication::new(Arc::clone(&writer))),
-        writer,
-        validator: paths.map(|paths| Arc::new(CacheValidator::new(paths))),
-        installers: Arc::new(installers),
-        clock,
-        host: Host::detect(),
-        window,
-        settings: Settings::from(&crate::config::Config::default()),
-        read_sequence: 0,
-        generation: Arc::default(),
-        roots: HashMap::new(),
-        next_request: 0,
-        discoveries: JoinSet::new(),
-        tasks: JoinSet::new(),
-        pass: None,
-        #[cfg(all(test, unix))]
-        pass_count: 0,
-        own_stamp: None,
-        lease_retry: None,
-        probes: HashMap::new(),
-        busy: HashMap::new(),
-        installing: HashMap::new(),
-        finishing: HashMap::new(),
-        quarantined: HashSet::new(),
-        attempts: Attempts::default(),
-        attempted: HashSet::new(),
-    };
+    let mut coordinator = Coordinator::new(writer, paths, installers, window, clock);
     coordinator.publish_settings();
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -203,6 +180,43 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    fn new(
+        writer: Arc<InstallerStateWriter>,
+        paths: Option<CachePaths>,
+        installers: Installers,
+        window: Duration,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            publication: Arc::new(Publication::new(Arc::clone(&writer))),
+            writer,
+            validator: paths.map(|paths| Arc::new(CacheValidator::new(paths))),
+            installers: Arc::new(installers),
+            clock,
+            host: Host::detect(),
+            window,
+            settings: Settings::from(&crate::config::Config::default()),
+            read_sequence: 0,
+            generation: Arc::default(),
+            roots: HashMap::new(),
+            next_request: 0,
+            discoveries: JoinSet::new(),
+            tasks: JoinSet::new(),
+            pass: None,
+            #[cfg(all(test, unix))]
+            pass_count: 0,
+            own_stamp: None,
+            lease_retry: None,
+            probes: HashMap::new(),
+            busy: HashMap::new(),
+            installing: HashMap::new(),
+            finishing: HashMap::new(),
+            quarantined: HashSet::new(),
+            attempts: Attempts::default(),
+            attempted: HashSet::new(),
+        }
+    }
+
     fn auto(&self) -> bool {
         self.settings.auto && self.installers.enabled()
     }
@@ -405,12 +419,7 @@ impl Coordinator {
             Ok(CacheStatus::Hit(install)) => Some(install),
             Ok(CacheStatus::Miss) => None,
             Ok(CacheStatus::Busy) => {
-                let now = (self.clock)();
-                let busy = self.busy.entry(spec.id).or_insert(Busy {
-                    next: now,
-                    deadline: now + LOCK_WAIT,
-                });
-                busy.next = now + LOCK_POLL;
+                self.defer_for_lock(spec);
                 None
             }
             Ok(CacheStatus::LockTimeout) => {
@@ -429,12 +438,6 @@ impl Coordinator {
         // updates that wait's next poll.
         if !is_busy {
             self.busy.remove(spec.id);
-        }
-        if is_busy {
-            // A peer may be rewriting the cache; don't touch it meanwhile.
-            // Keep the last validated folder only if current settings still allow its version.
-            self.publication.busy(spec, &self.settings);
-        } else {
             self.publication.validated(spec.id, hit);
         }
         if probe.again {
@@ -443,8 +446,8 @@ impl Coordinator {
     }
 
     fn installed(&mut self, spec: &'static ServerSpec, outcome: Outcome) {
-        // The task returns only after releasing its package lock and cleaning
-        // up staging. Until then `installing` prevents a replacement from starting.
+        // Keep a replacement from starting while the install task is still
+        // working, including while it releases the package lock and cleans up.
         let install = self
             .installing
             .remove(spec.id)
@@ -463,6 +466,14 @@ impl Coordinator {
             return;
         }
         self.attempts.record(spec.id, &outcome, (self.clock)());
+        if matches!(outcome, Outcome::Busy) {
+            // A peer won the lock after validation. No install ran, so wait
+            // for the next cache poll instead of consuming the attempt.
+            if !self.roots.is_empty() {
+                self.defer_for_lock(spec);
+            }
+            return;
+        }
         let cancelled = matches!(outcome, Outcome::Cancelled);
         let finishing = if cancelled && self.auto() && self.settings.enabled(spec) {
             // A still-eligible replacement may need a new pass and cache
@@ -525,6 +536,21 @@ impl Coordinator {
             })
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    fn defer_for_lock(&mut self, spec: &ServerSpec) {
+        let now = (self.clock)();
+        let next = now + LOCK_POLL;
+        self.busy
+            .entry(spec.id)
+            .or_insert(Busy {
+                next,
+                deadline: now + LOCK_WAIT,
+            })
+            .next = next;
+        // A peer may be rewriting the cache. Keep the last validated folder
+        // only if current settings still allow its version.
+        self.publication.busy(spec, &self.settings);
     }
 
     fn busy_timeout(&mut self, server: Server) {
