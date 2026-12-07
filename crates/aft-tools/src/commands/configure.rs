@@ -20,7 +20,7 @@ use crate::lsp::registry::{
     resolve_lsp_binary, resolve_server_binary, servers_for_file_in_pass, BiomeSelectionMemo,
     ServerDef, ServerKind,
 };
-use crate::parser::{detect_language, LangId};
+use crate::parser::LangId;
 use crate::protocol::{RawRequest, Response};
 pub(crate) use crate::runtime_drain::configure::ConfigureMaintenanceState;
 use crate::runtime_drain::configure::{
@@ -1976,79 +1976,6 @@ impl ConfigureWarningWork {
     #[cfg(test)]
     fn run(self, boundary: impl FnMut(WarningBoundary)) {
         let _ = self.run_with_follow_up(boundary);
-    }
-
-    // Per-call observers let tests supersede a worker at real work boundaries;
-    // production supplies a no-op observer rather than a process-wide delay.
-    fn run_with_follow_up(
-        self,
-        mut boundary: impl FnMut(WarningBoundary),
-    ) -> Option<installer_warnings::HeldWarnings> {
-        let current = || self.is_current();
-        boundary(WarningBoundary::Discovery);
-        if !current() {
-            return None;
-        }
-        boundary(WarningBoundary::Walking);
-        signal_configure_deferred_walk_start_for_test();
-        let mut languages = HashSet::new();
-        let mut lsp = LspWarningCandidates::default();
-        self.visit_source_paths(
-            |path| {
-                if let Some(language) = detect_language(path) {
-                    languages.insert(language);
-                }
-                lsp.observe(path, &self.config);
-            },
-            #[cfg(test)]
-            &mut boundary,
-        );
-        boundary(WarningBoundary::Tools);
-        if !current() {
-            return None;
-        }
-        boundary(WarningBoundary::ParsingTools);
-        let mut warnings = detect_missing_tools_for_languages(&languages, &self.config)
-            .into_iter()
-            .map(|warning| json!(warning))
-            .collect::<Vec<_>>();
-        let (installer, ticket) = &self.installer;
-        installer.wait_settled(ticket, current);
-        if !current() {
-            return None;
-        }
-        let snapshot = installer.snapshot();
-        boundary(WarningBoundary::Lsp);
-        if !current() {
-            return None;
-        }
-        boundary(WarningBoundary::ResolvingLsp);
-        let mut held = HashMap::new();
-        for warning in lsp.warnings_matching(&self.config, &snapshot, |_| true) {
-            let binary = installer_warnings::binary(&warning);
-            if installer_warnings::is_inflight(&snapshot, &self.installer_root, binary) {
-                held.insert(binary.to_owned(), warning);
-            } else {
-                warnings.push(warning);
-            }
-        }
-        boundary(WarningBoundary::Publication);
-        // The consumer still filters the check/send race; obsolete discovery
-        // must not knowingly queue a frame.
-        if !current() {
-            return None;
-        }
-        self.send(warnings).ok()?;
-        (!held.is_empty()).then_some(installer_warnings::HeldWarnings::new(self, lsp, held))
-    }
-
-    fn send(&self, warnings: Vec<Value>) -> Result<(), ()> {
-        let frame = crate::protocol::ConfigureWarningsFrame::new_with_session_id(
-            self.session_id.clone(),
-            self.root.display().to_string(),
-            warnings,
-        );
-        self.tx.send((self.generation, frame)).map_err(|_| ())
     }
 
     /// The root's source files, which the warnings need by path only (their
