@@ -220,7 +220,7 @@ fn review_ten_fully_parsed_lines_stay_readable() {
     for line in [
         "ls -- x=1",
         "echo - x=1",
-        "x=1 ls",
+        "TERM=xterm ls",
         "ls \\\n  -la",
         "ls # trailing comment",
         "# leading comment\nls",

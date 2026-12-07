@@ -154,7 +154,7 @@ fn gnu_launcher_spellings_expose_the_same_command() {
     assert_exposes_status(&[
         "gtimeout 5 git status",
         "gnice -n 5 git status",
-        "genv demo=1 git status",
+        "genv TERM=xterm git status",
         "gxargs -n 1 git status --",
         "gstdbuf -o L git status",
         "/opt/bin/gfind . -exec git status \\;",
@@ -685,10 +685,15 @@ fn shell_environment_assignments_require_inert_names() {
             "GIT_TERMINAL_PROMPT=0 git status",
             "CARGO_BUILD_JOBS=2 cargo check",
             "npm_config_loglevel=warn npm --version",
-            "app_fixture=1 true",
         ],
         false,
     );
+    // A lowercase name is a shell variable no program reads only where
+    // environment names are case-sensitive; Windows programs read it as
+    // the uppercase name.
+    if !cfg!(windows) {
+        assert_verdicts("/bin/bash", &["app_fixture=1 true"], false);
+    }
 }
 
 #[test]

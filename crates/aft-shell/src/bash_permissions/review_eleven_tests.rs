@@ -233,7 +233,12 @@ fn review_eleven_windows_lowercase_environment_names_are_unreadable() {
         assert!(unreadable_with(line, ShellSyntax::Bash, windows), "{line}");
     }
     // Linux and macOS keep names case-sensitive, so a lowercase name is a
-    // different variable that these programs never read.
+    // different variable that these programs never read. A scan made on a
+    // Windows host always reads names the Windows way, whatever its program
+    // lookup rules, so this half applies only elsewhere.
+    if cfg!(windows) {
+        return;
+    }
     let macos = ExecutableNames {
         fold_case: true,
         strip_exe: false,
