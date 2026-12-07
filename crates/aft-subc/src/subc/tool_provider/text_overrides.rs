@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
 
-use super::{catalog_guides, guidance, runner_tool_name, served_tools, CatalogPreset, CatalogTool};
+use super::{catalog_guides, guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
 use crate::config_live::ConfigFileWatch;
 
 #[cfg(test)]
@@ -79,23 +79,13 @@ where
 /// Union of every served spelling and schema variant, independent of the current selection.
 static PARAMETER_PATHS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
     let mut paths = BTreeMap::new();
-    let head = &super::RUNNER_HEAD_TOOLS;
-    for tool in CatalogPreset::ALL
-        .into_iter()
-        .flat_map(served_tools)
-        .chain([&head.bash_watch, &head.hashline_edit])
-    {
-        for variant in std::iter::once(&tool.catalog)
-            .chain(tool.with_runon.iter())
-            .chain(tool.with_ref.iter())
-        {
-            for name in [&*variant.name, runner_tool_name(&variant.name)] {
-                collect_paths(
-                    &variant.input_schema,
-                    "",
-                    paths.entry(name.to_owned()).or_default(),
-                );
-            }
+    for tool in versions::current_pin_tools() {
+        for name in [&*tool.name, runner_tool_name(&tool.name)] {
+            collect_paths(
+                &tool.input_schema,
+                "",
+                paths.entry(name.to_owned()).or_default(),
+            );
         }
     }
     paths
