@@ -6,6 +6,7 @@
 //! line stays unreadable.
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::path::Path;
 
 use super::{
@@ -165,10 +166,6 @@ fn heredoc_opener_redirect_reads_like_the_line_without_it() {
             "cat <<'EOF' >/dev/null 2>&1 | wc -l\nbody\nEOF\n",
             " >/dev/null 2>&1",
         ),
-        (
-            "git status && cat <<'EOF' 2>&1 | tail\nbody\nEOF\n",
-            " 2>&1",
-        ),
         // The stream rules see the same pipe into a shell.
         ("cat <<'EOF' 2>&1 | bash\ngit push\nEOF\n", " 2>&1"),
         ("cat <<'EOF' 2>&1 | sh -s\ngit push\nEOF\n", " 2>&1"),
@@ -252,6 +249,11 @@ fn heredoc_opener_lines_outside_the_repair_stay_unreadable() {
         // Other operators after the redirect are outside the repair.
         "cat <<'EOF' 2>&1 ; git push\nbody\nEOF\n",
         "cat <<'EOF' 2>&1 & git push\nbody\nEOF\n",
+        // The grammar does not attach this heredoc to `cat` alone: without
+        // the redirect it reads `cat` as a plain command of the `&&` list.
+        // The repair cannot show that the moved redirects stay with `cat`,
+        // so it refuses the line.
+        "git status && cat <<'EOF' 2>&1 | tail\nbody\nEOF\n",
         // A heredoc inside a substitution.
         "echo $(cat <<'EOF' 2>&1 | tail\nbody\nEOF\n)",
     ] {

@@ -312,16 +312,27 @@ fn scan_at_depth(
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
     }
-    let Some(tree) = parse_tree(command) else {
-        return vec![parse_failed_ask(true)];
+    // A line whose only parse problem is literal redirects between a heredoc
+    // opener and a pipe is read from a copy with those redirects moved in
+    // front of the operator, which bash runs the same way (see
+    // `super::heredoc::opener`). Words, redirect targets and readability come
+    // from `source`; command patterns keep the text as written, because the
+    // owning statement spans the same bytes in both.
+    let (tree, repaired) = match parse_tree(command) {
+        Some(tree) => (tree, None),
+        None => match super::heredoc::opener::repair(command) {
+            Some((tree, copy)) => (tree, Some(copy)),
+            None => return vec![parse_failed_ask(true)],
+        },
     };
+    let source = repaired.as_deref().unwrap_or(command);
 
     let root = tree.root_node();
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
     let Some(readable) =
-        super::readability::check(root, command, input_tail, syntax, names, launch_names)
+        super::readability::check(root, source, input_tail, syntax, names, launch_names)
     else {
         return vec![parse_failed_ask(true)];
     };
@@ -339,7 +350,7 @@ fn scan_at_depth(
     let mut code_cwds = HashMap::<_, Option<PathBuf>>::new();
     if let Some(cwd) = scan_cwd.as_deref().filter(|_| readable.needs_code_cwd()) {
         walk_shell_commands_with_effects(
-            command,
+            source,
             cwd,
             &Path::is_dir,
             &|node| readable.unknown_cwd_effect(node),
@@ -409,11 +420,11 @@ fn scan_at_depth(
     let mut directory_stack = Vec::new();
     let mut unreadable_head = false;
     for node in command_nodes {
-        let mut parts = command_parts(command, node);
+        let mut parts = command_parts(source, node);
         let recovered = heredoc_args.get(&node);
         if let Some(args) = recovered {
             parts.extend(args.iter().map(|arg| Part {
-                text: node_text(command, *arg).to_owned(),
+                text: node_text(source, *arg).to_owned(),
             }));
         }
         // The modeled input word is needed to validate a launcher's arity,
@@ -454,21 +465,16 @@ fn scan_at_depth(
             let Some(project_root) = local_project else {
                 continue;
             };
-            collect_redirection_targets(
-                command,
-                node,
-                scan_cwd.as_deref(),
-                |target| match target {
-                    RedirectTarget::Path { path, input_only } => {
-                        let exemption = if input_only { read_exemption } else { None };
-                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
-                    }
-                    RedirectTarget::RelativeToUnknown => {
-                        unknown_cwd = true;
-                    }
-                    RedirectTarget::Dynamic => {}
-                },
-            );
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
+                RedirectTarget::Path { path, input_only } => {
+                    let exemption = if input_only { read_exemption } else { None };
+                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                }
+                RedirectTarget::RelativeToUnknown => {
+                    unknown_cwd = true;
+                }
+                RedirectTarget::Dynamic => {}
+            });
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if !signal_trap {
                 track_cwd_change(
@@ -524,26 +530,21 @@ fn scan_at_depth(
                 }
             }
 
-            collect_redirection_targets(
-                command,
-                node,
-                scan_cwd.as_deref(),
-                |target| match target {
-                    RedirectTarget::Path { path, input_only } => {
-                        // Only a plain `<` input redirect reads its target; `>`, `>>`,
-                        // `&>`, `<>` and friends can create or truncate it.
-                        let exemption = if input_only { read_exemption } else { None };
-                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
-                    }
-                    RedirectTarget::RelativeToUnknown => {
-                        unknown_cwd = true;
-                    }
-                    // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
-                    // external_directory ask, same rationale as dynamic path args
-                    // above — match native OpenCode and rely on the bash approval.
-                    RedirectTarget::Dynamic => {}
-                },
-            );
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
+                RedirectTarget::Path { path, input_only } => {
+                    // Only a plain `<` input redirect reads its target; `>`, `>>`,
+                    // `&>`, `<>` and friends can create or truncate it.
+                    let exemption = if input_only { read_exemption } else { None };
+                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                }
+                RedirectTarget::RelativeToUnknown => {
+                    unknown_cwd = true;
+                }
+                // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
+                // external_directory ask, same rationale as dynamic path args
+                // above — match native OpenCode and rely on the bash approval.
+                RedirectTarget::Dynamic => {}
+            });
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
@@ -579,7 +580,7 @@ fn scan_at_depth(
         let canonical = super::indirect::normalized_words(&tokens);
         let first = node
             .child_by_field_name("name")
-            .map(|name| node_text(command, name));
+            .map(|name| node_text(source, name));
         if first != Some(head)
             || depth != 0
             || !patterns[0].starts_with(head)

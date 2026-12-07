@@ -69,6 +69,9 @@ use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser, Tree};
 
+#[path = "heredoc_opener.rs"]
+pub(super) mod opener;
+
 /// Parse `command` with tree-sitter-bash and return the tree only when it has
 /// no syntax errors, every heredoc ends where the shell ends it, no `${…}`
 /// holds a substitution the grammar did not parse, and every byte that is
@@ -371,6 +374,7 @@ struct TreeHeredoc {
 }
 
 /// Where the shell finds one heredoc's body and terminator.
+#[derive(PartialEq, Eq)]
 struct ShellHeredoc {
     /// Delimiter after quote removal.
     delimiter: String,
