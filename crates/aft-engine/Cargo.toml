@@ -9,6 +9,10 @@ rust-version.workspace = true
 exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
 autotests = false
 
+[[test]]
+name = "lsp_install_acceptance"
+required-features = ["test-support"]
+
 [lints.rust]
 # The ignored navigation profile is enabled explicitly for manual measurements.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }

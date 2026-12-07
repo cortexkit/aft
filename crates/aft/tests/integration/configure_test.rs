@@ -202,8 +202,7 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
 
     let project = tempfile::tempdir().unwrap();
     fs::write(project.path().join("app.ts"), "export const value = 1;").unwrap();
-    fs::write(project.path().join("doc.tex"), "\\documentclass{article}").unwrap();
-    fs::write(project.path().join(".texlabroot"), "").unwrap();
+    fs::write(project.path().join("build.zig"), "pub fn build() void {}\n").unwrap();
     let executable = |name| {
         if cfg!(windows) {
             format!("{name}.exe")
@@ -249,14 +248,14 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
         seed_binary(&npm_bin);
         record_npm_install(&npm, &npm_bin, "4.3.4");
 
-        let github = cache.join("lsp-binaries/texlab");
-        let github_bin = github.join("bin").join(executable("texlab"));
+        let github = cache.join("lsp-binaries/zls");
+        let github_bin = github.join("bin").join(executable("zls"));
         seed_binary(&github_bin);
         let digest = binary_sha256(&github_bin);
         fs::write(
             github.join(".aft-installed"),
             json!({
-                "version": "v5.22.1", "installedAt": "2026-01-01T00:00:00Z", "layout": "standalone",
+                "version": "0.13.0", "installedAt": "2026-01-01T00:00:00Z", "layout": "standalone",
                 "sha256": digest, "binarySha256": digest,
                 "smoke": { "binarySha256": digest, "verdict": "passed" },
             })
@@ -292,7 +291,7 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
         }
         fs::write(&release, "release").unwrap();
         let frame = aft.wait_for_configure_warnings_frame();
-        for binary in ["typescript-language-server", "texlab"] {
+        for binary in ["typescript-language-server", "zls"] {
             assert_eq!(
                 warning_with_kind(&frame, "lsp_binary_missing", "binary", binary).is_some(),
                 corrupt,
@@ -605,7 +604,7 @@ fn configure_finds_pyright_in_nested_workspace_virtualenv() {
             "config": user_config(json!({
                 "lsp": {
                     "auto_install": false,
-                    "servers": {"python": {"binary": "pyright-langserver"}}
+                    "servers": {"python": {"binary": "pyright-langserver", "root_markers": ["pyproject.toml"]}}
                 }
             })),
         })
