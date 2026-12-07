@@ -14,7 +14,7 @@ use crate::cache_paths::CachePaths;
 use crate::digest::{sidecar_path, DigestCache};
 use crate::extract;
 use crate::http::{self, bounded, check_cancel, http_error};
-use crate::lock::InstallLock;
+use crate::lock::{remove_if_present, InstallLock};
 use crate::tables::{ArchiveType, GithubSpec, Host, InstallSource, Layout, ServerSpec};
 use crate::validate::{
     has_required_runtime, smoke_github_binary, GithubFailureMarker, GithubMetadata, SmokeVerdict,
@@ -688,6 +688,9 @@ impl Commit {
         let stage = self.staged.root.path();
         let staged_binary = stage.join("extracted").join(&self.staged.relative_binary);
         let digests = DigestCache::default();
+        // A release can contain arbitrary sibling files, including its own
+        // digest sidecar. Only use a sidecar the installer generated.
+        remove_if_present(&sidecar_path(&staged_binary))?;
         let sha = digests.sha256_with_cancel(&staged_binary, cancelled)?;
         let standalone = self.layout == Layout::Standalone;
         let installed_binary = if standalone {

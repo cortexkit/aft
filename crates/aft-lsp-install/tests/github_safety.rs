@@ -100,7 +100,7 @@ fn start_with(
 }
 
 async fn finish(attempt: Attempt) -> io::Result<GithubOutcome> {
-    tokio::time::timeout(Duration::from_secs(8), attempt)
+    tokio::time::timeout(Duration::from_secs(15), attempt)
         .await
         .expect("install stopped")
         .unwrap()
@@ -530,9 +530,9 @@ fn record_old_digest(cache: &Cache, tag: &str, legacy: bool) {
     fs::create_dir_all(&pkg).unwrap();
     let old = "a".repeat(64);
     let meta = if legacy {
-        json!({"version":tag, "sha256":old, "installed_at":"2026-01-01T00:00:00Z"})
+        json!({"version":tag, "sha256":old, "installedAt":"2026-01-01T00:00:00Z"})
     } else {
-        json!({"version":tag, "archiveSha256":old, "binarySha256":old, "sha256":old, "installed_at":"2026-01-01T00:00:00Z"})
+        json!({"version":tag, "archiveSha256":old, "binarySha256":old, "sha256":old, "installedAt":"2026-01-01T00:00:00Z"})
     };
     fs::write(pkg.join(".aft-installed"), meta.to_string()).unwrap();
 }

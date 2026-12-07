@@ -99,7 +99,8 @@ fn unzip(reader: File, output: &mut Output<'_>) -> io::Result<()> {
     for index in 0..archive.len() {
         check_cancel(output.cancelled)?;
         let mut member = archive.by_index(index).map_err(invalid)?;
-        let path = member_path(member.name().as_bytes())?;
+        let name = member.name().map_err(invalid)?;
+        let path = member_path(name.as_bytes())?;
         match member.unix_mode().unwrap_or_default() & 0o170000 {
             0 | 0o040000 | 0o100000 => {}
             0o120000 => return Err(invalid("archive contains a symlink")),
