@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -52,21 +53,38 @@ pub(super) fn resolve(path: &Path, reject_streams: bool) -> Option<PathBuf> {
 }
 
 fn is_stream(path: &Path) -> bool {
-    // The first folder below the root. On Windows the shell is an MSYS or
-    // Cygwin Bash, which serves `/dev` and `/proc` itself, and a path such as
-    // `/dev/stdin` reaches this check joined onto the working folder's drive
-    // (`C:\dev\stdin`), so the drive prefix is skipped.
-    let Some(first) = path.components().find_map(|component| match component {
-        Component::Normal(name) => Some(name),
-        _ => None,
-    }) else {
-        return false;
+    stream_path(path, cfg!(windows), cfg!(any(target_os = "macos", windows)))
+}
+
+/// Whether `path` reaches the `/dev` or `/proc` the shell serves itself.
+/// `windows` reads the path as Windows does, with both `/` and `\` as
+/// separators. `fold_case` matches the folder names in any letter case, as
+/// macOS and Windows look them up.
+pub(super) fn stream_path(path: &Path, windows: bool, fold_case: bool) -> bool {
+    let stream_name = |name: &OsStr| {
+        name == "dev"
+            || name == "proc"
+            || (fold_case
+                && (name.eq_ignore_ascii_case("dev") || name.eq_ignore_ascii_case("proc")))
     };
-    if first == "dev" || first == "proc" {
-        return true;
+    if windows {
+        // The shell is an MSYS or Cygwin Bash, which serves `/dev` and
+        // `/proc` itself, and a path such as `/dev/stdin` reaches this check
+        // joined onto the working folder's drive (`C:\dev\stdin`), so the
+        // drive prefix is skipped.
+        let text = path.to_string_lossy();
+        let mut names = text
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty() && !matches!(*part, "?" | ".") && !part.ends_with(':'));
+        return names
+            .next()
+            .is_some_and(|name| stream_name(OsStr::new(name)));
     }
-    // macOS and Windows may look up the same directory with differently
-    // cased letters.
-    cfg!(any(target_os = "macos", windows))
-        && (first.eq_ignore_ascii_case("dev") || first.eq_ignore_ascii_case("proc"))
+    // The first folder below the root.
+    path.components()
+        .find_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .is_some_and(stream_name)
 }

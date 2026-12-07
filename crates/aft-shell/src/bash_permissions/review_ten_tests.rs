@@ -399,3 +399,38 @@ fn review_ten_windows_git_bash_commands_get_the_bash_scan() {
         );
     }
 }
+
+/// Git Bash on Windows read its standard input as a script through every one
+/// of these spellings of its own root's `dev` folder (live check on Git for
+/// Windows 2.56, MSYS root `C:/Program Files/Git/`).
+#[test]
+fn review_ten_windows_msys_root_streams_are_refused() {
+    use super::path_resolution::stream_path;
+    for path in [
+        "C:/Program Files/Git/dev/stdin",
+        "C:\\Program Files\\Git\\dev\\stdin",
+        "C:/Program Files/Git//dev/stdin",
+        "C:\\Program Files\\Git\\\\dev\\stdin",
+        "\\\\?\\C:\\Program Files\\Git\\dev\\stdin",
+        "C:/Program Files/Git/DEV/Stdin",
+        "C:/msys64/proc/self/fd/0",
+        "C:\\dev\\stdin",
+        "/dev\\stdin",
+    ] {
+        assert!(stream_path(Path::new(path), true, true), "{path}");
+    }
+    for path in [
+        "C:/work/project/script.sh",
+        "C:/work/devtools/script.sh",
+        "C:/work/process/script.sh",
+    ] {
+        assert!(!stream_path(Path::new(path), true, true), "{path}");
+    }
+    // Elsewhere only the first folder below the root is the shell's own.
+    assert!(stream_path(Path::new("/dev/stdin"), false, false));
+    assert!(!stream_path(
+        Path::new("/home/user/dev/script.sh"),
+        false,
+        false
+    ));
+}
