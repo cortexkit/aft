@@ -140,8 +140,11 @@ pub(super) fn canonical(head: &str, legacy: bool) -> &str {
         .map_or(head, |(cmdlet, _)| cmdlet)
 }
 
-pub(super) fn alternates(canonical: &str, legacy: bool) -> impl Iterator<Item = &'static str> + '_ {
+pub(super) fn alternates<'a>(
+    canonical: &'a str,
+    legacy: bool,
+) -> impl Iterator<Item = &'a str> + 'a {
     groups(legacy)
         .filter(move |(cmdlet, _)| cmdlet.eq_ignore_ascii_case(canonical))
-        .flat_map(|(_, aliases)| aliases.iter().copied())
+        .flat_map(|(_, aliases)| aliases.iter().map(|&alias| -> &'a str { alias }))
 }

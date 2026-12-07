@@ -112,6 +112,8 @@ fn powershell_dynamic_execution_is_unreadable_at_the_policy_boundary() {
         "pwsh -c 'Write-Output fixture'",
         "powershell.exe -Command $script",
         "pwsh -File fixture.ps1",
+        "Write-Output 'Write-Output fixture' | pwsh -NoProfile",
+        "Write-Output 'echo fixture' | cmd.exe",
         "icm -f fixture.ps1",
         "Invoke-Command -ScriptBlock $script",
         "Start-Job -FilePath fixture.ps1",

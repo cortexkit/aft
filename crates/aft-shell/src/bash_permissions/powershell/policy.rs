@@ -167,7 +167,7 @@ fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
                 || raw_target.starts_with('-')
                 || (shell_name(name) && args.len() > target + 1)
         }
-        _ => shell_name(canonical) && !args.is_empty(),
+        _ => shell_name(canonical),
     }
 }
 
@@ -196,7 +196,9 @@ fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
         }
         index += 1;
     }
-    true
+    // Without a literal command argument a nested shell can read code from
+    // stdin, including text supplied by an earlier pipeline command.
+    false
 }
 
 fn literal_job(args: &[String]) -> bool {
