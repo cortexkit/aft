@@ -60,6 +60,7 @@ pub(super) async fn run(
     };
     coordinator.publish_settings();
     let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             request = rx.recv() => match request {
@@ -173,6 +174,9 @@ impl Coordinator {
             self.lease_retry = None;
         }
         self.publish_settings();
+        for spec in ordered().filter(|spec| self.busy.contains_key(spec.id)) {
+            self.publication.busy(spec, &self.settings);
+        }
         for probe in self.probes.values() {
             probe.cancel.store(true, Ordering::Release);
         }
@@ -340,7 +344,13 @@ impl Coordinator {
         if !is_busy {
             self.busy.remove(spec.id);
         }
-        self.publication.validated(spec.id, hit);
+        if is_busy {
+            // A peer may be rewriting the cache; don't touch it meanwhile.
+            // Keep the last validated folder only if current settings still allow its version.
+            self.publication.busy(spec, &self.settings);
+        } else {
+            self.publication.validated(spec.id, hit);
+        }
         if probe.again {
             self.probe(spec, false);
         }
@@ -370,7 +380,7 @@ impl Coordinator {
             && self
                 .roots
                 .values()
-                .any(|root| root.relevant.contains(spec.id))
+                .any(|root| !root.discovery_pending && root.relevant.contains(spec.id))
     }
 
     fn due(&self, spec: &ServerSpec, now: At) -> bool {
@@ -392,6 +402,7 @@ impl Coordinator {
         self.busy.remove(server);
         self.attempts.invalidate(server);
         self.attempted.insert(server);
+        self.publication.validated(server, None);
         log::warn!("[lsp] {server}: {LOCK_TIMEOUT_REASON}");
     }
 

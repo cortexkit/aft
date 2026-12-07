@@ -6,6 +6,15 @@ impl App {
         Self::new_with_installer(provider_factory, InstallCoordinator::from_environment)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_lsp_installer_for_test(inputs: crate::LspInstallerInputs) -> io::Result<Self> {
+        let coordinator = InstallCoordinator::from_test_inputs(inputs)?;
+        Ok(Self::new_with_installer(
+            default_language_provider_factory,
+            |_| coordinator,
+        ))
+    }
+
     fn new_with_installer(
         provider_factory: LanguageProviderFactory,
         installer: impl FnOnce(Option<&Path>) -> InstallCoordinator,
@@ -150,7 +159,9 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aft_lsp_install::{cache_paths::CachePaths, digest::DigestCache, validate::NpmMetadata};
+    use aft_lsp_install::{
+        cache_paths::CachePaths, digest::DigestCache, lock::InstallLock, validate::NpmMetadata,
+    };
 
     fn seed_npm(cache: &CachePaths, package: &str, executable: &str, version: &str) -> PathBuf {
         let folder = cache.npm_bin(package);
@@ -237,6 +248,7 @@ mod tests {
 
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("sample.ts"), "export {};\n").unwrap();
         let cache_paths = CachePaths::new(cache.path());
         let sdk = seed_npm(&cache_paths, "typescript", "tsserver", "7.0.0");
         let server = seed_npm(
@@ -268,12 +280,24 @@ mod tests {
         let pinned = probe_app(&app, project.path());
         assert_eq!(pinned.folders, [sdk, server.clone()]);
 
+        let lock = InstallLock::try_acquire(&cache_paths, "typescript", SystemTime::now().into())
+            .unwrap()
+            .unwrap();
+        let busy = probe_app(&app, project.path());
+        assert_eq!(
+            busy.folders, pinned.folders,
+            "a compatible folder survives a peer's lock"
+        );
+        assert_eq!(busy.folders_epoch, pinned.folders_epoch);
+        assert!(busy.inflight_by_root[project.path()].contains("tsserver"));
+
         std::fs::write(&user, "{}").unwrap();
         crate::config_live::reload_config_now(&ctx);
         let unpinned = probe_app(&app, project.path());
         assert_eq!(unpinned.folders, [server]);
         assert!(unpinned.folders_epoch > pinned.folders_epoch);
 
+        drop(lock);
         app.post_lsp_install_settings(prepared.installer_read_sequence(), prepared.resolved());
         let after_stale_bind = probe_app(&app, project.path());
         assert_eq!(after_stale_bind.folders, unpinned.folders);

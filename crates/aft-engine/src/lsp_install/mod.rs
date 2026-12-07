@@ -27,6 +27,22 @@ use schedule::Settings;
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use aft_lsp_install::npm_select::NpmCandidate;
+
+/// Fixture-owned inputs; passing these opts a test App into installation.
+#[cfg(any(test, feature = "test-support"))]
+pub struct LspInstallerInputs {
+    /// Like the production client, this client must disable automatic redirects.
+    pub client: reqwest::Client,
+    pub registry: reqwest::Url,
+    pub npm_candidates: Vec<NpmCandidate>,
+    pub cache_root: PathBuf,
+    pub github_token: Option<String>,
+    pub lease_window: Duration,
+    pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+}
+
 enum Request {
     Bind(PathBuf, BindTicket),
     Settings(u64, Settings),
@@ -82,10 +98,32 @@ impl InstallCoordinator {
     pub(crate) fn validation_only(root: PathBuf) -> Self {
         Self::start(
             Some(root),
-            Installers::default(),
+            Installers::default,
             PASS_WINDOW,
             Arc::new(|| std::time::SystemTime::now().into()),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn from_test_inputs(inputs: LspInstallerInputs) -> std::io::Result<Self> {
+        let installers = if installs_disabled() {
+            Installers::default()
+        } else {
+            Installers {
+                npm: Some(NpmInstaller::new(
+                    inputs.client.clone(),
+                    inputs.registry,
+                    inputs.npm_candidates,
+                )?),
+                github: Some(GithubInstaller::new(inputs.client, inputs.github_token)?),
+            }
+        };
+        Ok(Self::start(
+            Some(inputs.cache_root),
+            move || installers,
+            inputs.lease_window,
+            inputs.clock,
+        ))
     }
 
     pub(crate) fn from_environment(test_storage: Option<&Path>) -> Self {
@@ -94,11 +132,10 @@ impl InstallCoordinator {
             .map(PathBuf::from)
             .or_else(|| test_storage.map(|storage| storage.join("lsp-cache")))
             .or_else(cache_paths::cache_root);
-        let disabled = std::env::var("AFT_TEST_DISABLE_LSP_AUTO_INSTALL").as_deref() == Ok("1");
-        let installers = if test_storage.is_some() || disabled || root.is_none() {
-            Installers::default()
+        let installers = if test_storage.is_some() || installs_disabled() || root.is_none() {
+            Installers::default
         } else {
-            Installers::from_environment()
+            Installers::from_environment
         };
         Self::start(
             root,
@@ -110,7 +147,7 @@ impl InstallCoordinator {
 
     fn start(
         root: Option<PathBuf>,
-        installers: Installers,
+        installers: impl FnOnce() -> Installers + Send + 'static,
         window: Duration,
         clock: Clock,
     ) -> Self {
@@ -139,7 +176,7 @@ impl InstallCoordinator {
                 runtime.block_on(coordinator::run(
                     state_writer,
                     root.map(CachePaths::new),
-                    installers,
+                    installers(),
                     window,
                     clock,
                     rx,
@@ -191,5 +228,109 @@ impl InstallCoordinator {
                 log::warn!("[lsp] installer owner thread panicked");
             }
         }
+    }
+}
+
+fn installs_disabled() -> bool {
+    std::env::var("AFT_TEST_DISABLE_LSP_AUTO_INSTALL").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_lsp_install::lease::{PassClaim, PassLease};
+    use chrono::TimeDelta;
+    use std::fs;
+    use std::time::{Instant, SystemTime};
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "installer did not reach expected state"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stamp(root: &Path) -> Option<i64> {
+        let text = fs::read(root.join("last-lsp-autoinstall.json")).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&text).ok()?["lastRunMs"].as_i64()
+    }
+
+    #[test]
+    fn app_installer_retries_peer_stamp_and_exempts_own_followup() {
+        let cache = tempfile::tempdir().unwrap();
+        let ts = tempfile::tempdir().unwrap();
+        let py = tempfile::tempdir().unwrap();
+        fs::write(ts.path().join("sample.ts"), "export {};\n").unwrap();
+        fs::write(py.path().join("sample.py"), "print(1)\n").unwrap();
+        let initial: DateTime<Utc> = SystemTime::now().into();
+        let now = Arc::new(Mutex::new(initial));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock())
+        };
+        let paths = CachePaths::new(cache.path());
+        let PassClaim::Claimed(lease) =
+            PassLease::try_acquire(&paths, initial, PASS_WINDOW, None).unwrap()
+        else {
+            panic!("empty cache should not have a lease");
+        };
+        drop(lease);
+        let npm = NpmInstaller::new(
+            http::platform_client().unwrap(),
+            DEFAULT_REGISTRY.parse().unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let coordinator = InstallCoordinator::start(
+            Some(cache.path().to_owned()),
+            move || Installers {
+                npm: Some(npm),
+                github: None,
+            },
+            PASS_WINDOW,
+            clock,
+        );
+        let handle = coordinator.handle();
+        let ticket = coordinator.bind(ts.path().to_owned()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        handle.wait_settled(&ticket, || Instant::now() < deadline);
+        assert!(Instant::now() < deadline);
+        assert_eq!(stamp(cache.path()), Some(initial.timestamp_millis()));
+        assert!(handle.snapshot().inflight_by_root.is_empty());
+
+        let retry = initial + TimeDelta::seconds(60);
+        *now.lock() = retry;
+        let config = Config::default();
+        // Wake the loop after advancing the clock, without rebinding the root.
+        coordinator.settings(1, &config);
+        let no_lease = || !cache.path().join("last-lsp-autoinstall.json.lock").exists();
+        wait_for(|| stamp(cache.path()) == Some(retry.timestamp_millis()) && no_lease());
+
+        let followup = retry + TimeDelta::seconds(1);
+        *now.lock() = followup;
+        coordinator.bind(py.path().to_owned()).unwrap();
+        wait_for(|| stamp(cache.path()) == Some(followup.timestamp_millis()) && no_lease());
+
+        let changed = followup + TimeDelta::seconds(1);
+        *now.lock() = changed;
+        let config = Config {
+            lsp_grace_days: 2,
+            ..config
+        };
+        coordinator.settings(2, &config);
+        wait_for(|| stamp(cache.path()) == Some(changed.timestamp_millis()) && no_lease());
+
+        *now.lock() = changed + TimeDelta::seconds(1);
+        coordinator.settings(3, &config);
+        let ticket = coordinator.bind(py.path().to_owned()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        handle.wait_settled(&ticket, || Instant::now() < deadline);
+        assert!(Instant::now() < deadline);
+        assert_eq!(stamp(cache.path()), Some(changed.timestamp_millis()));
+        coordinator.shutdown();
     }
 }

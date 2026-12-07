@@ -194,6 +194,8 @@ pub use aft_base::log_redact;
 pub use aft_index::local_embed;
 pub mod logging;
 mod lsp_install;
+#[cfg(any(test, feature = "test-support"))]
+pub use lsp_install::{LspInstallerInputs, NpmCandidate};
 pub mod lsp {
     pub use aft_inspect::lsp::*;
 }

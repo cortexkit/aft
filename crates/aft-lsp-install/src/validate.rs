@@ -608,14 +608,19 @@ pub async fn smoke_github_binary(
     check_cancel(&cancelled)?;
     let deadline = time::sleep(SMOKE_TIMEOUT);
     tokio::pin!(deadline);
-    let mut child = match Command::new(binary)
-        .args(spec.smoke_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let path = binary.to_owned();
+    let spawn = tokio::task::spawn_blocking(move || {
+        Command::new(path)
+            .args(spec.smoke_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let mut child = match spawn {
         Ok(child) => child,
         Err(error) => {
             log::warn!("[lsp] could not smoke-check {}: {error}", binary.display());

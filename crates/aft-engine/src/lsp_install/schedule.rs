@@ -60,6 +60,19 @@ impl Settings {
             InstallSource::Github(_) => true,
         }
     }
+
+    fn allows_while_busy(&self, spec: &ServerSpec, install: &ValidatedInstall) -> bool {
+        match spec.source {
+            InstallSource::Npm(_) => self.allows(spec, install),
+            InstallSource::Github(_) => self.pin(spec).is_none_or(|pin| {
+                pin.strip_prefix('v').unwrap_or(pin)
+                    == install
+                        .version
+                        .strip_prefix('v')
+                        .unwrap_or(&install.version)
+            }),
+        }
+    }
 }
 
 pub(super) fn ordered() -> impl Iterator<Item = &'static ServerSpec> {
@@ -92,6 +105,17 @@ impl Publication {
             folders.remove(server);
         }
         self.publish_folders(&folders);
+    }
+
+    pub fn busy(&self, spec: &ServerSpec, settings: &Settings) {
+        let mut folders = self.folders.lock();
+        if folders
+            .get(spec.id)
+            .is_some_and(|install| !settings.allows_while_busy(spec, install))
+        {
+            folders.remove(spec.id);
+            self.publish_folders(&folders);
+        }
     }
 
     pub fn settings_changed(&self, settings: &Settings, auto: bool) {
@@ -212,5 +236,46 @@ impl From<GithubOutcome> for Outcome {
             GithubOutcome::Skipped { reason } => Self::Failed(None, reason),
             GithubOutcome::Busy => Self::Busy,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_installer_success_and_backoff_have_independent_due_points() {
+        let now = At::from_timestamp(1_750_000_000, 0).unwrap();
+        let mut attempts = Attempts::default();
+        let recheck = now + TimeDelta::days(7);
+        let server = "typescript";
+        attempts.record(server, &Outcome::Success(Some(recheck)), now);
+        assert!(!attempts.due(server, recheck - TimeDelta::seconds(1)));
+        assert!(attempts.due(server, recheck));
+
+        attempts.record(server, &Outcome::Success(None), recheck);
+        assert!(!attempts.due(server, recheck + TimeDelta::days(365)));
+        attempts.invalidate(server);
+        assert!(attempts.due(server, recheck));
+
+        attempts.record(server, &Outcome::Failed(None, "npm failed".into()), now);
+        attempts.invalidate(server);
+        assert!(!attempts.due(server, now + TimeDelta::hours(5)));
+        assert!(attempts.due(server, now + TimeDelta::hours(6)));
+
+        let probe_retry = now + TimeDelta::minutes(5);
+        attempts.record(
+            server,
+            &Outcome::Failed(Some(probe_retry), "cutoff probe failed".into()),
+            now,
+        );
+        assert!(!attempts.due(server, probe_retry - TimeDelta::seconds(1)));
+        assert!(attempts.due(server, probe_retry));
+        attempts.record(server, &Outcome::Success(None), probe_retry);
+        attempts.invalidate(server);
+        assert!(
+            attempts.due(server, probe_retry),
+            "success clears the old backoff"
+        );
     }
 }
