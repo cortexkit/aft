@@ -13,15 +13,28 @@ pub(in crate::subc) struct LegacySettings {
 }
 
 impl LegacySettings {
-    pub(in crate::subc) fn watch(path: Option<&Path>, executor: &Arc<Executor>) -> Self {
+    pub(in crate::subc) fn watch(
+        path: Option<&Path>,
+        executor: &Arc<Executor>,
+        control: &readiness::DaemonControl,
+    ) -> Self {
         let _watch = path.map(|path| {
             let executor = Arc::downgrade(executor);
-            crate::config_live::start_process_user_config_watch(path.to_path_buf(), move || {
-                executor
-                    .upgrade()
-                    .map(|executor| executor.actor_contexts())
-                    .unwrap_or_default()
-            })
+            let registry = control.metrics.text_overrides.clone();
+            let watched = path.to_path_buf();
+            let reload = move || {
+                match crate::subc_config::catalog_user_config(Some(&watched)) {
+                    Ok(config) => registry.configure(&config),
+                    Err(reason) => {
+                        log::warn!("subc catalog: user config reload rejected ({reason})")
+                    }
+                }
+                if let Some(executor) = executor.upgrade() {
+                    crate::config_live::request_reload_for_roots(&executor.actor_contexts());
+                }
+            };
+            reload();
+            crate::config_live::start_process_user_config_watch(path.to_path_buf(), reload)
         });
         Self { _watch }
     }
@@ -212,10 +225,12 @@ pub(super) async fn drive_first_view(
             let mut view = view_from_reply(reply)?;
             let candidate = view.clone();
             let apply_ctx = ctx.clone();
-            let applied =
-                tokio::task::spawn_blocking(move || apply_initial(&apply_ctx, &candidate))
-                    .await
-                    .unwrap_or(Err("settings_apply_failed"));
+            let overrides = control.metrics.text_overrides.clone();
+            let applied = tokio::task::spawn_blocking(move || {
+                apply_initial(&apply_ctx, &candidate, &overrides)
+            })
+            .await
+            .unwrap_or(Err("settings_apply_failed"));
             let (tier, disabled) = match applied {
                 Ok(applied) => applied,
                 Err(reason) => {
@@ -225,7 +240,8 @@ pub(super) async fn drive_first_view(
                         .ok_or(reason)?;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
-                    tokio::task::spawn_blocking(move || apply_initial(&ctx, &candidate))
+                    let overrides = control.metrics.text_overrides.clone();
+                    tokio::task::spawn_blocking(move || apply_initial(&ctx, &candidate, &overrides))
                         .await
                         .unwrap_or(Err("settings_apply_failed"))?
                 }
@@ -296,6 +312,7 @@ pub(super) async fn drive_first_view(
 fn apply_initial(
     ctx: &AppContext,
     view: &ConfigView,
+    overrides: &Arc<tool_provider::text_overrides::Registry>,
 ) -> Result<(ConfigTier, Vec<String>), &'static str> {
     let (tier, mut config) = resolve_user(view)?;
     config.storage_dir = ctx.config_unpinned().storage_dir.clone();
@@ -306,6 +323,7 @@ fn apply_initial(
     aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
     crate::memory::profile::publish(config.memory);
     let disabled = config.disabled_tools.clone();
+    overrides.configure(&config);
     ctx.set_config(config);
     Ok((tier, disabled))
 }

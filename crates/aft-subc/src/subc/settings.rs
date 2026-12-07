@@ -275,6 +275,7 @@ impl Session {
         }
         let user = self.user.clone();
         let candidate = next.clone();
+        let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
             let (tier, config) = resolve_user(&candidate)?;
             let old = resolve_daemon_user_tier(&user.snapshot()).config;
@@ -287,6 +288,7 @@ impl Session {
             }
             aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
             crate::memory::profile::publish(config.memory);
+            overrides.configure(&config);
             user.replace(tier);
             Ok(())
         })

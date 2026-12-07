@@ -1060,6 +1060,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("formatter", formatter);
     live!("checker", checker);
     // Tool surface and path restriction.
+    live!("dev.text_overrides", text_overrides);
     live!("restrict_to_project_root", restrict_to_project_root);
     live!("url_fetch_allow_private", url_fetch_allow_private);
     // Indexes, views, callgraph, standing roots.
@@ -1226,6 +1227,7 @@ fn classification_is_exhaustive(config: &Config) {
         lsp_user_worker_rust_analyzers: _,
         url_fetch_allow_private: _,
         disabled_tools: _,
+        text_overrides: _,
         idle,
     } = config;
     let crate::config::IndexesConfig {
@@ -1344,6 +1346,13 @@ impl ConfigFileWatch {
     pub fn start_with(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
         Self::start_with_counters(file, on_change, counters, None)
+    }
+
+    /// Also invoke the callback after registration to catch edits before attachment.
+    pub fn start_with_catch_up(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
+        let check = on_change.clone();
+        Self::start_with_counters(file, on_change, counters, Some(Box::new(move || check())))
     }
 
     fn start_for_root(
@@ -1880,10 +1889,10 @@ use crate::dir_identity::{dir_identity, DirIdentity};
 /// at their next bind instead.
 pub fn start_process_user_config_watch(
     path: PathBuf,
-    roots: impl Fn() -> Vec<Arc<AppContext>> + Send + Sync + 'static,
+    on_change: impl Fn() + Send + Sync + 'static,
 ) -> ConfigFileWatch {
     set_process_user_config_path(path.clone());
-    ConfigFileWatch::start_with(path, Arc::new(move || request_reload_for_roots(&roots())))
+    ConfigFileWatch::start_with_catch_up(path, Arc::new(on_change))
 }
 
 /// Ask each root to re-read its config files once the debounce has passed.
