@@ -55,6 +55,7 @@ fn client() -> reqwest::Client {
     http::client_builder().no_proxy().build().unwrap()
 }
 
+#[cfg(unix)]
 fn config(pins: &[(&str, &str)]) -> Config {
     Config {
         lsp_versions: pins

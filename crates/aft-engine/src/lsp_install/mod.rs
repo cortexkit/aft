@@ -58,7 +58,7 @@ enum Request {
     Settings(u64, Settings),
     Unbind(PathBuf),
     Observe(Pin<Box<dyn Future<Output = ()> + Send>>),
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     PassCounts(std::sync::mpsc::SyncSender<(u64, u64)>),
     Shutdown,
 }

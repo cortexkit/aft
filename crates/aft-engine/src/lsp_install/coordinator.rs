@@ -50,7 +50,7 @@ pub(super) async fn run(
         discoveries: JoinSet::new(),
         tasks: JoinSet::new(),
         pass: None,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         pass_count: 0,
         own_stamp: None,
         lease_retry: None,
@@ -72,7 +72,7 @@ pub(super) async fn run(
                 Some(Request::Settings(sequence, settings)) => coordinator.change_settings(sequence, settings),
                 Some(Request::Unbind(root)) => coordinator.unbind(root),
                 Some(Request::Observe(work)) => { tokio::spawn(work); }
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 Some(Request::PassCounts(reply)) => {
                     let _ = reply.send((*coordinator.generation.lock(), coordinator.pass_count));
                 }
@@ -162,7 +162,7 @@ struct Coordinator {
     discoveries: JoinSet<(PathBuf, u64, Discovery)>,
     tasks: JoinSet<Event>,
     pass: Option<Pass>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pass_count: u64,
     own_stamp: Option<At>,
     lease_retry: Option<LeaseRetry>,
@@ -575,7 +575,7 @@ impl Coordinator {
         };
         match PassLease::try_acquire(validator.paths(), now, self.window, self.own_stamp) {
             Ok(PassClaim::Claimed(lease)) => {
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 {
                     self.pass_count += 1;
                 }
