@@ -19,7 +19,9 @@
     "pin/remove-aft-import",
     "pin/capability-guides",
     "pin/params-direct",
-    "pin/cache-prune-grace"
+    "pin/cache-prune-grace",
+    "pin/scope-tasks-walk-deadline-test",
+    "pin/train-fork-landing"
   ],
   "note": "CortexKit search uses the Local AI Engine task defaults when Synapse is registered. The standalone benchmark has no registered Synapse, so the new defaults do not affect its ranked results."
 }
