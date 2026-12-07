@@ -209,9 +209,9 @@ describe("OpenCode 2 files AFT's bash permissions under shell", () => {
 
 describe("OpenCode 1 keeps its bash family byte-identical", () => {
   /**
-   * Captured from the V1 registration before the OpenCode 2 permission work,
-   * so any change to what an OpenCode 1 agent is shown for these tools, or to
-   * their names, fails here. The native sandbox is enabled so the `sandbox`
+   * Pins what an OpenCode 1 agent is shown for these tools, including their
+   * names. OpenCode 2 permission changes must not affect this registration.
+   * The native sandbox is enabled so the `sandbox`
    * argument, offered only then, stays pinned. The `bash` description is the
    * one an agent sees once `aft_search` is registered: the registration map
    * now carries that final wording instead of the factory default.
