@@ -1,8 +1,11 @@
+#[cfg(unix)]
 use std::io;
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
-use tokio::time::{self, Instant};
+use tokio::time;
+#[cfg(unix)]
+use tokio::time::Instant;
 
 pub(crate) const QUARANTINE_REASON: &str =
     "install blocked after unconfirmed npm termination; restart the host to retry";
