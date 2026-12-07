@@ -1,5 +1,28 @@
 use super::*;
 
+pub(super) fn provider_read(
+    operation: &str,
+    body: Value,
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    executor: &Arc<Executor>,
+    overrides: &tool_provider::text_overrides::Registry,
+) -> Result<Value, ErrorBody> {
+    match operation {
+        "role.describe" => Ok(tool_provider::describe_with_overrides(overrides)),
+        "tool.views" => tool_views::answer(body),
+        op if op.starts_with("grants.") && ctx.database_runtime_initializing() => Err(
+            ErrorBody::new("grants_unavailable", "scope persistence unavailable"),
+        ),
+        op if op.starts_with("grants.") => {
+            access_grants::operation(body, op, identity, ctx, |scope, path| {
+                permissions::stop_folder_tasks(executor, scope, path);
+            })
+        }
+        _ => remote_policy::catalog_with_overrides(body, identity, ctx, overrides),
+    }
+}
+
 pub(super) fn is_occipital(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "occipital")
 }

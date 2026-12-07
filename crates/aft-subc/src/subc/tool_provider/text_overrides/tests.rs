@@ -1,6 +1,7 @@
 use super::super::*;
 use super::{Registry, CAPABILITY, PARAM};
 use sha2::Digest;
+use std::{path::Path, sync::Arc};
 
 pub(in crate::subc) fn configured(dir: &Path, files: &[(&str, &str)]) -> Arc<Registry> {
     let mut config = crate::config::Config::default();

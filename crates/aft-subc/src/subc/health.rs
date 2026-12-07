@@ -29,6 +29,8 @@ use contention::{root_health_rollup_state, scheduler_contention_degraded, RootCo
 #[path = "health/demand.rs"]
 mod demand;
 pub(super) mod dependencies;
+mod dispatch_guards;
+pub(super) use dispatch_guards::{DeferredBashWaitGuard, ResponseTaskGuard};
 pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
 mod indexing_progress;
@@ -1434,50 +1436,6 @@ impl DispatchPathMetrics {
             let bounded_bytes = status.map_or(body_bytes, |body| body.bytes.len());
             log(&format!("subc root broadcast pressure: root={} kind={kind} body_bytes={body_bytes} route_count={routes} recipients={routes} bounded_body_bytes={bounded_bytes} details_omitted={compacted} top_level_field_bytes={fields}", root.as_path().display()));
         }
-    }
-}
-
-pub(super) struct DeferredBashWaitGuard {
-    metrics: Arc<DispatchPathMetrics>,
-}
-
-impl DeferredBashWaitGuard {
-    pub(super) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
-        metrics
-            .deferred_bash_waits_in_flight
-            .fetch_add(1, Ordering::Relaxed);
-        Self {
-            metrics: Arc::clone(metrics),
-        }
-    }
-}
-
-impl Drop for DeferredBashWaitGuard {
-    fn drop(&mut self) {
-        self.metrics
-            .deferred_bash_waits_in_flight
-            .fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-pub(super) struct ResponseTaskGuard {
-    metrics: Arc<DispatchPathMetrics>,
-}
-
-impl ResponseTaskGuard {
-    pub(super) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
-        metrics.response_tasks_live.fetch_add(1, Ordering::Relaxed);
-        Self {
-            metrics: Arc::clone(metrics),
-        }
-    }
-}
-
-impl Drop for ResponseTaskGuard {
-    fn drop(&mut self) {
-        self.metrics
-            .response_tasks_live
-            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
