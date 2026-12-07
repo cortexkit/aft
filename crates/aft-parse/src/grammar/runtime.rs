@@ -48,13 +48,15 @@ fn engine_failure(language: &str, error: &str) -> GrammarUnavailable {
 }
 }
 
-/// Stack for turning Wasm into Pulley bytecode. Cranelift's optimizer recurses
-/// once per nested expression, so a large grammar function needs a deep stack:
-/// in a debug build on x86-64 Linux, creating a store and compiling the
-/// SystemVerilog grammar reached about 940 KiB. AArch64 frames are larger, and
-/// on Windows ARM64 the same compile overflowed the 2 MiB default stack of a
-/// background data-layer worker and ended the process. The entry thread and the
-/// executor workers use 8 MiB too.
+/// Stack for turning Wasm into Pulley bytecode (the portable interpreter that
+/// runs every downloaded grammar). Cranelift's optimizer recurses once per
+/// nested expression, so a large grammar function needs a deep stack: in a
+/// debug build on x86-64 Linux, a thread creating a store or compiling the
+/// SystemVerilog grammar peaked at about 930 KiB. AArch64 frames are larger,
+/// which leaves little or no room in the 2 MiB default stack of a background
+/// data-layer worker: on Windows ARM64, AFT exited without a reply while
+/// reading SystemVerilog. The entry thread and the executor workers use 8 MiB
+/// too.
 const COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Run a Wasm compile on its own thread with [`COMPILE_STACK_BYTES`] of stack,

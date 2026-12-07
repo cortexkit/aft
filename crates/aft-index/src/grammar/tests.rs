@@ -401,8 +401,7 @@ fn grammar_stored_first_single_compile_rayon_and_lifetime() {
 const SMALL_CALLER_STACK: usize = 256 * 1024;
 
 /// Compiling Wasm must not use the caller's stack. Background workers have the
-/// platform's default stack, and on Windows ARM64 compiling the SystemVerilog
-/// grammar on one of them overflowed it and ended the process.
+/// platform's default stack, which compiling a large grammar can outgrow.
 #[test]
 fn grammar_compile_and_parse_fit_a_small_caller_stack() {
     let (directory, registry, _, _) = setup([]);
