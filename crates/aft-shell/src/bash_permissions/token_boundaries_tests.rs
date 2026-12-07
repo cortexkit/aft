@@ -1,8 +1,9 @@
 //! Token ends the shell and tree-sitter-bash disagree on: a backslash-newline
 //! inside double quotes, the closing quote of an ANSI-C string, and the
-//! closing brace of a `${…}` expansion. The rows below are the confirmed
-//! security review 13 lines. Each one hides `git push` from the scanner at
-//! the parent commit. The tests only scan the text; nothing is executed.
+//! closing brace of a `${…}` expansion. Each row below once hid `git push`
+//! from the scanner, because the grammar ended a token later than bash
+//! does and the command landed inside it. The tests only scan the text;
+//! nothing is executed.
 
 use super::{
     executable_case::ExecutableNames, indirect::ShellSyntax, scan::scan_with_syntax_and_names,
