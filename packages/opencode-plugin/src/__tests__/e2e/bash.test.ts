@@ -1,9 +1,10 @@
 /// <reference path="../../bun-test.d.ts" />
 
 import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { type BinaryBridge, type BridgeOptions, BridgePool } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { withEnv } from "../../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
@@ -51,6 +52,28 @@ const WAIT_DETACH_COMMAND = IS_WINDOWS
 // PERMISSION FLOW, which is platform-relevant and kept blocking below.
 const skipOnWindows = IS_WINDOWS ? test.skip : test;
 
+function readableBashBridgeOptions(): BridgeOptions {
+  if (!IS_WINDOWS) return {};
+  // Windows normally prefers PowerShell. These tests need the Bash grammar
+  // so that the permission request names the commands it would run.
+  // Git's executable can be in cmd/ or ucrt64/bin/. Walk up from Git's exec
+  // path so either layout leads to the installation's bin/bash.exe.
+  const git = Bun.spawnSync(["git", "--exec-path"]);
+  let dir = git.stdout.toString().trim();
+  if (git.success && isAbsolute(dir)) {
+    for (;;) {
+      const bash = join(dir, "bin", "bash.exe");
+      if (statSync(bash, { throwIfNoEntry: false })?.isFile()) {
+        return { childEnv: { SHELL: bash } };
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  throw new Error("Readable Bash permission fixtures require Git for Windows on PATH");
+}
+
 interface BashResult {
   /** Agent-visible bash output (what the LLM sees verbatim). */
   output: string;
@@ -76,10 +99,13 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
     await cleanupHarnesses(harnesses);
   });
 
-  async function harness(configOverrides: Record<string, unknown> = {}): Promise<E2EHarness> {
+  async function harness(
+    configOverrides: Record<string, unknown> = {},
+    bridgeOptions: BridgeOptions = {},
+  ): Promise<E2EHarness> {
     const created = await createHarness(preparedBinary, {
       fixtureNames: [],
-      bridgeOptions: { timeoutMs: 20_000 },
+      bridgeOptions: { timeoutMs: 20_000, ...bridgeOptions },
     });
     if (Object.keys(configOverrides).length > 0) {
       await created.bridge.send(
@@ -733,7 +759,10 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   test(
     "permission ask round-trip invokes OpenCode ctx.ask",
     async () => {
-      const { h, bash, bridgeCalls } = await pluginHarness({ bash_permissions: true });
+      const { h, bash, bridgeCalls } = await pluginHarness(
+        { bash_permissions: true },
+        readableBashBridgeOptions(),
+      );
       const ask = mockAsk();
 
       // The isolated test home can live inside the repository on Windows. Select
@@ -856,7 +885,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   test(
     "permissions_granted skips ctx.ask entirely",
     async () => {
-      const { h } = await pluginHarness();
+      const h = await harness({}, readableBashBridgeOptions());
 
       // Bypass the bash tool's plugin-side permission loop and call the bridge
       // directly with `permissions_granted` so we can assert that pre-granted
@@ -879,7 +908,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   test(
     "multiple bash permission asks are grouped before bash runs",
     async () => {
-      const { h, bash } = await pluginHarness();
+      const { h, bash } = await pluginHarness({}, readableBashBridgeOptions());
 
       // `find . | xargs grep foo` produces multiple Rust bash asks. OpenCode's
       // adapter should collapse them into ONE host prompt that still carries all
@@ -906,6 +935,49 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       expect(askInput?.permission).toBe("bash");
       expect(askInput?.patterns?.length ?? 0).toBeGreaterThanOrEqual(2);
       expect(askInput?.always?.length ?? 0).toBeGreaterThanOrEqual(2);
+    },
+    E2E_TEST_TIMEOUT_MS,
+  );
+
+  test.skipIf(!IS_WINDOWS)(
+    "PowerShell-backed bash is unreadable under a restrictive Bash policy",
+    async () => {
+      if (!Bun.which("pwsh.exe") && !Bun.which("powershell.exe")) {
+        throw new Error("This permission fixture requires PowerShell on PATH");
+      }
+      // Without a SHELL override, the Windows shell resolver prefers PowerShell to Git Bash.
+      const { h, bash, pool, ctx } = await pluginHarness({}, { childEnv: { SHELL: undefined } });
+      ctx.client = {
+        session: {
+          get: async () => ({ data: { id: "e2e-session", directory: h.tempDir } }),
+        },
+        app: {
+          agents: async () => ({
+            data: [
+              {
+                name: "e2e-agent",
+                permission: [{ permission: "bash", pattern: "git push*", action: "deny" }],
+              },
+            ],
+          }),
+        },
+      } as unknown as PluginContext["client"];
+
+      const command = "git --git-dir=missing-repository status";
+      const args = { command, description: "Check a missing git repository" };
+      const response = await pool.getBridge(h.tempDir).send("bash", {
+        ...args,
+        permissions_requested: true,
+      });
+      expect(response).toMatchObject({ success: false, code: "permission_required" });
+      expect(response.asks).toEqual([
+        expect.objectContaining({ kind: "bash", patterns: ["*"], always: [], unreadable: true }),
+      ]);
+
+      // The OpenCode 1 adapter must not let an unreadable wildcard bypass the deny rule.
+      const ask = mockAsk();
+      await expect(callPluginBash(bash, h, args, { ask })).rejects.toThrow("permission_denied: bash");
+      expect(ask).not.toHaveBeenCalled();
     },
     E2E_TEST_TIMEOUT_MS,
   );
