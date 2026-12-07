@@ -39,7 +39,6 @@ import {
   findBinary,
   findBinarySync,
   formatDroppedKeyWarnings,
-  GITHUB_LSP_TABLE,
   getManualInstallHint,
   getOnnxRuntimeInstallFailure,
   isHomeDirectoryRoot,
@@ -74,24 +73,10 @@ import {
 } from "./config.js";
 import { bridgeLogger, error, flushLogs, log, warn } from "./logger.js";
 import {
-  abortInFlightAutoInstalls,
-  pushLspPathsAfterAutoInstall,
-  runAutoInstall,
-} from "./lsp-auto-install.js";
-import { type AutoInstallPassLease, claimLspAutoInstallPass } from "./lsp-cache.js";
-import {
-  abortInFlightGithubInstalls,
-  discoverRelevantGithubServers,
-  runGithubAutoInstall,
-} from "./lsp-github-install.js";
-import { NPM_LSP_TABLE } from "./lsp-npm-table.js";
-import {
   type ConfigureWarning,
   deliverConfigureWarnings,
   formatFeatureAnnouncement,
-  formatLspInstallSummary,
   sendFeatureAnnouncement,
-  sendLspInstallSummary,
 } from "./notifications.js";
 
 // Register our logger with @cortexkit/aft-bridge before any bridge code runs.
@@ -444,7 +429,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const skipEagerStartup = skipsEagerStartup();
   if (skipEagerStartup) {
     log(
-      `${MAGIC_CONTEXT_SUBAGENT_ENV}=1: running as a pi-magic-context subagent, so skipping eager warmup, ONNX Runtime preparation and LSP auto-install; the bridge starts on the first AFT tool call`,
+      `${MAGIC_CONTEXT_SUBAGENT_ENV}=1: running as a pi-magic-context subagent, so skipping eager warmup and ONNX Runtime preparation; the bridge starts on the first AFT tool call`,
     );
   }
 
@@ -461,12 +446,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // spawned after shutdown has no owner left to stop it, so a headless
   // `pi -p` run would never exit.
   let hostShutdownStarted = false;
-  let activeSessionContext: ExtensionContext | undefined;
   let announcementPending = false;
-  let pendingInstallSummary: Array<{ id: string; reason: string }> | undefined;
   const bindNotificationContext = (context?: ExtensionContext): void => {
     if (hostShutdownStarted || !context) return;
-    activeSessionContext = context;
     if (announcementPending) {
       announcementPending = !sendFeatureAnnouncement(
         ANNOUNCEMENT_VERSION,
@@ -476,21 +458,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         context,
       );
     }
-    if (pendingInstallSummary && sendLspInstallSummary(pendingInstallSummary, context)) {
-      pendingInstallSummary = undefined;
-    }
   };
-  const lspAutoInstall = !skipEagerStartup && (config.lsp?.auto_install ?? true);
-  // When `lsp.auto_install: false`, leave the list empty so the Rust-side
-  // `detect_missing_lsp_binaries` loop in configure.rs skips its built-in
-  // server walk entirely. Without this gate, users who opted out of
-  // auto-install still received `lsp_binary_missing` toasts/log warnings
-  // on every configure. Explicit `lsp.servers` entries are unaffected.
-  configOverrides.lsp_auto_install_binaries = lspAutoInstall
-    ? [...new Set([...NPM_LSP_TABLE, ...GITHUB_LSP_TABLE].map((spec) => spec.binary))]
-    : [];
-  let lspAutoInstallPassLease: AutoInstallPassLease | null = null;
-
   let pool: AftTransportPool;
   const poolOptions: import("@cortexkit/aft-bridge").PoolOptions & {
     onBashLongRunning: (reminder: BashLongRunningPayload, bridge: BridgePendingState) => void;
@@ -656,142 +624,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
 
   // ──────────────────────── Session-scoped startup ────────────────────────
-  // LSP discovery and auto-install, ONNX Runtime preparation and the warmup
-  // bridge all wait for the first sign of a real session: Pi's `session_start`,
-  // `before_agent_start`, or a tool asking for a bridge (`bridgeFor`), whichever
-  // comes first. Hosts also run this factory with no session at all: OMP's
-  // `plugin install` and `plugin upgrade` call it to validate the extension and
-  // then simply return, without `session_start` or `session_shutdown`. A bridge
-  // spawned there has no session to shut it down, and its child-process pipes
-  // keep the host's event loop alive, so the command never exits (issue #389).
+  // ONNX Runtime preparation and the warmup bridge wait for the first sign of
+  // a real session: Pi's `session_start`, `before_agent_start`, or a tool asking
+  // for a bridge (`bridgeFor`), whichever comes first. Hosts also run this
+  // factory with no session at all: OMP's `plugin install` and `plugin upgrade` call it
+  // to validate the extension and then simply return, without `session_start`
+  // or `session_shutdown`. A bridge spawned there has no session to shut it
+  // down, and its child-process pipes keep the host's event loop alive.
   // Pi and OMP emit `session_start` as soon as a session exists, before the
   // first prompt, so a real session still starts warming at load time.
-
-  // ─────────────────────────── LSP auto-install ───────────────────────────
-  // Mirrors the OpenCode plugin: discover relevant LSPs, surface cached bin
-  // dirs to Rust as `lsp_paths_extra`, kick off background installs for
-  // anything missing. The 7-day grace defends against newly-published
-  // malicious versions. Best-effort — failures never block plugin startup.
-  const startLspDiscovery = (): void => {
-    try {
-      const lspGraceDays = config.lsp?.grace_days ?? 7;
-      const lspVersions = config.lsp?.versions ?? {};
-      const lspDisabled = new Set(config.lsp?.disabled ?? []);
-      lspAutoInstallPassLease = lspAutoInstall ? claimLspAutoInstallPass() : null;
-      const skippedByRecentAutoInstall = lspAutoInstall && lspAutoInstallPassLease === null;
-      if (skippedByRecentAutoInstall) {
-        log("[lsp] skipping auto-install (another instance ran one recently)");
-      }
-      const runSharedAutoInstall = lspAutoInstall && !skippedByRecentAutoInstall;
-
-      const npmResult = runAutoInstall(projectRoot, {
-        autoInstall: runSharedAutoInstall,
-        graceDays: lspGraceDays,
-        versions: lspVersions,
-        disabled: lspDisabled,
-      });
-      // Publish per-server paths as they settle so one process-held lock cannot
-      // delay unrelated servers behind the aggregate completion promise.
-      let getGithubCacheDirs: (() => Promise<string[]>) | undefined;
-      let cachePathRefresh = Promise.resolve();
-      const refreshCachePaths = (newlyReadyDir?: string) => {
-        const getCachedBinDirs = getGithubCacheDirs;
-        if (!getCachedBinDirs) return;
-        cachePathRefresh = cachePathRefresh
-          .then(async () => {
-            const updatedPaths = [
-              ...new Set([
-                ...npmResult.getCachedBinDirs(),
-                ...(await getCachedBinDirs()),
-                ...(newlyReadyDir ? [newlyReadyDir] : []),
-              ]),
-            ];
-            await pushLspPathsAfterAutoInstall(pool, projectRoot, updatedPaths);
-          })
-          .catch((err) => {
-            warn(`[lsp] incremental cache-path refresh failed: ${err}`);
-          });
-      };
-      // The relevance scan only feeds install decisions, so skip the walk when
-      // no install can start.
-      const relevantGithub = runSharedAutoInstall
-        ? discoverRelevantGithubServers(projectRoot)
-        : new Set<string>();
-      const ghResult = runGithubAutoInstall(
-        relevantGithub,
-        {
-          autoInstall: runSharedAutoInstall,
-          graceDays: lspGraceDays,
-          versions: lspVersions,
-          disabled: lspDisabled,
-        },
-        undefined,
-        { onCachedBinDirsChanged: refreshCachePaths },
-      );
-      getGithubCacheDirs = ghResult.getCachedBinDirs;
-      // The pool copied `configOverrides` when it was created, so the paths
-      // found here reach new bridges through the pool's own overrides.
-      const mergedBinDirs = [...npmResult.cachedBinDirs, ...ghResult.cachedBinDirs];
-      if (mergedBinDirs.length > 0) {
-        pool.setConfigureOverride("lsp_paths_extra", mergedBinDirs);
-      }
-      const lspInflightInstalls = [
-        ...new Set([...npmResult.installingBinaries, ...ghResult.installingBinaries]),
-      ];
-      if (lspInflightInstalls.length > 0) {
-        pool.setConfigureOverride("lsp_inflight_installs", lspInflightInstalls);
-      }
-      const installsWereStarted = npmResult.installsStarted > 0 || ghResult.installsStarted > 0;
-      if (installsWereStarted) {
-        log(
-          `[lsp] auto-install: ${npmResult.installsStarted} npm + ${ghResult.installsStarted} github install(s) running in background`,
-        );
-      }
-
-      // ─── Surface install outcomes once installs settle ───
-      //
-      // The factory API has no UI. Deliver through the latest session context;
-      // retain a summary if the host is headless or its notification UI failed.
-      const installCompletion = Promise.all([npmResult.installsComplete, ghResult.installsComplete])
-        .then(async () => {
-          return [
-            ...new Set([...npmResult.getCachedBinDirs(), ...(await ghResult.getCachedBinDirs())]),
-          ];
-        })
-        .then((updatedPaths) => {
-          const skipped = [...npmResult.skipped, ...ghResult.skipped];
-          const summary = formatLspInstallSummary(skipped);
-          if (summary) warn(summary);
-          if (!sendLspInstallSummary(skipped, activeSessionContext) && !hostShutdownStarted)
-            pendingInstallSummary = skipped;
-          return updatedPaths;
-        })
-        .catch((err) => {
-          warn(`[lsp] install-summary aggregation failed: ${err}`);
-          return null;
-        })
-        .finally(() => {
-          lspAutoInstallPassLease?.release();
-          lspAutoInstallPassLease = null;
-        });
-      installCompletion.then((updatedPaths) => {
-        if (!updatedPaths) return;
-        void pushLspPathsAfterAutoInstall(pool, projectRoot, updatedPaths)
-          .then(() => {
-            log(
-              `[lsp] lsp_paths_extra updated after auto-install: ${updatedPaths.length} dirs pushed to live bridges`,
-            );
-          })
-          .catch((err) => {
-            warn(`[lsp] live bridge lsp_paths_extra update failed: ${err}`);
-          });
-      });
-    } catch (err) {
-      lspAutoInstallPassLease?.release();
-      lspAutoInstallPassLease = null;
-      warn(`[lsp] auto-install setup failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
 
   // Patch the resolved ONNX Runtime path into the pool's configure overrides
   // so bridges spawned after this point get it in their environment. Bridges
@@ -926,9 +767,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             return null;
           })
         : null;
-    // Runs even when installs are off (subagents, `lsp.auto_install: false`):
-    // the cached server directories still have to reach the bridge.
-    startLspDiscovery();
     if (onnxRuntimePromise) settleOnnxRuntime(onnxRuntimePromise);
     if (!skipEagerStartup) void warmBridge(sessionCwd, onnxRuntimePromise);
   };
@@ -1088,11 +926,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // Ctrl+C, OS shutdown) rather than through the session_shutdown lifecycle.
   const unregisterShutdownCleanup = registerShutdownCleanup(async () => {
     hostShutdownStarted = true;
-    activeSessionContext = undefined;
-    pendingInstallSummary = undefined;
     liveConfigReload.stop();
     try {
-      await Promise.allSettled([abortInFlightAutoInstalls(), abortInFlightGithubInstalls()]);
       await pool.shutdown();
     } catch (err) {
       warn(`Error during process shutdown: ${err instanceof Error ? err.message : String(err)}`);
@@ -1103,11 +938,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // Clean up bridges on session shutdown.
   pi.on("session_shutdown", async () => {
     hostShutdownStarted = true;
-    activeSessionContext = undefined;
-    pendingInstallSummary = undefined;
     liveConfigReload.stop();
     try {
-      await Promise.allSettled([abortInFlightAutoInstalls(), abortInFlightGithubInstalls()]);
       await pool.shutdown();
       log("Bridge pool shut down");
     } catch (err) {

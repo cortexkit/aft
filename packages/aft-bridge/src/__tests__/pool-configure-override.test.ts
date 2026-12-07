@@ -26,7 +26,7 @@ import * as fs from "node:fs";
 import { BridgePool } from "../pool.js";
 
 describe("BridgePool.setConfigureOverride", () => {
-  test("reconfigure pushes changed paths to an existing bridge", async () => {
+  test("reconfigure pushes changed overrides to an existing bridge", async () => {
     const pool = new BridgePool("/fake/aft", { idleTimeoutMs: Infinity });
     const bridge = pool.getBridge("/project/a");
     const requests: Array<{ command: string; params: Record<string, unknown> }> = [];
@@ -36,18 +36,18 @@ describe("BridgePool.setConfigureOverride", () => {
       return { success: true };
     };
 
-    await pool.reconfigure("/project/a", { lsp_paths_extra: ["/cache/bin"] });
+    await pool.reconfigure("/project/a", { _ort_dylib_dir: "/cache/ort" });
 
     expect(requests).toEqual([
       {
         command: "configure",
         params: {
           project_root: "/project/a",
-          lsp_paths_extra: ["/cache/bin"],
+          _ort_dylib_dir: "/cache/ort",
         },
       },
     ]);
-    expect(pool._testGetConfigOverrides().lsp_paths_extra).toEqual(["/cache/bin"]);
+    expect(pool._testGetConfigOverrides()._ort_dylib_dir).toEqual("/cache/ort");
   });
 
   test("setting an override updates the future-spawn map", () => {
@@ -183,9 +183,9 @@ test("reconfigure canonicalizes once and preserves pool-wide future overrides", 
   bridge.send = async () => ({ success: true });
   const realpaths = spyOn(fs, "realpathSync");
   try {
-    await pool.reconfigure(root, { lsp_paths_extra: ["/cache/bin"] });
+    await pool.reconfigure(root, { _ort_dylib_dir: "/cache/ort" });
     expect(realpaths.mock.calls.length).toBe(1);
-    expect(pool._testGetConfigOverrides().lsp_paths_extra).toEqual(["/cache/bin"]);
+    expect(pool._testGetConfigOverrides()._ort_dylib_dir).toEqual("/cache/ort");
   } finally {
     realpaths.mockRestore();
     await pool.shutdown();

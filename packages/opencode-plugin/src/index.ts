@@ -57,8 +57,6 @@ import {
 } from "./configure-warnings.js";
 import { createAutoUpdateCheckerHook } from "./hooks/auto-update-checker/index.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
-import { abortInFlightAutoInstalls } from "./lsp-auto-install.js";
-import { abortInFlightGithubInstalls } from "./lsp-github-install.js";
 import { prepareOpenCodeArguments } from "./normalize-schemas.js";
 import {
   cleanupWarnings,
@@ -295,12 +293,10 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     client: input.client,
     directory: input.directory,
   };
-  // Binary resolution, the flat configure overrides, ONNX
-  // Runtime, and LSP auto-install all come from the bootstrap shared with the
-  // OpenCode 2 entry, so both hosts configure bridges identically.
+  // Both OpenCode entries share binary resolution, the flat configure
+  // overrides, and ONNX Runtime setup so they configure bridges identically.
   const bridgeEnvironment = await prepareBridgeEnvironment({
     configRoot: registrationRoot,
-    lspDirectory: input.directory,
     config: aftConfig,
     pluginVersion: PLUGIN_VERSION,
     notify: (message) => {
@@ -569,7 +565,6 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       }
     }
     statusUnsubscribes.clear();
-    await Promise.allSettled([abortInFlightAutoInstalls(), abortInFlightGithubInstalls()]);
     try {
       rpcServer.stop();
     } catch {
