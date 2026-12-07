@@ -288,7 +288,120 @@ fn payload_bash_expansion_failure_reports_the_whole_pipeline() {
     }
 }
 
-// The startup trap must run, and must not inherit the wrapper's descriptor.
+#[test]
+fn payload_status_trap_skips_a_descriptor_the_command_reused() {
+    // The trap writes only while descriptor 19 is still an empty regular file.
+    // A command that reopened 19 on its own pipe or non-empty file keeps it as
+    // it was, and nothing is published. Bash 3.2 can keep writing to the old
+    // file after a plain reopen, so the command closes 19 first. zsh cannot
+    // name the descriptor it gets (above 9), so only bash is covered.
+    for payload in [
+        "exec 19>&-\nexec 19>&1\nfalse | true",
+        "exec 19>&-\nexec 19>own\necho keep >&19\nfalse | true",
+    ] {
+        let label = format!("bash: {payload:?}");
+        let run = Comparison::run("/bin/bash", "bash", payload, &[]);
+        run.assert_same_run(&label, true);
+        assert_eq!(run.published(), None, "{label}");
+    }
+}
+
+/// A Seatbelt profile under which every stat() of a /dev/fd/N path fails,
+/// while the open descriptors themselves keep working. On macOS, /dev/fd/N is
+/// one vnode per descriptor number shared by all processes, so the same stat()
+/// fails now and then (EBADF) or reports a wrong file type whenever another
+/// process looks at the same number at that moment. The profile makes that
+/// failure certain, so a check that still goes through the path fails every
+/// time instead of once in many parallel runs.
+#[cfg(target_os = "macos")]
+const DENY_DEV_FD_STAT: &str =
+    r#"(version 1)(allow default)(deny file-read-metadata (regex #"^/dev/fd/"))"#;
+
+#[cfg(target_os = "macos")]
+fn sandboxed_sh() -> Command {
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.args(["-p", DENY_DEV_FD_STAT, "/bin/sh"]);
+    command
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn payload_capture_checks_descriptors_without_dev_fd_paths() {
+    // The profile must really refuse the path, or the cases below prove nothing.
+    let probe = output_within_limit({
+        let mut command = sandboxed_sh();
+        command.args(["-c", "[ -e /dev/fd/1 ]"]);
+        command
+    })
+    .expect("sandbox probe hung");
+    assert_eq!(
+        probe.status.code(),
+        Some(1),
+        "/dev/fd stat allowed: {probe:?}"
+    );
+
+    for (shell, kind) in pipeline_shells() {
+        // Every descriptor check the wrapper and the payload's trap make must
+        // still succeed, so the statuses are published.
+        let io = tempfile::tempdir().unwrap();
+        let status = io.path().join("pipeline-status");
+        let mut command = sandboxed_sh();
+        command.current_dir(io.path());
+        let output = run_wrapper(
+            command,
+            wrapper_text(),
+            shell,
+            kind,
+            "false | true",
+            &status,
+            io.path(),
+        )
+        .unwrap_or_else(|| panic!("{kind}: wrapper hung"));
+        assert_eq!(output.status.code(), Some(0), "{kind}: {output:?}");
+        assert_eq!(
+            std::fs::read_to_string(io.path().join("exit")).unwrap(),
+            "0",
+            "{kind}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&status).ok().as_deref(),
+            Some("1\n0\n"),
+            "{kind}: published statuses; wrapper stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // The check for a startup EXIT trap must also read its listing through the
+    // descriptor: if it failed it would take the listing as empty, replace the
+    // startup trap, and publish.
+    let startup = tempfile::tempdir().unwrap();
+    let bash_env = startup.path().join("bash-env");
+    std::fs::write(&bash_env, "trap 'echo cleanup >startup-exit' EXIT\n").unwrap();
+    let io = tempfile::tempdir().unwrap();
+    let status = io.path().join("pipeline-status");
+    let mut command = sandboxed_sh();
+    command.current_dir(io.path()).env("BASH_ENV", &bash_env);
+    let output = run_wrapper(
+        command,
+        wrapper_text(),
+        "/bin/bash",
+        "bash",
+        "false | true",
+        &status,
+        io.path(),
+    )
+    .expect("bash startup trap: wrapper hung");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        std::fs::read(io.path().join("startup-exit"))
+            .ok()
+            .as_deref(),
+        Some(&b"cleanup\n"[..]),
+        "startup trap must run"
+    );
+    assert!(!status.exists(), "must not publish statuses");
+}
+
 const STARTUP_CLEANUP: &str =
     "if test -e /dev/fd/5; then echo descriptor-leaked; else echo cleanup; fi >startup-exit";
 

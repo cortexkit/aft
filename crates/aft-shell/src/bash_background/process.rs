@@ -44,6 +44,96 @@ macro_rules! shell_oom_priority {
 #[cfg(target_os = "linux")]
 pub(crate) use shell_oom_priority;
 
+// The wrapper's checks on its own descriptors (type, size, identity) must ask
+// about the open descriptor, not the /dev/fd/N path. On macOS that path is one
+// vnode per descriptor number, shared by every process, and stat() on it races
+// the same stat() in any other process: it can fail with EBADF or report a mix
+// of both processes' file types. Wrappers running side by side check the same
+// descriptor numbers, so a check could fail and the run would go uncaptured.
+// BSD stat(1) with no file operand describes its standard input through
+// fstat(), so the macOS checks redirect the descriptor there. It is named by
+// absolute path because a GNU stat earlier in PATH reads `-f` differently.
+// Linux resolves /dev/fd/N through the caller's own /proc entry, which no other
+// process changes, so it keeps the shell's own tests.
+
+/// Outer-shell function: true when descriptor $2 is a regular file and is the
+/// same file path $1 names, and $1 is not a symlink.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_regular_file_at_fn {
+    () => {
+        r#"fd_is_regular_file_at() {
+  [ ! -L "$1" ] || return
+  fd_identity=$(/usr/bin/stat -f '%HT %d %i' 2>/dev/null <&"$2") &&
+    path_identity=$(/usr/bin/stat -f '%d %i' -- "$1" 2>/dev/null) || return
+  [ "$fd_identity" = "Regular File $path_identity" ]
+}
+"#
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_regular_file_at_fn {
+    () => {
+        r#"# Where /dev/fd/N reports another device, -ef fails and the inode
+# numbers are compared instead.
+fd_is_regular_file_at() {
+  [ ! -L "$1" ] && [ -f "/dev/fd/$2" ] || return
+  [ "$1" -ef "/dev/fd/$2" ] && return
+  fd_inode=$(ls -diL -- "/dev/fd/$2" 2>/dev/null) &&
+    path_inode=$(ls -di -- "$1" 2>/dev/null) || return
+  fd_inode=${fd_inode#"${fd_inode%%[0-9]*}"}
+  path_inode=${path_inode#"${path_inode%%[0-9]*}"}
+  fd_inode=${fd_inode%%[!0-9]*}
+  [ -n "$fd_inode" ] && [ "$fd_inode" = "${path_inode%%[!0-9]*}" ]
+}
+"#
+    };
+}
+
+/// Payload-shell test, true when descriptor `$fd` has any content. The text
+/// sits inside single quotes, so it holds none. If the descriptor cannot be
+/// examined, the macOS form counts it as having content, which keeps any
+/// startup EXIT trap rather than replacing it.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_nonempty {
+    ($fd:literal) => {
+        concat!(
+            r#"builtin test "$(exec /usr/bin/stat -f %z 2>/dev/null <&"#,
+            $fd,
+            r#")" != 0"#
+        )
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_nonempty {
+    ($fd:literal) => {
+        concat!("builtin test -s /dev/fd/", $fd)
+    };
+}
+
+/// Payload-shell test, true when descriptor `$fd` is an empty regular file.
+/// `$fd` may close the surrounding single quotes to splice in a number.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_empty_regular_file {
+    ($fd:literal) => {
+        concat!(
+            r#"builtin test "$(exec /usr/bin/stat -f %HT:%z 2>/dev/null <&"#,
+            $fd,
+            r#")" = "Regular File:0""#
+        )
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_empty_regular_file {
+    ($fd:literal) => {
+        concat!(
+            "builtin test -f /dev/fd/",
+            $fd,
+            " && builtin test ! -s /dev/fd/",
+            $fd
+        )
+    };
+}
+
 /// Bash and zsh keep per-segment pipeline statuses only in the shell that ran
 /// the pipeline, which is also the shell running the user's command. So the
 /// command runs as that shell's own `-c` script, byte for byte, after a
@@ -84,22 +174,12 @@ pipeline_path_is_safe() {
     { [ ! -e "$pipeline_status_path" ] || [ -f "$pipeline_status_path" ]; }
 }
 # Staging files are opened once with <>, which neither truncates nor waits on
-# a FIFO, and checked through the open descriptor before it is used. True when
-# descriptor $2 is a regular file, the same file path $1 names, and $1 is not
-# a symlink, so a file swapped in before the open is refused and one swapped
-# in after it is never written. On macOS, /dev/fd/N reports another device,
-# so -ef fails there and the inode numbers are compared instead.
-fd_is_regular_file_at() {
-  [ ! -L "$1" ] && [ -f "/dev/fd/$2" ] || return
-  [ "$1" -ef "/dev/fd/$2" ] && return
-  fd_inode=$(ls -diL -- "/dev/fd/$2" 2>/dev/null) &&
-    path_inode=$(ls -di -- "$1" 2>/dev/null) || return
-  fd_inode=${fd_inode#"${fd_inode%%[0-9]*}"}
-  path_inode=${path_inode#"${path_inode%%[0-9]*}"}
-  fd_inode=${fd_inode%%[!0-9]*}
-  [ -n "$fd_inode" ] && [ "$fd_inode" = "${path_inode%%[!0-9]*}" ]
-}
-publish_pipeline_status() {
+# a FIFO, and checked through the open descriptor before it is used, so a file
+# swapped in before the open is refused and one swapped in after it is never
+# written.
+"#,
+    fd_is_regular_file_at_fn!(),
+    r#"publish_pipeline_status() {
   pipeline_path_is_safe || return
   # Read bytes so command substitution cannot silently strip untrusted NULs.
   # One extra byte lets us detect an oversized snapshot without reading it all.
@@ -160,16 +240,24 @@ case "$pipeline_shell" in
     # A forked segment can inherit the trap on expansion errors, but only the
     # main shell has the whole pipeline's statuses. Bash 3.2 has no BASHPID,
     # so ask a child shell for its parent PID instead.
-    capture_prefix='if ! builtin trap -p EXIT 2>/dev/null >&5 || builtin test -s /dev/fd/5; then exec 5>&-; else '
-    capture_prefix=$capture_prefix'exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && builtin test -f /dev/fd/19 && builtin test ! -s /dev/fd/19 && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; fi; '
+    capture_prefix='if ! builtin trap -p EXIT 2>/dev/null >&5 || "#,
+    fd_is_nonempty!("5"),
+    r#"; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && "#,
+    fd_is_empty_regular_file!("19"),
+    r#" && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; fi; '
     ;;
   zsh)
     # Unlike bash, zsh can only list all traps, so skip capture if it lists any
     # rather than risk replacing an EXIT trap (including a TRAPEXIT function).
     # Parse the descriptor allocation in zsh mode even if .zshenv disables
     # brace syntax. The command still runs with the startup options intact.
-    capture_prefix='if ! builtin trap 2>/dev/null >&5 || builtin test -s /dev/fd/5; then exec 5>&-; else '
-    capture_prefix=$capture_prefix'builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; builtin test -f /dev/fd/'\''$__aft_status_fd'\'' && builtin test ! -s /dev/fd/'\''$__aft_status_fd'\'' && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; fi; '
+    capture_prefix='if ! builtin trap 2>/dev/null >&5 || "#,
+    fd_is_nonempty!("5"),
+    r#"; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; "#,
+    fd_is_empty_regular_file!(r"'\''$__aft_status_fd'\''"),
+    r#" && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; fi; '
     ;;
   *) capture_prefix= ;;
 esac
