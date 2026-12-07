@@ -260,7 +260,12 @@ fn publish_owner_directory(directory: &Path) -> io::Result<std::fs::File> {
 
 impl PinnedExecutable {
     fn path(&self) -> io::Result<PathBuf> {
+        self.path_with_probe(|| {})
+    }
+
+    fn path_with_probe(&self, before_check: impl FnOnce()) -> io::Result<PathBuf> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        before_check();
         #[cfg(target_os = "linux")]
         let has_image = self
             .executable
@@ -918,6 +923,59 @@ pub mod tests {
         assert_eq!(original, digest(&pin.executable));
         assert!(pin.directory.join(OWNER_LOCK).exists());
         pin.cleanup_at_exit();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pinned_executable_healthy_probe_does_not_block_another_task_image() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::{Duration, Instant};
+
+        let storage = tempfile::tempdir().unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let pin = prepare(storage.path()).unwrap();
+        std::thread::scope(|scope| {
+            let (probing, in_probe) = channel();
+            let (release, resume) = channel();
+            let first = scope.spawn(|| {
+                pin.path_with_probe(move || {
+                    probing.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                })
+                .unwrap()
+            });
+            in_probe.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let (completed, completion) = channel();
+            let started = Instant::now();
+            let pin_ref = &pin;
+            let task_path = task.path();
+            let second =
+                scope.spawn(move || completed.send(pin_ref.task_image(task_path)).unwrap());
+            // Only the first lookup is paused; the second must finish while
+            // the first is still held at the healthy-pin metadata probe.
+            let before_release = completion.recv_timeout(Duration::from_secs(2));
+            let held_for = started.elapsed();
+            release.send(()).unwrap();
+            let finished_before_release = before_release.is_ok();
+            let image = match before_release {
+                Ok(result) => result.unwrap(),
+                Err(RecvTimeoutError::Timeout) => completion.recv().unwrap().unwrap(),
+                Err(error) => panic!("second task image failed: {error}"),
+            };
+            assert_eq!(first.join().unwrap(), pin.executable);
+            second.join().unwrap();
+            assert!(image.join("aft").is_file());
+            eprintln!(
+                "second task image: finished_before_release={finished_before_release}, held_probe_ms={:.3}, total_ms={:.3}",
+                held_for.as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            assert!(
+                finished_before_release,
+                "a healthy pin probe queued behind another launch"
+            );
+        });
     }
 
     #[cfg(unix)]
