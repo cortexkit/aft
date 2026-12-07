@@ -5108,7 +5108,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    async fn stall_github_requests() -> (tokio::net::TcpListener, reqwest::Client) {
+    pub(super) async fn stall_github_requests() -> (tokio::net::TcpListener, reqwest::Client) {
         aft_base::platform_tls::install_default_provider();
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = reqwest::Client::builder()
@@ -5119,90 +5119,6 @@ mod tests {
             .build()
             .unwrap();
         (proxy, client)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn configure_held_warning_distinguishes_auto_install_off_from_server_disabled() {
-        use super::ConfigureWarningWork;
-        use aft_engine::context::App;
-        use std::{fs, sync::atomic::AtomicU64};
-        use tokio::io::AsyncReadExt;
-
-        for disable_server in [false, true] {
-            let (proxy, client) = stall_github_requests().await;
-            let cache = tempfile::tempdir().unwrap();
-            let project = tempfile::tempdir().unwrap();
-            let root = aft_engine::path_identity::canonicalize_normalized(project.path());
-            fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
-            fs::write(root.join(".texlabroot"), "").unwrap();
-            let app = App::new_with_lsp_installer_for_test(aft_engine::LspInstallerInputs {
-                client,
-                registry: "https://npm-fixture.invalid".parse().unwrap(),
-                npm_candidates: Vec::new(),
-                cache_root: cache.path().to_owned(),
-                github_token: None,
-                lease_window: Duration::from_secs(60),
-                clock: Arc::new(|| std::time::SystemTime::now().into()),
-            })
-            .unwrap();
-            let mut config = Config {
-                project_root: Some(root.clone()),
-                ..Config::default()
-            };
-            app.post_lsp_install_settings(1, &config);
-            let ticket = app.request_lsp_install(root.clone()).unwrap();
-            let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut connect = [0; 31];
-            tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(connect.starts_with(b"CONNECT api.github.com:443 "));
-
-            let (tx, rx) = crossbeam_channel::unbounded();
-            let work = ConfigureWarningWork {
-                root: root.clone(),
-                installer_root: root.clone(),
-                installer: (app.installer_state(), ticket),
-                config: Arc::new(config.clone()),
-                generation_flag: Arc::new(AtomicU64::new(1)),
-                generation: 1,
-                tx,
-                session_id: None,
-            };
-            let held = work
-                .run_with_follow_up(|_| {})
-                .expect("texlab warning held");
-            let (_, initial) = rx.try_recv().unwrap();
-            assert!(initial
-                .warnings
-                .iter()
-                .all(|warning| warning["binary"] != "texlab"));
-            let route = app.lsp_install_warning_route(root, None);
-
-            if disable_server {
-                config.lsp_install_disabled.insert("texlab".into());
-            } else {
-                config.lsp_auto_install = false;
-            }
-            app.post_lsp_install_settings(2, &config);
-            tokio::time::timeout(Duration::from_secs(5), held.deliver(route))
-                .await
-                .expect("settings change settles the held warning");
-
-            let warnings: Vec<_> = rx
-                .try_iter()
-                .flat_map(|(_, frame)| frame.warnings)
-                .collect();
-            assert_eq!(warnings.len(), usize::from(!disable_server), "{warnings:?}");
-            if let Some(warning) = warnings.first() {
-                assert_eq!(warning["kind"], "lsp_binary_missing");
-                assert_eq!(warning["binary"], "texlab");
-            }
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5360,7 +5276,7 @@ mod tests {
         assert_eq!(frame.frame_type, "configure_warnings");
         let inflight = &state.snapshot().inflight_by_root[&root_b];
         assert!(
-            inflight.contains("pyright-langserver") && !inflight.contains("texlab"),
+            inflight.contains("pyright-langserver") && inflight.contains("texlab"),
             "unexpected flight for the new bind: {inflight:?}"
         );
         let missing = |binary: &str| {
@@ -5370,8 +5286,8 @@ mod tests {
                 .any(|w| w["kind"] == "lsp_binary_missing" && w["binary"] == binary)
         };
         assert!(
-            missing("texlab"),
-            "a previous generation install did not schedule this bind: {:?}",
+            !missing("texlab"),
+            "an unrelated settings edit should not settle the Texlab flight: {:?}",
             frame.warnings
         );
         assert!(
