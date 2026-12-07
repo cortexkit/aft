@@ -42,13 +42,14 @@ lifecycle. The engine keeps runtime coordination and the re-exports and adapters
 that preserve existing `aft_engine::` paths. It does not depend on `aft-tools`,
 `aft-subc`, or `agent-file-tools`.
 
-Below the engine, five area crates own the implementations:
+Below the engine, six area crates own the implementations:
 
 | Area crate | Owns | Allowed dependencies on other areas |
 |---|---|---|
 | `aft-edit` | File edits, formatting, patches, hashline, backups and checkpoints | None |
 | `aft-index` | Search, index maintenance, embeddings and file watchers | `aft-edit` |
 | `aft-inspect` | Inspection, language servers and alert state | `aft-index`, `aft-edit` |
+| `aft-lsp-install` | Managed language server installation and cache verification | None |
 | `aft-github` | GitHub reads, the `gh` shim and the worker broker client and protocol | `aft-edit` |
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-inspect`, `aft-index`, `aft-edit` |
 

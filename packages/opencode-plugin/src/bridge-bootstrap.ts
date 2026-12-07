@@ -17,8 +17,7 @@
  *     delivering migration notices;
  *   - resolving the `aft` binary (with a background download when uncached);
  *   - the flat configure overrides: config tiers, `storage_dir`,
- *     `bash_permissions`, `harness`, and the LSP install cache
- *     (`lsp_auto_install_binaries`, `lsp_paths_extra`, `lsp_inflight_installs`);
+ *     `bash_permissions`, and `harness`;
  *   - ONNX Runtime resolution, patched in as `_ort_dylib_dir` once it settles;
  *   - the version-mismatch upgrade handler and per-project config loader the
  *     transport pool is built with;
@@ -38,7 +37,6 @@ import {
   findBinarySync,
   formatConfigErrorMessage,
   formatConfigParseErrorMessage,
-  GITHUB_LSP_TABLE,
   getManualInstallHint,
   getOnnxRuntimeInstallFailure,
   isOrtAutoDownloadSupported,
@@ -62,10 +60,6 @@ import {
   resolvedIndexes,
 } from "./config.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
-import { pushLspPathsAfterAutoInstall, runAutoInstall } from "./lsp-auto-install.js";
-import { type AutoInstallPassLease, claimLspAutoInstallPass } from "./lsp-cache.js";
-import { discoverRelevantGithubServers, runGithubAutoInstall } from "./lsp-github-install.js";
-import { NPM_LSP_TABLE } from "./lsp-npm-table.js";
 import { openCodeHashlineDowngrade, openCodeHashlineEditRegistered } from "./tool-registration.js";
 
 /** Delivers a user-visible warning through whatever channel the host entry has. */
@@ -106,24 +100,6 @@ export interface BridgeBootstrapDependencies {
   ): Record<string, unknown>;
   /** Returns the directory holding the ONNX Runtime library, or null. */
   ensureOnnxRuntime(storageDir: string): Promise<string | null>;
-  /**
-   * Seeds the LSP entries of `configOverrides` and starts background installs.
-   * `onPathsChanged` receives the full cache directory list each time one
-   * server's cache becomes ready while other work is still running.
-   * Resolves to the refreshed cache directories when installs ran, else null.
-   */
-  startLspAutoInstall(
-    directory: string,
-    config: AftConfig,
-    configOverrides: Record<string, unknown>,
-    notify: BootstrapNotify,
-    onPathsChanged?: (paths: readonly string[]) => void,
-  ): Promise<string[] | null> | null;
-  pushLspPaths(
-    pool: Pick<AftTransportPool, "setConfigureOverride" | "reconfigure">,
-    directory: string,
-    paths: readonly string[],
-  ): Promise<void>;
   isOrtAutoDownloadSupported(): boolean;
   /**
    * Why the last managed ONNX Runtime install in this process failed, or
@@ -193,145 +169,6 @@ export function onnxInstallFailureMessage(reason: string): string {
   return `Semantic search is unavailable: ONNX Runtime could not be installed (${reason}).\nRetry with: npx @cortexkit/aft doctor --fix`;
 }
 
-/** Auto-install failures must never block plugin startup. */
-function startLspAutoInstall(
-  directory: string,
-  config: AftConfig,
-  configOverrides: Record<string, unknown>,
-  notify: BootstrapNotify,
-  onPathsChanged: (paths: readonly string[]) => void = () => {},
-): Promise<string[] | null> | null {
-  // Discover which LSPs the project needs and surface every already-cached
-  // binary directory to Rust as `lsp_paths_extra`; the Rust resolver checks
-  // that list after project-local node_modules and before PATH. Servers that
-  // are not cached yet install in the background (npm packages, or GitHub
-  // releases for the heavier native servers) behind the `lsp.grace_days`
-  // window that defends against newly-published malicious versions.
-  let lease: AutoInstallPassLease | null = null;
-  try {
-    const autoInstall = config.lsp?.auto_install ?? true;
-    const graceDays = config.lsp?.grace_days ?? 7;
-    const versions = config.lsp?.versions ?? {};
-    const disabled = new Set(config.lsp?.disabled ?? []);
-    lease = autoInstall ? claimLspAutoInstallPass() : null;
-    const skippedByRecentAutoInstall = autoInstall && lease === null;
-    if (skippedByRecentAutoInstall) {
-      log("[lsp] skipping auto-install (another instance ran one recently)");
-    }
-    const runSharedAutoInstall = autoInstall && !skippedByRecentAutoInstall;
-    // With `lsp.auto_install: false` the list stays empty so Rust's configure
-    // skips its built-in missing-binary walk; otherwise users who opted out of
-    // auto-install got `lsp_binary_missing` warnings on every configure.
-    // Explicit `lsp.servers` entries still warn: those are user-configured.
-    configOverrides.lsp_auto_install_binaries = autoInstall
-      ? [...new Set([...NPM_LSP_TABLE, ...GITHUB_LSP_TABLE].map((spec) => spec.binary))]
-      : [];
-
-    const npmResult = runAutoInstall(directory, {
-      autoInstall: runSharedAutoInstall,
-      graceDays,
-      versions,
-      disabled,
-    });
-    // Publish per-server paths as they settle so one process-held lock cannot
-    // delay unrelated servers behind the aggregate completion promise. The
-    // caller owns publication: `configOverrides` was already copied by the
-    // transport pool if one exists, so writing it here would reach no bridge.
-    let getGithubCacheDirs: (() => Promise<string[]>) | undefined;
-    let cachePathRefresh = Promise.resolve();
-    const refreshCachePaths = (newlyReadyDir?: string) => {
-      const getCachedBinDirs = getGithubCacheDirs;
-      if (!getCachedBinDirs) return;
-      cachePathRefresh = cachePathRefresh
-        .then(async () => {
-          const updatedPaths = [
-            ...new Set([
-              ...npmResult.getCachedBinDirs(),
-              ...(await getCachedBinDirs()),
-              ...(newlyReadyDir ? [newlyReadyDir] : []),
-            ]),
-          ];
-          onPathsChanged(updatedPaths);
-        })
-        .catch((err) => {
-          warn(`[lsp] incremental cache-path refresh failed: ${err}`);
-        });
-    };
-    // GitHub-distributed servers gate on relevance separately because the
-    // binaries are heavier (10-100 MB).
-    const ghResult = runGithubAutoInstall(
-      discoverRelevantGithubServers(directory),
-      {
-        autoInstall: runSharedAutoInstall,
-        graceDays,
-        versions,
-        disabled,
-      },
-      undefined,
-      { onCachedBinDirsChanged: refreshCachePaths },
-    );
-    getGithubCacheDirs = ghResult.getCachedBinDirs;
-
-    const mergedBinDirs = [...npmResult.cachedBinDirs, ...ghResult.cachedBinDirs];
-    if (mergedBinDirs.length > 0) configOverrides.lsp_paths_extra = mergedBinDirs;
-    const inflight = [
-      ...new Set([...npmResult.installingBinaries, ...ghResult.installingBinaries]),
-    ];
-    if (inflight.length > 0) configOverrides.lsp_inflight_installs = inflight;
-    const installsWereStarted = npmResult.installsStarted > 0 || ghResult.installsStarted > 0;
-    if (installsWereStarted) {
-      log(
-        `[lsp] auto-install: ${npmResult.installsStarted} npm + ${ghResult.installsStarted} github install(s) running in background`,
-      );
-    }
-
-    // Once installs settle, refresh the cached directories and send ONE
-    // summary listing only reasons the user can act on ("grace blocked":
-    // pin a version; "install failed": check the log), never routine skips.
-    // The caller publishes the returned directories.
-    const completion = Promise.all([npmResult.installsComplete, ghResult.installsComplete])
-      .then(async () => [
-        ...new Set([...npmResult.getCachedBinDirs(), ...(await ghResult.getCachedBinDirs())]),
-      ])
-      .then((updatedPaths) => {
-        const routine = new Set([
-          "auto_install: false",
-          "disabled by config",
-          "not relevant to project",
-          "already installed",
-          "another install in progress",
-        ]);
-        const actionable = [...npmResult.skipped, ...ghResult.skipped].filter(
-          (s) => !routine.has(s.reason.toLowerCase()),
-        );
-        if (actionable.length > 0) {
-          const lines = actionable.map((s) => `  • ${s.id}: ${s.reason}`).join("\n");
-          notify(
-            `AFT skipped or failed to install ${actionable.length} LSP server(s):\n${lines}\n\n` +
-              "See `/aft-status` for details, or check the plugin log. " +
-              'Pin a working version with `lsp.versions: { "<package>": "<version>" }` if grace is blocking, ' +
-              "or set `lsp.auto_install: false` to suppress this entirely.",
-          );
-        }
-        return updatedPaths;
-      })
-      .catch((err) => {
-        warn(`[lsp] install-summary aggregation failed: ${err}`);
-        return null;
-      })
-      .finally(() => {
-        lease?.release();
-        lease = null;
-      });
-    return completion;
-  } catch (err) {
-    lease?.release();
-    lease = null;
-    warn(`[lsp] auto-install setup failed: ${err instanceof Error ? err.message : String(err)}`);
-    return null;
-  }
-}
-
 export const defaultBridgeBootstrapDependencies: BridgeBootstrapDependencies = {
   loadConfig: loadAftConfig,
   deliverLoadNotices: (notify) => deliverConfigLoadNotices(notify, getConfigLoadNotices()),
@@ -346,8 +183,6 @@ export const defaultBridgeBootstrapDependencies: BridgeBootstrapDependencies = {
   resolveStorageRoot: resolveCortexKitStorageRoot,
   buildConfigureParams: buildConfigTierConfigureParams,
   ensureOnnxRuntime: ensureOnnxRuntimeOncePerProcess,
-  startLspAutoInstall,
-  pushLspPaths: pushLspPathsAfterAutoInstall,
   isOrtAutoDownloadSupported,
   onnxInstallFailure: getOnnxRuntimeInstallFailure,
 };
@@ -498,8 +333,6 @@ export function createProjectAcceptance(
 export interface BridgeEnvironmentOptions {
   /** Project whose config tiers seed the flat configure payload. */
   configRoot: string;
-  /** Directory scanned to decide which LSP servers are relevant. */
-  lspDirectory: string;
   config: AftConfig;
   pluginVersion: string;
   notify: BootstrapNotify;
@@ -516,12 +349,8 @@ export interface BridgeEnvironment {
   configOverrides: Record<string, unknown>;
   /** Pending ONNX Runtime directory, or null when semantic search does not need it. */
   onnxRuntime: Promise<string | null> | null;
-  /**
-   * Wire the asynchronous results into the pool once it exists: the ONNX
-   * Runtime directory as `_ort_dylib_dir`, and LSP directories that finished
-   * installing during startup.
-   */
-  attach(pool: Pick<AftTransportPool, "setConfigureOverride" | "reconfigure">): void;
+  /** Set the harness and apply the ONNX Runtime directory when it is ready. */
+  attach(pool: Pick<AftTransportPool, "setConfigureOverride">): void;
 }
 
 export async function prepareBridgeEnvironment(
@@ -564,48 +393,6 @@ export async function prepareBridgeEnvironment(
     });
   }
 
-  // LSP cache directories change once per server whose cache becomes ready
-  // while other work is still running, and once more when every install has
-  // settled. All of them go through this one function. Before the pool is
-  // attached they go into `configOverrides`, which the pool copies when it is
-  // created; the latest list is also kept and pushed at attach, in case the
-  // pool was created before it arrived. After attach they go to the pool's
-  // own overrides and its live bridges. Pushes run one at a time in call
-  // order, so an older list never overwrites a newer one.
-  let attachedPool: Pick<AftTransportPool, "setConfigureOverride" | "reconfigure"> | null = null;
-  let pathsBeforeAttach: readonly string[] | null = null;
-  let lspPathPush = Promise.resolve();
-  const publishLspPaths = (paths: readonly string[]): void => {
-    const pool = attachedPool;
-    if (!pool) {
-      if (paths.length > 0) configOverrides.lsp_paths_extra = [...paths];
-      else delete configOverrides.lsp_paths_extra;
-      pathsBeforeAttach = paths;
-      return;
-    }
-    lspPathPush = lspPathPush
-      .then(() => dependencies.pushLspPaths(pool, options.lspDirectory, paths))
-      .then(
-        () => {
-          log(`[lsp] lsp_paths_extra updated: ${paths.length} dirs pushed to live bridges`);
-        },
-        (err) => {
-          warn(`[lsp] live bridge lsp_paths_extra update failed: ${err}`);
-        },
-      );
-  };
-
-  const lspCompletion = dependencies.startLspAutoInstall(
-    options.lspDirectory,
-    config,
-    configOverrides,
-    notify,
-    publishLspPaths,
-  );
-  lspCompletion?.then((updatedPaths) => {
-    if (updatedPaths) publishLspPaths(updatedPaths);
-  });
-
   return {
     storageDir,
     binaryPath,
@@ -635,8 +422,6 @@ export async function prepareBridgeEnvironment(
           if (reason) notify(onnxInstallFailureMessage(reason));
         }
       });
-      attachedPool = pool;
-      if (pathsBeforeAttach) publishLspPaths(pathsBeforeAttach);
     },
   };
 }
