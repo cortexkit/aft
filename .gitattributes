@@ -33,6 +33,9 @@ crates/aft/tests/fixtures/outline_summaries/** text eol=lf
 crates/aft/tests/fixtures/bash/** text eol=lf
 # Inspect renderer goldens are byte-exact pretty JSON with LF line endings.
 crates/aft/tests/fixtures/inspect/noise-renderer.json text eol=lf
+# App page samples are compared byte for byte with the pretty JSON the
+# recorder writes, which uses LF on every platform.
+crates/aft/tests/fixtures/tool_views/file-page-samples.json text eol=lf
 # The real-query vector pack and the digest-pinned JSON beside it are hashed
 # byte-for-byte against pins captured from LF bytes (`embedding_pack_sha256`
 # in the manifest, `manifest.sha256`, and the sibling definition digests
@@ -91,12 +94,6 @@ crates/secret-rules/tests/vectors/** text eol=lf
 # of their exact bytes and compared byte-for-byte against our serializers,
 # so a Windows checkout with core.autocrlf=true must not rewrite them.
 test-vectors/** -text
-# The vendored user-command corpus includes the publisher's SHA256SUMS, which
-# checks every file's exact bytes, including README.md, on every platform.
-crates/aft/tests/fixtures/user-commands-v1/** -text
-# Status command samples are compared byte-for-byte with the pretty JSON the
-# tests encode, so they must stay LF on Windows too.
-crates/aft/tests/fixtures/aft-user-commands-v1/** text eol=lf
 # App view templates are served as-is and their canonical bytes are pinned by
 # sha256 in tests and in Occipital's checker, so they must stay LF on every
 # platform (Windows autocrlf would otherwise serve and hash CRLF bytes).
@@ -110,6 +107,8 @@ crates/aft/tests/fixtures/notice-records/phone-reader-*/** -text
 assets/aft.schema.json text eol=lf
 # The rendered settings layer policy is compared byte-for-byte with this golden.
 crates/aft-engine/tests/fixtures/settings_wire/layers.golden text eol=lf
+# Doctor validates the embedded manifest against its canonical bytes, including the final LF.
+crates/aft/doctor-manifest.json text eol=lf
 
 # Package-local fixture copies must retain the originals' checkout bytes.
 crates/aft-shell/fixtures/bash/synapse-cargo-test/** text eol=lf

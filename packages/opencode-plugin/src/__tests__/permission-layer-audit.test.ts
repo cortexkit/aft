@@ -12,7 +12,6 @@ import { _resetSessionDirectoryCacheForTest } from "../shared/session-directory.
 import { astTools } from "../tools/ast.js";
 import { createBashTool } from "../tools/bash.js";
 import { hoistedTools } from "../tools/hoisted.js";
-import { importTools } from "../tools/imports.js";
 import { inspectTools } from "../tools/inspect.js";
 import { navigationTools } from "../tools/navigation.js";
 import {
@@ -862,74 +861,6 @@ describe("permission audit regressions", () => {
       }),
     ]);
     expect(calls).toEqual([]);
-  });
-
-  test("aft_import rejects empty module sentinels before bridge dispatch", async () => {
-    const { project } = await makeProjectAndExternalDirs();
-    const { calls, tools } = createHarness(importTools);
-
-    await expect(
-      tools.aft_import.execute(
-        { op: "add", filePath: "src/app.ts", module: "" },
-        createSdkContext(project, recordingAsk([])),
-      ),
-    ).rejects.toThrow("'module' is required for 'add' op");
-    expect(calls).toHaveLength(0);
-  });
-
-  test("relative import paths use the session project root for both approval and bridge dispatch", async () => {
-    tmpRoot = await makeRepoLocalTempRoot(".aft-path-parity-");
-    const project = path.join(tmpRoot, "project");
-    const launchCwd = path.join(tmpRoot, "launch-cwd");
-    await mkdir(path.join(project, "src"), { recursive: true });
-    await mkdir(launchCwd, { recursive: true });
-
-    const askCalls: AskCall[] = [];
-    const calls: SendCall[] = [];
-    const bridgeRoots: string[] = [];
-    const bridge = {
-      send: async (command: string, params: Record<string, unknown> = {}) => {
-        calls.push({ command, params });
-        return { success: true };
-      },
-      toolCall: async (
-        _sessionID: string | undefined,
-        name: string,
-        rawArgs: Record<string, unknown> = {},
-      ) => {
-        calls.push({ command: name, params: rawArgs });
-        return { success: true, text: "ok" };
-      },
-    };
-    const pool = {
-      getBridge: (cwd: string) => {
-        bridgeRoots.push(cwd);
-        return bridge;
-      },
-    } as unknown as BridgePool;
-    const client = {
-      ...createMockClient(),
-      session: {
-        get: async () => ({ data: { directory: project } }),
-      },
-    };
-    const sdkCtx = {
-      ...createSdkContext(launchCwd, recordingAsk(askCalls)),
-      sessionID: "resume-session-path-parity",
-      worktree: launchCwd,
-    } as ToolContext;
-    const tools = importTools(createPluginContext(pool, client));
-
-    await tools.aft_import.execute({ op: "organize", filePath: "src/app.ts" }, sdkCtx);
-
-    const expectedFile = path.join(project, "src/app.ts");
-    const editAsk = askCalls.find((call) => call.permission === "edit");
-    expect(editAsk?.metadata?.filepath).toBe(expectedFile);
-    expect(calls[0]).toMatchObject({
-      command: "import",
-      params: { op: "organize", filePath: expectedFile },
-    });
-    expect(bridgeRoots[0]).toBe(project);
   });
 
   test("hoisted write paths use the session project root for approval and bridge dispatch", async () => {

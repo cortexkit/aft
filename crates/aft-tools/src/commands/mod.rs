@@ -1,4 +1,3 @@
-pub mod add_import;
 pub mod apply_patch;
 pub mod ast_replace;
 pub mod ast_scope;
@@ -83,7 +82,6 @@ mod grep_text_scope_tests;
 pub mod hashline;
 pub mod health_digest;
 pub mod impact;
-mod import_specifier_edit;
 pub mod inline_symbol;
 pub mod inspect;
 #[cfg(test)]
@@ -105,7 +103,6 @@ pub mod move_file;
 pub mod move_symbol;
 pub mod policy_environment;
 pub use crate::grep_executor::multi_path;
-pub mod organize_imports;
 #[cfg(test)]
 mod os_metadata_tests;
 pub mod outline;
@@ -117,7 +114,6 @@ mod outline_parser_tests;
 mod outline_storage_tests;
 pub mod read;
 pub(crate) mod read_manifest;
-pub mod remove_import;
 pub mod restore_checkpoint;
 #[cfg(test)]
 pub(crate) mod rewrite_tests;
@@ -139,6 +135,33 @@ pub mod untrust_filter_project;
 pub(crate) mod url_output;
 pub(crate) mod url_resolution;
 pub mod write;
+
+/// Optional display facts that never enter a command's response.
+#[doc(hidden)]
+pub enum FilePageFailure<'a> {
+    WriteDirectory,
+    PatchParse,
+    PatchMiss {
+        path: &'a std::path::Path,
+        failure_index: usize,
+        miss: crate::patch::apply::PatchMiss<'a>,
+    },
+}
+
+type FilePageFailureReporter = fn(FilePageFailure<'_>);
+static FILE_PAGE_FAILURE_REPORTER: std::sync::OnceLock<FilePageFailureReporter> =
+    std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn register_file_page_failure_reporter(report: FilePageFailureReporter) {
+    let _ = FILE_PAGE_FAILURE_REPORTER.set(report);
+}
+
+fn report_file_page_failure(failure: FilePageFailure<'_>) {
+    if let Some(report) = FILE_PAGE_FAILURE_REPORTER.get() {
+        report(failure);
+    }
+}
 pub mod writes_census;
 pub mod zoom;
 

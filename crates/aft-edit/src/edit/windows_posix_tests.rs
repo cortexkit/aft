@@ -2,6 +2,8 @@ use super::super::atomic_write_source;
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::ERROR_DELETE_PENDING;
 
 fn with_fault<T>(fault: Fault, f: impl FnOnce() -> T) -> T {
     struct Reset(Fault);
@@ -599,12 +601,18 @@ fn windows_posix_attributes_survive_metadata_guard_in_place() {
 
 #[test]
 fn windows_posix_concurrent_reader_never_loses_destination() {
+    // On NTFS, an open already racing FileRenameInfoEx with POSIX semantics
+    // can reach the removed file and return STATUS_FILE_DELETED as Win32
+    // ERROR_ACCESS_DENIED, even with compatible sharing. The instrumented
+    // Windows reproduction retried successfully with Defender real-time
+    // protection off: https://github.com/kunobi-ninja/kunobi-daemon/pull/91
+    // Allow brief refusals, not a missing name or a torn read.
     let (reads, missing) = concurrent_reader_observes_whole_files(Fault::None, Method::PosixRename);
     assert_eq!(missing, 0, "destination disappeared during {reads} reads");
 }
 
-// Without POSIX rename, the policy is still whole-file replacement: a reader
-// may briefly miss the name, but must never see partial or torn contents.
+// Without POSIX rename, the name may briefly be unavailable, but every
+// successful read must still see the complete old or new contents.
 #[test]
 fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
     for code in [
@@ -616,8 +624,41 @@ fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
     }
 }
 
+fn open_concurrent_reader(
+    path: &Path,
+    method: Method,
+    retries_by_code: &mut std::collections::BTreeMap<u32, usize>,
+) -> io::Result<File> {
+    // Legacy Windows replacement does not promise that a racing open succeeds.
+    // An open during delete-pending can report access denied even with delete
+    // sharing, and a sharing violation is also possible on this path.
+    let budget = if method == Method::MoveFile {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(25)
+    };
+    let deadline = Instant::now() + budget;
+    loop {
+        let result = File::open(path);
+        let Some(code) = result.as_ref().err().and_then(io::Error::raw_os_error) else {
+            return result;
+        };
+        let code = code as u32;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !(matches!(code, ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
+                || method == Method::MoveFile && code == ERROR_SHARING_VIOLATION)
+        {
+            return result;
+        }
+        *retries_by_code.entry(code).or_default() += 1;
+        std::thread::sleep(Duration::from_millis(1).min(remaining));
+    }
+}
+
 fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usize, usize) {
     use std::io::Read;
+    use std::sync::mpsc::{channel, sync_channel};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.txt");
@@ -630,6 +671,8 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
     std::fs::write(&path, &old).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(Barrier::new(2));
+    let (pause_reader, pause_requests) = sync_channel(0);
+    let (resume_reader, resume_requests) = channel();
     let reader = {
         let path = path.clone();
         let stop = stop.clone();
@@ -638,18 +681,18 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
         std::thread::spawn(move || {
             let mut missing = 0;
             let mut missing_codes = std::collections::BTreeMap::new();
+            let mut retries_by_code = std::collections::BTreeMap::new();
             let mut reads = 0;
             ready.wait();
             while !stop.load(Ordering::Acquire) {
-                let result =
-                    File::open(&path)
-                        .map_err(|error| ("open", error))
-                        .and_then(|mut file| {
-                            let mut content = Vec::with_capacity(old.len());
-                            file.read_to_end(&mut content)
-                                .map_err(|error| ("read", error))?;
-                            Ok(content)
-                        });
+                let result = open_concurrent_reader(&path, method, &mut retries_by_code)
+                    .map_err(|error| ("open", error))
+                    .and_then(|mut file| {
+                        let mut content = Vec::with_capacity(old.len());
+                        file.read_to_end(&mut content)
+                            .map_err(|error| ("read", error))?;
+                        Ok(content)
+                    });
                 match result {
                     Ok(content) => assert!(
                         content == old || content == new,
@@ -667,18 +710,16 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
                     Err((stage, error)) => panic!("reader {stage}: {error}"),
                 }
                 reads += 1;
-                // MoveFileExW refuses to replace a file any reader holds open,
-                // even with delete sharing, and the writer retries only for a
-                // bounded time before it writes in place. A reader that reopens
-                // the file with no gap can hold it through every retry on a slow
-                // runner, so this reader leaves a short gap between reads, as
-                // real readers do. A POSIX rename never waits on readers, so that
-                // case keeps the tight loop, which reads more often.
-                if method == Method::MoveFile {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                // Accept the pause only after closing the read handle. Stay
+                // paused until replacement finishes or the writer shuts down.
+                if method == Method::MoveFile
+                    && pause_requests.try_recv().is_ok()
+                    && resume_requests.recv().is_err()
+                {
+                    break;
                 }
             }
-            (reads, missing, missing_codes)
+            (reads, missing, missing_codes, retries_by_code)
         })
     };
     ready.wait();
@@ -686,26 +727,42 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
         for iteration in 0..200 {
             let bytes = if iteration % 2 == 0 { &old } else { &new };
             // Early in-place exits do not call the Windows replacement policy.
-            // Clear the previous result so they cannot masquerade as a POSIX rename.
+            // Clear the previous result so those writes cannot reuse its method.
             LAST_METHOD.set(None);
             LAST_REASON.with(|reason| reason.borrow_mut().clear());
+            if method == Method::MoveFile {
+                let pause_reader = pause_reader.clone();
+                BEFORE_MOVE_FILE.set(Some(Box::new(move || {
+                    // This send cannot complete while the reader holds the file.
+                    // A disconnected reader's panic is reported when joined.
+                    let _ = pause_reader.send(());
+                })));
+            }
             let result = with_fault(fault, || atomic_write_source(&path, bytes));
             LAST_REASON.with(|reason| {
                 let reason = reason.borrow();
                 result.unwrap_or_else(|error| panic!("writer: {error}; {reason}"));
                 assert_eq!(LAST_METHOD.get(), Some(method), "{reason}");
             });
+            if method == Method::MoveFile {
+                assert!(BEFORE_MOVE_FILE.take().is_none(), "reader was not paused");
+                if resume_reader.send(()).is_err() {
+                    break;
+                }
+            }
         }
     });
+    BEFORE_MOVE_FILE.set(None);
     stop.store(true, Ordering::Release);
+    drop(resume_reader);
     let read_result = reader.join();
     if let Err(panic) = writes {
         std::panic::resume_unwind(panic);
     }
-    let (reads, missing, missing_codes) = read_result.unwrap();
+    let (reads, missing, missing_codes, retries_by_code) = read_result.unwrap();
     LAST_REASON.with(|reason| {
         eprintln!(
-            "concurrent-reader reads={reads} missing_by_stage_and_os_code={missing_codes:?} last_writer_reason={}",
+            "concurrent-reader reads={reads} missing_by_stage_and_os_code={missing_codes:?} open_retries_by_os_code={retries_by_code:?} last_writer_reason={}",
             reason.borrow(),
         );
     });

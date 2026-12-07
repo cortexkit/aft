@@ -7,7 +7,9 @@ use crate::bash_background::TaskIdentityAuth;
 mod keepalive_wait_tests;
 mod program_approval;
 #[cfg(all(test, unix))]
-pub(super) use program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
+pub(super) use program_approval::{
+    DenialHandoffGate, ProgramReplyWindowForTest, TEST_DENIAL_HANDOFF,
+};
 
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
@@ -6721,7 +6723,7 @@ mod grant_path_tests {
             .lock()
             .unwrap()
             .insert(dir.path().into(), daemon.connection().clone());
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")
@@ -7226,7 +7228,7 @@ mod grant_path_tests {
         )
         .await;
         let (dir, root) = super::super::test_support::test_root("runon-capture");
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")
@@ -11303,7 +11305,7 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        fn new(commit_time: Instant) -> Arc<Self> {
+        pub(super) fn new(commit_time: Instant) -> Arc<Self> {
             Arc::new(Self {
                 commit_time,
                 capture_wait: None,

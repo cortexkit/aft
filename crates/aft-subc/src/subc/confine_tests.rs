@@ -28,7 +28,7 @@ impl Fixture {
             ],
             vec!["worktree", "add", "-q", "--detach", "pin", "HEAD"],
         ] {
-            let output = std::process::Command::new("git")
+            let output = crate::git_test_support::git_command()
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -320,7 +320,6 @@ fn confined_call_time_tool_check() {
         "apply_patch",
         "delete",
         "move",
-        "import",
         "safety",
         "ast_search",
         "ast_replace",
@@ -532,6 +531,12 @@ fn with_outline_outside_ignores(f: impl FnOnce(&Fixture)) {
 #[test]
 fn confined_outline_files_ignores_no_outside_rules() {
     with_outline_outside_ignores(|f| {
+        // The unrestricted outline walker reads the global rule itself, even
+        // though the Git process that set up the worktree did not read it.
+        let unrestricted = crate::commands::outline::discover_outline_paths_for_test(&f.pin, true);
+        assert!(unrestricted.iter().any(|path| path.ends_with("/only.rs")));
+        assert!(!unrestricted.iter().any(|path| path.ends_with("/global.rs")));
+
         let response = f.call("outline", json!({"target":".", "files":true}));
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["complete"], true, "{response:?}");

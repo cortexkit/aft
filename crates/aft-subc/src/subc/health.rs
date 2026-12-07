@@ -40,6 +40,7 @@ mod reply_tracking;
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
 mod root_evidence;
+mod standing_roots;
 mod storage_disk;
 pub(super) use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
@@ -47,6 +48,7 @@ use rollup_timing::RollupStepTimer;
 use root_evidence::{
     health_failure_evidence, health_failure_field, health_nondefault, root_findings_evidence,
 };
+use standing_roots::{standing_health_entries, StandingHealthEntry};
 
 /// Why the idle reaper kept an existing, unbound root that is past its idle
 /// TTL. Deleted roots are counted separately in the census's `blockers`.
@@ -2409,23 +2411,6 @@ fn fit_health_metrics(
             ledger_compacted = true;
             continue;
         }
-        let retention_key = metrics
-            .get("storage_retention")
-            .and_then(Value::as_object)
-            .and_then(|reports| reports.keys().next_back().cloned());
-        if let Some(key) = retention_key {
-            metrics["storage_retention"]
-                .as_object_mut()
-                .unwrap()
-                .remove(&key);
-            let omitted = metrics
-                .get("storage_retention_reports_omitted")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .saturating_add(1);
-            metrics.insert("storage_retention_reports_omitted".into(), json!(omitted));
-            continue;
-        }
         // Cache-root paths are user-chosen and may be long. Their detail yields
         // before root health, unavailable entries first because their paths
         // repeat ones listed in cache_roots, counting each one dropped. Keep
@@ -2814,7 +2799,6 @@ impl HealthDiagnosticRollup {
                 "disk_sweeps": serde_json::to_value(crate::bash_background::persisted_gc_health())
                     .unwrap_or(Value::Null),
             },
-            "storage_retention_reports_omitted": Value::Null,
             "bash_db_schema_hints": Value::Null,
             "bash_task_refusals": Value::Null,
             "mutating_lanes": { "scheduler_busy": true },
@@ -2923,11 +2907,7 @@ pub(super) struct HealthRollupCache {
 }
 
 impl HealthRollupCache {
-    pub(super) fn findings(
-        &self,
-        now_ms: u64,
-        window_ms: u64,
-    ) -> Vec<super::diagnostics_findings::Finding> {
+    pub(super) fn findings(&self, now_ms: u64) -> Vec<super::diagnostics_findings::Finding> {
         let snapshot = self.published_snapshot();
         let age_ms = snapshot
             .generated_at_ms
@@ -2944,7 +2924,6 @@ impl HealthRollupCache {
             age_ms,
             reason,
             now_ms,
-            window_ms,
             &snapshot.index_plane_outages,
         )
     }
@@ -3332,7 +3311,7 @@ mod findings_snapshot_tests {
     use super::*;
 
     fn snapshot_findings(cache: &HealthRollupCache) -> Vec<Value> {
-        serde_json::to_value(cache.findings(1_000_000, 60_000))
+        serde_json::to_value(cache.findings(1_000_000))
             .unwrap()
             .as_array()
             .unwrap()
@@ -3392,7 +3371,7 @@ mod findings_snapshot_tests {
             cache.clock_ms.store(at_ms, Ordering::Relaxed);
             cache.refresh_for_test(&executor, &app);
             let health = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
-            let findings = serde_json::to_value(cache.findings(10_000_000 + at_ms, 1)).unwrap();
+            let findings = serde_json::to_value(cache.findings(10_000_000 + at_ms)).unwrap();
             let outages = findings
                 .as_array()
                 .unwrap()
@@ -3488,7 +3467,7 @@ mod findings_snapshot_tests {
                 1
             );
             assert_eq!(rollup.status, HealthStatus::Ok);
-            let findings = json!(cache.findings(10_000_000 + at_ms, 1));
+            let findings = json!(cache.findings(10_000_000 + at_ms));
             assert!(
                 findings
                     .as_array()
@@ -3545,7 +3524,7 @@ mod findings_snapshot_tests {
                 rollup.metrics["index_plane_counts"]["semantic_index"]["off"],
                 1
             );
-            let findings = json!(cache.findings(10_000_000 + at_ms, 1));
+            let findings = json!(cache.findings(10_000_000 + at_ms));
             let outage = findings
                 .as_array()
                 .unwrap()
@@ -4288,7 +4267,7 @@ fn build_health_diagnostic_rollup(
 mod rollup_bench;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[path = "health/rollup_stage_profile.rs"]
+#[path = "health/rollup_stage_profile_tests.rs"]
 mod rollup_stage_profile;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -4860,7 +4839,6 @@ fn build_health_diagnostic_rollup_from_actors(
         },
         "memory": memory,
         "bash_task_retention": bash_retention,
-        "storage_retention_reports_omitted": 0,
         "bash_db_schema_hints": bash_db_hint_metrics(),
         "bash_task_refusals": bash_task_refusals,
         "mutating_lanes": mutating_lanes_metrics(executor),
@@ -4872,7 +4850,6 @@ fn build_health_diagnostic_rollup_from_actors(
     let findings_metrics = json!({
         "roots": diagnostics_roots,
         "embedding_backend": metrics["embedding_backend"],
-        "storage_retention": metrics["storage_retention"],
     });
     rollup_mark!(timer, "metrics JSON assembly");
     let tick = timer.metrics();
@@ -5330,8 +5307,7 @@ mod tests {
     #[ignore = "release health probe sizing measurement"]
     fn bench_daemon_edge_health_probe_sizing() {
         let input = serde_json::json!({
-            "roots": (0..8).map(|i| serde_json::json!({"path":i,"detail":"é\\\"".repeat(2000)})).collect::<Vec<_>>(),
-            "storage_retention": (0..20).map(|i| (format!("report-{i:02}"), serde_json::json!({"detail":"r".repeat(1500)}))).collect::<serde_json::Map<_,_>>()
+            "roots": (0..8).map(|i| serde_json::json!({"path":i,"detail":"é\\\"".repeat(2000)})).collect::<Vec<_>>()
         }).as_object().unwrap().clone();
         super::HEALTH_SIZE_WORK.with(|work| *work.borrow_mut() = (0, 0));
         let start = std::time::Instant::now();
@@ -5404,24 +5380,7 @@ mod tests {
                 ledger_compacted = true;
                 continue;
             }
-            let key = metrics
-                .get("storage_retention")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|reports| reports.keys().next_back().cloned());
-            if let Some(key) = key {
-                metrics["storage_retention"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(&key);
-                let omitted = metrics
-                    .get("storage_retention_reports_omitted")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                metrics.insert("storage_retention_reports_omitted".into(), json!(omitted));
-            } else {
-                return;
-            }
+            return;
         }
     }
 
@@ -6491,8 +6450,7 @@ mod tests {
         let mut oversized = json!({
             "roots": (0..8).map(|i| json!({"path":i,"detail":"é\\\"".repeat(2000)})).collect::<Vec<_>>(),
             "root_details_omitted": 2,
-            "write_ledger_top_10m": [{"root_id":format!("/very/long/{}/root", "directory/".repeat(1000)), "bytes": 123}],
-            "storage_retention": (0..20).map(|i| (format!("report-{i:02}"), json!({"detail":"r".repeat(1500)}))).collect::<serde_json::Map<_,_>>()
+            "write_ledger_top_10m": [{"root_id":format!("/very/long/{}/root", "directory/".repeat(2000)), "bytes": 123}]
         }).as_object().unwrap().clone();
         super::budget_health_metrics(&mut oversized);
         // Unknown root states are actionable too. Bound their free text rather
@@ -6500,13 +6458,6 @@ mod tests {
         assert_eq!(oversized["roots"].as_array().unwrap().len(), 8);
         assert_eq!(oversized["root_details_omitted"], 2);
         assert_eq!(oversized["write_ledger_top_10m"][0]["root_id"], "root");
-        assert_eq!(
-            oversized["storage_retention_reports_omitted"]
-                .as_u64()
-                .unwrap() as usize
-                + oversized["storage_retention"].as_object().unwrap().len(),
-            20
-        );
         assert_eq!(
             oversized["metrics_bytes"],
             serde_json::to_vec(&oversized).unwrap().len()
@@ -6582,8 +6533,6 @@ mod tests {
         let mut metrics = json!({
             "roots": [root.clone()], "root_details_omitted": 0,
             "write_ledger_top_10m": [{"root_id": format!("/{}project", "directory/".repeat(2000))}],
-            "storage_retention": {"cache": {"detail": "r".repeat(13000)}},
-            "storage_retention_reports_omitted": 0,
             "cache_roots": ["c".repeat(13000)], "cache_roots_omitted": 0,
             "cache_unavailable": {"unavailable": "c".repeat(13000)},
             "cache_unavailable_omitted": 0
@@ -6600,7 +6549,6 @@ mod tests {
         assert!(metrics["roots"][0].get("diagnostics_evidence").is_none());
         assert_eq!(metrics["root_details_omitted"], 0);
         assert_eq!(metrics["write_ledger_top_10m"][0]["root_id"], "project");
-        assert_eq!(metrics["storage_retention_reports_omitted"], 1);
         assert_eq!(metrics["cache_roots_omitted"], 0);
         assert_eq!(metrics["cache_roots"].as_array().unwrap().len(), 1);
         assert_eq!(metrics["cache_unavailable_omitted"], 1);
@@ -7148,7 +7096,7 @@ mod tests {
             cache.snapshot().0.metrics["roots"][0]["diagnostics_evidence"],
             evidence
         );
-        let findings = serde_json::to_value(cache.findings(1_000, 60_000)).unwrap();
+        let findings = serde_json::to_value(cache.findings(1_000)).unwrap();
         assert!(findings
             .as_array()
             .unwrap()
@@ -9132,6 +9080,14 @@ mod tests {
     #[test]
     fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
         let cache = HealthRollupCache::new();
+        cache.clock_ms.store(0, Ordering::Relaxed);
+        let scan = |elapsed, budget| {
+            super::super::diagnostics_findings::with_root_scan_clock_for_test(
+                elapsed,
+                budget,
+                || json!(cache.findings(1_000_000)),
+            )
+        };
         let executor = Executor::new();
         let app = crate::test_app();
         let context = test_ctx();
@@ -9152,9 +9108,6 @@ mod tests {
             .collect();
         let mut rollup =
             build_health_diagnostic_rollup_from_actors(&cache, &executor, &app, actors);
-        // Seed an empty retention measurement: no retention worker runs in this
-        // fixture, and missing cleanup evidence is independently unknown.
-        rollup.findings_metrics["storage_retention"] = json!({});
         assert_eq!(
             rollup.findings_metrics["roots"].as_array().unwrap().len(),
             200
@@ -9186,7 +9139,22 @@ mod tests {
         assert!(metrics["cache_unavailable_omitted"].as_u64().unwrap() > 0);
         health_section_sizes("200-root diagnostic report", metrics.as_object().unwrap());
         assert!(metrics["metrics_bytes"].as_u64().unwrap() <= HEALTH_METRICS_BUDGET_BYTES as u64);
-        let findings = serde_json::to_value(cache.findings(1_000_000, 60_000)).unwrap();
+
+        // A zero budget reproduces the timeout. The default budget must also
+        // expire at 20 ms, even though report trimming does not need a real clock.
+        for (elapsed, budget) in [
+            (Duration::ZERO, Some(Duration::ZERO)),
+            (Duration::from_millis(20), None),
+        ] {
+            let findings = scan(elapsed, budget);
+            assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+            let row = &findings[0];
+            assert_eq!(row["check"], "root_health");
+            assert_eq!(row["severity"], "warn");
+            assert_eq!(row["key"], "unavailable/root_scan_deadline");
+            assert_eq!(row["count"], 200);
+        }
+        let findings = scan(Duration::from_millis(19), None);
         assert!(findings.as_array().unwrap().is_empty(), "{findings}");
 
         // A failure beyond the rendered roots must not disappear with their detail.
@@ -9206,7 +9174,7 @@ mod tests {
         rollup.findings_metrics["roots"][hidden]["diagnostics_evidence"]["database_open_failed"] =
             json!(true);
         cache.publish(Some(rollup));
-        let findings = serde_json::to_value(cache.findings(1_000_000, 60_000)).unwrap();
+        let findings = scan(Duration::from_millis(19), None);
         assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
         assert_eq!(findings[0]["check"], "database_open");
     }
@@ -12007,9 +11975,11 @@ mod tests {
         std::fs::create_dir(&storage).unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn health_fixture() {}\n").unwrap();
         let git = |args: &[&str]| {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(&root));
-            let output = command.args(args).output().unwrap();
+            let output = crate::git_test_support::git_command()
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "health fixture git: {}",
@@ -12364,98 +12334,6 @@ mod tests {
 
     #[cfg(test)]
     use aft_engine::test_bridge::search_misc::WatcherRescanIntervalTestExt as _;
-}
-
-#[derive(Clone)]
-struct StandingHealthEntry {
-    literal_path: String,
-    root_id: Option<ProjectRootId>,
-    artifact_key: Option<String>,
-    refusal: Option<String>,
-}
-
-/// Read the configuration snapshot already held by an actor and inspect the
-/// standing database without creating or reconciling any durable state. Health
-/// must report a pinned-path refusal without turning the report itself into a
-/// lifecycle owner.
-fn standing_health_entries(
-    actor_entries: &[(ProjectRootId, Arc<crate::context::AppContext>)],
-) -> Vec<StandingHealthEntry> {
-    let mut snapshots = actor_entries
-        .iter()
-        .map(|(root_id, ctx)| (root_id.clone(), ctx.config()))
-        .collect::<Vec<_>>();
-    snapshots.sort_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()));
-    let Some((_, config)) = snapshots
-        .iter()
-        .find(|(_, config)| config.harness.is_some())
-        .or_else(|| snapshots.first())
-    else {
-        return Vec::new();
-    };
-
-    let database_path =
-        crate::storage_path::storage_dir(config.storage_dir.as_deref()).join("aft.db");
-    let database = crate::db::open_readonly(&database_path).ok();
-    let mut entries = std::collections::BTreeMap::new();
-    for root in &config.index.roots {
-        entries.entry(root.path.clone()).or_insert_with(|| {
-            standing_health_entry(root, database.as_ref(), database_path.parent().unwrap())
-        });
-    }
-    entries.into_values().collect()
-}
-
-fn standing_health_entry(
-    root: &crate::config::IndexRootConfig,
-    database: Option<&crate::db::TrackedConnection>,
-    storage: &Path,
-) -> StandingHealthEntry {
-    let recorded = database
-        .and_then(|database| {
-            crate::db::standing_roots::get_standing_root(database, &root.path).ok()
-        })
-        .flatten();
-    match crate::scoped_key::resolve_standing_root_in_storage(&root.path, storage, false) {
-        Ok(resolved) => {
-            let refusal = recorded
-                .as_ref()
-                .and_then(|record| resolved_path_drift_refusal(record, &resolved));
-            let use_recorded_identity = refusal.is_some();
-            let root_path = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .map(|record| record.resolved_target.as_str())
-                    .unwrap_or(&resolved.resolved_target)
-            } else {
-                &resolved.resolved_target
-            };
-            let artifact_key = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .and_then(standing_artifact_key_from_record)
-                    .or_else(|| Some(resolved.artifact_key.clone()))
-            } else {
-                Some(resolved.artifact_key)
-            };
-            StandingHealthEntry {
-                literal_path: root.path.clone(),
-                root_id: ProjectRootId::from_path(Path::new(root_path)).ok(),
-                artifact_key,
-                refusal,
-            }
-        }
-        Err(error) => StandingHealthEntry {
-            literal_path: root.path.clone(),
-            root_id: recorded.as_ref().and_then(|record| {
-                ProjectRootId::from_path(Path::new(&record.resolved_target)).ok()
-            }),
-            artifact_key: recorded
-                .as_ref()
-                .and_then(standing_artifact_key_from_record),
-            refusal: Some(format!("standing root resolution failed: {error}")),
-        },
-    }
 }
 
 fn resolved_path_drift_refusal(

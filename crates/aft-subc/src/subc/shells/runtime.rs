@@ -19,6 +19,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+const LIVE_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+enum SampleRows {
+    OnFactsChange,
+    ProbeLiveOutput,
+    Requested,
+}
+
+impl SampleRows {
+    fn requested(include_rows: bool) -> Self {
+        if include_rows {
+            Self::Requested
+        } else {
+            Self::OnFactsChange
+        }
+    }
+}
+
 struct Subscription {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
@@ -100,6 +119,8 @@ pub(in crate::subc) struct Service {
     collect_calls: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     driver_done: CancellationToken,
+    #[cfg(test)]
+    fixed_revisions: Option<(u64, u64)>,
 }
 
 fn now() -> u64 {
@@ -111,6 +132,21 @@ fn now() -> u64 {
 
 impl Service {
     pub(in crate::subc) fn new(app: Arc<App>, executor: Arc<Executor>) -> Arc<Self> {
+        Self::with_changes(
+            app,
+            executor,
+            crate::bash_background::shell_metadata::subscribe(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn with_changes(
+        app: Arc<App>,
+        executor: Arc<Executor>,
+        mut changes: watch::Receiver<u64>,
+        #[cfg(test)] fixed_revisions: Option<(u64, u64)>,
+    ) -> Arc<Self> {
         let mut epoch = [0u8; 16];
         getrandom::fill(&mut epoch).expect("OS entropy is required for shell watch cursor epochs");
         let service = Arc::new(Self {
@@ -128,16 +164,18 @@ impl Service {
             collect_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             driver_done: CancellationToken::new(),
+            #[cfg(test)]
+            fixed_revisions,
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
-        let mut changes = crate::bash_background::shell_metadata::subscribe();
         #[cfg(test)]
         let driver_done = service.driver_done.clone();
         tokio::spawn(async move {
             #[cfg(test)]
             let _driver_done = driver_done.drop_guard();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut next_live_probe = tokio::time::Instant::now();
             loop {
                 let rows = tokio::select! {
                     _ = stop.cancelled() => break,
@@ -157,7 +195,20 @@ impl Service {
                         .await
                         .values()
                         .any(ShellReader::is_persisted);
-                service.refresh_if_subscribed(rows).await;
+                let at = tokio::time::Instant::now();
+                let sampling = if rows {
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::Requested
+                } else if at >= next_live_probe {
+                    // A descendant can keep writing after its task leaves the
+                    // watchdog. Check for late output without rebuilding rows
+                    // on every timer tick.
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::ProbeLiveOutput
+                } else {
+                    SampleRows::OnFactsChange
+                };
+                service.refresh_if_subscribed(sampling).await;
                 if rows {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -166,15 +217,16 @@ impl Service {
         service
     }
 
-    async fn refresh(&self, rows: bool) {
-        self.refresh_inner(rows, false).await;
+    async fn refresh(&self, include_rows: bool) {
+        self.refresh_inner(SampleRows::requested(include_rows), false)
+            .await;
     }
 
-    async fn refresh_if_subscribed(&self, rows: bool) {
-        self.refresh_inner(rows, true).await;
+    async fn refresh_if_subscribed(&self, sampling: SampleRows) {
+        self.refresh_inner(sampling, true).await;
     }
 
-    async fn refresh_inner(&self, rows: bool, require_subscription: bool) {
+    async fn refresh_inner(&self, sampling: SampleRows, require_subscription: bool) {
         let _refresh = self.refresh_gate.lock().await;
         // A viewer may leave while a background refresh waits for a direct
         // request's refresh. Recheck after acquiring the collection gate so
@@ -187,9 +239,23 @@ impl Service {
         let previous = self.db_facts.read().await.clone();
         #[cfg(test)]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
-        let collected =
-            tokio::task::spawn_blocking(move || collect(&executor, db.as_deref(), rows, previous))
-                .await;
+        #[cfg(test)]
+        let fixed_revisions = self.fixed_revisions;
+        let collected = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((revision, generation)) = fixed_revisions {
+                return collect_with_revisions(
+                    &executor,
+                    db.as_deref(),
+                    sampling,
+                    previous,
+                    revision,
+                    generation,
+                );
+            }
+            collect(&executor, db.as_deref(), sampling, previous)
+        })
+        .await;
         let Ok(mut collected) = collected else {
             return;
         };
@@ -987,29 +1053,20 @@ fn read_db_facts(
 fn collect(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
-    include_rows: bool,
+    sampling: SampleRows,
     previous: DbFacts,
 ) -> Collected {
-    collect_at_revision(
+    collect_with_revisions(
         executor,
         db,
-        include_rows,
+        sampling,
         previous,
         crate::bash_background::shell_metadata::facts_revision(),
+        crate::db::bash_tasks::store_revision(),
     )
 }
 
-/// Shared project facts for shell status and the person's status command. No
-/// database guard crosses this call while it reads language-server diagnostics.
-pub(in crate::subc) fn project_status(ctx: &crate::context::AppContext) -> (Value, Option<usize>) {
-    let snapshot = ctx.build_operator_status_snapshot();
-    let running = ctx
-        .bash_background()
-        .try_health_counts()
-        .map(|counts| counts.running);
-    (snapshot, running)
-}
-
+#[cfg(test)]
 fn collect_at_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
@@ -1027,10 +1084,29 @@ fn collect_at_revision(
     )
 }
 
+#[cfg(test)]
 fn collect_at_store_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
+    previous: DbFacts,
+    revision: u64,
+    generation: u64,
+) -> Collected {
+    collect_with_revisions(
+        executor,
+        db,
+        SampleRows::requested(include_rows),
+        previous,
+        revision,
+        generation,
+    )
+}
+
+fn collect_with_revisions(
+    executor: &Executor,
+    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    sampling: SampleRows,
     previous: DbFacts,
     revision: u64,
     generation: u64,
@@ -1081,13 +1157,28 @@ fn collect_at_store_revision(
             db_available = false;
         }
     }
-    let observe = db_available && (include_rows || dirty);
+    let observed_at = now();
+    // Registries keep finished tasks much longer than the feed shows
+    // them; skip expired ones before they are redacted or sampled.
+    let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+        state::ended_retained(metadata.finished_at, observed_at)
+    };
+    let observe = db_available
+        && (dirty
+            || match sampling {
+                SampleRows::OnFactsChange => false,
+                SampleRows::ProbeLiveOutput => contexts.iter().any(|ctx| {
+                    ctx.bash_background()
+                        .shell_outputs_changed(&facts.samples, in_window)
+                }),
+                SampleRows::Requested => true,
+            });
     let mut observations = Vec::new();
     let mut sources = HashMap::new();
     for ctx in &contexts {
         if observe {
             let registry = ctx.bash_background();
-            for snapshot in registry.shell_snapshots_cached(&mut facts.samples) {
+            for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
                 if !state::retained(&project_row(&snapshot, None), now()) {
                     continue;
                 }
@@ -1099,8 +1190,17 @@ fn collect_at_store_revision(
         }
     }
     if observe {
+        let observed_at = now();
         for saved in facts.saved.iter().cloned() {
             if sources.contains_key(&saved.task_id) {
+                continue;
+            }
+            // `facts.saved` is reloaded only when the store changes, so a row
+            // loaded while in the window can expire later. Skip it before
+            // sampling, or each collection would reopen its files and then
+            // drop the sample again.
+            let completed_at = saved.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
+            if !state::ended_retained(completed_at, observed_at) {
                 continue;
             }
             if let Some((snapshot, reader)) =
@@ -1168,11 +1268,12 @@ fn collect_at_store_revision(
     let mut degraded = false;
     let mut building = false;
     for ctx in contexts {
-        let (snapshot, _) = project_status(&ctx);
+        let snapshot = ctx.build_operator_status_snapshot();
         let Some(root) = snapshot["project_root"].as_str() else {
             continue;
         };
         let mut agents = root_agents.remove(root).unwrap_or_default();
+        agents.extend(ctx.project_folder_agent_ids());
         agents.sort();
         agents.dedup();
         let text_index = readiness(&snapshot["search_index"]);

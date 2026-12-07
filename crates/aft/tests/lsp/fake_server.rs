@@ -629,8 +629,17 @@ pub(crate) fn main() -> io::Result<()> {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
         let freeze_release = std::env::var_os("AFT_FAKE_LSP_FREEZE_AFTER_OPEN");
+        let method_log = std::env::var_os("AFT_FAKE_LSP_METHOD_LOG").map(|path| {
+            std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap()
+        });
         loop {
             let message = read_message(&mut reader);
+            if let (Some(mut log), Ok(Some(ServerMessage::Request { method, .. } | ServerMessage::Notification { method, .. }))) =
+                (method_log.as_ref(), &message)
+            {
+                use std::io::Write;
+                writeln!(log, "{method}").unwrap();
+            }
             let freeze = freeze_release.is_some()
                 && matches!(&message,
                 Ok(Some(ServerMessage::Notification { method, .. })) if method == "textDocument/didOpen");

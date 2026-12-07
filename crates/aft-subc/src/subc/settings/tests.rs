@@ -2,7 +2,7 @@ use super::*;
 use serde::de::DeserializeOwned;
 
 #[test]
-fn settings_declaration_leaves_a_missing_synapse_model_for_review_to_refuse() {
+fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
     use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
 
     let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
@@ -16,10 +16,7 @@ fn settings_declaration_leaves_a_missing_synapse_model_for_review_to_refuse() {
         )
         .unwrap();
     assert!(tuple.effective.pointer("/semantic/model").is_none());
-    assert_eq!(
-        validate_user(&tuple.effective).unwrap_err(),
-        "/semantic/model"
-    );
+    assert!(validate_user(&tuple.effective).is_ok());
 }
 
 macro_rules! golden {
@@ -103,6 +100,36 @@ async fn settings_review_names_invalid_field_without_echoing_values() {
     assert!(response.fields.is_empty());
     assert_eq!(response.refusals[0].paths, ["/formatter_timeout_secs"]);
     assert!(!String::from_utf8_lossy(&reply.body).contains("601"));
+}
+
+#[tokio::test]
+async fn settings_review_accepts_plugin_settings_in_existing_jsonc() {
+    let schema = Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
+    let candidate = ConfigLayerSnapshot::file(
+        "aft",
+        ConfigLayer::User,
+        "/config/aft.jsonc",
+        Some(
+            br#"{
+                // Plugin preferences share this file with the module's settings.
+                "auto_update": false,
+                "pi": {"tool_presentation": "host_default"},
+                "format_on_edit": true,
+            }"#
+            .to_vec(),
+        ),
+    );
+    let request = ConfigReviewRequest::new(0, vec![candidate], None);
+    let reply = review::response(&schema, &frame(FrameType::Request, 8, json!(request)))
+        .await
+        .unwrap()
+        .unwrap();
+    let response: ConfigReviewReply = serde_json::from_slice(&reply.body).unwrap();
+    assert!(response.refusals.is_empty(), "{:?}", response.refusals);
+    assert!(response
+        .fields
+        .iter()
+        .any(|field| field.path == "/format_on_edit"));
 }
 
 #[tokio::test]

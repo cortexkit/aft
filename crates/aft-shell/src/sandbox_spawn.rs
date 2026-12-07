@@ -88,6 +88,10 @@ pub use host::*;
 
 #[cfg(unix)]
 mod build_slots;
+#[cfg(unix)]
+mod native_launch;
+#[cfg(unix)]
+use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
@@ -1677,47 +1681,14 @@ fn resolve_sandbox_spawn_with_mode(
                 },
             )
         };
-        let resolved = crate::pinned_executable::with_task_image(task_bundle_dir, || {
-            let profile = match build_native_profile(ctx, principal, task_bundle_dir, mode) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    return setup_refusal(error);
-                }
-            };
-            let launcher_path = match native_launcher_path(ctx) {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = cleanup_task_temp_dir(&profile.temp_dir);
-                    return setup_refusal(format!("failed to locate the aft executable: {error}"));
-                }
-            };
-            crate::slog_info!(
-            "sandbox profile apply: tier=native task_kind={task_kind:?} writable_roots={} read_deny={}",
-            profile.writable_roots.len(),
-            profile.read_deny.len()
-        );
-            crate::slog_debug!(
-            "sandbox profile paths: tier=native writable_roots={:?} write_deny_nested={:?} read_deny={:?} socket_deny={:?} cache_roots={:?} temp_dir={:?}",
-            profile.writable_roots,
-            profile.write_deny_nested,
-            profile.read_deny,
-            profile.socket_deny,
-            profile.cache_roots,
-            profile.temp_dir
-        );
-            SpawnPlan::Launcher {
-                profile,
-                launcher_path,
-                task_launcher: cfg!(target_os = "linux")
-                    .then(|| crate::pinned_executable::task_executable(task_bundle_dir)),
-            }
-        });
-        match resolved {
-            Ok(plan) => plan,
-            Err(error) => setup_refusal(format!(
-                "failed to retain the startup executable for the task: {error}"
-            )),
-        }
+        native_launch::resolve_native_launch(
+            ctx,
+            principal,
+            task_bundle_dir,
+            task_kind,
+            mode,
+            setup_refusal,
+        )
     }
 
     #[cfg(all(not(unix), not(windows)))]
@@ -1773,6 +1744,7 @@ fn build_native_profile(
     task_bundle_dir: &Path,
     mode: SandboxMode,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::Paths);
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1835,6 +1807,7 @@ fn build_native_profile(
 
     if mode == SandboxMode::Off {
         let temp = create_task_temp_dir(&task_io_dir)?;
+        enter_profile_step(ProfileStep::Body);
         let result = SandboxProfile::build(
             project_roots,
             Vec::new(),
@@ -1878,6 +1851,7 @@ fn build_native_profile(
                 &temp_dir,
             );
         }
+        enter_profile_step(ProfileStep::AccessPolicy);
         let mut policy = ctx.access_policy("").map_err(|response| {
             response.data["message"]
                 .as_str()
@@ -1900,6 +1874,7 @@ fn build_native_profile(
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
+            enter_profile_step(ProfileStep::WorkerPool);
             grant_worker_pool_reads(
                 &home,
                 &project_roots,
@@ -1909,6 +1884,7 @@ fn build_native_profile(
         }
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
+        enter_profile_step(ProfileStep::CheckoutControls);
         let mut control_roots = if jailed {
             project_roots.clone()
         } else {
@@ -1926,6 +1902,7 @@ fn build_native_profile(
         // cannot be created refuses the worker launch. Head shells get an
         // explicit read grant so a canary left by an earlier worker, inside
         // otherwise private storage, never makes a head look jailed.
+        enter_profile_step(ProfileStep::Credentials);
         let canary_dirs = crate::worker_jail_canary::prepare_homes(&home, jailed)?;
         if !jailed {
             policy
@@ -1937,6 +1914,7 @@ fn build_native_profile(
         if jailed {
             install_worker_mktemp(&temp_dir)?;
         }
+        enter_profile_step(ProfileStep::Body);
         for (root, git_policy) in project_roots.iter().zip(&git_policies) {
             #[cfg(target_os = "linux")]
             write_deny_nested.push(root.join(".git"));
@@ -2061,6 +2039,7 @@ fn build_native_profile(
         profile.write_deny.extend(shell_write_deny);
         profile.write_deny_nested = write_deny_nested;
         profile.read_deny.extend(shell_read_deny);
+        enter_profile_step(ProfileStep::Credentials);
         add_credential_floor(&mut profile, &home, &project_roots)?;
         if jailed {
             profile.read_deny.extend(canary_dirs.iter().cloned());
@@ -2105,13 +2084,17 @@ fn build_native_profile(
             profile.writable_files = jail.files;
         }
         protect_worker_credential_services(&mut profile, &home)?;
+        enter_profile_step(ProfileStep::Canonicalize);
         profile = profile
             .canonicalize_for_launch()
             .map_err(|error| error.to_string())?;
         refuse_store_overlap(&profile, &session_store, &task_io_dir)?;
 
         #[cfg(target_os = "linux")]
-        let profile = launcher_image::finish_linux_profile(profile, &home, &git_policies)?;
+        let profile = {
+            enter_profile_step(ProfileStep::Backend);
+            launcher_image::finish_linux_profile(profile, &home, &git_policies)?
+        };
         verify_worker_gh_fence(&profile)?;
 
         Ok(profile)
@@ -2189,6 +2172,7 @@ fn build_relaxed_profile(
     task_io: &Path,
     temp: &Path,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::AccessPolicy);
     let mut policy = ctx
         .access_policy("")
         .map_err(|error| error.data.to_string())?;
@@ -2248,6 +2232,7 @@ fn build_relaxed_profile(
         .extend([temp.to_path_buf(), task_io.to_path_buf()]);
     #[cfg(target_os = "macos")]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         grant_worker_pool_reads(home, roots, &mut stores, &mut write_deny);
     }
     // Select grants against the complete credential and store floors before
@@ -2262,6 +2247,7 @@ fn build_relaxed_profile(
         build_slots::add_build_slot_reads(&slots, &mut stores, &mut write_deny);
         policy.private_stores = stores.clone();
     }
+    enter_profile_step(ProfileStep::CheckoutControls);
     let write_grants = policy.shell_grants(crate::access_policy::AccessOperation::Write);
     let mut control_roots = roots.to_vec();
     control_roots.extend(write_grants.iter().cloned());
@@ -2275,6 +2261,7 @@ fn build_relaxed_profile(
     writable.extend(linked_git_grants(git_policies));
     #[cfg(target_os = "macos")]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         let targets = worker_target_roots(home, roots, &policy, &worker_cargo_configs(home, roots));
         stores.read_allow.extend(targets.iter().cloned());
         writable.extend(targets);
@@ -2282,6 +2269,7 @@ fn build_relaxed_profile(
     let files = linked_git_file_grants(git_policies);
     stores.write_allow.extend(writable.iter().cloned());
     stores.write_allow.extend(files.iter().cloned());
+    enter_profile_step(ProfileStep::CheckoutControls);
     let mut checkout_denies = vec![home.join("Work")];
     for (root, git) in control_roots.iter().zip(&control_git_policies) {
         write_deny.extend(checkout_control_denies(root, git)?);
@@ -2306,6 +2294,7 @@ fn build_relaxed_profile(
             }
         }
     }
+    enter_profile_step(ProfileStep::Body);
     let storage = ctx.storage_dir();
     for path in [
         crate::pinned_executable::shims_dir(&storage),
@@ -2333,6 +2322,7 @@ fn build_relaxed_profile(
     // The worker jail's gh-shim fence, as in the strict builder. Relaxed Linux
     // grants all of `/` and enforces no deny, so there the fence is reported
     // as unenforced instead; macOS relaxed enforces explicit denies.
+    enter_profile_step(ProfileStep::Credentials);
     let jailed = worker_jail_active();
     let mut worker_gh_fence = None;
     if jailed && cfg!(target_os = "linux") {
@@ -2375,6 +2365,7 @@ fn build_relaxed_profile(
     };
     add_credential_floor(&mut profile, home, roots)?;
     protect_worker_credential_services(&mut profile, home)?;
+    enter_profile_step(ProfileStep::Canonicalize);
     profile
         .canonicalize_for_launch()
         .map_err(|error| error.to_string())
@@ -5493,13 +5484,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
         let duplicate = unsafe { libc::dup(readable_fd.as_raw_fd()) };
         if duplicate < 0 {
             let error = std::io::Error::last_os_error();
+            let parent = parent.display();
             return Err(std::io::Error::new(
                 error.kind(),
-                format!(
-                    "failed to duplicate directory fd for {}: {}",
-                    parent.display(),
-                    error
-                ),
+                format!("failed to duplicate directory fd for {parent}: {error}"),
             ));
         }
         let directory = unsafe { libc::fdopendir(duplicate) };
@@ -5530,7 +5518,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
                         format!("failed while enumerating {}: {error}", parent.display()),
                     ));
                 }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                // Like std, use a byte offset because readdir entries may be unaligned.
+                let offset = std::mem::offset_of!(libc::dirent, d_name);
+                let name = unsafe { CStr::from_ptr(entry.cast::<u8>().add(offset).cast()) };
+                let name = name.to_bytes();
                 if name == b"." || name == b".." {
                     continue;
                 }

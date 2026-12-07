@@ -58,10 +58,12 @@ impl Corpus<'_> {
             semantic.served = true;
             return semantic;
         }
-        let vector = match embed_query_for_dimension(prose, ctx, Some(index.dimension())) {
-            Ok(vector) => vector,
-            Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
-        };
+        let pin = index.fingerprint().and_then(|fp| fp.synapse_default_pin());
+        let vector =
+            match embed_query_for_dimension(prose, ctx, Some(index.dimension()), pin.as_ref()) {
+                Ok(vector) => vector,
+                Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
+            };
         let mut results = index.search_filtered(
             &vector,
             SEMANTIC_ENUMERATION_LIMIT.saturating_add(1),
@@ -173,7 +175,9 @@ pub(super) fn handle(
     }
     // A bounded, ignore-aware walk reads the project's files into an
     // in-memory index; nothing is saved to the other project's storage.
-    let checked = external_disk_check::collect_bounded_corpus(root);
+    let checked = external_disk_check::collect_bounded_corpus(root, |path| {
+        super::folder_scope::can_read_external_member(req, ctx, path)
+    });
     let generation = GenerationToken::new_with_str(&format!(
         "external:walk:{}",
         checked.applied_digest.as_deref().unwrap_or("empty"),

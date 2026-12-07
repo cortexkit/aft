@@ -1,11 +1,15 @@
 //! Install the optional daemon services declared by lower layers before serving routes.
 
-/// Install the tool callbacks shared by standalone and attached startup. The
-/// edit reporter only captures details while a daemon display scope is active.
+/// Install the tool callbacks shared by standalone mode and by AFT running as a
+/// daemon module. A reporter records details only for the current tool call
+/// tracked for display.
 #[doc(hidden)]
 pub fn register_tool_callbacks() {
     crate::commands::edit_match::register_edit_no_match_reporter(
         super::rich_ui::display::edit_no_match,
+    );
+    crate::commands::register_file_page_failure_reporter(
+        super::rich_ui::display::file_page_failure,
     );
 }
 
@@ -135,13 +139,18 @@ mod tests {
             std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/main.rs"),
         )
         .expect("read facade main source");
-        let main = source.split_once("fn main() {").unwrap().1;
+        // `main` and `run_entry` answer help, version, manifest and doctor,
+        // none of which opens storage; `run` is where startup begins.
+        let main = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {")
+            .unwrap()
+            .1;
         let registration = main
             .find("aft::reader_floor::register_cache_hooks();")
             .unwrap();
         for entry in [
-            "if aft::gh_shim::is_shim_invocation_from_env()",
-            "parse_subc_arg(std::env::args_os()",
+            "aft::gh_shim::run_from_env()",
+            "aft::subc::AdoptedRegistration::adopt()",
             "cli::index::run(args)",
             "Config::default()",
         ] {

@@ -62,6 +62,11 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
     if size(&body) <= limit {
         return Some(body);
     }
+    // A write preview is only accurate if kept whole. Omit it before cutting
+    // any of the existing file details so the page can fall back to input code.
+    if body.as_object_mut()?.remove("savedText").is_some() && size(&body) <= limit {
+        return Some(body);
+    }
     let mut omitted_bytes = body["omittedBytes"].as_u64().unwrap_or(0) as usize;
     let mut omitted_items = body["omittedItems"].as_u64().unwrap_or(0) as usize;
     body["truncated"] = json!(true);
@@ -92,6 +97,25 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
         }
         body["omittedBytes"] = json!(omitted_bytes);
         while size(&body) > limit {
+            if let Some(failure) = body
+                .get_mut("patchFailures")
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+            {
+                omitted_items += 1;
+                omitted_bytes += failure["path"].as_str()?.len();
+                omitted_bytes += failure["hunks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|hunk| hunk["lines"].as_array().into_iter().flatten())
+                    .filter_map(|line| line["text"].as_str())
+                    .map(str::len)
+                    .sum::<usize>();
+                body["omittedItems"] = json!(omitted_items);
+                body["omittedBytes"] = json!(omitted_bytes);
+                continue;
+            }
             let file = body["files"].as_array_mut()?.pop()?;
             if let Some(diff) = file.get("diff").and_then(Value::as_str) {
                 omitted_bytes += diff.len();
@@ -219,5 +243,24 @@ mod tests {
         assert_eq!(smaller["omittedItems"], 1);
         assert_eq!(smaller["omittedBytes"], 4);
         assert!(size(&smaller) <= 150);
+    }
+
+    #[test]
+    fn files_cut_keeps_the_total_when_patch_failure_details_are_omitted() {
+        let body = json!({
+            "schema":"aft/files-detail/1", "revision":1, "files":[],
+            "patchFailureCount":2,
+            "patchFailures":[{"path":"one.txt","kind":"expected_lines"},
+                {"path":"two.txt","hunks":[{"lines":[{"text":"x".repeat(1000)}]}]}],
+        });
+        let cut = cut_detail(body, 300).unwrap();
+        assert_eq!(cut["patchFailureCount"], 2);
+        assert_eq!(
+            cut["patchFailures"],
+            json!([{"path":"one.txt","kind":"expected_lines"}])
+        );
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["omittedItems"], 1);
+        assert_eq!(cut["omittedBytes"], 1007);
     }
 }

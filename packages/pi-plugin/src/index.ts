@@ -19,7 +19,6 @@
  *   - aft_search     Unified lexical/semantic search
  *   - aft_callgraph   Call-graph navigation (callers, call_tree, impact, trace_to, trace_to_symbol, trace_data)
  *   - aft_conflicts  One-call merge conflict inspection
- *   - aft_import     Language-aware import add/remove/organize
  *   - aft_safety     Per-file undo, checkpoints, restore
  *   - aft_delete     Delete file with backup
  *   - aft_move       Move/rename file
@@ -207,11 +206,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.69.0";
+const ANNOUNCEMENT_VERSION = "0.71.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Nix files get outline, search and inspect support, and can be formatted with nixfmt on edit.",
-  "GitHub command checking for agent shells is now off by default; set github.shim to true to keep it.",
-  "Indexes no longer keep a free-disk reserve: if the disk fills, index writes pause and AFT retries on its own.",
+  "Large repositories switch back to an earlier branch without rebuilding their call graph.",
+  "The rarely used `aft_import` tool is gone, so every chat's prompt is smaller. Agents edit imports with `edit`.",
+  "On macOS and Windows, shell deny rules match program names in any letter case.",
 ];
 
 /**

@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
 
-use super::{transport, LspError};
+use super::{initialize_cancellation::InitializeCancellation, transport, LspError};
 
 pub(crate) const STDIN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct WriteJob {
     payload: String,
-    done: Sender<io::Result<u64>>,
+    done: Sender<Result<u64, LspError>>,
+    startup: Option<Arc<InitializeCancellation>>,
 }
 
 #[derive(Clone)]
@@ -43,14 +44,19 @@ impl LspWriter {
                 while let Ok(job) = rx.recv() {
                     let result = worker_raw
                         .lock()
-                        .map_err(|_| io::Error::other("writer lock poisoned"))
+                        .map_err(|_| LspError::Io(io::Error::other("writer lock poisoned")))
                         .and_then(|mut writer| {
+                            // Check at dispatch, not at enqueue: a frame waiting in
+                            // the writer queue must not start after cancellation.
+                            if job.startup.as_ref().is_some_and(|s| s.deadline().is_some()) {
+                                return Err(LspError::ProjectClosed);
+                            }
                             // Order actual FIFO dispatch, not time spent waiting
                             // in the writer queue. Only successful sends expose
                             // this fence to the synchronized document store.
                             let sent_order = worker_order.fetch_add(1, Ordering::SeqCst) + 1;
-                            transport::write_message(&mut *writer, &job.payload)
-                                .map(|()| sent_order)
+                            transport::write_message(&mut *writer, &job.payload)?;
+                            Ok(sent_order)
                         });
                     let _ = job.done.try_send(result);
                 }
@@ -95,6 +101,14 @@ impl LspWriter {
     }
 
     pub(crate) fn send_ordered(&self, payload: String) -> Result<u64, LspError> {
+        self.send_startup(payload, None)
+    }
+
+    pub(super) fn send_startup(
+        &self,
+        payload: String,
+        startup: Option<Arc<InitializeCancellation>>,
+    ) -> Result<u64, LspError> {
         if self.is_unresponsive() {
             return Err(LspError::ServerNotReady("server not responding".into()));
         }
@@ -103,7 +117,14 @@ impl LspWriter {
         let (done, rx) = bounded(1);
         if self
             .tx
-            .send_deadline(WriteJob { payload, done }, deadline)
+            .send_deadline(
+                WriteJob {
+                    payload,
+                    done,
+                    startup,
+                },
+                deadline,
+            )
             .is_err()
         {
             self.mark_unresponsive_if_silent(observed);
@@ -112,7 +133,7 @@ impl LspWriter {
             ));
         }
         match rx.recv_deadline(deadline) {
-            Ok(result) => result.map_err(Into::into),
+            Ok(result) => result,
             Err(_) => {
                 self.mark_unresponsive_if_silent(observed);
                 Err(LspError::Timeout(
@@ -126,7 +147,15 @@ impl LspWriter {
     /// could strand the reader or extend an already-expired request deadline.
     pub(crate) fn send_best_effort(&self, payload: String) {
         let (done, _) = bounded(1);
-        if self.tx.try_send(WriteJob { payload, done }).is_err() {
+        if self
+            .tx
+            .try_send(WriteJob {
+                payload,
+                done,
+                startup: None,
+            })
+            .is_err()
+        {
             self.mark_unresponsive_if_silent(self.received_count());
         }
     }
@@ -137,7 +166,14 @@ impl LspWriter {
         let (done, _) = bounded(1);
         if self
             .tx
-            .send_timeout(WriteJob { payload, done }, STDIN_WRITE_TIMEOUT)
+            .send_timeout(
+                WriteJob {
+                    payload,
+                    done,
+                    startup: None,
+                },
+                STDIN_WRITE_TIMEOUT,
+            )
             .is_err()
         {
             self.mark_unresponsive_if_silent(self.received_count());
@@ -154,7 +190,11 @@ impl LspWriter {
     pub(crate) fn try_enqueue(&self, payload: String) -> Result<(), String> {
         let (done, _) = bounded(1);
         self.tx
-            .try_send(WriteJob { payload, done })
+            .try_send(WriteJob {
+                payload,
+                done,
+                startup: None,
+            })
             .map_err(|error| error.into_inner().payload)
     }
 

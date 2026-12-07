@@ -1075,9 +1075,6 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
         "apply_patch" => aft::commands::apply_patch::handle_apply_patch(&req, ctx),
         "delete_file" => aft::commands::delete_file::handle_delete_file(&req, ctx),
         "move_file" => aft::commands::move_file::handle_move_file(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "glob" => aft::commands::glob::handle_glob(&req, ctx),
         "grep" => aft::commands::grep::handle_grep(&req, ctx),
         "outline" => aft::commands::outline::handle_outline(&req, ctx),
@@ -2510,84 +2507,49 @@ fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() 
 
 #[test]
 fn subc_bridge_discovered_status_line_publishes_over_consumer_connection() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_discovered_status_line_publishes_over_consumer_connection",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_without_discovered_status_line_surface_emits_no_status_requests() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_without_discovered_status_line_surface_emits_no_status_requests",
-        Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
         drive_without_discovered_status_line_surface_daemon,
-        |_, _, _| {},
     );
-}
-
-fn fleet_consumer_env() -> Vec<EnvVarGuard> {
-    vec![
-        set_test_env("SUBC_MODULE_ID", "aft"),
-        set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-    ]
 }
 
 #[test]
 fn subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_live_holder_without_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_recent_reader_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_returns_when_the_reader_goes_stale() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_returns_when_the_reader_goes_stale",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_reader_goes_stale_daemon,
-        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
-    run_subc_bridge_test_with_env(
+    run_status_consumer_bridge_test(
         "subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text",
-        Duration::from_secs(30),
-        fleet_consumer_env,
         drive_busy_status_counts_daemon,
-        |_, _, _| {},
     );
 }
 
@@ -8691,96 +8653,6 @@ async fn drive_discovered_status_line_surface_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-/// A fleet status holder (`prefrontal`) played by the test. It answers the
-/// module's consumer connection: catalog discovery, the status route bind, and
-/// each `status.publish` with an ack whose `last_read_at_ms` says how recently
-/// something read this project's fleet line.
-struct FakeStatusHolder {
-    consumer_stream: tokio::net::TcpStream,
-    revision: u64,
-    scope: String,
-}
-
-impl FakeStatusHolder {
-    async fn accept(
-        listener: &TcpListener,
-        key: &[u8],
-        daemon_id: &[u8; subc_transport::DAEMON_ID_LEN],
-        root: &std::path::Path,
-    ) -> Self {
-        let (mut consumer_stream, catalog) = accept_status_consumer(listener, key, daemon_id).await;
-        assert_eq!(frame_operation(&catalog).as_deref(), Some("catalog.list"));
-        reply_to(&mut consumer_stream, &catalog, holder_catalog()).await;
-        let route_open = read_raw_inventory_frame(&mut consumer_stream, "route.open").await;
-        let route_open_body: Value =
-            serde_json::from_slice(&route_open.body).expect("route.open request body");
-        assert_eq!(route_open_body["op"], "route.open");
-        assert_eq!(
-            route_open_body["target"],
-            json!({ "kind": "management_surface", "module_id": "prefrontal" })
-        );
-        assert_eq!(
-            route_open_body["identity"],
-            json!({ "harness": "opencode", "session": "session-1" })
-        );
-        reply_to(
-            &mut consumer_stream,
-            &route_open,
-            json!({ "op": "route.open", "route_channel": 42, "route_epoch": 7 }),
-        )
-        .await;
-        Self {
-            consumer_stream,
-            revision: 0,
-            scope: format!("project:{}", root.to_string_lossy()),
-        }
-    }
-
-    /// Acknowledge the module's next publish. `read_ago_ms` is how long before
-    /// now the holder last served a `status.line` read of the scope; `None` is
-    /// a scope nothing has read.
-    async fn ack_next_publish(&mut self, read_ago_ms: Option<u64>) {
-        // The module re-reads the catalog on its cadence while the route is up;
-        // keep advertising the holder until the publish arrives.
-        let publish = loop {
-            let frame = read_raw_inventory_frame(&mut self.consumer_stream, "status.publish").await;
-            if frame_operation(&frame).as_deref() == Some("catalog.list") {
-                reply_to(&mut self.consumer_stream, &frame, holder_catalog()).await;
-                continue;
-            }
-            break frame;
-        };
-        let publish_body: Value =
-            serde_json::from_slice(&publish.body).expect("status.publish request body");
-        assert_eq!(publish_body["method"], "status.publish");
-        // The publish names its project scope; management route identity no longer does.
-        assert_eq!(publish_body["params"]["scope"], self.scope);
-        self.revision += 1;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_millis() as u64;
-        let last_read_at_ms = read_ago_ms.map(|ago| now_ms - ago);
-        reply_to(
-            &mut self.consumer_stream,
-            &publish,
-            json!({ "result": {
-                "epoch": 7,
-                "accepted_revision": self.revision,
-                "last_read_at_ms": last_read_at_ms,
-            } }),
-        )
-        .await;
-        // Discovery runs serially after publish completion. Seeing its next
-        // catalog request proves the module recorded the ack; a sleep after
-        // writing the reply cannot establish that on a busy runner.
-        let catalog =
-            read_raw_inventory_frame(&mut self.consumer_stream, "catalog after ack").await;
-        assert_eq!(frame_operation(&catalog).as_deref(), Some("catalog.list"));
-        reply_to(&mut self.consumer_stream, &catalog, holder_catalog()).await;
-    }
-}
-
 fn holder_catalog() -> Value {
     json!({
         "op": "catalog.list",
@@ -8942,65 +8814,6 @@ fn assert_no_bar(text: &str, context: &str) {
         !text.contains("[AFT "),
         "{context}: agent text must not carry the AFT bar: {text:?}"
     );
-}
-
-/// The holder's publish cadence is 2.5 s per scope; a later publish (and so a
-/// fresh ack) only happens once that has passed since the previous one.
-const PAST_PUBLISH_CADENCE: Duration = Duration::from_millis(2_700);
-
-async fn drive_live_holder_without_reader_daemon(input: FakeDaemonInput) {
-    let mut stream = open_status_bar_module(&input).await;
-    assert_eventual_bar(&mut stream, 80_000, 21, "before any holder route").await;
-
-    let mut holder =
-        FakeStatusHolder::accept(&input.listener, &input.key, &input.daemon_id, &input.root1).await;
-    holder.ack_next_publish(None).await;
-
-    // The route to the holder is live, but nothing reads the scope.
-    assert_eventual_bar(
-        &mut stream,
-        81_000,
-        22,
-        "live holder route without a reader",
-    )
-    .await;
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_recent_reader_daemon(input: FakeDaemonInput) {
-    let mut stream = open_status_bar_module(&input).await;
-    assert_eventual_bar(&mut stream, 80_000, 21, "before any holder route").await;
-
-    let mut holder =
-        FakeStatusHolder::accept(&input.listener, &input.key, &input.daemon_id, &input.root1).await;
-    holder.ack_next_publish(Some(1_000)).await;
-
-    let text = agent_text_after_counts(&mut stream, 81, 22).await;
-    assert_no_bar(&text, "a reader read the scope 1 s before the ack");
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_reader_goes_stale_daemon(input: FakeDaemonInput) {
-    let mut stream = open_status_bar_module(&input).await;
-    let started = Instant::now();
-    assert_eventual_bar(&mut stream, 80_000, 21, "before any holder route").await;
-
-    let mut holder =
-        FakeStatusHolder::accept(&input.listener, &input.key, &input.daemon_id, &input.root1).await;
-    holder.ack_next_publish(Some(1_000)).await;
-    let text = agent_text_after_counts(&mut stream, 81, 22).await;
-    assert_no_bar(&text, "fresh reader");
-
-    // The reader stops. The next publish's ack reports the last read as older
-    // than the 10 s window; that call itself was decided on the previous ack.
-    tokio::time::sleep(PAST_PUBLISH_CADENCE.saturating_sub(started.elapsed())).await;
-    let text = agent_text_after_counts(&mut stream, 82, 22).await;
-    assert_no_bar(&text, "decided on the last fresh ack");
-    holder.ack_next_publish(Some(15_000)).await;
-
-    // Counts are unchanged since the hidden bar, yet the agent never saw D22.
-    assert_eventual_bar(&mut stream, 83_000, 22, "reader stale past the window").await;
-    send_connection_goodbye(&mut stream).await;
 }
 
 async fn drive_busy_status_counts_daemon(input: FakeDaemonInput) {
@@ -13097,9 +12910,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
             "shells.list",
             "shells.watch",
             "shells.output",
-            "commands.describe",
-            "commands.preview",
-            "commands.run",
         ])
     );
     let schema_count = serde_json::from_str::<serde_json::Map<String, Value>>(include_str!(
@@ -13947,18 +13757,6 @@ async fn drive_manifest_reachability_daemon(input: FakeDaemonInput) {
         json!({ "filePath": "move-source.txt", "destination": "moved/move-target.txt" }),
     )
     .await;
-    expect_manifest_tool_success(
-        &mut stream,
-        304,
-        "import",
-        json!({
-            "op": "add",
-            "filePath": root1.join("src/import-target.ts").to_string_lossy(),
-            "module": "node:path",
-            "names": ["join"],
-        }),
-    )
-    .await;
     expect_manifest_tool_success(&mut stream, 305, "safety", json!({ "op": "list" })).await;
 
     send_connection_goodbye(&mut stream).await;
@@ -13976,8 +13774,6 @@ fn prepare_manifest_reachability_fixture(root: &std::path::Path) {
         "pub fn caller() { callee(); }\npub fn callee() {}\n",
     )
     .expect("write callgraph fixture");
-    std::fs::write(root.join("src/import-target.ts"), "const value = 1;\n")
-        .expect("write import fixture");
     std::fs::write(root.join("patch-target.txt"), "old\n").expect("write patch fixture");
     std::fs::write(root.join("delete-target.txt"), "delete me\n").expect("write delete fixture");
     std::fs::write(root.join("move-source.txt"), "move me\n").expect("write move fixture");

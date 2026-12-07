@@ -87,6 +87,8 @@ fn log_release(root: &std::path::Path, bytes: u64, reason: Release, why: &str) {
 /// [`EngineKeeper`]. Dereferences to the engine's lock.
 pub(super) struct EngineSlot {
     engine: Mutex<Option<GraphEngine>>,
+    #[cfg(any(test, feature = "test-support"))]
+    keeper_access: parking_lot::RwLock<()>,
     /// The checkout's root, for the log line when an engine goes.
     root: PathBuf,
     /// When the checkout last recorded an edit, or a refresh applied
@@ -157,6 +159,10 @@ impl EngineSlot {
     }
 
     fn release_with(&self, reason: Release, why: &str, after_unlock: impl FnOnce()) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let Some(keeper_access) = self.keeper_access.try_read() else {
+            return false;
+        };
         let mut engine = match self.engine.try_lock() {
             Ok(engine) => engine,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -170,6 +176,8 @@ impl EngineSlot {
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
         self.memory_epoch.fetch_add(1, Ordering::AcqRel);
         drop(engine);
+        #[cfg(any(test, feature = "test-support"))]
+        drop(keeper_access);
         after_unlock();
         drop(released);
         log_release(&self.root, bytes, reason, why);
@@ -184,11 +192,31 @@ impl EngineSlot {
     /// Whether the slot holds an engine, and whether a refresh holds the
     /// slot now (it is counted as holding one then).
     fn held(&self) -> (bool, bool) {
+        #[cfg(any(test, feature = "test-support"))]
+        let Some(_keeper_access) = self.keeper_access.try_read() else {
+            return (true, true);
+        };
         match self.engine.try_lock() {
             Ok(engine) => (engine.is_some(), false),
             Err(TryLockError::Poisoned(poisoned)) => (poisoned.into_inner().is_some(), false),
             Err(TryLockError::WouldBlock) => (true, true),
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::Checkout {
+    /// Wait for any in-flight keeper access to the slot, then make idle and
+    /// budget scans skip it until the guard is dropped. Refresh is unaffected.
+    #[doc(hidden)]
+    pub fn hold_engine_keeper_for_test(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.engine.keeper_access.write()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_engine_lock_for_test<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _slot = self.engine.lock().expect("no panics while holding it");
+        run()
     }
 }
 
@@ -267,6 +295,8 @@ impl EngineKeeper {
     pub(super) fn slot(&self, root: PathBuf, memory_epoch: Arc<AtomicU64>) -> Arc<EngineSlot> {
         let slot = Arc::new(EngineSlot {
             engine: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            keeper_access: parking_lot::RwLock::new(()),
             root,
             used_ms: AtomicU64::new(self.now_ms()),
             bytes: AtomicU64::new(0),

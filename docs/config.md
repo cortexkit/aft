@@ -349,7 +349,7 @@ Omit an optional setting instead of using `null`.
   // Tools that are NOT registered. Every other AFT tool is registered:
   // read, write, edit, apply_patch, grep, glob, bash (plus the independent
   // bash_status/bash_watch/bash_write/bash_kill companions), aft_outline,
-  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_import, aft_safety,
+  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_safety,
   // aft_conflicts, aft_delete, aft_move, ast_grep_search, ast_grep_replace.
   // Absent from the user config => ["aft_move", "aft_delete"]. An explicit list
   // replaces that default: [] enables both, ["aft_search"] disables only search.
@@ -367,7 +367,7 @@ Omit an optional setting instead of using `null`.
     // Trigram index for indexed grep/glob and the lexical aft_search lane.
     // With false, no text index is built, and grep and glob walk the folder.
     "trigram": true,
-    // Semantic index for the semantic aft_search lane. The local default backend
+    // Semantic index for the semantic aft_search lane. The standalone backend
     // may download an ONNX runtime and model and use CPU.
     "semantic": true,
     // Persisted call-graph store for aft_callgraph and enrichment.
@@ -377,11 +377,10 @@ Omit an optional setting instead of using `null`.
   // When project_root is exactly $HOME, every index is force-disabled because the
   // home directory is not treated as a project root.
 
-  // Optional embedding-backend configuration for aft_search. Omit this block to use
-  // the local fastembed default. Four backends are supported: "fastembed" (default,
-  // local ONNX), "openai_compatible" (any /v1/embeddings endpoint — OpenAI, Together,
-  // Voyage, vLLM, LM Studio, etc.), "ollama" (self-hosted at /api/embeddings), and
-  // "synapse" (CortexKit Synapse).
+  // Optional embedding-backend configuration for aft_search. If "backend" is omitted,
+  // AFT uses Local AI Engine ("synapse") under CortexKit and "fastembed" (local ONNX)
+  // in standalone mode. Other providers are "openai_compatible" (any /v1/embeddings
+  // endpoint) and "ollama" (self-hosted at /api/embeddings).
   //
   // USER-only fields: "backend", "base_url", "api_key_env" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
@@ -394,7 +393,7 @@ Omit an optional setting instead of using `null`.
   // "api_key_env" does NOT trigger a rebuild.
   "semantic": {
     "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama" | "synapse"
-    "model": "all-MiniLM-L6-v2",       // model id understood by the backend
+    "model": "all-MiniLM-L6-v2",       // model id; omit for Synapse's default embedding model
     "query_instruction": "auto",        // QUERY-only: "auto" (default), "off", or literal task text.
                                          // Auto applies Qwen3-Embedding's model-card retrieval task;
                                          // fastembed and other model families remain bare. This does not
@@ -691,16 +690,16 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
 
 ## Search reranking
 
-`search.rerank` lets a cross-encoder reorder the head of `aft_search` results. It is off by default.
+`search.rerank` lets a model reorder the top `aft_search` results. It defaults to Local AI Engine (`synapse`) under CortexKit and `off` in standalone mode.
 
 ```jsonc
 {
   "search": {
     "rerank": {
-      "backend": "off",          // "off" (default) | "onnx" | "remote" | "synapse"
+      "backend": "off",          // "off" | "onnx" | "remote" | "synapse"
       // "model": "...",           // onnx: bge-reranker-base (default), bge-reranker-v2-m3,
                                   //   jina-reranker-v1-turbo or gte-reranker-modernbert-base.
-                                  // remote and synapse: required; the model the service serves.
+                                  // remote: required; synapse: omit for its default reranking model.
       // "endpoint": "https://host/v1",   // remote only: base URL; AFT appends /rerank
       // "api_key_env": "RERANK_API_KEY",  // remote only: env var holding the key (not the key)
       "top_n": 20,                // results reranked per search (default 20, at most 200; the
@@ -722,7 +721,7 @@ What gets reranked:
 
 Backends:
 
-- **`synapse`** runs the model in CortexKit Synapse. It needs AFT running under the CortexKit daemon with Synapse registered; outside it the backend reports itself unavailable and searches keep the fused order. `model` names the Synapse rerank model.
+- **`synapse`** runs the model in CortexKit Synapse. It needs AFT running under the CortexKit daemon with Synapse registered; otherwise the backend reports itself unavailable and searches keep their original result order. Set `model` to override Synapse's default reranking model. AFT estimates tokens at 2.5 bytes per token and shortens candidate bodies to a common byte limit when needed to fit Synapse's 8,192-token call budget. The budget includes the query and three special tokens for each candidate. AFT keeps each candidate's path and name lines whole. If the query and those lines alone exceed the budget, AFT skips reranking without calling Synapse.
 - **`onnx`** runs a pinned model locally through ONNX Runtime. The model is downloaded and hash-checked in the background on first use (about 0.15 to 2.3 GB depending on the model), and searches are not reranked until it is loaded. It is CPU-heavy: about 2 s and several CPU-seconds per reranked search on a laptop, more when the machine is busy, so it suits idle machines. With the default `timeout_ms` a busy CPU often skips instead of reranking.
 - **`remote`** calls a Cohere-style `POST <endpoint>/rerank` (`model`, `query`, `documents`, `top_n` in; `results[{index, relevance_score}]` out, scores in [0, 1]). This works with OpenRouter, Voyage, Cohere and other compatible services, and with a Hugging Face TEI server when the endpoint carries the `tei+` prefix (`tei+http://host:8080`). At most 20 candidates are sent per search. Redirects are refused, and errors never include the key or response bodies.
 

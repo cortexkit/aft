@@ -195,11 +195,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.69.0";
+const ANNOUNCEMENT_VERSION = "0.71.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Nix files get outline, search and inspect support, and can be formatted with nixfmt on edit.",
-  "GitHub command checking for agent shells is now off by default; set github.shim to true to keep it.",
-  "Indexes no longer keep a free-disk reserve: if the disk fills, index writes pause and AFT retries on its own.",
+  "Large repositories switch back to an earlier branch without rebuilding their call graph.",
+  "The rarely used `aft_import` tool is gone, so every chat's prompt is smaller. Agents edit imports with `edit`.",
+  "On macOS and Windows, shell deny rules match program names in any letter case.",
 ];
 
 /**
@@ -225,7 +225,6 @@ const ANNOUNCEMENT_FOOTER = "Join us on Discord: https://discord.gg/DSa65w8wuf";
  * - File ops: aft_delete, aft_move
  * - Reading: aft_outline
  * - Safety: aft_safety
- * - Imports: aft_import
  * - Navigation: aft_callgraph
  */
 // OpenCode currently calls this function more than once per process when a

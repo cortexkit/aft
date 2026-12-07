@@ -604,6 +604,7 @@ where
     let app = ctx.app();
     let db = app.db();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
+    let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
         .with_config_reload_signal(ctx.config_live().signal());
     let shared_gitignore = ctx.shared_gitignore();
@@ -632,6 +633,13 @@ where
                                     .map(|_| ())
                                     .map_err(|error| format!("watcher init failed: {error}")),
                             );
+                        }
+                        if result.is_ok() {
+                            // The backend cannot report edits made before its
+                            // shared config directory watch attached.
+                            if let Some(check) = check_config_on_attach {
+                                check();
+                            }
                         }
                         result
                     };
@@ -1933,6 +1941,20 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
             std::fs::write(folder.join(format!("file{file}.json")), "{}").unwrap();
         }
     }
+    // Keep an unrelated checkout registered throughout the warning pass.
+    let other = tempfile::tempdir().unwrap();
+    let side = other.path().join("side");
+    std::fs::create_dir(&side).unwrap();
+    let other_checkout = crate::data_layer::runtime::DataCheckout::open_planes(
+        &crate::path_identity::canonicalize_normalized(&side),
+        &other.path().join("store"),
+        None,
+        crate::data_layer::checkout::Planes {
+            text: false,
+            callgraph: false,
+        },
+    )
+    .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut calls = Vec::new();
     ConfigureWarningWork {
@@ -1954,9 +1976,13 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
         });
     });
     assert!(rx.try_recv().is_ok(), "the warning pass must publish");
-    // The streaming pass interleaves Biome discovery with the walk. Root
-    // lookups also include walk setup, which is independent of file count.
-    calls.retain(|path| path != &root);
+    assert!(
+        calls.iter().any(|path| path == other_checkout.root()),
+        "the inventory lookup must exercise an unrelated checkout root"
+    );
+    // Inventory lookup probes other checkout roots on this thread. Count
+    // only this project's descendants, excluding the root used for walk setup.
+    calls.retain(|path| path.starts_with(&root) && path != &root);
     calls.sort();
     assert_eq!(
         calls,
@@ -2921,10 +2947,13 @@ fn handle_configure_inner(
     let config_diagnostics = if recovery {
         crate::config_resolve::ResolveDiagnostics::default()
     } else {
-        crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+        use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+        let connection = ctx.app().subc_connection_file();
+        resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             Some(&harness),
             &mut next_config,
+            ConfigMode::from_daemon_connection(connection.as_deref()),
         )
     };
     let config_dropped_keys = config_diagnostics.dropped;
@@ -5299,7 +5328,7 @@ mod tests {
             create_task_layout, read_task, write_task, PersistedTask,
         };
 
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let project = tempfile::tempdir().unwrap();
@@ -5926,6 +5955,12 @@ mod tests {
         std::fs::write(path, doc).unwrap();
     }
 
+    fn isolated_data_home_fixture(name: &str) -> Option<PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            command.env("XDG_DATA_HOME", dir.join("xdg-data"));
+        })
+    }
+
     #[test]
     fn configure_registers_effective_hashline_and_reports_edit_slot_downgrade() {
         let project = tempfile::tempdir().unwrap();
@@ -6428,19 +6463,15 @@ mod tests {
 
     #[test]
     fn configure_without_storage_dir_defaults_to_shared_storage_root() {
-        let _env_guard = home_env_mutex();
+        let Some(temp) = isolated_data_home_fixture(concat!(
+            module_path!(),
+            "::configure_without_storage_dir_defaults_to_shared_storage_root"
+        )) else {
+            return;
+        };
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let _aft_cache_dir = EnvVarGuard::remove("AFT_CACHE_DIR");
-        let temp = tempfile::tempdir().unwrap();
-        let sandboxed_data_home = temp.path().join("xdg-data");
-        let _xdg_data_home = EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            sandboxed_data_home
-                .to_str()
-                .expect("temporary path is UTF-8"),
-        );
-        init_git_fixture(temp.path());
+        init_git_fixture(&temp);
 
         // Test contexts normally seed a private per-App store. This fixture
         // deliberately exercises the shared default under its temporary XDG
@@ -6454,7 +6485,7 @@ mod tests {
             },
         );
         let req = configure_request_with_params(json!({
-            "project_root": temp.path(),
+            "project_root": temp,
             "harness": "opencode",
             "config": [user_tier(json!({
                 "indexes": { "trigram": false, "semantic": false, "callgraph": false }
@@ -6470,7 +6501,7 @@ mod tests {
         let resolved = ctx.config().storage_dir.clone();
         assert_eq!(
             resolved,
-            Some(sandboxed_data_home.join("cortexkit").join("aft")),
+            Some(temp.join("xdg-data/cortexkit/aft")),
             "configure must default storage_dir to the shared storage root"
         );
     }
@@ -6509,9 +6540,6 @@ mod tests {
     }
 
     fn cache_tier_failure(transport: &str, failure: &str) {
-        // Tests elsewhere set AFT_STORAGE_DIR process-wide, which outranks the
-        // storage_dir this fixture configures; hold the shared env lock without it.
-        let _storage_env = crate::test_env::without_storage_override();
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         let storage = temp.path().join("storage");
@@ -6610,7 +6638,6 @@ mod tests {
     #[test]
     fn configure_rejected_user_document_keeps_the_last_good_cache_location() {
         for failure in ["unparseable", "unreadable"] {
-            let _storage_env = crate::test_env::without_storage_override();
             let temp = tempfile::tempdir().unwrap();
             let project = temp.path().join("project");
             let storage = temp.path().join("storage");
@@ -6711,7 +6738,6 @@ mod tests {
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, project, ctx, request) = cache_retry_fixture();
             let calls = Arc::new(AtomicUsize::new(0));
@@ -6790,7 +6816,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, project, ctx, request) = cache_retry_fixture();
             aft_engine::test_bridge::bash_remote::with_openat_file_hook(
@@ -6831,7 +6856,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_first_temp, _, first, first_request) = cache_retry_fixture();
             let (_second_temp, _, second, second_request) = cache_retry_fixture();
@@ -6889,7 +6913,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, _, ctx, request) = cache_retry_fixture();
             aft_engine::test_bridge::bash_remote::with_openat_file_hook(
@@ -6939,7 +6962,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_cache_coordination_busy_bind_retries_once_while_bound() {
-        let _storage_override = crate::test_env::without_storage_override();
         fn inject_busy(
             _: std::os::fd::RawFd,
             name: &std::ffi::OsStr,
@@ -7070,18 +7092,16 @@ mod tests {
 
     #[test]
     fn configure_writes_cache_key_memo_to_explicit_storage_only() {
-        let _env_guard = home_env_mutex();
+        let Some(temp) = isolated_data_home_fixture(concat!(
+            module_path!(),
+            "::configure_writes_cache_key_memo_to_explicit_storage_only"
+        )) else {
+            return;
+        };
         let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _aft_cache_dir = EnvVarGuard::remove("AFT_CACHE_DIR");
-        let temp = tempfile::tempdir().expect("create fixture root");
-        let default_data_root = temp.path().join("default-data");
-        let _xdg_data_home = EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            default_data_root.to_str().expect("temporary path is UTF-8"),
-        );
         let default_storage = crate::storage_path::storage_dir(None);
-        let project = temp.path().join("project");
-        let storage = temp.path().join("configured-storage");
+        let project = temp.join("project");
+        let storage = temp.join("configured-storage");
         init_git_fixture(&project);
 
         let ctx = test_context();
@@ -8435,7 +8455,7 @@ mod tests {
 
     #[test]
     fn configure_defers_large_tree_file_walk_until_after_ack() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let _delay_walk = EnvVarGuard::set("AFT_TEST_CONFIGURE_DEFERRED_WALK_DELAY_MS", "2000");
@@ -8480,7 +8500,9 @@ mod tests {
         assert!(response.data.get("source_file_count").is_none());
         assert!(ctx.drain_configure_warnings().is_empty());
 
-        let walk_start_deadline = Instant::now() + Duration::from_secs(5);
+        // The walk is held back 2 s by the hook above, so on a slow runner it
+        // can start well after that; this waits for an event that will come.
+        let walk_start_deadline = Instant::now() + Duration::from_secs(30);
         while !walk_start_file.exists() {
             assert!(
                 Instant::now() < walk_start_deadline,
@@ -8492,13 +8514,13 @@ mod tests {
         // The deferred walk still completes and publishes its frame (for
         // missing-binary warnings); only the count field is gone.
         let frame =
-            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(5));
+            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(30));
         assert_eq!(frame.frame_type, "configure_warnings");
     }
 
     #[test]
     fn configure_publishes_bash_compression_before_deferred_maintenance() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -8523,7 +8545,7 @@ mod tests {
 
     #[test]
     fn equivalent_reconfigure_replays_new_sessions_but_not_same_session_rebinds() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         super::reset_configure_replay_session_calls_for_test();
@@ -8733,16 +8755,19 @@ mod tests {
         );
     }
 
-    /// Serialize the home-root tests below on the process-wide env lock.
-    /// They mutate process-global `HOME` / `USERPROFILE` env vars, and `cargo
-    /// test` runs unit tests concurrently within the same process — without
-    /// serialization a parallel `set_var("HOME", X)` in another env-mutating
-    /// test (e.g. the gitignore-neutralizing tests in `context.rs`) can race
-    /// `resolve_home_dir()` here and produce flaky failures. A module-local
-    /// mutex is not enough: the lock must be shared with every other test
-    /// that touches these variables.
-    fn home_env_mutex() -> crate::test_env::ProcessEnvLockGuard {
+    /// Serialize in-process tests that change watcher settings or Git config.
+    fn configure_env_lock() -> crate::test_env::ProcessEnvLockGuard {
         crate::test_env::process_env_lock()
+    }
+
+    fn isolated_home_fixture(
+        name: &str,
+        create_home: impl FnOnce(&Path) -> PathBuf,
+    ) -> Option<PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            let home = create_home(dir);
+            command.env("HOME", &home).env("USERPROFILE", &home);
+        })
     }
 
     /// Shared mutex serializing the watcher tests below. They install watcher
@@ -8841,13 +8866,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_filesystem_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         assert_broad_configure_root(std::path::Path::new("/"));
     }
 
     #[test]
     fn configure_volume_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         let (volume, _) = crate::volume::volume_anchor(&canonical).unwrap();
@@ -8857,7 +8882,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn configure_windows_drive_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         assert_broad_configure_root(canonical.ancestors().last().unwrap());
@@ -8865,15 +8890,22 @@ mod tests {
 
     #[test]
     fn account_home_and_ancestors_are_broad_when_environment_home_differs() {
-        let _env = home_env_mutex();
-        let account_tree = tempfile::tempdir().unwrap();
-        let account_home = account_tree.path().join("account-home");
+        let Some(dir) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::account_home_and_ancestors_are_broad_when_environment_home_differs"
+            ),
+            |dir| {
+                let home = dir.join("project/.home");
+                std::fs::create_dir_all(&home).unwrap();
+                home
+            },
+        ) else {
+            return;
+        };
+        let account_home = dir.join("account-home");
         std::fs::create_dir(&account_home).unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let override_home = project.path().join(".home");
-        std::fs::create_dir(&override_home).unwrap();
-        let _home = EnvVarGuard::set("HOME", override_home.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", override_home.to_str().unwrap());
+        let project = dir.join("project");
         let account_home = account_home.canonicalize().unwrap();
 
         for root in account_home.ancestors().filter(|root| root.is_dir()) {
@@ -8884,32 +8916,39 @@ mod tests {
             );
         }
         assert!(
-            !project_root_is_too_broad(project.path(), false, Some(&account_home)),
+            !project_root_is_too_broad(&project, false, Some(&account_home)),
             "a project must remain narrow when HOME points inside it"
         );
         assert!(
-            !project_root_is_too_broad(project.path(), false, None),
+            !project_root_is_too_broad(&project, false, None),
             "an unknown account home must not broaden protection beyond the volume root"
         );
-        let volume = crate::volume::volume_anchor(project.path()).unwrap().0;
+        let volume = crate::volume::volume_anchor(&project).unwrap().0;
         assert!(project_root_is_too_broad(&volume, false, None));
     }
 
     #[test]
     fn configure_home_override_inside_project_keeps_root_work_enabled() {
-        let _env = home_env_mutex();
+        let Some(project) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::configure_home_override_inside_project_keeps_root_work_enabled"
+            ),
+            |dir| {
+                let home = dir.join(".home");
+                std::fs::create_dir(&home).unwrap();
+                home
+            },
+        ) else {
+            return;
+        };
         let _git = crate::test_env::hermetic_git_env_guard();
         let _watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "0");
         let _sync = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
-        let project = tempfile::tempdir().unwrap();
-        init_git_fixture(project.path());
-        let override_home = project.path().join(".home");
-        std::fs::create_dir(&override_home).unwrap();
-        let _home = EnvVarGuard::set("HOME", override_home.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", override_home.to_str().unwrap());
+        init_git_fixture(&project);
         let ctx = test_context();
         let req = configure_request_with_params(json!({
-            "project_root": project.path(), "harness": "runner", "storage_dir": ctx._storage.path(),
+            "project_root": project, "harness": "runner", "storage_dir": ctx._storage.path(),
             "config": [user_tier(json!({
                 "indexes": {"trigram": true, "semantic": true, "callgraph": true},
 
@@ -8933,22 +8972,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_symlinked_home_disables_root_work() {
-        let _env = home_env_mutex();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let alias = dir.path().join("alias");
-        std::fs::create_dir(&home).unwrap();
-        create_dir_symlink(&home, &alias);
-        let _home = EnvVarGuard::set("HOME", alias.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", alias.to_str().unwrap());
-        assert_broad_configure_root(&home);
-        assert_broad_configure_root(&alias);
+        let Some(dir) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::configure_symlinked_home_disables_root_work"
+            ),
+            |dir| {
+                let home = dir.join("home");
+                let alias = dir.join("alias");
+                std::fs::create_dir(&home).unwrap();
+                create_dir_symlink(&home, &alias);
+                alias
+            },
+        ) else {
+            return;
+        };
+        assert_broad_configure_root(&dir.join("home"));
+        assert_broad_configure_root(&dir.join("alias"));
     }
 
     #[cfg(unix)]
     #[test]
     fn configure_filesystem_root_still_reads_absolute_path() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let ctx = test_context();
         let req = configure_request_with_params(json!({
             "project_root": "/", "harness": "runner", "storage_dir": ctx._storage.path(),
@@ -8974,7 +9020,7 @@ mod tests {
 
     #[test]
     fn configure_normal_project_keeps_root_work_enabled() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let _git = crate::test_env::hermetic_git_env_guard();
         let _watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "0");
         let _sync = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -9020,7 +9066,7 @@ mod tests {
     /// nothing to serve it.
     #[test]
     fn configure_with_only_semantic_search_on_binds_the_index_store() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let _git = crate::test_env::hermetic_git_env_guard();
         let project = tempfile::tempdir().unwrap();
         init_git_fixture(project.path());
@@ -9050,29 +9096,16 @@ mod tests {
 
     #[test]
     fn handle_configure_enters_degraded_mode_when_project_root_is_home() {
-        let _guard = home_env_mutex();
-        // Simulate the Desktop-launches-from-`~` case by pointing `HOME` at a
-        // tempdir and using that same tempdir as `project_root`. The
-        // canonical-equality check inside `handle_configure` is the same
-        // mechanism that catches real `$HOME` regardless of HOME mutation.
-        let temp = tempfile::tempdir().unwrap();
-        let canonical = std::fs::canonicalize(temp.path()).unwrap();
-
-        // Save + restore HOME so we don't pollute other tests in the
-        // same process (Rust runs tests in parallel by default but env
-        // mutation is process-global). For Windows, USERPROFILE is the
-        // var `resolve_home_dir` checks after HOME.
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        // SAFETY: env mutation is sound here — this is single-threaded test
-        // setup. The matching restore at the bottom runs even on assertion
-        // failure because Rust's panic path executes drop order, but we make
-        // the env writes explicit for clarity.
-        unsafe {
-            std::env::set_var("HOME", &canonical);
-            std::env::set_var("USERPROFILE", &canonical);
-        }
-
+        // Simulate a desktop launch from `~` by binding the child's home.
+        let Some(home) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::handle_configure_enters_degraded_mode_when_project_root_is_home"
+            ),
+            Path::to_path_buf,
+        ) else {
+            return;
+        };
         let ctx = test_context();
         // Supply search_index/semantic_search as a user config TIER (how real
         // configures carry core fields under reset resolution). The point of this
@@ -9080,24 +9113,11 @@ mod tests {
         // user config enables them — so they must actually be enabled by the tier
         // first, then asserted off below.
         let req = configure_request_with_params(json!({
-            "project_root": temp.path(),
+            "project_root": home,
             "harness": "opencode",
             "config": [user_tier(json!({ "indexes": { "trigram": true, "semantic": true } }))],
         }));
         let response = handle_configure_for_test(&req, &ctx);
-
-        // Restore env immediately so a later assertion failure doesn't leak.
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        drop(_guard);
 
         assert!(response.success);
         assert!(ctx.is_degraded(), "expected degraded mode for HOME root");
@@ -9123,23 +9143,20 @@ mod tests {
 
     #[test]
     fn handle_configure_stays_full_featured_for_subdirectory_of_home() {
-        let _guard = home_env_mutex();
         // A real subdirectory of `$HOME` (the legitimate case: most projects
         // live under `~/Work`, `~/Documents`, etc.) must NOT trip the
-        // degraded gate. We point HOME at a tempdir and configure against a
-        // nested subdir to confirm subdirs pass through.
-        let temp = tempfile::tempdir().unwrap();
-        let subdir = temp.path().join("project");
+        // degraded gate.
+        let Some(home) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::handle_configure_stays_full_featured_for_subdirectory_of_home"
+            ),
+            Path::to_path_buf,
+        ) else {
+            return;
+        };
+        let subdir = home.join("project");
         std::fs::create_dir(&subdir).unwrap();
-        let canonical_home = std::fs::canonicalize(temp.path()).unwrap();
-
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &canonical_home);
-            std::env::set_var("USERPROFILE", &canonical_home);
-        }
-
         let ctx = test_context();
         // search_index is a core-domain field that arrives via a config TIER on
         // every real configure (P1 relocation). With reset-onto-default resolution
@@ -9148,24 +9165,12 @@ mod tests {
         let req = configure_request_with_params(json!({
             "project_root": subdir,
             "harness": "opencode",
-            "storage_dir": temp.path().join("storage"),
+            "storage_dir": home.join("storage"),
             "config": [user_tier(json!({
                 "indexes": { "trigram": true, "semantic": false, "callgraph": false },
             }))],
         }));
         let response = handle_configure_for_test(&req, &ctx);
-
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        drop(_guard);
 
         assert!(response.success);
         assert!(
@@ -9894,7 +9899,7 @@ mod tests {
 
     #[test]
     fn lsp_paths_only_reconfigure_makes_new_binary_lazy_start_discoverable() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let root = tempfile::tempdir().unwrap();
@@ -9944,7 +9949,7 @@ mod tests {
 
     #[test]
     fn project_semantic_and_sandbox_reconfigures_still_take_full_path() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
 
@@ -10339,7 +10344,7 @@ mod tests {
         let _watcher_guard = watcher_test_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _enable_watcher = EnvVarGuard::remove("AFT_TEST_DISABLE_FILE_WATCHER");
         let _sync_watcher = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -10399,7 +10404,7 @@ mod tests {
         let _watcher_guard = watcher_test_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _enable_watcher = EnvVarGuard::remove("AFT_TEST_DISABLE_FILE_WATCHER");
         let _sync_watcher = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -10493,7 +10498,7 @@ mod tests {
             samples[samples.len() / 2]
         }
 
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let fixture = tempfile::tempdir().unwrap();

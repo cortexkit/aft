@@ -3044,7 +3044,8 @@ impl DataCheckout {
     }
 
     /// Explicit censuses refresh invalidated figures immediately. Only the
-    /// background health rollup may defer a dirty walk to protect its CPU budget.
+    /// background health rollup may defer a dirty walk or substitute an older
+    /// figure when the current walk is incomplete.
     pub(crate) fn current_memory_figure(
         &self,
         counted_elsewhere: Option<usize>,
@@ -3100,16 +3101,19 @@ impl DataCheckout {
         MEMORY_FIGURE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let figure = walk();
         if figure.shared.status == "busy" || !figure.shared.not_estimated.is_empty() {
-            // Keep a prior complete figure instead of discarding its bytes or
-            // extending busy. Rate-limit incomplete map walks too; their age
-            // and gaps remain visible until the next attempt can measure more.
+            // Preserve the last good figure for health and rate-limit its next
+            // attempt. An explicit census reports what this walk could read,
+            // including current edits even if it could not measure the engine.
             if let Some(previous) = slot.as_mut() {
                 previous.attempted_at = now;
                 previous.incomplete_attempt = true;
-                return previous.figure.clone().with_measurement_age(
-                    now.saturating_duration_since(previous.measured_at),
-                    true,
-                );
+                if reuse_dirty {
+                    return previous.figure.clone().with_measurement_age(
+                        now.saturating_duration_since(previous.measured_at),
+                        true,
+                    );
+                }
+                return figure.with_measurement_age(Duration::ZERO, version() != epoch);
             }
             if figure.shared.status == "busy" {
                 return figure;
@@ -3155,6 +3159,12 @@ pub fn with_memory_figure_baseline_for_test<T>(baseline: bool, measure: impl FnO
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 #[doc(hidden)]
+pub fn with_uncached_callgraph_heap_for_test<T>(measure: impl FnOnce() -> T) -> T {
+    super::callgraph::with_uncached_owned_heap(measure)
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
 pub fn memory_profile_layer_for_test() -> Arc<DataLayer> {
     layer()
 }
@@ -3181,6 +3191,76 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    fn while_meaning_probe_is_blocked<T: Send>(
+        checkout: &DataCheckout,
+        concurrent: impl FnOnce() -> T + Send,
+    ) -> (Result<T, std::sync::mpsc::RecvTimeoutError>, bool) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(move |scope| {
+            let release = release_tx;
+            let probe = scope.spawn(move || {
+                checkout
+                    .work
+                    .meaning
+                    .probe_plane_for_test(&checkout.work.checkout, || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || done_tx.send(concurrent()).unwrap());
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            (result, probe.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn grep_status_does_not_wait_for_a_meaning_fingerprint_probe() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (status, installed) = while_meaning_probe_is_blocked(checkout, || {
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+            // Grep reads the text field of the checkout status report.
+            super::super::surfaces::report_of(checkout).text.status
+        });
+        assert_eq!(
+            status.expect("grep status waited for the embedding probe"),
+            super::super::surfaces::READY,
+        );
+        assert!(installed);
+        assert!(checkout
+            .work
+            .meaning
+            .probe_plane_for_test(&checkout.work.checkout, || {
+                panic!("a plane with a known dimension must not probe again");
+            }));
+    }
+
+    #[test]
+    fn a_meaning_fingerprint_probe_cannot_install_after_reconfigure() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (changed, installed) = while_meaning_probe_is_blocked(checkout, || {
+            // Restore the same config so comparing backend values alone cannot detect the change.
+            checkout.configure_meaning_without_fill_for_test(None);
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+        });
+        changed.expect("meaning configuration waited for the embedding probe");
+        assert!(
+            !installed,
+            "the old probe installed a plane after reconfigure"
+        );
+        assert!(matches!(checkout.meaning_status(), MeaningState::Starting));
+    }
 
     #[test]
     fn missing_source_repair_leaves_a_file_recreated_before_the_stat_alone() {
@@ -4246,6 +4326,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn memory_figure_explicit_census_counts_edits_while_the_engine_slot_is_held() {
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let handle = &fixture.handle;
+        handle.set_background_refresh(false);
+        let checkout = handle.checkout();
+        let _keeper = checkout.hold_engine_keeper_for_test();
+        let walk = || {
+            let mut seen = aft_store::heap::Seen::new();
+            let memory = checkout.memory(&mut seen);
+            super::super::surfaces::checkout_estimate(memory, Some(0), seen.contended())
+        };
+
+        let before = handle.current_memory_figure(None, walk);
+        assert_eq!(before.shared.bytes_status, "estimated");
+        assert_eq!(before.shared.counts["changed_paths"], 0);
+        fixture.add("edited", 1);
+        let refresh = checkout.refresh_callgraph().unwrap().unwrap();
+        assert!(!refresh.cold_build);
+        assert_eq!(checkout.changed_paths(), 1);
+
+        // A keeper probe can hold the engine mutex without touching the live
+        // text overlay. Hold the same mutex across the entire census walk.
+        let current =
+            checkout.with_engine_lock_for_test(|| handle.current_memory_figure(None, walk));
+        assert_eq!(current.shared.counts["changed_paths"], 1, "{current:?}");
+        assert!(current.shared.counts["text_overlay_bytes"] > 0);
+        assert_eq!(current.shared.bytes_status, "partial");
+        assert_eq!(current.shared.not_estimated, ["callgraph_engine_busy"]);
+
+        checkout.with_live_write_lock_for_test(|| {
+            let busy = handle.current_memory_figure(None, walk);
+            assert_eq!(busy.shared.status, "busy");
+            assert_eq!(busy.shared.not_estimated, ["checkout_state_busy"]);
+            assert!(!busy.shared.counts.contains_key("changed_paths"));
+        });
+        let health =
+            handle.memory_figure(None, || panic!("health should reuse its last good walk"));
+        assert_eq!(health.shared.counts["changed_paths"], 0);
+        assert_eq!(health.shared.not_estimated, ["checkout_memory_stale"]);
+
+        let settled = handle.current_memory_figure(None, walk);
+        assert_eq!(settled.shared.counts["changed_paths"], 1);
+        assert!(settled.shared.counts["callgraph_engine_bytes"] > 0);
+        assert_eq!(settled.shared.bytes_status, "estimated");
+    }
+
+    #[test]
     fn memory_figure_tracks_real_engine_growth_within_thirty_seconds() {
         let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
         fixture.add("seed", 1);
@@ -4317,6 +4444,53 @@ pub(crate) mod tests {
         assert_eq!(current.measured_age_ms(), 0);
         assert_eq!(current.shared.bytes_status, "estimated");
         assert_eq!(memory_figure_walks_for_test(), walks + 2);
+    }
+
+    #[test]
+    fn memory_figure_memo_matches_uncached_callgraph_bytes_across_edits() {
+        use super::super::{callgraph::with_uncached_owned_heap, surfaces::checkout_estimate};
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let path = fixture.handle.root().join("src/lib.rs");
+        let write_methods = |count| {
+            let mut source = String::from("pub struct Runner;\nimpl Runner {\n");
+            for n in 0..count {
+                source.push_str(&format!("pub fn run_{n}(&self) {{}}\n"));
+            }
+            source.push_str("}\npub fn invoke(r: &Runner) { r.run_0(); }\n");
+            std::fs::write(&path, source).unwrap();
+            fixture.note_paths(std::slice::from_ref(&path));
+            fixture.refresh();
+        };
+        let estimate = || {
+            let mut seen = aft_store::heap::Seen::counting_map_set_entries();
+            let handle = &fixture.handle;
+            let memory = handle.checkout().memory(&mut seen);
+            let meaning = handle.meaning_memory(&mut seen);
+            let figure = checkout_estimate(memory, meaning, seen.contended());
+            assert_eq!(figure.shared.counts["callgraph_engine_started"], 1);
+            assert_eq!(figure.shared.bytes_status, "estimated");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "shared": figure.shared, "callgraph": figure.callgraph,
+                "text": figure.text, "meaning": figure.meaning,
+            }))
+            .unwrap();
+            (bytes, seen.map_set_entries_visited())
+        };
+
+        for count in [1, 25, 2] {
+            write_methods(count);
+            let (expected, uncached_visits) = with_uncached_owned_heap(estimate);
+            assert_eq!(estimate().0, expected, "the first read after a graph edit");
+            let (cached, cached_visits) = estimate();
+            assert_eq!(
+                cached, expected,
+                "an unchanged graph reports the same bytes"
+            );
+            assert!(
+                cached_visits < uncached_visits,
+                "unchanged name maps were rewalked"
+            );
+        }
     }
 
     #[test]

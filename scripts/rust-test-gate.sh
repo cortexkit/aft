@@ -33,6 +33,7 @@ fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+python3 scripts/check-aft-tools-test-env.py
 
 # A test that exercises the plugin-less storage fallback must never inherit the
 # operator's real data root. Keep the whole gate hermetic, including test binaries
@@ -555,8 +556,8 @@ if phase_enabled lib; then
 
   if phase_enabled lib-shard \
     && [[ -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" && "$(uname)" != "Darwin" ]]; then
-    # Windows needs its local PDB for the child backtrace; the macOS archive job
-    # runs this probe before upload while its linked debug objects are present.
+    # Windows needs its local debug-symbol file (the .pdb next to the test binary) for the child backtrace.
+    # A separate macOS job builds and runs this probe with its own debug objects.
     run_phase "cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --quiet (serial: child backtrace needs the local PDB)" \
       gate_cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --quiet
   fi

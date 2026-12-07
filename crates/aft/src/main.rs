@@ -1,5 +1,6 @@
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
+mod doctor;
 mod standalone_input;
 
 #[cfg(test)]
@@ -9,12 +10,6 @@ mod backup_bookkeeping_dispatch_tests;
 /// names the operation behind a large allocation or a burst of many.
 #[global_allocator]
 static GLOBAL_ALLOCATOR: aft::alloc_trace::TracingAllocator = aft::alloc_trace::TracingAllocator;
-
-// jemalloc reads this before main; MALLOC_CONF can still override the default.
-// Do not set decay options: the measured Linux configuration uses their defaults.
-#[cfg(target_os = "linux")]
-#[no_mangle]
-pub static mut malloc_conf: *const std::ffi::c_char = b"background_thread:true\0".as_ptr().cast();
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "alloc_trace/linux_allocator_tests.rs"]
@@ -82,28 +77,26 @@ const SUBC_ACTOR_FATAL_EXIT_CODE: i32 = 4;
 /// a short position report, but a type mismatch quotes the offending value.
 const PARSE_ERROR_LOG_BYTES: usize = 200;
 
-/// Parse `--subc <connection-file>` / `--subc=<path>` from argv. Returns `None`
-/// when absent (standalone mode). The presence of the flag is the subc-mode
-/// gate; the value is the daemon's published connection-file path.
-fn parse_subc_arg(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--subc" {
-            return args.next().map(std::path::PathBuf::from);
-        }
-        if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--subc=")) {
-            if !raw.is_empty() {
-                return Some(std::path::PathBuf::from(raw));
-            }
-        }
-    }
-    None
-}
-
 fn uses_subc_stderr(first_arg: Option<&str>, has_connection_file: bool) -> bool {
     has_connection_file && !matches!(first_arg, Some("profile" | "warmup"))
+}
+
+#[cfg(target_os = "linux")]
+fn enable_server_allocator_background_threads() {
+    // jemalloc already applies MALLOC_CONF at startup. Its read-only option
+    // cannot distinguish an explicit false from the default, so check for the
+    // override before changing the live setting. Leave the measured decay
+    // defaults alone.
+    if std::env::var_os("MALLOC_CONF").is_some_and(|conf| {
+        conf.as_encoded_bytes()
+            .split(|&byte| byte == b',')
+            .any(|option| option == b"background_thread:false")
+    }) {
+        return;
+    }
+    if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
+        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -190,12 +183,17 @@ fn hold_ort_section_at_exit_for_test() {
     let _ = opened_rx.recv();
 }
 
-fn hold_process_storage_lease() -> Arc<aft::root_cache::ProcessStorageLease> {
+fn hold_process_storage_lease(
+    invocation: &cli::help::Invocation<'_>,
+) -> Arc<aft::root_cache::ProcessStorageLease> {
     let storage = aft::bash_background::storage_dir(None);
     aft::root_cache::acquire_daemon_storage_lease(&storage).unwrap_or_else(|error| {
-        eprintln!(
-            "cannot acquire storage lease for {}: {error}",
-            storage.display()
+        invocation.report_error(
+            format_args!(
+                "cannot acquire storage lease for {}: {error}",
+                storage.display()
+            ),
+            false,
         );
         std::process::exit(1);
     })
@@ -289,7 +287,67 @@ mod db_unit_test_fence {
     }
 }
 
-fn main() {
+/// Stack for the thread that runs AFT's entry point and the standalone request
+/// loop. The loop handles every tool call itself, including compiling and
+/// running downloaded WebAssembly grammars, which needs several MiB of stack
+/// for a large grammar. Linux and macOS give the process main thread 8 MiB, but
+/// Windows gives it only 1 MiB, so the same request ended the process there
+/// with a stack overflow. Executor workers use the same 8 MiB.
+const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> std::process::ExitCode {
+    // Run everything on a thread with an explicit stack size, so every platform
+    // gives a request the same stack instead of the operating system's
+    // main-thread default. The name stays "main" so panic messages and logs
+    // read the same as before.
+    let entry = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(ENTRY_THREAD_STACK_BYTES)
+        .spawn(run_entry)
+        .expect("spawn AFT entry thread");
+    match entry.join() {
+        Ok(code) => code,
+        // The panic hook already reported it on the entry thread; unwinding
+        // here keeps the exit status of a panicking `main`.
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn run_entry() -> std::process::ExitCode {
+    let mut argv = std::env::args_os();
+    let executable = argv.next().unwrap_or_default();
+    let args: Vec<_> = argv.collect();
+    // Both GitHub CLI entry points give the shim the entire argument list,
+    // including help and flags that look like AFT options.
+    let invocation = if aft::gh_shim::is_shim_invocation(&executable, &args) {
+        None
+    } else {
+        let invocation = cli::help::Invocation::parse(&args);
+        if let Some(code) = invocation.early_exit() {
+            std::process::exit(code);
+        }
+        if invocation.version_requested() {
+            println!("aft {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.path() == "--manifest" {
+            let manifest = aft::subc::manifest::build_manifest();
+            println!(
+                "{}",
+                serde_json::to_string(&manifest).expect("serialize AFT manifest")
+            );
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.is_doctor() {
+            return doctor::run(&args[1..]);
+        }
+        Some(invocation)
+    };
+    run(invocation);
+    std::process::ExitCode::SUCCESS
+}
+
+fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
@@ -300,7 +358,10 @@ fn main() {
     aft::commands::register_external_search();
     // Take the daemon handoff before any threads or children start. Standalone
     // mode never touches the inherited descriptors.
-    let subc_connection_file = parse_subc_arg(std::env::args_os().skip(1));
+    let subc_connection_file = invocation
+        .as_ref()
+        .and_then(cli::help::Invocation::subc_connection_file)
+        .map(std::path::Path::to_path_buf);
     // Startup can stop before the logger exists. Opt-in test diagnostics go
     // straight to stderr so the supervisor fixture can retain the last phase.
     let trace_subc_startup = cfg!(debug_assertions)
@@ -352,22 +413,22 @@ fn main() {
     // override of the ONNX Runtime library pin.
     aft::ort_pin::capture_spawn_ort_dylib_path();
 
-    // `gh` is a compatibility entry point for the upstream GitHub CLI. Handle
-    // it before scanning AFT's global arguments; otherwise `gh --version` would
-    // be mistaken for AFT's own `--version` flag.
-    if aft::gh_shim::is_shim_invocation_from_env() {
+    let Some(invocation) = invocation else {
         std::process::exit(aft::gh_shim::run_from_env());
-    }
+    };
 
-    // Confinement must be installed before global argument scanning, logging,
-    // PATH discovery, or application threads. Target arguments such as
+    // Confinement must be installed before logging, PATH discovery, or
+    // application threads. Target arguments such as
     // `--version` belong to the command after `--`, not to AFT itself.
-    if std::env::args().nth(1).as_deref() == Some("sandbox-launch") {
+    if matches!(
+        invocation.path(),
+        "sandbox-launch" | "sandbox-launch --support"
+    ) {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::sandbox_launch::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 std::process::exit(error.exit_code());
             }
         }
@@ -375,7 +436,7 @@ fn main() {
 
     // The detached helper must not initialize PATH: it probes in its own
     // process and writes a cache for a later serving process to apply.
-    if std::env::args().nth(1).as_deref() == Some("--probe-login-shell-path") {
+    if invocation.path() == "--probe-login-shell-path" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::probe_login_shell_path::parse_cache_path(args) {
             Ok(cache_path) => {
@@ -387,30 +448,18 @@ fn main() {
                 return;
             }
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(error, true);
                 std::process::exit(2);
             }
         }
-    }
-
-    // Help and option errors must exit before storage, PATH, logging, or even
-    // capturing the executable used by serving and maintenance commands.
-    if let Some(code) = cli::help::handle_first_arg(std::env::args().nth(1).as_deref()) {
-        std::process::exit(code);
     }
 
     // `--formats` reports the highest on-disk format version of every store
     // this build reads. Placement compares it with the storage root's reader
     // floor, so it must stay side-effect free: no storage, no logging, no
     // PATH probe.
-    if std::env::args().nth(1).as_deref() == Some("--formats") {
+    if invocation.path() == "--formats" {
         println!("{}", aft::persisted_format::formats_json());
-        return;
-    }
-
-    // Handle --version before starting the normal application.
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("aft {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -423,8 +472,8 @@ fn main() {
     // The index command is a serial CLI handoff: it performs one finite
     // snapshot and exits before logging, the App, runtime registry, or subc
     // scheduler can establish any standing actor or future maintenance work.
-    if std::env::args().nth(1).as_deref() == Some("index") {
-        let _process_storage_lease = hold_process_storage_lease();
+    if invocation.path() == "index" {
+        let _process_storage_lease = hold_process_storage_lease(&invocation);
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         // Offline semantic collection can use Rayon. This branch exits without
         // running the server's later process-environment mutations.
@@ -438,32 +487,31 @@ fn main() {
         });
     }
 
-    if std::env::args().nth(1).as_deref() == Some("grammar-smoke") {
+    if invocation.path() == "grammar-smoke" {
         match cli::grammar_smoke::run(std::env::args_os().skip(2).collect()) {
             Ok(()) => return,
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
+            Err(cli::grammar_smoke::Error::Text(error)) => invocation.report_error(error, true),
+            Err(cli::grammar_smoke::Error::Parse(error)) => eprintln!("{error}"),
         }
+        std::process::exit(1);
     }
 
     // `aft setup` prints the feature plan (stdout must stay pure JSON) or
     // writes the user's base choices, then exits. Like `index`, it runs
     // before logging and never starts the application.
-    if std::env::args().nth(1).as_deref() == Some("setup") {
+    if invocation.path() == "setup" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::setup::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.show_help());
                 std::process::exit(error.exit_code());
             }
         }
     }
 
     // Measure disk space without starting the app or opening any stores.
-    if std::env::args().nth(1).as_deref() == Some("doctor-disk-space") {
+    if invocation.path() == "doctor-disk-space" {
         let roots = std::env::args_os().skip(2).map(std::path::PathBuf::from);
         match cli::doctor_disk_space::run(roots) {
             Ok(()) => return,
@@ -473,7 +521,7 @@ fn main() {
             }
         }
     }
-    if std::env::args().nth(1).as_deref() == Some("doctor-index-pauses") {
+    if invocation.path() == "doctor-index-pauses" {
         match cli::doctor_index_pauses::run() {
             Ok(()) => return,
             Err(error) => {
@@ -484,26 +532,28 @@ fn main() {
     }
 
     // `aft fix-config` is the configuration migration behind `aft doctor --fix`.
-    if std::env::args().nth(1).as_deref() == Some("fix-config") {
+    if invocation.path() == "fix-config" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         std::process::exit(cli::fix_config::run(args));
     }
     // `aft backups purge` removes undo backups early. It runs before logging
     // and the application start: it either hands the purge to the running
     // daemon or performs it once and exits.
-    if std::env::args().nth(1).as_deref() == Some("backups") {
+    if invocation.path() == "backups purge" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::backups::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                if !error.report_printed() {
+                    invocation.report_error(&error, error.exit_code() == 2);
+                }
                 std::process::exit(error.exit_code());
             }
         }
     }
 
     // Cache maintenance runs before logging and the application start.
-    if std::env::args().nth(1).as_deref() == Some("cache") {
+    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         std::process::exit(cli::prune_legacy::run(args));
     }
@@ -512,7 +562,7 @@ fn main() {
     // acquired before any cache can be prepared and remains held until process
     // exit; process::exit releases its kernel handle even when Rust skips Drop.
     startup_phase("storage_lease_start");
-    let _process_storage_lease = hold_process_storage_lease();
+    let _process_storage_lease = hold_process_storage_lease(&invocation);
     startup_phase("storage_lease_done");
 
     // Only the daemon's fixed deployment path can be replaced while it runs.
@@ -540,6 +590,13 @@ fn main() {
     // keeps its legitimate read of these markers.
     aft::agent_child_env::scrub_inherited_process_markers();
 
+    // Enable background purging at runtime rather than as an allocator build
+    // default: short-lived helpers do not need to start a purge thread.
+    #[cfg(target_os = "linux")]
+    if invocation.path().is_empty() || subc_connection_file.is_some() {
+        enable_server_allocator_background_threads();
+    }
+
     // Environment capture and scrubbing must precede worker creation, while
     // the named global pool must precede context construction and index work.
     startup_phase("rayon_start");
@@ -547,18 +604,18 @@ fn main() {
     startup_phase("rayon_done");
 
     startup_phase("logging_start");
-    if uses_subc_stderr(
-        std::env::args().nth(1).as_deref(),
-        subc_connection_file.is_some(),
-    ) {
-        aft::logging::init_subc();
-    } else {
-        aft::logging::init();
+    // A JSON profile report must not have a human log line in front of it.
+    if !invocation.json() {
+        if uses_subc_stderr(Some(invocation.path()), subc_connection_file.is_some()) {
+            aft::logging::init_subc();
+        } else {
+            aft::logging::init();
+        }
+        aft::effective_path::log_startup_probe_result();
     }
     startup_phase("logging_done");
-    aft::effective_path::log_startup_probe_result();
 
-    if std::env::args().nth(1).as_deref() == Some("profile") {
+    if invocation.path() == "profile" {
         // Dispatched on every platform: `--memory` reads the daemon's census and
         // has no OS dependency, and profile::run itself refuses CPU sampling
         // where it is unsupported. A cfg gate here hid the memory view on
@@ -567,18 +624,18 @@ fn main() {
         match cli::profile::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 std::process::exit(error.exit_code());
             }
         }
     }
 
-    if std::env::args().nth(1).as_deref() == Some("warmup") {
+    if invocation.path() == "warmup" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         return run_ort_capable_command(|| match cli::warmup::run(args) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 error.exit_code()
             }
         });
@@ -1143,7 +1200,7 @@ fn main() {
         clients.extend(runtime.lsp().take_all_clients());
         runtime.bash_background().detach();
     }
-    aft::lsp::manager::LspManager::shutdown_taken_clients(
+    aft::lsp::manager::LspManager::shutdown_at_process_exit(
         clients,
         registry.app().lsp_child_registry(),
     );
@@ -1737,9 +1794,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "edit_symbol" => aft::commands::edit_symbol::handle_edit_symbol(&req, ctx),
         "edit_match" => aft::commands::edit_match::handle_edit_match(&req, ctx),
         "batch" => aft::commands::batch::handle_batch(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
@@ -2079,9 +2133,6 @@ fn is_validating_mutation_command(command: &str) -> bool {
             | "edit_symbol"
             | "batch"
             | "apply_patch"
-            | "add_import"
-            | "remove_import"
-            | "organize_imports"
             | "inline_symbol"
             | "extract_function"
             | "move_symbol"
@@ -2092,10 +2143,7 @@ fn is_validating_mutation_command(command: &str) -> bool {
 /// commands above through `tool_call`.
 fn is_validating_mutation_tool(name: &str) -> bool {
     let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(
-        bare_name,
-        "write" | "edit" | "apply_patch" | "import" | "refactor"
-    )
+    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
 }
 
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
@@ -4016,7 +4064,7 @@ mod deferred_semantic_search_tests {
         let prefixed_tool = request(
             "t",
             "tool_call",
-            serde_json::json!({"name": "aft_import", "arguments": {}}),
+            serde_json::json!({"name": "aft_edit", "arguments": {}}),
         );
         let outline_tool = request(
             "t",
@@ -4982,13 +5030,17 @@ mod policy_environment_startup_tests {
         // A Windows checkout may convert line endings to CRLF, so search a
         // copy with LF endings.
         let source = include_str!("main.rs").replace("\r\n", "\n");
-        let (_, main) = source.split_once("\nfn main() {\n").unwrap();
+        // `main` answers help, version, manifest and doctor before handing the
+        // rest of startup to `run`, which builds config and runtime contexts.
+        let (_, main) = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {\n")
+            .unwrap();
         let (main, _) = main.split_once("\n}\n").unwrap();
         let registration = main
             .find("aft::commands::policy_environment::register();")
             .expect("main registers worker policy");
         for (call, expected_count) in [
-            ("parse_subc_arg(", 1),
+            ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
             ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
             ("AppContext::from_app(", 2),

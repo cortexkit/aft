@@ -192,22 +192,34 @@ EOF
 echo "── Seeding OpenCode config-directory dependencies ──"
 node "$REPO_ROOT/tests/docker/seed-opencode-config-deps.mjs"
 
-# ---- Pre-install locally packed plugin + bridge -----------------------------
+# ---- Pre-install locally packed plugin + bridge + platform package --------
 # Install local package artifacts so package metadata and dependency resolution
-# come from this checkout. The Darwin platform package wrapper still comes from
-# npm, while the actual executable cache is populated from AFT_BINARY_PATH below.
+# come from this checkout. The Darwin platform package is packed from this
+# checkout with the just-built binary, so no @cortexkit/aft-* package comes
+# from the registry and the versions always match the commit under test.
+# (Fetching @cortexkit/aft-darwin-arm64@latest broke main when a release flipped
+# the `latest` tag before all of its tarballs were visible.) The actual
+# executable cache is still populated from AFT_BINARY_PATH below.
 PLUGIN_NPM_DIR="$HOME/.cache/opencode/packages"
 LOCAL_PACK_DIR="$RUNNER_TEMP/aft-local-packs"
 rm -rf "$LOCAL_PACK_DIR"
 mkdir -p "$PLUGIN_NPM_DIR" "$LOCAL_PACK_DIR"
 npm pack "$REPO_ROOT/packages/aft-bridge" --pack-destination "$LOCAL_PACK_DIR" >/dev/null
 npm pack "$REPO_ROOT/packages/opencode-plugin" --pack-destination "$LOCAL_PACK_DIR" >/dev/null
+PLATFORM_STAGE_DIR="$LOCAL_PACK_DIR/platform-stage"
+rm -rf "$PLATFORM_STAGE_DIR"
+cp -R "$REPO_ROOT/packages/npm/darwin-arm64" "$PLATFORM_STAGE_DIR"
+rm -f "$PLATFORM_STAGE_DIR/bin/.gitkeep"
+cp "$AFT_BINARY_PATH" "$PLATFORM_STAGE_DIR/bin/aft"
+chmod +x "$PLATFORM_STAGE_DIR/bin/aft"
+npm pack "$PLATFORM_STAGE_DIR" --pack-destination "$LOCAL_PACK_DIR" >/dev/null
+rm -rf "$PLATFORM_STAGE_DIR"
 (
     cd "$PLUGIN_NPM_DIR"
-    npm install --silent \
+    npm install \
         "$LOCAL_PACK_DIR"/cortexkit-aft-bridge-*.tgz \
         "$LOCAL_PACK_DIR"/cortexkit-aft-opencode-*.tgz \
-        @cortexkit/aft-darwin-arm64@latest
+        "$LOCAL_PACK_DIR"/cortexkit-aft-darwin-arm64-*.tgz
 )
 
 # Inject locally-built AFT binary into the versioned cache

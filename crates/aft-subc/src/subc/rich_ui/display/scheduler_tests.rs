@@ -30,7 +30,7 @@ async fn pipeline_review_display_burst_drains_one_coalesced_wake() {
             admit(&mut outbox, call, kind, start.into_std());
         }
     }
-    let outbox = Mutex::new(outbox);
+    let outbox = parking_lot::Mutex::new(outbox);
     let (wake, mut receiver) = tokio::sync::mpsc::channel(1);
     wake.try_send(()).unwrap();
     for _ in 0..100 {
@@ -50,18 +50,13 @@ async fn pipeline_review_display_burst_drains_one_coalesced_wake() {
 async fn pipeline_review_display_scheduler_idles_and_respects_retry_deadlines() {
     let (wake, mut receiver) = tokio::sync::mpsc::channel(1);
     let start = tokio::time::Instant::now();
-    let outbox = Mutex::new(Outbox::new());
-    assert_eq!(outbox.lock().unwrap().next_wake_at(), None);
-    admit(
-        &mut outbox.lock().unwrap(),
-        0,
-        DisplayKind::Record,
-        start.into_std(),
-    );
+    let outbox = parking_lot::Mutex::new(Outbox::new());
+    assert_eq!(outbox.lock().next_wake_at(), None);
+    admit(&mut outbox.lock(), 0, DisplayKind::Record, start.into_std());
     wake.try_send(()).unwrap();
     let entry = next_display_entry(&outbox, &mut receiver).await.unwrap();
-    outbox.lock().unwrap().retry(entry, start.into_std());
-    let deadline = outbox.lock().unwrap().next_wake_at().unwrap();
+    outbox.lock().retry(entry, start.into_std());
+    let deadline = outbox.lock().next_wake_at().unwrap();
     let mut retry = std::pin::pin!(next_display_entry(&outbox, &mut receiver));
     assert!(futures_util::poll!(&mut retry).is_pending());
     assert_eq!(tokio::time::Instant::now(), start);
@@ -69,5 +64,5 @@ async fn pipeline_review_display_scheduler_idles_and_respects_retry_deadlines() 
     let entry = retry.await.unwrap();
     assert_eq!(entry.attempts, 1);
     assert!(tokio::time::Instant::now().into_std() >= deadline);
-    assert_eq!(outbox.lock().unwrap().next_wake_at(), None);
+    assert_eq!(outbox.lock().next_wake_at(), None);
 }

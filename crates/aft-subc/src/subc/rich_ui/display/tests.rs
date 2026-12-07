@@ -1,6 +1,9 @@
 use super::*;
 use crate::edit::report_file as file;
 
+#[path = "tests/file_page_samples.rs"]
+mod file_page_samples;
+
 #[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
@@ -808,16 +811,11 @@ fn retries_stop_on_real_divergence_and_success_but_not_ack_loss() {
 }
 
 #[test]
-fn blocked_display_and_full_wake_queue_never_delay_a_reply() {
-    let before = counters::snapshot()["enqueue_outbox_lock_failed"]
-        .as_u64()
-        .unwrap_or(0);
+fn full_display_wake_queue_coalesces_without_blocking_admission() {
     let (wake, mut receiver) = tokio::sync::mpsc::channel(1);
     let writer = Writer {
-        outbox: Mutex::new(Outbox::new()),
         wake,
-        limits: Mutex::new(outbox::ceilings()),
-        store: store::Store::new(crate::test_app(), PathBuf::new()),
+        ..test_writer(PathBuf::new())
     };
     let identity = Identity {
         runner: Principal::Reserved {
@@ -830,42 +828,28 @@ fn blocked_display_and_full_wake_queue_never_delay_a_reply() {
             .unwrap()
             .clone(),
     };
-    let held = writer.outbox.lock().unwrap();
-    // The fake sender holds its queue lock and never acknowledges anything.
-    // Enqueue must reject optional display work rather than wait for that lock.
-    assert!(!enqueue_snapshot(
-        &writer,
-        identity.clone(),
-        DisplayKind::Record,
-        json!({"durationMs":1,"outcome":"success"})
-    ));
-    assert!(
-        counters::snapshot()["enqueue_outbox_lock_failed"]
-            .as_u64()
-            .unwrap()
-            > before
+    assert_eq!(
+        enqueue_batch(
+            &writer,
+            identity.clone(),
+            vec![(
+                DisplayKind::Record,
+                json!({"durationMs":1,"outcome":"success"})
+            )],
+        ),
+        1
     );
-    drop(held);
-    assert!(enqueue_snapshot(
-        &writer,
-        identity.clone(),
-        DisplayKind::Record,
-        json!({"durationMs":1,"outcome":"success"})
-    ));
-    assert!(enqueue_snapshot(
-        &writer,
-        identity,
-        DisplayKind::Detail,
-        json!({"schema":"test/detail/1"})
-    ));
+    assert_eq!(
+        enqueue_batch(
+            &writer,
+            identity,
+            vec![(DisplayKind::Detail, json!({"schema":"test/detail/1"}))],
+        ),
+        1
+    );
     assert!(receiver.try_recv().is_ok());
     assert!(receiver.try_recv().is_err());
-    assert!(writer
-        .outbox
-        .lock()
-        .unwrap()
-        .pop_due(Instant::now())
-        .is_some());
+    assert!(writer.outbox.lock().pop_due(Instant::now()).is_some());
 }
 
 #[test]
@@ -970,19 +954,265 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
     }
 }
 
+fn small_outside_edit(case: &str) -> (Identity, Vec<(DisplayKind, Value)>) {
+    let f = fixture("edit", &format!("display-missing-detail-{case}"));
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("file.txt");
+    std::fs::write(&path, "new\n").unwrap();
+    let _active = enter(Some(&f.key));
+    file(
+        path.to_str().unwrap(),
+        None,
+        Some("old\nsecond\n"),
+        Some("new\n"),
+        "modified",
+    );
+    handler_ready(
+        Some(&f.key),
+        &crate::protocol::Response::success("test", json!({})),
+    );
+    reply(&f.key, false, false, None);
+    let [record, detail]: [_; 2] = publications().try_into().ok().unwrap();
+    assert_eq!(record.kind, DisplayKind::Record);
+    assert_eq!(record.body["outcome"], "success");
+    assert_eq!(record.body["addedLines"], 1);
+    assert_eq!(record.body["removedLines"], 2);
+    assert_eq!(record.body["location"], "outside_project");
+    assert!(record.body.get("path").is_none());
+    assert_eq!(detail.kind, DisplayKind::Detail);
+    assert_eq!(record.batch_start, detail.batch_start);
+    assert_eq!(
+        detail.body["hunks"][0]["lines"].as_array().unwrap().len(),
+        3
+    );
+    (
+        record.identity,
+        vec![(record.kind, record.body), (detail.kind, detail.body)],
+    )
+}
+
+fn check_edit_detail_admission_while_writer_busy<T>(
+    writer: &Writer,
+    contended_lock: &parking_lot::Mutex<T>,
+    mut receiver: tokio::sync::mpsc::Receiver<()>,
+    case: &str,
+) {
+    let (identity, snapshots) = small_outside_edit(case);
+    let run = |release_early: bool| {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let identity = identity.clone();
+        let snapshots = snapshots.clone();
+        std::thread::scope(|scope| {
+            let held = contended_lock.lock();
+            scope.spawn(move || {
+                if release_early {
+                    // The lock is released after a short probe. A long wait keeps the
+                    // check from depending on this thread being rescheduled within
+                    // the 50 ms production window on a loaded runner.
+                    ADMISSION_WAIT_FOR_TEST.with(|wait| wait.set(Some(Duration::from_secs(30))));
+                }
+                let began = Instant::now();
+                started_tx.send(()).unwrap();
+                let admitted = enqueue_batch(writer, identity, snapshots);
+                done_tx.send((admitted, began.elapsed())).unwrap();
+            });
+            let started = started_rx.recv_timeout(Duration::from_secs(30));
+            let probe = if release_early {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_secs(30)
+            };
+            let first = done_rx.recv_timeout(probe);
+            drop(held);
+            started.expect("admission thread started");
+            if release_early {
+                assert_eq!(first, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+                done_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("admission after release")
+            } else {
+                first.expect("admission returned while the lock was still held")
+            }
+        })
+    };
+
+    let before = counters::snapshot()["enqueue_detail_wait_expired"]
+        .as_u64()
+        .unwrap_or(0);
+    let (admitted, elapsed) = run(false);
+    assert_eq!(admitted, 0);
+    assert!(
+        elapsed >= ADMISSION_WAIT,
+        "dropped detail after only {elapsed:?}"
+    );
+    assert!(
+        counters::snapshot()["enqueue_detail_wait_expired"]
+            .as_u64()
+            .unwrap()
+            > before
+    );
+    assert!(writer.outbox.lock().pop_due(Instant::now()).is_none());
+    assert!(receiver.try_recv().is_err());
+
+    assert_eq!(
+        run(true).0,
+        2,
+        "short contention should not lose either snapshot"
+    );
+    assert!(receiver.try_recv().is_ok());
+    assert!(receiver.try_recv().is_err(), "one wake for both snapshots");
+    let now = Instant::now();
+    let mut outbox = writer.outbox.lock();
+    for kind in [DisplayKind::Record, DisplayKind::Detail] {
+        let entry = outbox.pop_due(now).expect("both snapshots were queued");
+        assert_eq!(entry.kind, kind);
+        assert!(outbox.reads.read(&entry.record_id, now).is_some());
+    }
+    assert!(outbox.pop_due(now).is_none());
+}
+
 #[test]
-fn native_partial_patch_publishes_only_the_applied_files() {
+fn edit_display_missing_detail_when_outbox_lock_is_busy() {
+    let (wake, receiver) = tokio::sync::mpsc::channel(1);
+    let writer = Writer {
+        wake,
+        ..test_writer(PathBuf::new())
+    };
+    check_edit_detail_admission_while_writer_busy(&writer, &writer.outbox, receiver, "outbox");
+}
+
+#[test]
+fn edit_display_missing_detail_when_limits_lock_is_busy() {
+    let (wake, receiver) = tokio::sync::mpsc::channel(1);
+    let writer = Writer {
+        wake,
+        ..test_writer(PathBuf::new())
+    };
+    check_edit_detail_admission_while_writer_busy(&writer, &writer.limits, receiver, "limits");
+}
+
+fn writer_with_tiny_detail_limit() -> Writer {
+    let writer = test_writer(PathBuf::new());
+    // The role accepts a byte limit too small even for a detail with no files or hunks.
+    let limits = display_limits(
+        &serde_json::to_vec(&json!({"tool_display":
+            cortexkit_role_tool_display::DisplayLimits::new(16_384, 32, 16_384, 0)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    *writer.limits.lock() = limits;
+    writer
+}
+
+#[test]
+#[ignore = "accepted best effort: a detail does not queue when the store budget is below its minimum size"]
+fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
+    let (identity, snapshots) = small_outside_edit("small-limit");
+    assert_eq!(
+        enqueue_batch(&writer_with_tiny_detail_limit(), identity, snapshots),
+        2,
+        "the cached limit omitted detail that could not be cut to fit"
+    );
+}
+
+#[test]
+fn edit_display_admission_keeps_record_when_detail_cannot_be_cut() {
+    let (identity, snapshots) = small_outside_edit("pair-too-large");
+    let writer = writer_with_tiny_detail_limit();
+    let before = counters::value_for_test(EnqueueDetailTooLarge);
+    assert_eq!(enqueue_batch(&writer, identity, snapshots), 1);
+    let now = Instant::now();
+    let mut outbox = writer.outbox.lock();
+    assert_eq!(outbox.pop_due(now).unwrap().kind, DisplayKind::Record);
+    assert!(outbox.pop_due(now).is_none());
+    assert!(counters::value_for_test(EnqueueDetailTooLarge) > before);
+}
+
+#[test]
+fn edit_display_emits_record_even_when_detail_is_invalid() {
+    let f = fixture("edit", "invalid-display-detail");
+    let before = counters::value_for_test(EmitInvalidDetail);
+    assert!(emit_batch(
+        &f.capture.lock().unwrap(),
+        vec![
+            (
+                DisplayKind::Record,
+                json!({"outcome":"success","durationMs":8})
+            ),
+            (
+                DisplayKind::Detail,
+                json!({"schema":"aft/files-detail/1","truncated":"yes"})
+            ),
+        ]
+    ));
+    let [record]: [_; 1] = publications().try_into().ok().unwrap();
+    assert_eq!(record.kind, DisplayKind::Record);
+    assert_eq!(record.body["outcome"], "success");
+    assert!(counters::value_for_test(EmitInvalidDetail) > before);
+}
+
+#[tokio::test]
+#[ignore = "accepted best effort: unannounced pending push snapshots do not survive restart"]
+async fn edit_display_missing_detail_on_restart_after_only_the_record_is_sent() {
+    let (identity, snapshots) = small_outside_edit("restart");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("aft.db");
+    let writer = test_writer(db.clone());
+    assert_eq!(enqueue_batch(&writer, identity, snapshots), 2);
+    let now = Instant::now();
+    let detail_id = {
+        let mut outbox = writer.outbox.lock();
+        let record = outbox.pop_due(now).expect("the record reaches the sender");
+        assert_eq!(record.kind, DisplayKind::Record);
+        // The sender received success for the record; neither delivery path
+        // has fetched or announced the pending detail yet.
+        outbox.reads.push_finished(&record.record_id, now);
+        let next = outbox.pop_due(now).expect("detail is still pending");
+        assert_eq!(next.kind, DisplayKind::Detail);
+        let id = next.record_id.clone();
+        assert!(outbox.reads.read(&id, now).is_some());
+        outbox.retry(next, now);
+        id
+    };
+    drop(writer);
+
+    let restarted = test_writer(db);
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let restored = read_for_reader(
+        &restarted,
+        Some(&reader),
+        Some("reader"),
+        json!({"record_id":detail_id}),
+        now,
+        crate::db::display_records::now_ms(),
+    )
+    .await;
+    assert!(
+        restored.is_ok(),
+        "restart lost the unannounced edit detail: {restored:?}"
+    );
+}
+
+#[test]
+fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches() {
     let f = fixture("apply_patch", "display-partial-patch");
+    let external = tempfile::tempdir().unwrap();
     let ctx = crate::subc::test_support::test_ctx();
     ctx.update_config(|config| {
         config.project_root = Some(f._dir.path().into());
         config.storage_dir = Some(f._dir.path().join("storage"));
         config.format_on_edit = false;
+        config.restrict_to_project_root = false;
     });
     let first = f._dir.path().join("first.txt");
     let second = f._dir.path().join("second.txt");
     let third = f._dir.path().join("third.txt");
-    for path in [&first, &second, &third] {
+    let outside = external.path().join("outside.txt");
+    for path in [&first, &second, &third, &outside] {
         std::fs::write(path, "old\n").unwrap();
     }
     let patch_text = format!(
@@ -990,10 +1220,12 @@ fn native_partial_patch_publishes_only_the_applied_files() {
          *** Update File: {}\n@@\n-old\n+new\n\
          *** Update File: {}\n@@\n-missing\n+new\n\
          *** Update File: {}\n@@\n-old\n+new\n\
+         *** Update File: {}\n@@\n-also missing\n+new\n\
          *** End Patch",
         first.display(),
         second.display(),
-        third.display()
+        third.display(),
+        outside.display()
     );
     let request = serde_json::from_value(json!({
         "id":"native","command":"apply_patch","patch_text":patch_text
@@ -1006,6 +1238,11 @@ fn native_partial_patch_publishes_only_the_applied_files() {
     assert_eq!(std::fs::read_to_string(first).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(second).unwrap(), "old\n");
     assert_eq!(std::fs::read_to_string(third).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "old\n");
+    assert_eq!(response.data["failures"].as_array().unwrap().len(), 2);
+    let project_error = response.data["failures"][0]["error"].as_str().unwrap();
+    assert!(project_error.contains("Failed to find expected lines"));
+    assert!(project_error.contains("Tried match tiers:"));
 
     handler_ready(Some(&f.key), &response);
     reply(&f.key, false, false, None);
@@ -1013,6 +1250,16 @@ fn native_partial_patch_publishes_only_the_applied_files() {
     let record = &writes[0].body;
     assert_eq!(record["outcome"], "partial");
     assert_eq!(record["fileCount"], 2);
+    let detail = &writes[1].body;
+    assert_eq!(detail["files"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["patchFailureCount"], 2);
+    assert_eq!(detail["patchFileCount"], 4);
+    assert_eq!(
+        detail["patchFailures"],
+        json!([{"path":"second.txt","kind":"expected_lines","hunks":[
+            {"title":"Looked for","lines":[{"kind":"plain","text":"missing"}]}
+        ]}])
+    );
 }
 
 #[test]
@@ -1468,9 +1715,9 @@ fn a_running_hold_preserves_observed_remote_execution() {
 pub(super) fn test_writer(database: PathBuf) -> Writer {
     let (wake, _receiver) = tokio::sync::mpsc::channel(1);
     Writer {
-        outbox: Mutex::new(Outbox::new()),
+        outbox: parking_lot::Mutex::new(Outbox::new()),
         wake,
-        limits: Mutex::new(outbox::ceilings()),
+        limits: parking_lot::Mutex::new(outbox::ceilings()),
         store: store::Store::new(crate::test_app(), database),
     }
 }
@@ -1482,7 +1729,7 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     let writer = test_writer(path.clone());
     let now = Instant::now();
     let (id, expected) = {
-        let mut outbox = writer.outbox.lock().unwrap();
+        let mut outbox = writer.outbox.lock();
         assert!(outbox.admit(
             Identity {
                 runner: Principal::Reserved {
@@ -1517,12 +1764,7 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     })
     .await
     .unwrap();
-    writer
-        .outbox
-        .lock()
-        .unwrap()
-        .reads
-        .published(&id, true, now);
+    writer.outbox.lock().reads.published(&id, true, now);
     drop(writer);
     let reopened = crate::db::open(&path).unwrap();
     let ack: i64 = reopened
@@ -1535,13 +1777,7 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     drop(reopened);
     // A fresh service has no process-local copies or replay queue.
     let restarted = test_writer(path);
-    assert!(restarted
-        .outbox
-        .lock()
-        .unwrap()
-        .reads
-        .read(&id, now)
-        .is_none());
+    assert!(restarted.outbox.lock().reads.read(&id, now).is_none());
     let reader = Principal::Reserved {
         module_id: "reader".into(),
     };
@@ -1609,7 +1845,7 @@ async fn display_read_memory_hit_never_opens_the_store() {
     let writer = test_writer(dir.path().to_path_buf());
     let now = Instant::now();
     let (id, bytes) = {
-        let mut outbox = writer.outbox.lock().unwrap();
+        let mut outbox = writer.outbox.lock();
         assert!(outbox.admit(
             Identity {
                 runner: Principal::Reserved {
@@ -1664,7 +1900,7 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     let writer = test_writer(path.clone());
     let at = Instant::now();
     let (id, bytes) = {
-        let mut outbox = writer.outbox.lock().unwrap();
+        let mut outbox = writer.outbox.lock();
         assert!(outbox.admit(
             Identity {
                 runner: Principal::Reserved {
@@ -1685,10 +1921,7 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     let published = std::sync::atomic::AtomicUsize::new(0);
     let mut retry_at = at;
     for _ in 0..12 {
-        assert_eq!(
-            writer.outbox.lock().unwrap().reads.due(retry_at),
-            Some(id.clone())
-        );
+        assert_eq!(writer.outbox.lock().reads.due(retry_at), Some(id.clone()));
         let result = announce_retained(&writer, id.clone(), bytes.clone(), async {
             published.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
@@ -1700,7 +1933,6 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
         writer
             .outbox
             .lock()
-            .unwrap()
             .reads
             .published(&id, result.is_ok(), retry_at);
         retry_at += Duration::from_secs(60);
@@ -1725,10 +1957,7 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     )
     .unwrap();
     drop(conn);
-    assert_eq!(
-        writer.outbox.lock().unwrap().reads.due(retry_at),
-        Some(id.clone())
-    );
+    assert_eq!(writer.outbox.lock().reads.due(retry_at), Some(id.clone()));
     let result = announce_retained(&writer, id.clone(), bytes.clone(), async {
         published.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -1738,12 +1967,11 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     writer
         .outbox
         .lock()
-        .unwrap()
         .reads
         .published(&id, result.is_ok(), retry_at);
     assert_eq!(published.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert!(writer.outbox.lock().unwrap().reads.due(retry_at).is_none());
-    let push = writer.outbox.lock().unwrap().pop_due(retry_at).unwrap();
+    assert!(writer.outbox.lock().reads.due(retry_at).is_none());
+    let push = writer.outbox.lock().pop_due(retry_at).unwrap();
     assert_eq!(
         push.attempts, 0,
         "wake deferrals never consume push attempts"

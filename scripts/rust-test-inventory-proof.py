@@ -21,12 +21,14 @@ contains doctest cases.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -287,6 +289,59 @@ def partition_coverage_errors(
 
 def summarize(counter: Counter[str]) -> list[str]:
     return [f"{bucket}={counter[bucket]}" for bucket in sorted(counter)]
+
+
+def archive_stamp(path: Path) -> dict:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return {"commit": run_command(["git", "rev-parse", "HEAD"]).strip(), "sha256": digest.hexdigest()}
+
+
+def require_exact_keys(label, expected, actual):
+    wanted, found = Counter(expected), Counter(actual)
+    if wanted != found:
+        missing, extra = wanted - found, found - wanted
+        raise ValueError(f"{label}: missing {sum(missing.values())} {list(missing)[:10]}, "
+                         f"extra/repeated {sum(extra.values())} {list(extra)[:10]}")
+
+
+def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
+    source = json.loads(source_path.read_text(encoding="utf-8"))
+    stamp = json.loads(archive_path.with_suffix(".json").read_text(encoding="utf-8"))
+    if stamp != archive_stamp(archive_path) or stamp["commit"] != source["commit"]:
+        raise ValueError("nextest archive or source inventory does not match this checkout")
+    if not source["all"] or len(source["unit"]) != unit_partition_count() or len(source["integration"]) != INTEGRATION_PARTITION_COUNT:
+        raise ValueError("source inventory is empty or uses the wrong partition count")
+
+    common = ["cargo", "nextest", "list", "--workspace-remap", str(ROOT), "--profile", "gate", "-T", "json"]
+    # Extract the archive once. Each hash partition lists the same test executables.
+    # Windows can keep a just-listed test executable locked for a moment after
+    # its process exits, so a failed cleanup of this job-local directory must
+    # not fail a proof that already passed.
+    with tempfile.TemporaryDirectory(dir=archive_path.parent, ignore_cleanup_errors=True) as extraction:
+        archive_entries = parse_nextest_list(run_command([
+            *common, "--archive-file", str(archive_path), "--extract-to", extraction,
+        ]), {"lib", "bin", "test"})
+        require_exact_keys("archive inventory", source["all"], (entry.key for entry in archive_entries))
+        target = Path(extraction) / "target"
+        reused = [*common, "--cargo-metadata", str(target / "nextest/cargo-metadata.json"),
+                  "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
+                  "--target-dir-remap", str(target)]
+        unit = partition_nextest_entries([
+            *reused, "-E", "kind(lib) | kind(bin)", "--",
+            "--skip", "platform_verifier_tls_client_subprocess",
+            "--skip", "panic_hook_preserves_default_backtrace_behavior_and_persists",
+        ], {"lib", "bin"}, unit_partition_count())
+        integration = partition_nextest_entries([
+            *reused, "-E", "kind(test) - binary(=watcher_integration)",
+        ])
+        for bucket, partitions in (("unit", unit), ("integration", integration)):
+            for index, (expected, actual) in enumerate(zip(source[bucket], partitions), 1):
+                require_exact_keys(f"{bucket} archive hash:{index}/{len(partitions)}", expected,
+                                   (entry.key for entry in actual))
+    print(f"Archive inventory and hash partitions match {len(source['all'])} source tests exactly.")
 
 
 def verify_split_archives(
@@ -620,6 +675,15 @@ if any(
     sys.exit(0)
 
 
+archive_path = os.environ.get("AFT_NEXTEST_ARCHIVE_FILE")
+if os.environ.get("AFT_PROOF_STAMP_ARCHIVE") == "1":
+    path = Path(os.environ["AFT_NEXTEST_ARCHIVE_FILE"])
+    path.with_suffix(".json").write_text(json.dumps(archive_stamp(path)), encoding="utf-8")
+    sys.exit(0)
+if source_path := os.environ.get("AFT_PROOF_VERIFY_INVENTORY"):
+    verify_combined_archive(Path(os.environ["AFT_NEXTEST_ARCHIVE_FILE"]), Path(source_path))
+    sys.exit(0)
+
 run_command(["bash", str(ROOT / "scripts/check-cmake.sh")])
 baseline_entries = run_cargo_list(
     ["cargo", "test", "--workspace", "--features", "wasm-grammars,test-hooks", "--", "--list"]
@@ -704,7 +768,6 @@ nextest_entries = parse_nextest_list(nextest_output)
 nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_only=True)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
-archive_path = os.environ.get("AFT_NEXTEST_ARCHIVE_FILE")
 archive_entries: list[NextestEntry] | None = None
 if archive_path:
     archive_output = run_command(
@@ -893,3 +956,10 @@ if (
     sys.exit(1)
 
 print("\nInventory proof passed: every baseline test is covered exactly once.")
+if output := os.environ.get("AFT_PROOF_CAPTURE_INVENTORY"):
+    Path(output).write_text(json.dumps({
+        "commit": run_command(["git", "rev-parse", "HEAD"]).strip(),
+        "all": sorted(entry.key for entry in unit_bin_entries + nextest_entries),
+        "unit": [sorted(entry.key for entry in part) for part in unit_bin_partitions],
+        "integration": [sorted(entry.key for entry in part) for part in nextest_partitions],
+    }), encoding="utf-8")

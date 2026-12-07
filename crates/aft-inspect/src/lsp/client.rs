@@ -12,13 +12,14 @@ use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use super::initialize_cancellation::InitializeCancellation;
 use super::writer::LspWriter;
 use crate::lsp::child_registry::LspChildRegistry;
 use crate::lsp::jsonrpc::{
     Notification, Request, RequestId, Response as JsonRpcResponse, ServerMessage,
 };
 use crate::lsp::position::path_to_uri;
-use crate::lsp::registry::ServerKind;
+use crate::lsp::registry::{ServerKind, TeardownMode};
 use crate::lsp::{transport, LspError};
 
 /// Default timeout for interactive LSP requests (hover, goto-def, references, rename).
@@ -1162,6 +1163,7 @@ impl WorkDoneAnalysis {
 
 /// A client connected to one language server process.
 pub struct LspClient {
+    pub(super) teardown: TeardownMode,
     pub(crate) instance: ServerInstanceId,
     analysis_progress: WorkDoneAnalysis,
     pub(crate) runtime_note: Option<String>,
@@ -1686,6 +1688,7 @@ impl LspClient {
         let rust_analyzer_quiescent = !matches!(&kind, ServerKind::Rust);
         child_registry.mark_client_live(child_pid);
         Ok(Self {
+            teardown: TeardownMode::default(),
             instance,
             _rust_analyzer_permit: rust_analyzer_permit,
             _typescript_temp_dir: None,
@@ -1778,6 +1781,16 @@ impl LspClient {
         workspace_root: &Path,
         initialization_options: Option<serde_json::Value>,
         timeout: Duration,
+    ) -> Result<lsp_types::InitializeResult, LspError> {
+        self.initialize_with_cancellation(workspace_root, initialization_options, timeout, None)
+    }
+
+    pub(super) fn initialize_with_cancellation(
+        &mut self,
+        workspace_root: &Path,
+        initialization_options: Option<serde_json::Value>,
+        timeout: Duration,
+        startup: Option<&Arc<InitializeCancellation>>,
     ) -> Result<lsp_types::InitializeResult, LspError> {
         self.ensure_can_send()?;
         self.state = ServerState::Initializing;
@@ -1875,10 +1888,14 @@ impl LspClient {
 
         let params = serde_json::from_value::<lsp_types::InitializeParams>(params_value)?;
 
-        let result_value = self.send_request_value_with_timeout(
+        let request = self.start_request_value_with_cancellation(
             <lsp_types::request::Initialize as lsp_types::request::Request>::METHOD,
             params,
+            startup.cloned(),
+        )?;
+        let result_value = request.wait_with_cancellation(
             timeout.min(HANDSHAKE_REQUEST_TIMEOUT),
+            startup.map(Arc::as_ref),
         )?;
         let result: lsp_types::InitializeResult = serde_json::from_value(result_value.clone())?;
 
@@ -1899,9 +1916,13 @@ impl LspClient {
         self.rust_checks_on_save = checks && checks_on_save;
         self.rust_checks_on_load = checks && checks_on_load;
 
-        self.send_notification::<lsp_types::notification::Initialized>(serde_json::from_value(
-            json!({}),
-        )?)?;
+        let notification = Notification::new(
+            <lsp_types::notification::Initialized as lsp_types::notification::Notification>::METHOD,
+            Some(json!({})),
+        );
+        self.writer
+            .send_startup(serde_json::to_string(&notification)?, startup.cloned())?;
+        self.last_used_at = Instant::now();
         self.state = ServerState::Ready;
         Ok(result)
     }
@@ -2821,6 +2842,18 @@ impl LspClient {
     where
         P: serde::Serialize,
     {
+        self.start_request_value_with_cancellation(method, params, None)
+    }
+
+    fn start_request_value_with_cancellation<P>(
+        &mut self,
+        method: &'static str,
+        params: P,
+        startup: Option<Arc<InitializeCancellation>>,
+    ) -> Result<PendingLspRequest, LspError>
+    where
+        P: serde::Serialize,
+    {
         if self.watched_stale && method != "shutdown" {
             return Err(LspError::ServerNotReady("server not found".into()));
         }
@@ -2837,7 +2870,10 @@ impl LspClient {
         let received_before_request = self.writer.received_count();
         let params = serde_json::to_value(params)?;
         let request = Request::new(id.clone(), method, (!params.is_null()).then_some(params));
-        if let Err(err) = self.writer.send(serde_json::to_string(&request)?) {
+        if let Err(err) = self
+            .writer
+            .send_startup(serde_json::to_string(&request)?, startup)
+        {
             self.remove_pending(&id);
             return Err(err);
         }
@@ -3045,7 +3081,7 @@ impl LspClient {
         Ok(())
     }
 
-    /// Graceful shutdown: send shutdown request, then exit notification.
+    /// Stop the client, using the LSP shutdown handshake unless the server is shared.
     pub fn shutdown(&mut self) -> Result<(), LspError> {
         self.shutdown_with_request_timeout(HANDSHAKE_REQUEST_TIMEOUT)
     }
@@ -3058,6 +3094,10 @@ impl LspClient {
     }
 
     fn shutdown_with_request_timeout(&mut self, request_timeout: Duration) -> Result<(), LspError> {
+        if self.teardown == TeardownMode::DisconnectOnly {
+            self.disconnect_proxy();
+            return Ok(());
+        }
         let result = self.shutdown_child(request_timeout);
         if self.try_wait_child().ok().flatten().is_some() {
             self._rust_analyzer_permit.take();
@@ -3159,6 +3199,14 @@ impl LspClient {
             .retain_capacity_slot(&self.child_process, slot);
     }
 
+    pub(super) fn track_initialize_cancellation(
+        &self,
+        cancellation: Option<Arc<InitializeCancellation>>,
+    ) {
+        self.child_registry
+            .set_initialize_cancellation(&self.child_process, cancellation);
+    }
+
     fn try_wait_child(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child_registry
             .try_wait_client(&self.child_process, &mut self.child)
@@ -3166,6 +3214,22 @@ impl LspClient {
 
     fn stop_child(&mut self) {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
+    }
+
+    fn disconnect_proxy(&mut self) {
+        if self.state == ServerState::Exited {
+            return;
+        }
+        let was_ready = self.state == ServerState::Ready;
+        self.stop_child();
+        self.state = ServerState::Exited;
+        if was_ready {
+            crate::slog_info!(
+                "lsp disconnect-only teardown server={} root={}: finished ready proxy teardown without waiting for the shared daemon",
+                self.kind.id_str(),
+                self.root.display()
+            );
+        }
     }
 
     /// Which part of its life this server is in, for exit reports.
@@ -3416,6 +3480,14 @@ impl PendingLspRequest {
     /// remove the pending response handler and notify the server with
     /// `$/cancelRequest` so it can stop work.
     pub(crate) fn wait(self, timeout: Duration) -> Result<Value, LspError> {
+        self.wait_with_cancellation(timeout, None)
+    }
+
+    fn wait_with_cancellation(
+        self,
+        timeout: Duration,
+        startup: Option<&InitializeCancellation>,
+    ) -> Result<Value, LspError> {
         let deadline = Instant::now() + timeout;
         let response = loop {
             // Transport cancellation and caller abandonment both signal
@@ -3424,15 +3496,28 @@ impl PendingLspRequest {
             if crate::executor::current_job_cancelled() {
                 break Err(RecvTimeoutError::Timeout);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let until = startup
+                .and_then(InitializeCancellation::deadline)
+                .map_or(deadline, |cancelled| cancelled.min(deadline));
+            let remaining = until.saturating_duration_since(Instant::now());
             match self
                 .rx
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
-                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
                 response => break response,
             }
         };
+        if startup.is_some_and(|s| s.deadline().is_some()) {
+            self.remove_pending();
+            if matches!(response, Err(RecvTimeoutError::Timeout)) {
+                crate::slog_warn!(
+                    "lsp initialize cancellation server={}: timed out waiting for the reply; an uninitialized shared daemon may remain",
+                    self.kind.id_str()
+                );
+            }
+            return Err(LspError::ProjectClosed);
+        }
         let response = match response {
             Ok(response) => response,
             Err(RecvTimeoutError::Timeout) => {
@@ -3491,7 +3576,11 @@ impl Drop for LspClient {
             self.child_registry.mark_client_gone(self.child_pid);
             return;
         }
-        self.stop_child();
+        if self.teardown == TeardownMode::DisconnectOnly {
+            self.disconnect_proxy();
+        } else {
+            self.stop_child();
+        }
         self.child_registry.finish_client(&self.child_process);
     }
 }

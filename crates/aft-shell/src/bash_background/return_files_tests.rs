@@ -135,7 +135,7 @@ mod receiving {
     use crate::exec_remote::types::StreamRecord;
     use base64::Engine;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -716,6 +716,50 @@ mod receiving {
             ["dist/empty.txt", "dist/hello.txt"],
             "no temp left"
         );
+    }
+
+    #[test]
+    fn rename_exdev_on_the_same_device_copies_and_atomically_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let dist = root.join("dist");
+        fs::create_dir(&dist).unwrap();
+        let target = dist.join("hello.txt");
+        fs::write(&target, b"old").unwrap();
+        let (_private_dir, private) = private_folder();
+        assert_eq!(
+            fs::metadata(private.path()).unwrap().dev(),
+            fs::metadata(&dist).unwrap().dev()
+        );
+
+        let temp_for_hello = dist.join(staging_name("task-1", 0));
+        let name = "two-files-one-empty";
+        let mut receiver = receiver(name, &root, &private);
+        let checked_before_publish = std::rc::Rc::new(std::cell::Cell::new(false));
+        let checked = checked_before_publish.clone();
+        let (report, recorded) = with_copy_for_test(|| {
+            with_before_publish_for_test(
+                move |temp| {
+                    if temp == temp_for_hello {
+                        assert_eq!(fs::read(temp)?, b"hello");
+                        assert_eq!(fs::read(&target)?, b"old");
+                        checked.set(true);
+                    }
+                    Ok(())
+                },
+                || feed(&mut receiver, name),
+            )
+        });
+        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
+        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert!(checked_before_publish.get());
+        assert!(recorded
+            .files
+            .contains(&dist.join(staging_name("task-1", 0))));
+        assert_eq!(fs::read(dist.join("hello.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(dist.join("empty.txt")).unwrap(), b"");
+        assert_eq!(files_under(&root), ["dist/empty.txt", "dist/hello.txt"]);
+        assert_eq!(fs::read_dir(private.path()).unwrap().count(), 0);
     }
 
     #[test]

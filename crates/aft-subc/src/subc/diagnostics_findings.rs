@@ -1,5 +1,7 @@
 //! Read-only diagnoses from evidence the serving process already keeps.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -169,7 +171,7 @@ fn reply(
     admit(scope, now)?;
     let window = window_ms(&envelope["params"])
         .map_err(|message| ErrorBody::new("invalid_params", message))?;
-    let mut findings = cache.findings(now, window);
+    let mut findings = cache.findings(now);
     collect_dependencies(cache.dependency_conditions(), now, &mut findings);
     collect_executor(
         &super::health::dispatch_liveness_metrics(executor),
@@ -301,9 +303,47 @@ fn unknown(check: &str, reason: &str, now: u64) -> Finding {
     )
 }
 
+fn root_scan_deadline(unexamined: usize, now: u64) -> Finding {
+    Finding {
+        severity: Severity::Warn,
+        count: unexamined as u64,
+        ..unknown("root_health", "root_scan_deadline", now)
+    }
+}
+
 fn root_key(root: &Value) -> String {
     let label = root["project_root"].as_str().unwrap_or("unidentified-root");
     format!("{:x}", Sha256::digest(label.as_bytes()))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct RootScanClock {
+    elapsed: Duration,
+    budget: Option<Duration>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOT_SCAN_CLOCK_FOR_TEST: std::cell::Cell<Option<RootScanClock>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_root_scan_clock_for_test<T>(
+    elapsed: Duration,
+    budget: Option<Duration>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct RestoreClock(Option<RootScanClock>);
+    impl Drop for RestoreClock {
+        fn drop(&mut self) {
+            ROOT_SCAN_CLOCK_FOR_TEST.set(self.0);
+        }
+    }
+
+    let _restore =
+        RestoreClock(ROOT_SCAN_CLOCK_FOR_TEST.replace(Some(RootScanClock { elapsed, budget })));
+    run()
 }
 
 pub(super) fn from_health(
@@ -311,18 +351,27 @@ pub(super) fn from_health(
     age_ms: Option<u64>,
     stale_reason: Option<&str>,
     now: u64,
-    window: u64,
     index_plane_outages: &[super::health::index_planes::IndexPlaneOutage],
 ) -> Vec<Finding> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    let started_at = Instant::now();
+    let budget = Duration::from_millis(20);
+    #[cfg(test)]
+    let clock = ROOT_SCAN_CLOCK_FOR_TEST.get();
+    #[cfg(test)]
+    let budget = clock.and_then(|clock| clock.budget).unwrap_or(budget);
+    let deadline = started_at + budget;
     from_health_with_budget(
         metrics,
         age_ms,
         stale_reason,
         now,
-        window,
         index_plane_outages,
-        || std::time::Instant::now() >= deadline,
+        || {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = clock.map_or(now, |clock| started_at + clock.elapsed);
+            now >= deadline
+        },
     )
 }
 
@@ -331,7 +380,6 @@ fn from_health_with_budget(
     age_ms: Option<u64>,
     stale_reason: Option<&str>,
     now: u64,
-    window: u64,
     index_plane_outages: &[super::health::index_planes::IndexPlaneOutage],
     mut exhausted: impl FnMut() -> bool,
 ) -> Vec<Finding> {
@@ -376,16 +424,14 @@ fn from_health_with_budget(
         None => findings.push(unknown("semantic_backend", "backend_state_unmeasured", now)),
     }
     if let Some(roots) = metrics["roots"].as_array() {
-        'roots: for root in roots {
-            let key = root_key(root);
+        'roots: for (index, root) in roots.iter().enumerate() {
+            // Count the current root too if its evidence scan was interrupted.
+            let unexamined = roots.len() - index;
             if exhausted() {
-                findings.push(unknown(
-                    "root_health",
-                    &format!("{key}/root_scan_deadline"),
-                    now,
-                ));
-                continue;
+                findings.push(root_scan_deadline(unexamined, now));
+                break;
             }
+            let key = root_key(root);
             if let Some(reserves) = root["view_disk_full"].as_object() {
                 for (plane, reserve) in reserves {
                     if let Some(message) = reserve["message"].as_str() {
@@ -430,12 +476,8 @@ fn from_health_with_budget(
             } else if let Some(domains) = root["suspended_domains"].as_array() {
                 for domain in domains {
                     if exhausted() {
-                        findings.push(unknown(
-                            "root_health",
-                            &format!("{key}/domain_scan_deadline"),
-                            now,
-                        ));
-                        continue 'roots;
+                        findings.push(root_scan_deadline(unexamined, now));
+                        break 'roots;
                     }
                     let domain_name = domain["domain"].as_str().unwrap_or("unknown");
                     // Hash labels rather than returning roots, custom server names or error text.
@@ -465,12 +507,8 @@ fn from_health_with_budget(
             if let Some(failures) = evidence["lsp_start_failures"].as_object() {
                 for (server, count) in failures {
                     if exhausted() {
-                        findings.push(unknown(
-                            "root_health",
-                            &format!("{key}/server_scan_deadline"),
-                            now,
-                        ));
-                        continue 'roots;
+                        findings.push(root_scan_deadline(unexamined, now));
+                        break 'roots;
                     }
                     if let Some(count) = count.as_u64().filter(|n| *n > 0) {
                         let server_key = format!("{key}/{:x}", Sha256::digest(server.as_bytes()));
@@ -490,7 +528,6 @@ fn from_health_with_budget(
     } else {
         findings.push(unknown("root_health", "roots_unmeasured", now));
     }
-    collect_cleanup(metrics, now, window, &mut findings);
     findings
 }
 
@@ -526,72 +563,6 @@ fn collect_executor(metrics: &Value, now: u64, findings: &mut Vec<Finding>) {
     {
         findings.push(condition("executor_liveness", "phantom_maintenance", Severity::Error, count, now, now,
             "Maintenance jobs have no worker or completion owner.", vec![], "Read health dispatch_liveness completion ownership before investigating executor progress."));
-    }
-}
-
-fn collect_cleanup(metrics: &Value, now: u64, window: u64, findings: &mut Vec<Finding>) {
-    let Some(reports) = metrics["storage_retention"].as_object() else {
-        findings.push(unknown("cleanup_failures", "retention_unmeasured", now));
-        return;
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
-    for (storage, report) in reports {
-        if std::time::Instant::now() >= deadline {
-            findings.push(unknown("cleanup_failures", "report_scan_deadline", now));
-            break;
-        }
-        let key = format!("{:x}", Sha256::digest(storage.as_bytes()));
-        let Some(at) = report["at_ms"].as_u64() else {
-            findings.push(unknown("cleanup_failures", "report_clock_unmeasured", now));
-            continue;
-        };
-        if at >= now.saturating_sub(window) && at <= now {
-            // Budget stops and history-census restarts caused by concurrent
-            // bindings are recorded in retention's `incomplete` list.
-            // Only real failures in `errors` contribute to this warning.
-            if let Some(errors) = report["errors"].as_array().filter(|e| !e.is_empty()) {
-                findings.push(condition("cleanup_failures", &format!("{key}/retention"), Severity::Warn, errors.len() as u64, at, at,
-                    "The latest retention pass recorded cleanup failures.", vec![],
-                    "Read health storage_retention and retention logs; only the latest report per storage root is retained."));
-            }
-        }
-        if let Some(reasons) = report["trash"]["kept_by_reason"].as_object() {
-            for (reason, count) in reasons {
-                if let Some(count) = count.as_u64().filter(|n| *n > 0) {
-                    // Live/protected/recent trash is intentional, not a deletion failure.
-                    if matches!(
-                        reason.as_str(),
-                        "unlink_guard"
-                            | "unlink_status"
-                            | "unlink_pending"
-                            | "enumeration_error"
-                            | "identity"
-                            | "metadata"
-                            | "open_parent"
-                            | "open_child"
-                            | "tree_guard"
-                            | "mount_guard"
-                            | "protections"
-                            | "witness"
-                            | "trash_container"
-                            | "reap_lock"
-                            | "reaper_pass"
-                    ) {
-                        findings.push(condition("cleanup_failures", &format!("{key}/trash/{reason}"), Severity::Warn, count,
-                            report["trash"]["at_ms"].as_u64().unwrap_or(at), now,
-                            "The last trash census recorded entries it could not clean or assess.", vec![],
-                            "Read health storage_retention trash kept_by_reason and reaper logs; do not delete protected storage manually."));
-                    }
-                }
-            }
-        }
-        if report["trash"]["incomplete"] == true {
-            findings.push(unknown(
-                "cleanup_failures",
-                &format!("{key}/trash_census_incomplete"),
-                now,
-            ));
-        }
     }
 }
 
@@ -670,19 +641,23 @@ mod tests {
             "cache_unavailable_omitted": 0,
             "roots": [{"project_root": "/private/user/project", "state": "ready",
                 "diagnostics_evidence": {"build_breaker_error": null,
-                    "database_open_failed": false, "lsp_start_failures": {}}}],
-            "storage_retention": {}})
+                    "database_open_failed": false, "lsp_start_failures": {}}}]})
     }
 
     fn snapshot(metrics: &Value) -> Vec<Finding> {
         // Finding classification tests use complete evidence. Deadline tests
         // inject exhaustion separately.
-        from_health_with_budget(metrics, Some(0), None, 1_000_000, 60_000, &[], || false)
+        from_health_with_budget(metrics, Some(0), None, 1_000_000, &[], || false)
     }
 
     #[test]
-    fn diagnostics_findings_healthy_snapshot_is_empty() {
-        assert!(snapshot(&healthy_metrics()).is_empty());
+    fn diagnostics_findings_healthy_snapshot_without_retention_is_empty() {
+        let findings = snapshot(&healthy_metrics());
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn diagnostics_findings_healthy_counters_are_empty() {
         let mut findings = vec![];
         collect_executor(
             &json!({"interactive": {"queued": 0}, "maintenance": {"queued": 0}, "running": {}, "phantom_running_maintenance": 0}),
@@ -810,64 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_findings_cleanup_is_counted_and_windowed() {
-        let mut metrics = healthy_metrics();
-        metrics["storage_retention"] = json!({"/private/cache": {"at_ms": 950_000,
-            "errors": ["secret/path", "secret/error"],
-            "trash": {"at_ms": 950_000, "incomplete": false,
-                "kept_by_reason": {"unlink_guard": 4, "bind_pending": 10}}}});
-        let findings = snapshot(&metrics);
-        assert_eq!(findings.len(), 2);
-        assert_eq!(
-            findings
-                .iter()
-                .find(|f| f.key.ends_with("/retention"))
-                .unwrap()
-                .count,
-            2
-        );
-        assert_eq!(
-            findings
-                .iter()
-                .find(|f| f.key.ends_with("/trash/unlink_guard"))
-                .unwrap()
-                .count,
-            4
-        );
-        metrics["storage_retention"]["/private/cache"]["at_ms"] = json!(939_999);
-        let findings = snapshot(&metrics);
-        assert_eq!(
-            findings.len(),
-            1,
-            "standing trash survives an older pass; retention history does not"
-        );
-        assert!(findings[0].key.ends_with("/trash/unlink_guard"));
-    }
-
-    #[test]
-    fn diagnostics_findings_cleanup_incomplete_does_not_warn() {
-        let mut metrics = healthy_metrics();
-        metrics["storage_retention"] = json!({"/private/cache": {
-            "at_ms": 950_000,
-            "errors": [],
-            "incomplete": [
-                "cache: retention deadline reached",
-                "binding_history_incomplete: examined=8192 accumulated=8192 restarted=true"
-            ],
-            "trash": {"at_ms": 950_000, "incomplete": false, "kept_by_reason": {}}
-        }});
-        assert!(snapshot(&metrics).is_empty());
-
-        metrics["storage_retention"]["/private/cache"]["errors"] =
-            json!(["cache: removal refused"]);
-        let findings = snapshot(&metrics);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].check, "cleanup_failures");
-        assert_eq!(findings[0].count, 1);
-        assert_eq!(findings[0].severity, Severity::Warn);
-    }
-
-    #[test]
     fn diagnostics_findings_unknown_is_error_not_healthy() {
         let metrics = healthy_metrics();
         for (age, reason) in [
@@ -875,7 +792,7 @@ mod tests {
             (Some(FINDINGS_SNAPSHOT_MAX_AGE_MS + 1), None),
             (Some(0), Some("cache_contended")),
         ] {
-            let findings = from_health(&metrics, age, reason, 1_000_000, 1, &[]);
+            let findings = from_health(&metrics, age, reason, 1_000_000, &[]);
             assert_eq!(findings.len(), 1);
             assert_eq!(findings[0].severity, Severity::Error);
         }
@@ -910,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_findings_root_deadline_names_every_unexamined_root() {
+    fn diagnostics_findings_root_deadline_keeps_failures_from_examined_roots() {
         let mut metrics = healthy_metrics();
         let root = metrics["roots"][0].clone();
         metrics["roots"] = json!((0..200)
@@ -920,62 +837,52 @@ mod tests {
                 root
             })
             .collect::<Vec<_>>());
+        metrics["roots"][0]["diagnostics_evidence"]["database_open_failed"] = json!(true);
         let mut calls = 0;
-        let findings = from_health_with_budget(&metrics, Some(0), None, 1_000_000, 1, &[], || {
+        let findings = from_health_with_budget(&metrics, Some(0), None, 1_000_000, &[], || {
             calls += 1;
             calls > 1
         });
-        assert_eq!(findings.len(), 199);
-        for (finding, root) in findings
-            .iter()
-            .zip(metrics["roots"].as_array().unwrap().iter().skip(1))
-        {
-            assert_eq!(finding.check, "root_health");
-            assert_eq!(finding.severity, Severity::Error);
-            assert_eq!(
-                finding.samples[0]["reason"],
-                format!("{}/root_scan_deadline", root_key(root))
-            );
-        }
+        assert_eq!(calls, 2);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].check, "database_open");
+        assert_eq!(findings[0].key, root_key(&metrics["roots"][0]));
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[1].key, "unavailable/root_scan_deadline");
+        assert_eq!(findings[1].severity, Severity::Warn);
+        assert_eq!(findings[1].count, 199);
+        assert_eq!(
+            findings[1].summary,
+            "AFT could not determine this check from its recorded evidence."
+        );
         assert!(!serde_json::to_string(&findings)
             .unwrap()
             .contains("/private/"));
     }
 
     #[test]
-    fn diagnostics_findings_nested_deadlines_keep_remaining_roots_and_cleanup() {
-        for (field, entries, reason) in [
-            (
-                "suspended_domains",
-                json!([{"domain": "custom"}]),
-                "domain_scan_deadline",
-            ),
+    fn diagnostics_findings_nested_deadlines_count_the_interrupted_root() {
+        for (field, entries) in [
+            ("suspended_domains", json!([{"domain": "custom"}])),
             (
                 "diagnostics_evidence",
                 json!({"database_open_failed": false, "lsp_start_failures": {"custom": 1}}),
-                "server_scan_deadline",
             ),
         ] {
             let mut metrics = healthy_metrics();
             let second = metrics["roots"][0].clone();
             metrics["roots"][0][field] = entries;
             metrics["roots"].as_array_mut().unwrap().push(second);
-            metrics["storage_retention"] =
-                json!({"storage": {"at_ms": 1_000_000, "errors": ["failed"]}});
             let mut calls = 0;
-            let findings =
-                from_health_with_budget(&metrics, Some(0), None, 1_000_000, 1, &[], || {
-                    calls += 1;
-                    calls > 1
-                });
-            assert_eq!(findings.len(), 3);
-            assert_eq!(findings[0].check, "root_health");
-            assert!(findings[0].samples[0]["reason"]
-                .as_str()
-                .unwrap()
-                .ends_with(reason));
-            assert_eq!(findings[1].check, "root_health");
-            assert_eq!(findings[2].check, "cleanup_failures");
+            let findings = from_health_with_budget(&metrics, Some(0), None, 1_000_000, &[], || {
+                calls += 1;
+                calls > 1
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].key, "unavailable/root_scan_deadline");
+            assert_eq!(findings[0].severity, Severity::Warn);
+            assert_eq!(findings[0].count, 2);
         }
     }
 

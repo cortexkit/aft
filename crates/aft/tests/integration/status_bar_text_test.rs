@@ -5,6 +5,11 @@
 use std::path::Path;
 use std::time::Duration;
 
+use aft::config::Config;
+use aft::context::AppContext;
+use aft::parser::TreeSitterProvider;
+use aft::protocol::Response;
+use aft::response_finalize::finalize_response;
 use serde_json::{json, Value};
 
 use crate::test_helpers::AftProcess;
@@ -58,9 +63,9 @@ fn standalone_status_bar_trails_text_on_change_and_not_on_unchanged_result() {
     aft.opt_into_status_bar();
     aft.configure(project.path());
 
-    // Inspect produces the TODO count, so its own result is the change. The bar
-    // carries no dead-code, unused-export or duplicate segment: those analyses
-    // run only inside aft_inspect.
+    // Inspect produces the TODO count. The bar carries no dead-code,
+    // unused-export or duplicate segment: those analyses run only inside
+    // aft_inspect.
     let text = inspect(&mut aft, "inspect-1");
     let bar = trailing_bar(&text).unwrap_or_else(|| panic!("no trailing bar: {text:?}"));
     assert!(bar.ends_with(" | T1]"), "unexpected bar {bar:?}");
@@ -91,13 +96,64 @@ fn standalone_status_bar_trails_text_on_change_and_not_on_unchanged_result() {
     )
     .expect("rewrite fixture");
     let text = inspect(&mut aft, "inspect-2");
-    let bar = trailing_bar(&text).unwrap_or_else(|| panic!("no trailing bar: {text:?}"));
     assert!(
-        bar.ends_with("| T2]"),
-        "changed TODO count not shown: {bar:?}"
+        text.contains("TODOs: 2 ("),
+        "inspect missed the edit: {text:?}"
     );
+    let next = read(&mut aft, "read-after-inspect", &file);
+    if let Some(bar) = trailing_bar(&text) {
+        assert!(bar.ends_with("| T2]"), "unexpected bar: {bar:?}");
+        assert_ne!(trailing_bar(&next), Some(bar), "unchanged bar repeated");
+    } else {
+        // A busy diagnostics manager defers the entire bar without consuming
+        // the change. The next reply can show the already computed TODO count.
+        assert!(
+            trailing_bar(&next).is_some_and(|bar| bar.ends_with("| T2]")),
+            "changed TODO count not shown: inspect={text:?}, next read={next:?}"
+        );
+    }
 
     assert!(aft.shutdown().success());
+}
+
+#[test]
+fn busy_diagnostics_defers_an_inspect_bar_without_consuming_the_todo_change() {
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(Config::default()),
+    );
+    let read = |id| {
+        let mut reply = Response::success(id, json!({"text": "file contents"}));
+        finalize_response(&mut reply, &ctx, SESSION, "read");
+        reply.data["text"].as_str().expect("read text").to_owned()
+    };
+
+    ctx.update_status_bar_todos(Some(1));
+    let first = read("read-before-inspect");
+    assert!(trailing_bar(&first).is_some_and(|bar| bar.ends_with("| T1]")));
+
+    // Start at the boundary where inspect has produced its text and published
+    // the verified count, but the standalone loop has not finalized the reply.
+    let inspect_text = "FRESH\nTODOs: 2 (BUG 0, FIXME 0, HACK 0, TODO 2, XXX 0)";
+    ctx.update_status_bar_todos(Some(2));
+    let held = ctx.lsp();
+    let reply = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = &ctx;
+        scope.spawn(move || {
+            let mut reply = Response::success("inspect-2", json!({"text": inspect_text}));
+            finalize_response(&mut reply, ctx, SESSION, "aft_inspect");
+            let _ = tx.send(reply);
+        });
+        let reply = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        reply.expect("finalization must not wait for the busy manager")
+    });
+    assert_eq!(reply.data["text"], inspect_text);
+
+    let next = read("read-after-inspect");
+    assert!(trailing_bar(&next).is_some_and(|bar| bar.ends_with("| T2]")));
+    assert_eq!(read("read-unchanged"), "file contents");
 }
 
 /// The TODO count comes from the index store, which hears of an edit made

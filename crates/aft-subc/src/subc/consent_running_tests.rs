@@ -116,19 +116,16 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
     f.ctx
         .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
     let run = program(&f, false, "run:reply-window");
-    f.deadlines
-        .lock()
-        .unwrap()
-        .insert(9090, ledger::now_ms() as u64 + 3000);
+    let window = bash::ProgramReplyWindowForTest::new();
     let (command, release) = gated_command(&run.project_root);
-    let mut replies = f
-        .send_tool(
+    let mut replies = window
+        .scope(f.send_tool(
             &run,
             "bash",
             json!({"command":command,"timeout":30_000}),
             9090,
             shell_dispatch,
-        )
+        ))
         .await;
     let task = task_for(&f, &run, 9090).await;
     let _kill = KillTask(
@@ -136,6 +133,11 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
         task.clone(),
         run.session.clone(),
     );
+    // Close the reply window only after startup has reached the running wait.
+    tokio::time::timeout(Duration::from_secs(10), window.armed())
+        .await
+        .expect("the running command arms the reply deadline");
+    window.expire();
     let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
         .await
         .unwrap()

@@ -6,7 +6,6 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 struct Fixture {
-    _storage_env: crate::test_env::StorageOverrideGuard,
     _root: tempfile::TempDir,
     ctx: AppContext,
     store: PathBuf,
@@ -15,7 +14,6 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let storage_env = crate::test_env::without_storage_override();
         let root = tempfile::tempdir().unwrap();
         let storage = root.path().join("storage");
         std::fs::create_dir(&storage).unwrap();
@@ -33,7 +31,6 @@ impl Fixture {
             },
         );
         Self {
-            _storage_env: storage_env,
             _root: root,
             ctx,
             store,

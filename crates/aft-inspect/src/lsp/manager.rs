@@ -15,6 +15,7 @@ use lsp_types::{
 
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
+use super::initialize_cancellation::InitializeCancellation;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
@@ -37,7 +38,8 @@ use crate::lsp::pull_params::{
     AftWorkspaceDiagnosticRequest,
 };
 use crate::lsp::registry::{
-    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef, ServerKind,
+    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef,
+    ServerKind, TeardownMode,
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
@@ -110,7 +112,10 @@ mod memory;
 mod provider_pulls;
 mod push_authority;
 mod rust_compiler_retry;
+#[cfg(all(test, unix))]
+mod shared_server_tests;
 mod shutdown;
+mod start_signal;
 mod watched_overflow;
 mod worker_analyzer;
 mod workspace_pulls;
@@ -119,6 +124,7 @@ pub use worker_analyzer::start_applicable_server_unlocked;
 pub use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
 
 use background_document_pulls::{run_background_document_pulls, ClosedDocumentPulls};
+use start_signal::StartSignal;
 
 /// Leads the failure reason for TypeScript files that neither an installed
 /// typescript nor a declared typescript dependency covers.
@@ -904,10 +910,9 @@ pub struct DrainedLspEvents {
     pub processed: usize,
     pub diagnostics_changed: bool,
     /// Complete snapshots accepted from document-version-verified publishes
-    /// emitted by already-live, quiescent producers. Runtime consumers must
-    /// retain each producer's snapshot until they construct an
-    /// `AcceptedObservation` that records those producer-specific results;
-    /// flattening the snapshots would erase producer ownership.
+    /// emitted by already-live, quiescent producers. Each snapshot keeps its
+    /// producer's identity until consumers finish reading it; flattening the
+    /// snapshots would erase producer ownership.
     pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
     pub has_more: bool,
 }
@@ -2097,7 +2102,7 @@ impl LspManager {
                         instance: prepared.instance,
                         deferred_events: Vec::new(),
                         clients_generation: self.clients_generation,
-                        signal: Arc::new(StartSignal::default()),
+                        signal: Arc::new(StartSignal::new(def.teardown)),
                         notification_versions: HashMap::new(),
                         pending_notifications: HashSet::new(),
                         removed_during_replay: HashSet::new(),
@@ -5006,7 +5011,14 @@ impl LspManager {
     /// waiting on child processes. The caller owns graceful shutdown so the
     /// manager lock is not held across a Shutdown handshake.
     pub fn take_all_clients(&mut self) -> Vec<(ServerKey, LspClient)> {
-        self.cancel_startups();
+        self.take_all_clients_before(None)
+    }
+
+    fn take_all_clients_before(
+        &mut self,
+        initialize_cutoff: Option<Instant>,
+    ) -> Vec<(ServerKey, LspClient)> {
+        self.cancel_startups(initialize_cutoff);
         self.starting.clear();
         self.ready_startup_events.clear();
         self.pending_diagnostic_observations.clear();
@@ -5127,13 +5139,15 @@ impl LspManager {
     pub fn close_start_admission(&self) {
         self.quiesced
             .store(true, std::sync::atomic::Ordering::Release);
-        self.cancel_startups();
+        self.cancel_startups(None);
     }
 
-    fn cancel_startups(&self) {
+    fn cancel_startups(&self, initialize_cutoff: Option<Instant>) {
         for (key, reservation) in &self.starting {
-            reservation.signal.cancel();
-            self.child_registry.force_kill_server(&key.root, &key.kind);
+            reservation.signal.cancel_before(initialize_cutoff);
+            if reservation.signal.initialize_cancellation.is_none() {
+                self.child_registry.force_kill_server(&key.root, &key.kind);
+            }
         }
     }
 
@@ -6631,6 +6645,7 @@ impl LspManager {
             instance: ServerInstanceId::next(),
             rust_worker_policy: self.rust_worker_policy(),
             kind: def.kind.clone(),
+            teardown: def.teardown,
             binary_name: def.binary.clone(),
             root: root.to_path_buf(),
             args: def.spawn_args_for_binary(&binary),
@@ -6771,7 +6786,7 @@ impl LspManager {
 
 impl Drop for LspManager {
     fn drop(&mut self) {
-        self.cancel_startups();
+        self.cancel_startups(None);
     }
 }
 
@@ -7568,6 +7583,7 @@ struct PreparedSpawn {
     instance: ServerInstanceId,
     rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
     kind: ServerKind,
+    teardown: TeardownMode,
     /// The installable binary name, used in failure reasons.
     binary_name: String,
     root: PathBuf,
@@ -7737,6 +7753,7 @@ impl PreparedSpawn {
                 });
             }
         };
+        client.teardown = self.teardown;
         if let Some(slot) = capacity_slot {
             client.retain_capacity_slot(slot);
         }
@@ -7778,12 +7795,28 @@ impl PreparedSpawn {
             disable_rust_cargo_options(&mut self.initialization_options);
             client.completed_rust_check = None;
         }
-        let initialize = match initialize_timeout {
-            Some(timeout) => {
-                client.initialize_with_timeout(&self.root, self.initialization_options, timeout)
-            }
-            None => client.initialize(&self.root, self.initialization_options),
-        };
+        let cancellation = self
+            .start_signal
+            .as_ref()
+            .and_then(|s| s.initialize_cancellation.as_ref());
+        if let Some(cancellation) = cancellation {
+            client.track_initialize_cancellation(Some(Arc::clone(cancellation)));
+        }
+        let initialize = client.initialize_with_cancellation(
+            &self.root,
+            self.initialization_options,
+            initialize_timeout.unwrap_or(super::client::HANDSHAKE_REQUEST_TIMEOUT),
+            cancellation,
+        );
+        if matches!(initialize, Err(LspError::ProjectClosed)) {
+            return Err(SpawnFailure::NotStarted {
+                error: LspError::ProjectClosed,
+                exit_log_line: String::new(),
+            });
+        }
+        if initialize.is_ok() && cancellation.is_some() {
+            client.track_initialize_cancellation(None);
+        }
         if let Err(err) = &initialize {
             let phase = client.phase();
             // A timeout means the server is alive but slow; anything else
@@ -7984,71 +8017,6 @@ fn replay_startup_notifications(
         }
     }
     result
-}
-
-/// Completion flag for a server start running without the manager lock. A
-/// second start of the same server waits on it instead of spawning a twin.
-#[derive(Default)]
-struct StartSignal {
-    finished: std::sync::Mutex<bool>,
-    changed: std::sync::Condvar,
-    completion: parking_lot::Mutex<Option<Result<LspClient, SpawnFailure>>>,
-    outcome: parking_lot::Mutex<Option<ServerAttemptResult>>,
-    replay_completion: parking_lot::Mutex<Option<StartupReplayResult>>,
-    replay_gate: parking_lot::Mutex<()>,
-    cancelled: std::sync::atomic::AtomicBool,
-    request_deadline_exceeded: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    replay_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-impl StartSignal {
-    fn complete(&self, result: Result<LspClient, SpawnFailure>) {
-        let mut completion = self.completion.lock();
-        if !self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            *completion = Some(result);
-        }
-        drop(completion);
-        self.finish();
-    }
-
-    fn cancel(&self) {
-        let _replay = self.replay_gate.lock();
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
-        *self.outcome.lock() = Some(ServerAttemptResult::ProjectClosed);
-        self.completion.lock().take();
-        self.finish();
-    }
-    fn finish(&self) {
-        *self
-            .finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.changed.notify_all();
-    }
-
-    /// Wait for the start to finish. False when `deadline` passed first.
-    fn wait_until(&self, deadline: Instant) -> bool {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if *finished {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            finished = self
-                .changed
-                .wait_timeout(finished, deadline - now)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-    }
 }
 
 /// A server whose start is running without the manager lock.
@@ -11427,10 +11395,10 @@ mod rust_initialization_options_tests {
             "CARGO_BUILD_BUILD_DIR".into(),
             "{workspace-root}/shared/{workspace-path-hash}".into(),
         );
-        assert_eq!(
-            rust_cargo_target_directory(root, &def.env).unwrap(),
-            root.join("base")
-        );
+        // The first `cargo metadata` on a cold runner can outlast its 2 s limit;
+        // this test checks the directory choice, so let a warm call answer.
+        let target_dir = (0..3).find_map(|_| rust_cargo_target_directory(root, &def.env).ok());
+        assert_eq!(target_dir, Some(root.join("base")));
         for (target, expected) in [
             (
                 serde_json::json!(true),

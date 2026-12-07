@@ -388,8 +388,6 @@ async fn configure_sends_an_owed_runner_cancel_without_binding_its_project() {
             dir.path().to_path_buf(),
         );
         tokio::task::spawn_blocking(move || {
-            // The configured storage root, not a worker-wide override.
-            let _storage = crate::test_env::without_storage_override();
             crate::commands::configure::handle_configure(
                 &crate::protocol::RawRequest {
                     id: "configure-other-project".into(),
@@ -1129,6 +1127,70 @@ async fn runon_cd_linked_worktree_sibling_alias_is_allowed() {
         assert_eq!(runs[0]["workspace_key"], worktree.to_str().unwrap());
         assert_eq!(runs[0]["siblings"], serde_json::json!([commons]));
         assert_eq!(runs[0]["command"], line);
+    }
+}
+
+#[tokio::test]
+async fn runon_sibling_checkout_is_omitted_and_disclosed_on_windows() {
+    assert_runon_sibling_checkout("windows", windows_daemon(Some(0), true).await).await;
+}
+
+#[tokio::test]
+async fn runon_sibling_checkout_is_forwarded_without_disclosure_on_linux() {
+    assert_runon_sibling_checkout("linux", daemon(Script::Plain, "exec-remote/v1").await).await;
+}
+
+async fn assert_runon_sibling_checkout(
+    platform: &str,
+    daemon: aft_engine::test_bridge::bash_remote::remote_wire::Daemon,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("checkout");
+    let commons = dir.path().join("commons");
+    git_fixture(&checkout);
+    git_fixture(&commons);
+    let ctx = remote_test_context(&checkout);
+    let alias = dir.path().join("parent-alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    let granted = alias.join("commons");
+    let _read = grant_sibling_read(&ctx, &granted);
+    let mut policy = launch(daemon.connection().clone());
+    policy.params.siblings = vec![granted.to_str().unwrap().to_owned()];
+
+    let response = handle_with_policy(
+        &ctx,
+        Some(policy),
+        serde_json::json!({"command": "printf remote", "runon": platform, "compressed": false}),
+    );
+    assert!(response.success, "{response:?}");
+    let done = terminal(
+        ctx.bash_background(),
+        response.data["task_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1);
+    let commons = commons.canonicalize().unwrap();
+    if platform == "windows" {
+        assert_eq!(runs[0]["platform"], "windows");
+        assert_eq!(runs[0]["siblings"], serde_json::json!([]));
+        let line = format!(
+            "the remote job does not receive the sibling checkout {}: Windows build servers can't carry sibling checkouts.",
+            commons.display()
+        );
+        assert_eq!(
+            done.output_preview.lines().filter(|s| *s == line).count(),
+            1,
+            "{done:?}"
+        );
+    } else {
+        assert_eq!(runs[0]["siblings"], serde_json::json!([commons]));
+        assert!(
+            !done.output_preview
+                .contains("the remote job does not receive the sibling checkout"),
+            "{done:?}"
+        );
     }
 }
 

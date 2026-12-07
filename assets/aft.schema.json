@@ -233,7 +233,12 @@
               "indexes": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "enum": [
+                    "search",
+                    "semantic",
+                    "callgraph"
+                  ]
                 }
               }
             },
@@ -769,7 +774,7 @@
       "type": "object",
       "properties": {
         "backend": {
-          "description": "Choose the provider that turns code into embeddings for meaning search.",
+          "description": "Choose the embedding provider for meaning search; the default is Local AI Engine.",
           "type": "string",
           "enum": [
             "fastembed",
@@ -779,7 +784,7 @@
           ]
         },
         "model": {
-          "description": "Choose the embedding model; the Synapse provider needs one.",
+          "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
           "type": "string"
         },
         "base_url": {
@@ -831,11 +836,11 @@
       "type": "object",
       "properties": {
         "rerank": {
-          "description": "Reorder the top search results with a ranking model; off by default.",
+          "description": "Reorder the top search results with a ranking model; on with Local AI Engine by default.",
           "type": "object",
           "properties": {
             "backend": {
-              "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse.",
+              "description": "Choose the reranking provider; the default is Local AI Engine.",
               "type": "string",
               "enum": [
                 "off",
@@ -845,7 +850,7 @@
               ]
             },
             "model": {
-              "description": "Choose the reranking model; the remote and Synapse providers need one.",
+              "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
               "type": "string"
             },
             "endpoint": {
@@ -1150,7 +1155,12 @@
                     "indexes": {
                       "type": "array",
                       "items": {
-                        "type": "string"
+                        "type": "string",
+                        "enum": [
+                          "search",
+                          "semantic",
+                          "callgraph"
+                        ]
                       }
                     }
                   },
@@ -1686,7 +1696,7 @@
             "type": "object",
             "properties": {
               "backend": {
-                "description": "Choose the provider that turns code into embeddings for meaning search.",
+                "description": "Choose the embedding provider for meaning search; the default is Local AI Engine.",
                 "type": "string",
                 "enum": [
                   "fastembed",
@@ -1696,7 +1706,7 @@
                 ]
               },
               "model": {
-                "description": "Choose the embedding model; the Synapse provider needs one.",
+                "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
                 "type": "string"
               },
               "base_url": {
@@ -1748,11 +1758,11 @@
             "type": "object",
             "properties": {
               "rerank": {
-                "description": "Reorder the top search results with a ranking model; off by default.",
+                "description": "Reorder the top search results with a ranking model; on with Local AI Engine by default.",
                 "type": "object",
                 "properties": {
                   "backend": {
-                    "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse.",
+                    "description": "Choose the reranking provider; the default is Local AI Engine.",
                     "type": "string",
                     "enum": [
                       "off",
@@ -1762,7 +1772,7 @@
                     ]
                   },
                   "model": {
-                    "description": "Choose the reranking model; the remote and Synapse providers need one.",
+                    "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
                     "type": "string"
                   },
                   "endpoint": {

@@ -2,15 +2,20 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-const HELP: &str = "usage: aft cache clean-old [--yes]\n\nExplicit legacy exception: remove only views/, blobs/, callgraph/, semantic/, index/, symbols/ and inspect/ directly under the resolved, proven AFT storage root (aft.db or its owner marker). Harness folders and durable state are never selected. An active enrolled cache root on a separate device is required. Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup. The prompt lists the exact folders and sizes and requires delete, or explicit --yes.";
-
 pub fn run(args: Vec<OsString>) -> i32 {
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
-        println!("{HELP}");
+        super::help::print_usage("cache clean-old");
         return 0;
     }
-    if args.iter().any(|arg| arg != "--yes") || args.len() > 1 {
-        eprintln!("{HELP}");
+    if let Some(arg) = args
+        .iter()
+        .enumerate()
+        .find_map(|(index, arg)| (arg != "--yes" || index > 0).then_some(arg))
+    {
+        eprintln!(
+            "Unexpected argument: {}\nRun aft cache clean-old --help for usage.",
+            arg.to_string_lossy()
+        );
         return 2;
     }
     let cwd = match std::env::current_dir() {
@@ -96,58 +101,43 @@ mod tests {
     #[test]
     #[ignore = "requires AFT_TEST_CACHE_VOLUME on a real second filesystem"]
     fn old_cache_command_lists_before_exact_confirmation_and_keeps_durable_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = temp.path().join("storage");
+        let Some(temp) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::old_cache_command_lists_before_exact_confirmation_and_keeps_durable_state"
+            ),
+            |temp, command| {
+                command.env("AFT_STORAGE_DIR", temp.join("storage"));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Report both executable and command line for the scanning
+                    // process, with no running daemons to block deletion.
+                    let bin = temp.join("bin");
+                    std::fs::create_dir(&bin).unwrap();
+                    let ps = bin.join("ps");
+                    std::fs::write(
+                        &ps,
+                        "#!/bin/sh\ncase \"$2\" in\n*comm=*) echo \"$PPID /opt/aft-cli-test\" ;;\n*) echo \"$PPID /opt/aft-cli-test --ignored\" ;;\nesac\n",
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    let mut paths = vec![bin];
+                    if let Some(path) = std::env::var_os("PATH") {
+                        paths.extend(std::env::split_paths(&path));
+                    }
+                    command.env("PATH", std::env::join_paths(paths).unwrap());
+                }
+            },
+        ) else {
+            return;
+        };
+        let storage = temp.join("storage");
         let volume = std::env::var_os("AFT_TEST_CACHE_VOLUME")
             .expect("set AFT_TEST_CACHE_VOLUME to a mounted second filesystem");
         let cache = tempfile::tempdir_in(volume).unwrap();
-        #[cfg(unix)]
-        let _process_snapshot = {
-            use std::os::unix::fs::PermissionsExt;
-            // Fake `ps` to report no running daemons for this real-volume deletion
-            // test; separate tests verify refusal when old daemons are running. The scan
-            // asks `ps` for executables (`pid=,comm=`) and for command lines
-            // (`pid=,args=`), and refuses a listing that leaves out the scanning
-            // process, so both answers list it: the script's parent.
-            let bin = temp.path().join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            let ps = bin.join("ps");
-            std::fs::write(
-                &ps,
-                "#!/bin/sh\ncase \"$2\" in\n*comm=*) echo \"$PPID /opt/aft-cli-test\" ;;\n*) echo \"$PPID /opt/aft-cli-test --ignored\" ;;\nesac\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
-            struct RestorePath(Option<OsString>);
-            impl Drop for RestorePath {
-                fn drop(&mut self) {
-                    match &self.0 {
-                        Some(path) => unsafe { std::env::set_var("PATH", path) },
-                        None => unsafe { std::env::remove_var("PATH") },
-                    }
-                }
-            }
-            let previous = std::env::var_os("PATH");
-            let mut paths = vec![bin];
-            if let Some(path) = &previous {
-                paths.extend(std::env::split_paths(path));
-            }
-            unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
-            RestorePath(previous)
-        };
         let parent = cache.path().join("volume");
         std::fs::create_dir(&parent).unwrap();
-        struct RestoreStorage(Option<OsString>);
-        impl Drop for RestoreStorage {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => unsafe { std::env::set_var("AFT_STORAGE_DIR", value) },
-                    None => unsafe { std::env::remove_var("AFT_STORAGE_DIR") },
-                }
-            }
-        }
-        let _restore = RestoreStorage(std::env::var_os("AFT_STORAGE_DIR"));
-        unsafe { std::env::set_var("AFT_STORAGE_DIR", &storage) };
         for path in [
             "index/old",
             "views/old",
@@ -208,6 +198,18 @@ mod tests {
             "pi/callgraph/old",
         ] {
             assert!(storage.join(path).is_file());
+        }
+    }
+
+    #[test]
+    fn help_names_the_refusal_conditions() {
+        let help = crate::cli::help::usage_for("cache clean-old");
+        for expected in [
+            "An active enrolled cache root on a separate device is required.",
+            "Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup.",
+            "requires delete, or explicit --yes.",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
         }
     }
 }

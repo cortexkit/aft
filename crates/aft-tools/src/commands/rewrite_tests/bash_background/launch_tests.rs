@@ -173,7 +173,6 @@ fn committed_spawn_failure_preserves_visible_record() {
 }
 
 fn with_live_task(run: impl FnOnce(&crate::context::AppContext, &str)) {
-    let _storage_env = crate::test_env::without_storage_override();
     let storage = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config {
         project_root: Some(storage.path().into()),
@@ -258,7 +257,6 @@ fn detach_persistence_failure_is_not_task_absence() {
 
 #[test]
 fn spawn_storage_error_text_cannot_impersonate_slot_refusal() {
-    let _storage_env = crate::test_env::without_storage_override();
     let storage = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config {
         project_root: Some(storage.path().into()),

@@ -38,6 +38,7 @@ struct ReuseKey {
 struct DirectoryStamps {
     family: SystemTime,
     builds: Option<SystemTime>,
+    kept: Option<SystemTime>,
     tmp: Option<SystemTime>,
     segments: Option<SystemTime>,
 }
@@ -56,6 +57,7 @@ impl DirectoryStamps {
         Some(Self {
             family: fs::metadata(&layout.dir).ok()?.modified().ok()?,
             builds: modified(&layout.dir.join("builds"))?,
+            kept: modified(&layout.dir.join("kept"))?,
             tmp: modified(&layout.tmp_dir())?,
             segments: modified(&layout.segments_dir())?,
         })
