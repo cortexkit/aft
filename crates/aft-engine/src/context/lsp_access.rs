@@ -256,7 +256,9 @@ mod tests {
             b"#!/bin/sh\nexit 0\n",
         )
         .unwrap();
+        let lsp = ctx.lsp();
         let first = probe_app(&app, &root);
+        drop(lsp);
         assert_eq!(first.folders, [folder.clone()]);
         assert!(probe_app(&independent, &root).folders.is_empty());
         assert!(ctx
@@ -286,6 +288,31 @@ mod tests {
         assert_eq!(replaced.folders_epoch, first.folders_epoch + 1);
         assert_eq!(probe_app(&independent, &root).folders_epoch, 0);
         assert!(Arc::ptr_eq(&config, &ctx.config()));
+    }
+
+    #[test]
+    fn lsp_install_observer_stops_when_its_context_is_dropped() {
+        let cache = tempfile::tempdir().unwrap();
+        let app = validation_app(cache.path());
+        let ctx = AppContext::from_app(Arc::clone(&app), Config::default());
+        let stopped = ctx
+            .installer_applicability_observer
+            .as_ref()
+            .unwrap()
+            .stopped
+            .clone();
+        assert_eq!(
+            stopped.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+
+        drop(ctx);
+        assert_eq!(
+            stopped.recv_timeout(Duration::from_secs(5)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+            "the observer must exit while the App is still alive"
+        );
+        assert!(probe_app(&app, cache.path()).folders.is_empty());
     }
 
     #[test]
