@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 
 /// Spawn a detached background bash child process.
 ///
@@ -237,4 +241,115 @@ pub(super) fn spawn_detached_child(
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn detached_shell_command_for(
+    shell: crate::windows_shell::WindowsShell,
+    command: &str,
+    exit_path: &Path,
+    paths: &TaskPaths,
+    creation_flags: u32,
+    memory_gated: bool,
+    workdir: &Path,
+    environment: &HashMap<String, String>,
+) -> Result<(Command, Option<(String, String)>, bool), String> {
+    use crate::windows_shell::WindowsShell;
+    // User command text stays in a private file. Only generated loader text
+    // and paths are transported to the shell and its exit-status waiter.
+    let wrapper_ext = match shell {
+        WindowsShell::Pwsh | WindowsShell::Powershell => "ps1",
+        WindowsShell::Cmd => "bat",
+        WindowsShell::Posix(_) => "sh",
+    };
+    let wrapper_path = paths.dir.join(format!(
+        "{}.{}",
+        paths
+            .json
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wrapper"),
+        wrapper_ext
+    ));
+    let gated_posix = memory_gated && matches!(shell, WindowsShell::Posix(_));
+    let wrapper_body = if memory_gated && !gated_posix {
+        shell.memory_gated_wrapper_bytes(command, exit_path)
+    } else {
+        shell.wrapper_script_bytes(command, exit_path)
+    };
+    crate::private_storage::write(&wrapper_path, wrapper_body)
+        .map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
+
+    let mut cmd = Command::new(shell.binary().as_ref());
+    match shell {
+        WindowsShell::Pwsh | WindowsShell::Powershell => {
+            cmd.args(["-NoLogo", "-ExecutionPolicy", "Bypass"]);
+            cmd.args(shell.wrapper_file_args(&wrapper_path));
+        }
+        WindowsShell::Cmd => {
+            // `cmd /D /C "<bat-file-path>"` — invoking a .bat
+            // file via /C is well-defined; the file's contents are
+            // read line-by-line by cmd's batch processor, NOT
+            // re-interpreted by the /C parser. This avoids the
+            // "filename syntax incorrect" errors that came from
+            // having complex compound commands on the cmd line.
+            cmd.args(["/D", "/C"]);
+            cmd.arg(&wrapper_path);
+        }
+        WindowsShell::Posix(_) => {
+            // POSIX shells read the wrapper as a script file.
+            cmd.arg(&wrapper_path);
+        }
+    }
+
+    let mut waiter_environment = None;
+    let mut memory_file_gate = shell.uses_memory_file_gate();
+    if gated_posix {
+        let waiter = super::super::windows_waiter::require_gated_posix(
+            cmd.get_program(),
+            &wrapper_path,
+            paths,
+            workdir,
+            environment,
+            false,
+        )?;
+        cmd = Command::new(waiter.program);
+        cmd.args(waiter.args);
+        waiter_environment = Some(waiter.environment);
+    } else if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
+        let args = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
+        if let Some(waiter) = super::super::windows_waiter::wrap(
+            cmd.get_program(),
+            &args,
+            paths,
+            workdir,
+            environment,
+            false,
+            memory_gated,
+        )
+        .map_err(|error| format!("failed to prepare PowerShell waiter: {error}"))?
+        {
+            cmd = Command::new(waiter.program);
+            cmd.args(waiter.args);
+            waiter_environment = Some(waiter.environment);
+            // The cmd root blocks on stdin before creating PowerShell. Attach
+            // the Job Object to that root before the parent releases the gate.
+            memory_file_gate = false;
+            if memory_gated {
+                shell
+                    .write_wrapper(command, exit_path, &wrapper_path)
+                    .map_err(|error| format!("failed to write PowerShell payload: {error}"))?;
+            }
+        } else {
+            shell
+                .write_direct_wrapper(command, exit_path, &wrapper_path, memory_gated)
+                .map_err(|error| format!("failed to write direct PowerShell wrapper: {error}"))?;
+        }
+    }
+
+    // Win32 process creation flags. Caller selects whether to include
+    // CREATE_BREAKAWAY_FROM_JOB — see `detached_shell_command_for` callers
+    // for the breakaway-fallback strategy.
+    cmd.creation_flags(creation_flags);
+    Ok((cmd, waiter_environment, memory_file_gate))
 }

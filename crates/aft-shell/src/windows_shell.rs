@@ -636,10 +636,7 @@ fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-// Used by `wrapper_script` for `WindowsShell::Cmd`; that wrapper is
-// only invoked from `bash_background::registry::detached_shell_command_for`
-// which is `#[cfg(windows)]`. The function compiles on all platforms so
-// `wrapper_script` stays cross-platform-testable.
+// Used by the cmd wrapper, which is tested on all platforms.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn cmd_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
