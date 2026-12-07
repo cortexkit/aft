@@ -21,6 +21,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "sandbox.read_deny",
         "sandbox.write_allow",
         "disabled_tools",
+        "dev",
     ];
     SECTIONS.iter().any(|section| {
         path == *section

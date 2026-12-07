@@ -34,6 +34,8 @@
 /checker: all
 /checker/*: all
 /configure_warnings_delivery: all
+/dev: user
+/dev/text_overrides: user
 /disabled_tools: user
 /disabled_tools/*: user
 /durability: user

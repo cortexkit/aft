@@ -4551,7 +4551,7 @@ async fn run_module_loop_with_task_scopes(
         None
     };
     let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor));
+        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -8989,6 +8989,7 @@ async fn submit_provider_read(
     phase_trace.mark_executor_submitted();
     let (trace_tx, trace_rx) = oneshot::channel();
     let grant_executor = Arc::clone(executor);
+    let text_overrides = metrics.text_overrides.clone();
     let mut rx = submit_active_tool_call(
         executor,
         active,
@@ -9004,7 +9005,7 @@ async fn submit_provider_read(
         Box::new(move |ctx| {
             phase_trace.mark_job_admitted();
             let result = if job_operation == "role.describe" {
-                Ok(tool_provider::describe())
+                Ok(tool_provider::describe_with_overrides(&text_overrides))
             } else if job_operation == "tool.views" {
                 tool_views::answer(body)
             } else if job_operation.starts_with("grants.") && ctx.database_runtime_initializing() {
@@ -9017,7 +9018,7 @@ async fn submit_provider_read(
                     permissions::stop_folder_tasks(&grant_executor, scope, path);
                 })
             } else {
-                remote_policy::catalog(body, &identity, ctx)
+                remote_policy::catalog_with_overrides(body, &identity, ctx, &text_overrides)
             };
             if job_operation == "tool.catalog" {
                 if let Err(error) = &result {
