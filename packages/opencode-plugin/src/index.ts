@@ -91,6 +91,7 @@ import { coerceAftStatus, formatStatusMarkdown, NOT_STARTED_STATUS_TEXT } from "
 import { registerShutdownCleanup, schedulePassiveTimer } from "./shutdown-hooks.js";
 import { instrumentToolMap } from "./tool-perf.js";
 import { buildAftToolDefinitions, openCodeHashlineEffective } from "./tool-registration.js";
+import { sandboxEscapeAvailable } from "./tools/bash.js";
 import type { PluginContext } from "./types.js";
 import { appendHintsToSystem, buildHintsForRegisteredTools } from "./workflow-hints.js";
 
@@ -970,11 +971,13 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       toolInput: { tool: string; sessionID?: string },
       output: { args: unknown },
     ) => {
-      // OpenCode invokes this hook with raw model arguments before applying the
-      // registered schema. Normalize retired path spellings here so legacy
-      // values are not stripped as unknown properties first.
+      // Prepare raw arguments before the host schema can strip retired path
+      // spellings or a stale escape request.
       output.args = prepareOpenCodeArguments(toolInput.tool, output.args, {
         hashlineEffective: ctx.hashlineEffective,
+        sandboxEscapeAvailable: registeredTools.has(toolInput.tool)
+          ? sandboxEscapeAvailable(ctx.config)
+          : undefined,
       });
     },
     "command.execute.before": async (

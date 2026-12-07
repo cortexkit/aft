@@ -23,13 +23,13 @@ pub(super) fn checkout_control_denies(
     git: &super::GitPolicy,
 ) -> Result<Vec<PathBuf>, String> {
     let mut denies = Vec::new();
-    if git.read_roots.is_empty() {
-        denies.extend(git_controls(&root.join(".git")));
+    let default_git_dir = root.join(".git");
+    let git_dirs = if git.read_roots.is_empty() {
+        std::slice::from_ref(&default_git_dir)
     } else {
-        for dir in &git.read_roots {
-            denies.extend(git_controls(dir));
-        }
-    }
+        &git.read_roots
+    };
+    denies.extend(git_dirs.iter().flat_map(|dir| git_controls(dir)));
     denies.extend(git.hooks.iter().cloned());
     denies.extend(
         git.configured_paths
@@ -42,11 +42,17 @@ pub(super) fn checkout_control_denies(
         git,
         &mut Vec::new(),
     )?);
-    if let Some((git_dir, _)) = &git.linked {
+    // Protect the common info directory so a read-only mount also blocks
+    // creation of a missing attributes file.
+    if let Some((git_dir, common_dir)) = &git.linked {
+        denies.push(common_dir.join("info"));
+        denies.push(git_dir.join("info/attributes"));
         // Binding pointers must stay immutable too: redirecting one would
         // replace the operator-owned configuration used on the next spawn.
         denies.push(root.join(".git"));
         denies.extend(["commondir", "gitdir"].map(|name| git_dir.join(name)));
+    } else {
+        denies.extend(git_dirs.iter().map(|dir| dir.join("info")));
     }
     denies.extend(aft_controls(root));
     Ok(denies)
