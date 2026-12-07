@@ -92,7 +92,7 @@ and `bash_status` descriptions do not mention one. Its `pty` description no long
 ## Not covered here
 
 - Descriptions that name `aft_safety` (backup and undo wording in `write`, `edit`,
-  `apply_patch`, `aft_delete`, `aft_import`, `ast_grep_replace`) or `aft_inspect`
+  `apply_patch`, `aft_delete`, `ast_grep_replace`) or `aft_inspect`
   (`apply_patch`) follow `backup.enabled` but not whether those tools are in
   `disabled_tools`.
 - Runtime replies (for example a PTY start message or the subagent note naming `bash_watch`)

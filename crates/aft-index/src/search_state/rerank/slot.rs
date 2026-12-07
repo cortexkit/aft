@@ -46,12 +46,24 @@ pub struct BuildInputs {
 impl BuildInputs {
     #[doc(hidden)]
     pub fn from_config(config: &Config, under_subc: bool) -> Self {
+        // Only ONNX reads the local model cache. A remote build may keep
+        // retrying after its root closes and must not keep that cache in use.
+        let backend = config
+            .search
+            .rerank
+            .as_ref()
+            .and_then(|rerank| rerank.backend);
+        let cache_lease = if backend == Some(RerankBackendKind::Onnx) {
+            config.cache_lease.clone()
+        } else {
+            None
+        };
         Self {
             search: config.search.clone(),
             semantic: config.semantic.clone(),
             under_subc,
             cache_unavailable: aft_db::root_cache::cache_unavailable(config).is_some(),
-            cache_lease: config.cache_lease.clone(),
+            cache_lease,
             cache_epoch: config.cache_epoch,
         }
     }
@@ -308,11 +320,7 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
         .rerank
         .as_ref()
         .ok_or("synapse rerank configuration is missing")?;
-    let model = config
-        .model
-        .as_ref()
-        .filter(|model| !model.trim().is_empty())
-        .ok_or("synapse rerank model is required")?;
+    let model = config.model.clone().unwrap_or_default();
     let timeout = RerankSettings::resolve(&inputs.search)
         .timeout
         .min(Duration::from_secs(5));
@@ -322,7 +330,7 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
     let max_queue_ms = 100;
     let backend = super::synapse::SynapseReranker::connect(
         &inputs.semantic,
-        model.clone(),
+        model,
         required_fingerprint,
         max_queue_ms,
         inputs.under_subc,

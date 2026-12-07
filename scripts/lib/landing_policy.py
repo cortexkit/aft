@@ -85,31 +85,81 @@ def pr_commit_authors(repository: str, number: int) -> dict[str, str | None]:
             for page in json.loads(result.stdout) for commit in page}
 
 
+def own_fork_commit(pr: dict, sha: str,
+                    lookup_authors: Callable[[str, int], dict[str, str | None]]) -> bool:
+    failure = f"{sha}: GitHub PR commit author lookup failed"
+    try:
+        base_repo = pr["base"]["repo"]["full_name"]
+        head_repo = pr["head"]["repo"]["full_name"]
+        if not base_repo or not head_repo:
+            raise ValueError
+        if head_repo.casefold() == base_repo.casefold():
+            return False
+        pr_login = (pr["user"] or {}).get("login")
+        commit_login = lookup_authors(base_repo, pr["number"]).get(sha)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        raise ValueError(failure) from None
+    if not (isinstance(pr_login, str) and pr_login and isinstance(commit_login, str) and commit_login):
+        raise ValueError(f"{failure}: missing GitHub author login")
+    # The noreply rule protects our own identities. Let outside authors
+    # use their public email, but only on commits GitHub attributes to
+    # them on their own fork PR.
+    return commit_login == pr_login
+
+
 def check_pr_commits(base: str, pr: dict, also_known: tuple[str, ...] = ()) -> int:
     lookup_authors = cache(pr_commit_authors)
 
-    def own_fork_commit(sha: str) -> bool:
-        failure = f"{sha}: GitHub PR commit author lookup failed"
-        try:
-            base_repo = pr["base"]["repo"]["full_name"]
-            head_repo = pr["head"]["repo"]["full_name"]
-            if not base_repo or not head_repo:
-                raise ValueError
-            if head_repo.casefold() == base_repo.casefold():
-                return False
-            pr_login = (pr["user"] or {}).get("login")
-            commit_login = lookup_authors(base_repo, pr["number"]).get(sha)
-        except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-            raise ValueError(failure) from None
-        if not (isinstance(pr_login, str) and pr_login and isinstance(commit_login, str) and commit_login):
-            raise ValueError(f"{failure}: missing GitHub author login")
-        # The noreply rule protects our own identities. Let outside authors
-        # use their public email, but only on commits GitHub attributes to
-        # them on their own fork PR.
-        return commit_login == pr_login
-
     return check_commits(base, pr["head"]["sha"], pr["head"]["ref"], also_known,
-                         email_exempt=own_fork_commit)
+                         email_exempt=lambda sha: own_fork_commit(pr, sha, lookup_authors))
+
+
+def train_member_heads(base: str, head: str) -> dict[str, str]:
+    merges = []
+    for record in git("rev-list", "--first-parent", "--parents", head).splitlines():
+        sha, *parents = record.split()
+        if sha == base:
+            break
+        if len(parents) == 2:
+            merges.append(parents)
+    else:
+        # Without a first-parent path back to main, the merge sequence cannot
+        # identify which PRs were added to the train.
+        return {}
+
+    # A merge may waive emails only for commits it introduces. Commits from
+    # a previous train member or made directly on the train are already in
+    # the first parent's history, even if a later PR also contains them.
+    members = {}
+    for previous, member_head in merges:
+        members.update(dict.fromkeys(commits_between(previous, member_head), member_head))
+    return members
+
+
+def check_train_commits(base: str, head: str, branch: str, repository: str) -> int:
+    member_heads = cache(train_member_heads)
+    lookup_authors = cache(pr_commit_authors)
+
+    @cache
+    def matching_prs(member_head: str) -> list[dict]:
+        queue = import_module("merge-queue-search")
+        return [pr for pr in queue.lookup_member_prs(repository, member_head)
+                if queue.is_member_pr(pr, repository, member_head)]
+
+    def email_exempt(sha: str) -> bool:
+        member_head = member_heads(base, head).get(sha)
+        if member_head is None:
+            return False
+        try:
+            prs = matching_prs(member_head)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            # GitHub errors may include response data; only log local SHAs.
+            raise ValueError(f"{sha}: GitHub train PR lookup failed for merged head {member_head}") from None
+        if len(prs) > 1:
+            raise ValueError(f"{sha}: ambiguous GitHub train PRs for merged head {member_head}")
+        return bool(prs) and own_fork_commit(prs[0], sha, lookup_authors)
+
+    return check_commits(base, head, branch, email_exempt=email_exempt)
 
 
 def fetched_main() -> tuple[str, ...]:
@@ -146,10 +196,13 @@ def check_event(event: str, payload: dict) -> int:
         if git("rev-parse", "HEAD") != head:
             raise ValueError("identity checkout does not match the push SHA")
         if payload["ref"] != "refs/heads/main":
-            # Keep legacy train validation during migration. A branch's first
-            # push has an all-zero before SHA, so classify its main-based range.
+            # A branch's first push has an all-zero before SHA, so classify
+            # its main-based range.
             base = git("merge-base", "origin/main", head)
-            return check_commits(base, head, payload["ref"].removeprefix("refs/heads/"))
+            branch = payload["ref"].removeprefix("refs/heads/")
+            if payload["ref"].startswith("refs/heads/train/"):
+                return check_train_commits(base, head, branch, payload["repository"]["full_name"])
+            return check_commits(base, head, branch)
         base = payload["before"]
         queue = import_module("merge-queue-search")
         commits = queue.first_parent_between(base, head)

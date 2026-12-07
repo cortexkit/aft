@@ -1,7 +1,7 @@
 //! Trusted-local config observations retained across a bind's configure attempts.
 
 use super::{bind_cache::ObservedFile, *};
-use crate::config_resolve::resolve_parsed_config_for_harness;
+use crate::config_resolve::{resolve_parsed_config_for_harness, ConfigMode};
 use std::cell::RefCell;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,6 +94,7 @@ impl PreparedBindConfig {
         let mut resolution = resolve_parsed_config_for_harness(
             files.clone().map(|file| (&file.tier, &file.document)),
             Some(harness),
+            ConfigMode::Subc(None),
         );
         if !resolution.errors.is_empty() {
             return Err(ConfigObservationError {
@@ -310,6 +311,89 @@ mod tests {
         assert_eq!(
             error.code, "config_unknown",
             "an unreadable canonical candidate must not select legacy config"
+        );
+    }
+
+    #[test]
+    fn prepared_search_defaults_differ_from_standalone() {
+        use crate::config::{RerankBackendKind, SemanticBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        let standalone = crate::config_resolve::resolve_config(&[]).config;
+        assert_eq!(standalone.semantic.backend, SemanticBackend::Fastembed);
+        assert_eq!(standalone.semantic.model, "all-MiniLM-L6-v2");
+        assert!(standalone.search.rerank.is_none());
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Synapse);
+        assert!(bind.resolved().semantic.model.is_empty());
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Synapse)
+        );
+    }
+
+    #[test]
+    fn prepared_search_defaults_respect_explicit_settings_and_project_off() {
+        use crate::config::{RerankBackendKind, SemanticBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        put(
+            &user,
+            r#"{"semantic":{"backend":"fastembed"},"search":{"rerank":{"backend":"off"}}}"#,
+        );
+        let bind = PreparedBindConfig::read(Some(&user), dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Fastembed);
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Off)
+        );
+
+        let project = dir.path().join(".cortexkit/aft.jsonc");
+        put(
+            &project,
+            r#"{"semantic":{"backend":"fastembed"},"search":{"rerank":{"backend":"remote"}}}"#,
+        );
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Synapse);
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Synapse)
+        );
+        put(&project, r#"{"search":{"rerank":{"backend":"off"}}}"#);
+        let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
+        assert_eq!(
+            bind.resolved().search.rerank.as_ref().unwrap().backend,
+            Some(RerankBackendKind::Off)
+        );
+    }
+
+    #[test]
+    fn prepared_search_defaults_carry_runtime_connection_without_overriding_user_settings() {
+        use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+        let daemon = Path::new("/daemon/connection.json");
+        let override_path = "/user/connection.json";
+        let mode = ConfigMode::from_daemon_connection(Some(daemon));
+        let resolved = resolve_config_for_mode(&[], None, mode);
+        assert_eq!(
+            resolved.config.semantic.subc_connection_file.as_deref(),
+            Some(daemon)
+        );
+        let user = ConfigTier {
+            tier: "user".into(),
+            source: "user settings".into(),
+            doc: serde_json::json!({"subc": {"connection_file": override_path},
+                "semantic": {"model": "user-embedder"},
+                "search": {"rerank": {"model": "user-reranker"}}})
+            .to_string(),
+        };
+        let resolved = resolve_config_for_mode(&[user], None, mode);
+        assert_eq!(
+            resolved.config.semantic.subc_connection_file.as_deref(),
+            Some(Path::new(override_path))
+        );
+        assert_eq!(resolved.config.semantic.model, "user-embedder");
+        assert_eq!(
+            resolved.config.search.rerank.unwrap().model.as_deref(),
+            Some("user-reranker")
         );
     }
 

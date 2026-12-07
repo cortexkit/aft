@@ -6,7 +6,7 @@
 //! read config documents.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::de;
 use serde::{Deserialize, Deserializer};
@@ -395,11 +395,13 @@ pub enum RawCacheDir {
 // fields are all top-level, so nested unknowns are harmlessly ignored.
 pub struct RawSemantic {
     #[schemars(
-        description = "Choose the provider that turns code into embeddings for meaning search."
+        description = "Choose the embedding provider for meaning search; the default is Local AI Engine."
     )]
     pub backend: Option<SemanticBackend>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(description = "Choose the embedding model; the Synapse provider needs one.")]
+    #[schemars(
+        description = "Choose the embedding model; Local AI Engine uses its default model when none is set."
+    )]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
@@ -462,7 +464,7 @@ impl RawSemantic {
 #[serde(default)]
 pub struct RawSearch {
     #[schemars(
-        description = "Reorder the top search results with a ranking model; off by default."
+        description = "Reorder the top search results with a ranking model; on with Local AI Engine by default."
     )]
     pub rerank: Option<RawRerank>,
 }
@@ -472,13 +474,11 @@ pub struct RawSearch {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawRerank {
-    #[schemars(
-        description = "Choose the provider that reorders search results: off, a local model, a remote server or Synapse."
-    )]
+    #[schemars(description = "Choose the reranking provider; the default is Local AI Engine.")]
     pub backend: Option<RerankBackendKind>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
-        description = "Choose the reranking model; the remote and Synapse providers need one."
+        description = "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set."
     )]
     pub model: Option<String>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
@@ -997,13 +997,39 @@ pub fn resolve_config_for_harness(
     tiers: &[ConfigTier],
     harness: Option<&Harness>,
 ) -> ResolveResult {
+    resolve_config_for_mode(tiers, harness, ConfigMode::Standalone)
+}
+
+/// Runtime mode is independent of the harness and cannot be set by config tiers.
+#[derive(Clone, Copy)]
+pub enum ConfigMode<'a> {
+    Standalone,
+    /// The running daemon's connection file, when available to this caller.
+    Subc(Option<&'a Path>),
+}
+
+impl<'a> ConfigMode<'a> {
+    pub fn from_daemon_connection(connection_file: Option<&'a Path>) -> Self {
+        match connection_file {
+            Some(path) => Self::Subc(Some(path)),
+            None => Self::Standalone,
+        }
+    }
+}
+
+pub fn resolve_config_for_mode(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+) -> ResolveResult {
     let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
-    resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness)
+    resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness, mode)
 }
 
 pub(crate) fn resolve_parsed_config_for_harness<'a>(
     tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
     harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
 ) -> ResolveResult {
     let mut merged = RawAftConfig::default();
     let mut lsp_user_max_servers = 8;
@@ -1150,7 +1176,7 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
     }
 
     let mut config = cache_location_checked_config(tiers.clone(), &mut warnings);
-    if let Err(missing) = apply_resolved_config(&merged, &mut config, &mut warnings) {
+    if let Err(missing) = apply_resolved_config(&merged, &mut config, &mut warnings, mode) {
         return ResolveResult {
             config: rejected_cache_config(tiers, config, &missing),
             dropped,
@@ -1315,12 +1341,21 @@ pub fn resolve_config_onto_with_diagnostics_for_harness(
     harness: Option<&Harness>,
     base: &mut Config,
 ) -> ResolveDiagnostics {
+    resolve_config_onto_with_diagnostics_for_mode(tiers, harness, base, ConfigMode::Standalone)
+}
+
+pub fn resolve_config_onto_with_diagnostics_for_mode(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+    base: &mut Config,
+    mode: ConfigMode<'_>,
+) -> ResolveDiagnostics {
     let ResolveResult {
         mut config,
         dropped,
         warnings,
         errors,
-    } = resolve_config_for_harness(tiers, harness);
+    } = resolve_config_for_mode(tiers, harness, mode);
     if !errors.is_empty() {
         // A rejected candidate never publishes: the caller keeps its last-good
         // configuration.
@@ -2265,11 +2300,13 @@ fn merge_project_search(base: Option<RawSearch>, project: Option<RawSearch>) -> 
     Some(search)
 }
 
-/// Carry the parsed `search` block into the runtime config unchanged. An
-/// all-empty `rerank` object is kept as absent so it serializes the same as no
-/// block at all.
-fn resolve_search_config(raw: Option<&RawSearch>) -> SearchConfig {
-    let rerank = raw
+/// An all-empty `rerank` object serializes like no block unless a default
+/// backend is supplied.
+fn resolve_search_config(
+    raw: Option<&RawSearch>,
+    default_backend: Option<RerankBackendKind>,
+) -> SearchConfig {
+    let mut rerank = raw
         .and_then(|search| search.rerank.as_ref())
         .map(|rerank| RerankConfig {
             backend: rerank.backend,
@@ -2278,9 +2315,11 @@ fn resolve_search_config(raw: Option<&RawSearch>) -> SearchConfig {
             api_key_env: rerank.api_key_env.clone(),
             top_n: rerank.top_n,
             timeout_ms: rerank.timeout_ms,
-        });
+        })
+        .unwrap_or_default();
+    rerank.backend = rerank.backend.or(default_backend);
     SearchConfig {
-        rerank: rerank.filter(|rerank| *rerank != RerankConfig::default()),
+        rerank: (rerank != RerankConfig::default()).then_some(rerank),
     }
 }
 
@@ -3211,6 +3250,7 @@ fn apply_resolved_config(
     raw: &RawAftConfig,
     config: &mut Config,
     warnings: &mut Vec<ConfigWarning>,
+    mode: ConfigMode<'_>,
 ) -> Result<(), Vec<String>> {
     config.shell = raw.shell.clone().unwrap_or_default();
     if let Some(provider) = &config.shell.env_provider {
@@ -3280,8 +3320,21 @@ fn apply_resolved_config(
     if let Some(value) = raw.url_fetch_allow_private {
         config.url_fetch_allow_private = value;
     }
-    config.semantic = resolve_semantic_config(raw.semantic.as_ref(), raw.subc.as_ref());
-    config.search = resolve_search_config(raw.search.as_ref());
+    let (embedding, rerank, connection) = match mode {
+        ConfigMode::Standalone => (SemanticBackend::Fastembed, None, None),
+        ConfigMode::Subc(connection) => (
+            SemanticBackend::Synapse,
+            Some(RerankBackendKind::Synapse),
+            connection,
+        ),
+    };
+    config.semantic = resolve_semantic_config(
+        raw.semantic.as_ref(),
+        raw.subc.as_ref(),
+        embedding,
+        connection,
+    );
+    config.search = resolve_search_config(raw.search.as_ref(), rerank);
     config.inspect = resolve_inspect_config(raw.inspect.as_ref());
     config.backup = resolve_backup_config(raw.backup.as_ref());
     config.github = resolve_github_config(raw.github.as_ref(), warnings);
@@ -3391,25 +3444,25 @@ fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning
 fn resolve_semantic_config(
     raw: Option<&RawSemantic>,
     subc: Option<&RawSubc>,
+    default_backend: SemanticBackend,
+    daemon_connection: Option<&Path>,
 ) -> SemanticBackendConfig {
     let mut semantic = SemanticBackendConfig::default();
+    semantic.backend = raw.and_then(|raw| raw.backend).unwrap_or(default_backend);
+    if semantic.backend == SemanticBackend::Synapse {
+        // An omitted model is selected by Synapse, not by AFT's local default.
+        semantic.model.clear();
+    }
     semantic.subc_connection_file = subc
         .and_then(|subc| subc.connection_file.as_deref())
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| daemon_connection.map(Path::to_path_buf));
     let Some(raw) = raw else {
         return semantic;
     };
 
-    if let Some(value) = raw.backend {
-        semantic.backend = value;
-        if value == SemanticBackend::Synapse && raw.model.is_none() {
-            // Synapse has no implicit vector space. Leaving this empty lets backend
-            // initialization return an honest missing-model configuration error.
-            semantic.model.clear();
-        }
-    }
     if let Some(value) = &raw.model {
         semantic.model = value.clone();
     }
@@ -6300,7 +6353,7 @@ mod tests {
     }
 
     #[test]
-    fn synapse_requires_explicit_model_and_receives_user_subc_connection_file() {
+    fn synapse_leaves_implicit_model_unset_and_receives_user_subc_connection_file() {
         let without_model = resolve_config(&[tier(
             "user",
             r#"{

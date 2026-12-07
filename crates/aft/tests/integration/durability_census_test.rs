@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
 use super::helpers::{user_config, AftProcess};
@@ -229,31 +230,64 @@ impl Census {
             self.daemon_pid,
         );
         if self.verify_counts {
+            if label == "shutdown" {
+                let full: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.op == "F_FULLFSYNC")
+                    .map(|event| short_path(&event.path, &roots, &self.project))
+                    .collect();
+                assert_eq!(
+                    full.len(),
+                    0,
+                    "{label}: full drive flushes with aft.db-wal and the inspect SQLite WAL already checkpointed: {full:?}"
+                );
+                return;
+            }
+            let startup = label.starts_with("configure + startup");
             if !self.macos_full_sync {
                 let full = events
                     .iter()
                     .filter(|event| event.op == "F_FULLFSYNC")
                     .count();
-                assert_eq!(full, 0, "{label}: default mode full drive flushes");
+                assert_eq!(
+                    full,
+                    if startup { 2 } else { 0 },
+                    "{label}: default mode full drive flushes"
+                );
             }
-            if label.starts_with("configure + startup") {
-                // SQLite keeps its own fsync policy. These stores' extra drive
-                // flushes are different calls and must not creep back in.
-                for store in [
-                    "storage: index",
-                    "storage: symbols",
-                    "storage: callgraph",
-                    "storage: inspect",
-                    "storage: artifact-owners",
+            if startup {
+                // SQLite syncs the header at WAL start or restart with the
+                // checkpoint sync flags. checkpoint_fullfsync makes each new
+                // WAL header here cost one drive flush in either mode, but
+                // ordinary commits still use plain fsync when they need a sync.
+                for (store, wal_suffix) in [
+                    ("storage: aft.db-wal", Some("/aft.db-wal")),
+                    ("storage: index", None),
+                    ("storage: symbols", None),
+                    ("storage: callgraph", None),
+                    ("storage: inspect", Some(".sqlite-wal")),
+                    ("storage: artifact-owners", None),
                 ] {
-                    let count = events
-                        .iter()
-                        .filter(|event| {
-                            store_of(&event.path, &roots, &self.project) == store
-                                && matches!(event.op.as_str(), "F_FULLFSYNC" | "F_BARRIERFSYNC")
-                        })
-                        .count();
-                    assert_eq!(count, 0, "{label}: {store} extra drive flushes");
+                    let mut wal_flushes = 0;
+                    let mut extra_flushes = 0;
+                    for event in events.iter().filter(|event| {
+                        store_of(&event.path, &roots, &self.project) == store
+                            && matches!(event.op.as_str(), "F_FULLFSYNC" | "F_BARRIERFSYNC")
+                    }) {
+                        if event.op == "F_FULLFSYNC"
+                            && wal_suffix.is_some_and(|suffix| event.path.ends_with(suffix))
+                        {
+                            wal_flushes += 1;
+                        } else {
+                            extra_flushes += 1;
+                        }
+                    }
+                    assert_eq!(
+                        wal_flushes,
+                        usize::from(wal_suffix.is_some()),
+                        "{label}: {store} WAL drive flushes"
+                    );
+                    assert_eq!(extra_flushes, 0, "{label}: {store} extra drive flushes");
                 }
                 return;
             }
@@ -495,6 +529,31 @@ fn wait_terminal(aft: &mut AftProcess, task_id: &str) -> Value {
     }
 }
 
+fn checkpoint_before_shutdown(storage: &Path, project: &Path) {
+    let inspect_path =
+        aft::inspect::InspectCache::open_readonly(storage.join("inspect"), project.to_path_buf())
+            .expect("open the read-only inspect cache to resolve its database path")
+            .expect("the inspect cache was created at startup")
+            .sqlite_path()
+            .to_path_buf();
+    for path in [storage.join("aft.db"), inspect_path] {
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap_or_else(|error| panic!("open {} for checkpoint: {error}", path.display()));
+        conn.pragma_update(None, "checkpoint_fullfsync", true)
+            .unwrap();
+        let (busy, log_frames, backfilled): (i64, i64, i64) = conn
+            .query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap_or_else(|error| panic!("checkpoint {}: {error}", path.display()));
+        assert!(
+            busy == 0 && log_frames >= 0 && backfilled == log_frames,
+            "{} checkpoint did not backfill the whole WAL: busy={busy}, log={log_frames}, backfilled={backfilled}",
+            path.display()
+        );
+    }
+}
+
 /// Run every measured operation once against one daemon. With `trace` set the
 /// daemon carries the tracer and the report lists per-store counts; without it
 /// only response times are reported, as an uninstrumented baseline.
@@ -726,6 +785,12 @@ fn run_scenario(trace: bool, verify_counts: bool, macos_full_sync: bool) -> Stri
     std::thread::sleep(SETTLE);
     census.record("checkpoint restore (3 files)", elapsed);
 
+    if verify_counts {
+        // The daemon's close worker can race process exit. Copy pending pages
+        // from both write-ahead logs into their databases before measuring
+        // shutdown so the flush count does not depend on that worker's timing.
+        checkpoint_before_shutdown(&storage, &project);
+    }
     census.mark();
     let started = Instant::now();
     let status = aft.shutdown();
