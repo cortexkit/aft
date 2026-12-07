@@ -21,7 +21,7 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
 
 #[test]
 fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
-    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+    use ::subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
 
     let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
     let review = |layer, document| {
@@ -45,18 +45,34 @@ fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
     );
     assert!(validate_user(&user.effective).is_ok());
 
-    let project = review(Layer::Project, reference).unwrap();
-    assert!(project.effective.pointer("/semantic/api_key").is_none());
-    assert!(project
-        .effective
-        .pointer("/search/rerank/api_key")
-        .is_none());
+    let project = ValidationContext::new("aft", Some("test-root".into()));
+    assert!(schema
+        .validate_layer(Layer::Project, &json!({"format_on_edit": true}), &project)
+        .is_ok());
+    for (document, path) in [
+        (
+            json!({"semantic": reference["semantic"]}),
+            "/semantic/api_key",
+        ),
+        (
+            json!({"search": reference["search"]}),
+            "/search/rerank/api_key",
+        ),
+    ] {
+        let refusal = schema
+            .validate_layer(Layer::Project, &document, &project)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::LayerForbidden);
+        assert_eq!(refusal.path, path);
+    }
 
     let literal = json!({"semantic": {"api_key": "canary-literal-api-key"}});
     assert!(validate_user(&literal).is_err());
-    if let Ok(invalid) = review(Layer::User, literal) {
-        assert!(invalid.effective.pointer("/semantic/api_key").is_none());
-    }
+    let refusal = schema
+        .validate_layer(Layer::User, &literal, &ValidationContext::default())
+        .unwrap_err();
+    assert_eq!(refusal.path, "/semantic/api_key");
+    assert!(!format!("{refusal:?}").contains("canary-literal-api-key"));
 }
 
 #[test]
