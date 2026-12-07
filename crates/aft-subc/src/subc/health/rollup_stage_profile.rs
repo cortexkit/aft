@@ -38,7 +38,10 @@ fn profile_health_rollup_with_task_history() {
                     "rollup-sample|{root_count}|{standing}|{tick}|total|{total_wall:.3}|{total_cpu:.3}"
                 );
                 for (step, (cpu, _, _)) in steps {
-                    let wall = wall_steps[step]["elapsed_ms"].as_f64().unwrap();
+                    // CPU-only nested probes overlap these top-level stages.
+                    let Some(wall) = wall_steps[step]["elapsed_ms"].as_f64() else {
+                        continue;
+                    };
                     eprintln!(
                         "rollup-sample|{root_count}|{standing}|{tick}|{step}|{wall:.3}|{:.3}",
                         cpu as f64 / 1e6,
