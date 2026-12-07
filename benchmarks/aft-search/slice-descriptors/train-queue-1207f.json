@@ -1,0 +1,35 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-index/src/search_state/rerank/synapse.rs",
+    "crates/aft-subc/src/subc/project_folders/tests.rs",
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "slices": [
+    "pin/1441-step-b",
+    "pin/1441-slice-cost",
+    "pin/1441-kept-graph",
+    "pin/census-current-walk",
+    "pin/lsp-cancelled-start-log",
+    "pin/health-scan-deadline-warning",
+    "pin/views-full-manifest-guard",
+    "pin/phone-declarations",
+    "pin/doctor-silent-exit-line",
+    "land/remove-new-error-notes",
+    "pin/project-folder-indexes-fixed-2",
+    "pin/meaning-probe-unlocked",
+    "pin/synapse-rerank-budget",
+    "pin/consent-home-fixtures",
+    "pin/consent-withdraw-race",
+    "pin/dirent-unaligned",
+    "pin/aft-github-json-order",
+    "pin/engram-door-0adc0194",
+    "pin/1688-inspect-metrics-cold",
+    "pin/gh-pull-patch-bypass",
+    "pin/aft-tools-test-env"
+  ],
+  "note": "Train of #1704, #1701; strictest member class, from #1704."
+}
