@@ -1,5 +1,6 @@
 use super::super::*;
-use super::{Registry, CAPABILITY, PARAM};
+use super::{Registry, PARAM};
+use cortexkit_role_tool_provider::{CATALOG_TEXT_OVERRIDE, OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
 use sha2::Digest;
 use std::{path::Path, sync::Arc};
 
@@ -101,6 +102,13 @@ fn replacement_hiding_and_response_isolation() {
     assert_ne!(a["catalog_digest"], alias["catalog_digest"]);
     assert_ne!(a["catalog_digest"], b["catalog_digest"]);
     assert_ne!(a["catalog_digest"], baseline["catalog_digest"]);
+    let mut digest_only = request.clone();
+    digest_only["digest_only"] = json!(true);
+    digest_only["params"][PARAM] = json!("a");
+    assert_eq!(
+        fetch(digest_only, &overrides).unwrap(),
+        json!({"generation": a["generation"], "catalog_digest": a["catalog_digest"]})
+    );
     assert_eq!(
         serde_json::to_vec(&fetch(request, &overrides).unwrap()).unwrap(),
         serde_json::to_vec(&baseline).unwrap()
@@ -153,7 +161,7 @@ fn strict_files_and_named_refusals() {
     assert!(capabilities
         .as_array()
         .unwrap()
-        .contains(&json!(CAPABILITY)));
+        .contains(&json!(CATALOG_TEXT_OVERRIDE)));
     let refuses = |overrides, value, reason| {
         let error = fetch(json!({"params":{"text_override":value}}), overrides).unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -165,21 +173,30 @@ fn strict_files_and_named_refusals() {
         json!(17),
         json!(null),
         json!(""),
+        json!("Uppercase"),
+        json!("-bad-start"),
+        json!("a".repeat(65)),
         json!("invalid-name!"),
         json!("absent"),
     ] {
-        refuses(&overrides, value, "unknown_override");
+        refuses(&overrides, value, UNKNOWN_OVERRIDE);
     }
     for (name, _) in &files[2..] {
-        refuses(&overrides, json!(name), "override_invalid");
+        refuses(&overrides, json!(name), OVERRIDE_INVALID);
     }
-    let other = tempfile::tempdir().unwrap();
-    let invalid_only = configured(other.path(), &[files[2]]);
-    assert!(!describe_with_overrides(&invalid_only)["capabilities"]
+    let unconfigured = Registry::default();
+    assert!(!describe_with_overrides(&unconfigured)["capabilities"]
         .as_array()
         .unwrap()
-        .contains(&json!(CAPABILITY)));
-    refuses(&invalid_only, json!("bad-version"), "unknown_override");
+        .contains(&json!(CATALOG_TEXT_OVERRIDE)));
+    refuses(&unconfigured, json!("bad-version"), UNKNOWN_OVERRIDE);
+    let other = tempfile::tempdir().unwrap();
+    let invalid_only = configured(other.path(), &[files[2]]);
+    assert!(describe_with_overrides(&invalid_only)["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(CATALOG_TEXT_OVERRIDE)));
+    refuses(&invalid_only, json!("bad-version"), OVERRIDE_INVALID);
     let status = invalid_only.status().unwrap();
     assert_eq!(status[0]["valid"], false);
     assert!(status[0]["reason"].as_str().unwrap().contains("version"));

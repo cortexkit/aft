@@ -3,7 +3,7 @@
 use cortexkit_role_tool_provider::{
     catalog::{check_direct_param, check_model_param, CatalogRequest},
     describe::{Major, RoleDescribe},
-    errors, SystemTextFacts,
+    errors, SystemTextFacts, CATALOG_TEXT_OVERRIDE,
 };
 use serde_json::Value;
 use subc_protocol::ErrorBody;
@@ -30,7 +30,7 @@ pub(in crate::subc) fn describe_with_overrides(overrides: &text_overrides::Regis
         cortexkit_role_tool_provider::HELD_RELEASE_V1.into(),
     ];
     if overrides.advertised() {
-        capabilities.push(text_overrides::CAPABILITY.into());
+        capabilities.push(CATALOG_TEXT_OVERRIDE.into());
     }
     serde_json::to_value(
         RoleDescribe::new(

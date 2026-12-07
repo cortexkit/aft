@@ -14,7 +14,8 @@ use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
         composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
+        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
+        SystemTextAnswer,
     },
     errors,
 };
@@ -1286,7 +1287,7 @@ fn render_catalog(
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let digest_only = request.digest_only == Some(true);
-    let (answer, registration) = render_catalog_answer(
+    let (mut answer, registration) = render_catalog_answer(
         request,
         preset,
         disabled,
@@ -1297,20 +1298,14 @@ fn render_catalog(
         text_override.map(|selected| selected.text.as_ref()),
     )?;
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
-    // A future rendered-catalog cache must key on both the override name and digest.
-    let mut answer = serde_json::to_value(answer).expect("catalog is JSON");
-    let applied =
-        text_override.map(|selected| json!({"name": selected.name, "digest": selected.digest}));
-    if let Some(applied) = &applied {
-        answer["text_override"] = applied.clone();
+    if let Some(selected) = text_override {
+        answer =
+            answer.with_text_override(CatalogTextOverride::new(&selected.name, &selected.digest));
     }
+    let mut answer = serde_json::to_value(answer).expect("catalog is JSON");
     let digest = catalog_content_digest(answer.clone(), preset);
     let answer = if digest_only {
-        let mut reply = json!({"generation": digest, "catalog_digest": digest});
-        if let Some(applied) = applied {
-            reply["text_override"] = applied;
-        }
-        reply
+        json!({"generation": digest, "catalog_digest": digest})
     } else {
         answer["generation"] = json!(digest);
         answer["catalog_digest"] = json!(digest);
