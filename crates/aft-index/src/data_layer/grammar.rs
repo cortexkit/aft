@@ -11,6 +11,7 @@ pub(crate) fn meaning_callgraph_off_reason(language: &str) -> String {
 
 #[doc(hidden)]
 pub fn prepare(ctx: &dyn super::host::IndexHost, path: &std::path::Path) -> Result<(), AftError> {
+    crate::parser::downloaded::check_file_size(path)?;
     if let Some(entry) = crate::grammar::manifest_for_path(path) {
         crate::grammar::configure(&ctx.config());
         if let Some(registry) = crate::grammar::registry(&entry.language) {
@@ -161,13 +162,30 @@ impl GapReply {
 pub(super) fn extract(
     source: &[u8],
     language: &str,
+    path: &std::path::Path,
 ) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
     request(language)?;
     #[cfg(any(test, feature = "test-support"))]
     if extraction_for_test(source) == Some(TestExtraction::Failure) {
         return Err(ManifestJoinError::UnsupportedLanguage(language.into()));
     }
-    let record = super::content::extract(source, language);
+    let record = if language == "systemverilog" {
+        use super::content::SyntaxTree;
+        let text =
+            std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
+        let tree = crate::parser::downloaded::parse_hdl(path, text)
+            .map_err(crate::callgraph_store::join::extraction_error)?;
+        super::content::extract_parsed(
+            source,
+            language,
+            &SyntaxTree {
+                tree,
+                language: crate::parser::LangId::SystemVerilog,
+            },
+        )
+    } else {
+        super::content::extract(source, language)
+    };
     #[cfg(any(test, feature = "test-support"))]
     let record = record.map(|mut record| {
         if extraction_for_test(source) == Some(TestExtraction::NoOutline) {
