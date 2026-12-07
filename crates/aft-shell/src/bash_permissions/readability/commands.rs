@@ -28,7 +28,9 @@ impl Checker<'_> {
         let var = text(target, self.source);
         let protected = match assignment {
             Assignment::Inline { builtin_read: true } if var == "IFS" => false,
-            Assignment::Inline { .. } | Assignment::Export => protected_assignment(var),
+            Assignment::Inline { .. } | Assignment::Export => {
+                protected_assignment(var, self.names.environment_ignores_case())
+            }
             Assignment::Local => self.protected_local_write(var, false),
         };
         if target.kind() != "variable_name"
@@ -92,8 +94,9 @@ impl Checker<'_> {
                 }
                 self.assignment(arg, assignment, local)?;
             } else if !(unexport
-                && fixed(arg, self.source)
-                    .is_some_and(|arg| name(&arg) && !protected_assignment(&arg)))
+                && fixed(arg, self.source).is_some_and(|arg| {
+                    name(&arg) && !protected_assignment(&arg, self.names.environment_ignores_case())
+                }))
             {
                 return None;
             }

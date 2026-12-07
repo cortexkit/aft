@@ -8,9 +8,9 @@
 //! shell reads each as part of a word, so it runs a program, `-` or ` ls`,
 //! or passes an argument that no node of the tree names. A parse is
 //! therefore usable only when every byte outside its leaf tokens is a space,
-//! a tab, a newline, or a backslash-newline line continuation. Comments are
-//! leaf tokens of their own, and the literal text of a heredoc body counts as
-//! part of the body.
+//! a tab, a newline, or a backslash-newline line continuation that sits
+//! beside a blank (see [`blank`]). Comments are leaf tokens of their own, and
+//! the literal text of a heredoc body counts as part of the body.
 //!
 //! `python3 - <<'PY'` is the common way to run an inline script, so a lone
 //! `-` before a redirect is repaired instead of refused: see
@@ -94,7 +94,7 @@ fn dropped_gaps(source: &str, tree: &Tree) -> Vec<Range<usize>> {
     let mut at = 0;
     for (start, end) in tokens.into_iter().chain([(bytes.len(), bytes.len())]) {
         let start = start.min(bytes.len());
-        if start > at && !blank(&bytes[at..start]) {
+        if start > at && !blank(bytes, at..start) {
             gaps.push(at..start);
         }
         at = at.max(end);
@@ -102,13 +102,30 @@ fn dropped_gaps(source: &str, tree: &Tree) -> Vec<Range<usize>> {
     gaps
 }
 
-/// Only spaces, tabs, newlines and backslash-newline line continuations,
-/// which separate words without being part of one.
-fn blank(mut gap: &[u8]) -> bool {
-    while let Some((&byte, rest)) = gap.split_first() {
-        gap = match byte {
-            b' ' | b'\t' | b'\n' => rest,
-            b'\\' if rest.first() == Some(&b'\n') => &rest[1..],
+/// Whether `gap` of `source` holds only spaces, tabs, newlines and
+/// backslash-newline line continuations, which separate words without being
+/// part of one.
+///
+/// The shell deletes a backslash-newline before it splits the line into
+/// words, so the bytes on either side join: `gi\<newline>t` is the word
+/// `git`, and `a\<newline>#` is the word `a#`, not a comment. The grammar
+/// ends a word at the backslash instead. A continuation is therefore a word
+/// break only when a blank (or the start or end of the source) already sits
+/// right before its backslash or right after its newline; any other
+/// continuation makes the parse unusable.
+fn blank(source: &[u8], gap: Range<usize>) -> bool {
+    let separates = |at: Option<&u8>| matches!(at, None | Some(b' ' | b'\t' | b'\n'));
+    let mut at = gap.start;
+    while at < gap.end {
+        at += match source[at] {
+            b' ' | b'\t' | b'\n' => 1,
+            b'\\' if at + 1 < gap.end && source[at + 1] == b'\n' => {
+                let before = at.checked_sub(1).map(|prev| &source[prev]);
+                if !separates(before) && !separates(source.get(at + 2)) {
+                    return false;
+                }
+                2
+            }
             _ => return false,
         };
     }

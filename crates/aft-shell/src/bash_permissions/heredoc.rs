@@ -59,9 +59,11 @@
 //! scanner fails closed.
 //!
 //! [`parse_checked`] also refuses a `${…}` expansion holding a substitution
-//! the grammar did not parse (see `substitutions_visible`), and a tree that
-//! leaves part of a word outside every token (see `super::parse_coverage`),
-//! after one reparse that repairs a dropped `-` argument before a redirect.
+//! the grammar did not parse, or a backtick substitution holding an escaped
+//! backtick or `$` that bash unescapes (see `substitutions_visible`), and a
+//! tree that leaves part of a word outside every token (see
+//! `super::parse_coverage`), after one reparse that repairs a dropped `-`
+//! argument before a redirect.
 
 use std::collections::HashSet;
 
@@ -217,16 +219,15 @@ pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
 /// still needs its node.
 ///
 /// A backtick after an odd number of backslashes needs no node either: it is
-/// a literal character. Inside a backtick substitution that does not hold,
-/// because bash removes one level of backslashes there before parsing, and
-/// the escaped backtick then opens a nested command.
+/// a literal character at the level where it is read. Inside a backtick
+/// substitution there is one more level: see [`backtick_bodies_plain`].
 fn substitutions_visible(source: &str, tree: &Tree) -> bool {
     let nodes = preorder(tree.root_node());
     let mut opens = HashSet::new();
     let mut backticks = HashSet::new();
     for node in &nodes {
         match node.kind() {
-            "command_substitution" if node.child(0).is_some_and(|open| open.kind() == "`") => {
+            "command_substitution" if is_backtick_substitution(*node) => {
                 backticks.insert(node.start_byte());
                 backticks.insert(node.end_byte().saturating_sub(1));
             }
@@ -236,24 +237,49 @@ fn substitutions_visible(source: &str, tree: &Tree) -> bool {
             _ => {}
         }
     }
+    backtick_bodies_plain(source, &nodes)
+        && nodes
+            .iter()
+            .filter(|node| node.kind() == "expansion")
+            .all(|node| {
+                let start = node.start_byte();
+                let text = &source.as_bytes()[start..node.end_byte()];
+                (0..text.len()).all(|at| match &text[at..] {
+                    [b'$' | b'<' | b'>', b'(', ..] if opens.contains(&(start + at)) => true,
+                    [b'$', b'(', b'(', inside @ ..] => closes_as_arithmetic(inside),
+                    [b'$' | b'<' | b'>', b'(', ..] => false,
+                    [b'`', ..] => {
+                        backticks.contains(&(start + at)) || odd_backslashes_before(text, at)
+                    }
+                    _ => true,
+                })
+            })
+}
+
+/// Whether no backtick substitution in `nodes` hides a substitution or
+/// expansion behind a backslash.
+///
+/// Inside `` `…` `` bash first removes one level of backslashes before
+/// `` ` ``, `$` and `\`, then parses the result as a command. A run of `n`
+/// backslashes before a backtick or `$` therefore leaves `(n - 1) / 2` of
+/// them when `n` is odd, and the byte is live again when that count is even:
+/// `` \` `` opens a nested substitution and `\$(` a command substitution,
+/// while the grammar reads both as escaped text, in a word, a string or an
+/// expansion alike. `` \\\` `` stays an escaped, literal backtick. An even
+/// run leaves the byte unescaped for the grammar too, which gives it a node.
+fn backtick_bodies_plain(source: &str, nodes: &[Node<'_>]) -> bool {
     nodes
         .iter()
-        .filter(|node| node.kind() == "expansion")
+        .filter(|node| is_backtick_substitution(**node))
         .all(|node| {
-            let start = node.start_byte();
-            let text = &source.as_bytes()[start..node.end_byte()];
-            let in_backticks = enclosing_substitutions(*node).0;
-            (0..text.len()).all(|at| match &text[at..] {
-                [b'$' | b'<' | b'>', b'(', ..] if opens.contains(&(start + at)) => true,
-                [b'$', b'(', b'(', inside @ ..] => closes_as_arithmetic(inside),
-                [b'$' | b'<' | b'>', b'(', ..] => false,
-                [b'`', ..] => {
-                    backticks.contains(&(start + at))
-                        || (!in_backticks && odd_backslashes_before(text, at))
-                }
-                _ => true,
-            })
+            let text = &source.as_bytes()[node.start_byte()..node.end_byte()];
+            (0..text.len())
+                .all(|at| !matches!(text[at], b'`' | b'$') || backslashes_before(text, at) % 4 != 1)
         })
+}
+
+fn is_backtick_substitution(node: Node<'_>) -> bool {
+    node.kind() == "command_substitution" && node.child(0).is_some_and(|open| open.kind() == "`")
 }
 
 /// Whether the text after a `$((` closes it with an adjacent `))` at the
@@ -279,13 +305,16 @@ fn closes_as_arithmetic(inside: &[u8]) -> bool {
 /// Whether the byte at `at` follows an odd run of backslashes, so the last
 /// of them escapes it.
 fn odd_backslashes_before(text: &[u8], at: usize) -> bool {
+    backslashes_before(text, at) % 2 == 1
+}
+
+/// The number of backslashes directly before the byte at `at`.
+fn backslashes_before(text: &[u8], at: usize) -> usize {
     text[..at]
         .iter()
         .rev()
         .take_while(|byte| **byte == b'\\')
         .count()
-        % 2
-        == 1
 }
 
 /// Whether every byte of `source` is one the shell model handles exactly:

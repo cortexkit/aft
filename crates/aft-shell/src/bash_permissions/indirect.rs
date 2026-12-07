@@ -22,6 +22,9 @@ pub(super) struct Delegation {
     pub code_files: Vec<CodeFile>,
     pub write_dirs: Vec<String>,
     pub unreadable: bool,
+    /// Whether programs read environment names regardless of letter case,
+    /// which decides how a launcher's `NAME=value` words are judged.
+    environment_ignores_case: bool,
 }
 
 pub(super) struct CodeFile {
@@ -182,7 +185,10 @@ pub(super) fn inspect(
     input_tail: bool,
     names: ExecutableNames,
 ) -> Delegation {
-    let mut result = Delegation::default();
+    let mut result = Delegation {
+        environment_ignores_case: names.environment_ignores_case(),
+        ..Delegation::default()
+    };
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
         result.unreadable = nested;
         return result;
@@ -770,7 +776,7 @@ fn environment_assignment(arg: &Word, result: &mut Delegation, relative: bool) -
             }
             result.write_dirs.push(value.to_owned());
         }
-    } else if super::readability::protected_assignment(name) {
+    } else if super::readability::protected_assignment(name, result.environment_ignores_case) {
         return Err(());
     }
     Ok(())

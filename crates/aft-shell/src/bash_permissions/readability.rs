@@ -147,9 +147,13 @@ fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {
 fn has_posix_divergence(node: Node<'_>) -> bool {
     // A POSIX shell may tokenize $'…' as an ordinary quoted word, (( as
     // nested subshells, and [[ as a command with shell operators after it.
+    // dash has none of the bash operators &>, &>>, |& and <<<: it reads
+    // `cmd &>/dev/null git push` as `cmd &` followed by a command that runs
+    // `git push`, and refuses the others as syntax errors.
     matches!(node.kind(), "ansi_c_string" | "c_style_for_statement")
         || (node.kind() == "compound_statement" && node.child(0).is_some_and(|n| n.kind() == "(("))
         || (node.kind() == "test_command" && node.child(0).is_some_and(|n| n.kind() == "[["))
+        || children(node).any(|n| !n.is_named() && matches!(n.kind(), "&>" | "&>>" | "|&" | "<<<"))
         || children(node)
             .filter(Node::is_named)
             .any(has_posix_divergence)
@@ -365,10 +369,20 @@ impl<'a> Checker<'a> {
     }
 }
 
-pub(super) fn protected_assignment(name: &str) -> bool {
+/// Whether setting `name` in the environment of a command, by a prefix
+/// assignment, `export` or a launcher such as `env`, makes the line
+/// unreadable. When programs ignore the letter case of environment names, a
+/// name is judged by its uppercase spelling: `editor` is then `EDITOR`, and
+/// the rule that a lowercase name is an inert shell variable no longer holds.
+pub(super) fn protected_assignment(name: &str, environment_ignores_case: bool) -> bool {
+    let environment_name = if environment_ignores_case {
+        std::borrow::Cow::Owned(name.to_ascii_uppercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     requires_checked_value(name)
         || SHELL_CONTROL_NAMES.contains(&name)
-        || aft_base::bash_env::is_code_bearing_shell_name(name, false)
+        || aft_base::bash_env::is_code_bearing_shell_name(&environment_name, false)
 }
 
 pub(super) fn requires_checked_value(name: &str) -> bool {

@@ -95,6 +95,8 @@ fn review_eleven_continuation_inside_a_word_is_unreadable() {
         "BASH_E\\\nNV=/dev/stdin true",
         // A path split in two names the wrong folder.
         "cd /tm\\\np && rm -rf x",
+        // An argument split in two: bash passes the one word `literal`.
+        "printf '%s' lit\\\neral",
     ] {
         assert!(unreadable(line), "{line:?}");
     }

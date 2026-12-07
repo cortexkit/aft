@@ -40,6 +40,15 @@ impl ExecutableNames {
             strip_exe: fold_case && cfg!(windows),
         }
     }
+
+    /// Whether programs look environment names up regardless of letter
+    /// case, so that `editor=… git commit` sets `EDITOR` for git. Native
+    /// Windows programs do; Git Bash passes a lowercase name through
+    /// unchanged. Only a Windows scan strips `.exe`, so that marks a scan
+    /// for Windows made on another host, as the tests do.
+    pub(super) const fn environment_ignores_case(self) -> bool {
+        cfg!(windows) || self.strip_exe
+    }
 }
 
 pub(super) fn basename(word: &str) -> &str {
