@@ -976,7 +976,9 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
 
       // The OpenCode 1 adapter must not let an unreadable wildcard bypass the deny rule.
       const ask = mockAsk();
-      await expect(callPluginBash(bash, h, args, { ask })).rejects.toThrow("permission_denied: bash");
+      await expect(callPluginBash(bash, h, args, { ask })).rejects.toThrow(
+        "permission_denied: bash",
+      );
       expect(ask).not.toHaveBeenCalled();
     },
     E2E_TEST_TIMEOUT_MS,
