@@ -144,6 +144,7 @@ impl ProviderVault {
             runtime: self.runtime.clone(),
             state: Mutex::default(),
             reading: Arc::default(),
+            retry_soon: Arc::default(),
             refresh: std::sync::OnceLock::new(),
         });
         let task = self.runtime.spawn(refresh_key(
@@ -151,6 +152,7 @@ impl ProviderVault {
             Arc::clone(&key.source),
             key.id.clone(),
             Arc::clone(&key.reading),
+            Arc::clone(&key.retry_soon),
         ));
         let _ = key.refresh.set(task.abort_handle());
         keys.insert(id.to_owned(), Arc::downgrade(&key));
@@ -170,6 +172,7 @@ pub struct HeldKey {
     runtime: Handle,
     state: Mutex<KeyState>,
     reading: Arc<tokio::sync::Mutex<()>>,
+    retry_soon: Arc<tokio::sync::Notify>,
     refresh: std::sync::OnceLock<AbortHandle>,
 }
 
@@ -204,15 +207,17 @@ impl HeldKey {
         self.state.lock().current.clone()
     }
 
-    fn keep(&self, result: VaultResult<VaultCredential>) {
+    fn keep(&self, result: VaultResult<VaultCredential>) -> Option<ReadError> {
         let mut state = self.state.lock();
-        if let Some(error) = state.keep(result) {
+        let changed_problem = state.keep(result);
+        if let Some(error) = changed_problem {
             if error == ReadError::Unavailable {
                 crate::slog_warn!("cannot read API key {} from the CortexKit vault; retrying (cached key available: {})", self.id, state.current.is_some());
             } else {
                 crate::slog_warn!("CortexKit vault refused API key {} ({:?}); check the credential and AFT's read grant", self.id, error);
             }
         }
+        changed_problem
     }
 
     /// Only the request that received a 401 waits, and only within its existing deadline.
@@ -228,7 +233,10 @@ impl HeldKey {
             let result = tokio::time::timeout_at(deadline.into(), async {
                 let _reading = key.reading.lock().await;
                 if key.current().is_some_and(|current| current.version == used) {
-                    key.keep(key.source.read_key(&key.id).await);
+                    if key.keep(key.source.read_key(&key.id).await) == Some(ReadError::Unavailable)
+                    {
+                        key.retry_soon.notify_one();
+                    }
                 }
                 key.current()
             })
@@ -293,6 +301,7 @@ async fn refresh_key(
     source: Arc<dyn VaultSource>,
     id: String,
     reading: Arc<tokio::sync::Mutex<()>>,
+    retry_soon: Arc<tokio::sync::Notify>,
 ) {
     let mut retry = FIRST_RETRY;
     loop {
@@ -311,7 +320,15 @@ async fn refresh_key(
                 REFRESH
             }
         };
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = retry_soon.notified() => {
+                // A 401-triggered read can find an outage while the regular
+                // reader is still waiting for its five-minute refresh.
+                tokio::time::sleep(FIRST_RETRY).await;
+                retry = FIRST_RETRY * 2;
+            }
+        }
     }
 }
 

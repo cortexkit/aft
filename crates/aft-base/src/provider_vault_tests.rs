@@ -158,6 +158,34 @@ fn refusal_diagnostic_only_repeats_when_the_problem_changes() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cache_miss_never_waits_for_vault_or_sends_without_a_key() {
+    let stub = Arc::new(Stub::default());
+    let vault = ProviderVault::new(stub.clone(), Handle::current());
+    let key = vault.hold("apikey:example");
+    let result = send_with_vault_retry(
+        &key,
+        Instant::now() + Duration::from_secs(60),
+        || "no key",
+        |_, _| -> Result<u16, _> { panic!("a request without its configured key must not send") },
+        |status| *status == 401,
+    );
+    assert_eq!(result, Err("no key"));
+    assert!(stub.reads.lock().is_empty());
+    tokio::task::yield_now().await;
+    assert_eq!(stub.reads.lock().len(), 1);
+}
+
+#[test]
+fn refresh_does_not_restore_a_rejected_record_version() {
+    let mut state = KeyState::default();
+    state.rejected.insert(5);
+    state.keep(VaultCredential::from_payload(FAKE_SECRET.as_bytes(), 5));
+    assert!(state.current.is_none());
+    state.keep(VaultCredential::from_payload(FAKE_SECRET.as_bytes(), 6));
+    assert_eq!(state.current.unwrap().version(), 6);
+}
+
 #[tokio::test]
 async fn debug_and_serialization_never_print_credential_material() {
     let vault = ProviderVault::new(Arc::new(Stub::default()), Handle::current());

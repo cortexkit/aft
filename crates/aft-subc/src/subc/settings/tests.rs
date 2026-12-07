@@ -59,6 +59,29 @@ fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
     }
 }
 
+#[test]
+fn settings_do_not_send_a_new_credential_to_the_old_embedding_endpoint() {
+    let make_config = |endpoint, credential| {
+        resolve_daemon_user_tier(
+            &validate_user(&json!({"semantic": {
+                "backend": "openai_compatible", "base_url": endpoint, "api_key": credential,
+            }}))
+            .unwrap(),
+        )
+        .config
+    };
+    let initial = make_config("https://embed.one/v1", "{vault:apikey:one}");
+    let rotated = make_config("https://embed.one/v1", "{vault:apikey:one-renewed}");
+    let relocated = make_config("https://embed.two/v1", "{vault:apikey:two}");
+    let live = crate::config_live::apply_live_config(&initial, &rotated, &initial);
+    assert!(live.applied.contains(&"semantic.api_key"));
+    assert_eq!(live.next.semantic.api_key, rotated.semantic.api_key);
+    let deferred = crate::config_live::apply_live_config(&initial, &relocated, &initial);
+    assert!(deferred.deferred.contains(&"semantic.api_key"));
+    assert_eq!(deferred.next.semantic.api_key, initial.semantic.api_key);
+    assert_eq!(deferred.next.semantic.base_url, initial.semantic.base_url);
+}
+
 macro_rules! golden {
     ($name:literal) => {
         include_str!(concat!(

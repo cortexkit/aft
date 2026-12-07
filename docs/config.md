@@ -720,7 +720,7 @@ What gets reranked:
 
 **Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key`, `api_key_env`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
 
-For `semantic.api_key` and `search.rerank.api_key`, use a `{vault:<credential id>}` reference in user config and grant AFT read access to that credential in the CortexKit vault. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If neither provider has a usable key, meaning search falls back to word matches and reranking keeps the original result order. Standalone OpenCode and Pi have no vault; use `api_key_env` there instead.
+For `semantic.api_key` and `search.rerank.api_key`, use a `{vault:<credential id>}` reference in user config and grant AFT read access to that credential in the CortexKit vault. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order. Standalone OpenCode and Pi have no vault; use `api_key_env` there instead.
 
 Backends:
 
