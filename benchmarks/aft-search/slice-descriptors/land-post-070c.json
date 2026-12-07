@@ -16,7 +16,9 @@
     "pin/bash-profile-pin-lock",
     "pin/health-rollup-cost",
     "pin/synapse-search-defaults",
-    "pin/remove-aft-import"
+    "pin/remove-aft-import",
+    "pin/capability-guides",
+    "pin/params-direct"
   ],
   "note": "CortexKit search uses the Local AI Engine task defaults when Synapse is registered. The standalone benchmark has no registered Synapse, so the new defaults do not affect its ranked results."
 }
