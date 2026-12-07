@@ -1122,26 +1122,6 @@ pub struct Config {
     /// Process-wide ceiling before project config tightens the worker limit.
     #[serde(skip)]
     pub lsp_user_worker_rust_analyzers: Option<usize>,
-    /// Extra directories to search when resolving LSP binaries.
-    /// The plugin populates these from its own auto-install cache (e.g.
-    /// `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`) so an LSP binary
-    /// installed by AFT is discoverable without needing it on PATH.
-    /// Resolution order: `<project_root>/node_modules/.bin/<bin>` →
-    /// `lsp_paths_extra/<bin>` (in order) → PATH via `which`. Python-family
-    /// servers additionally probe the selected workspace's `.venv`/`venv` first.
-    pub lsp_paths_extra: Vec<PathBuf>,
-    /// Binary names the hosting plugin knows how to auto-install.
-    ///
-    /// Built-in LSPs discovered from files only emit missing-binary warnings
-    /// when their binary is in this set. User-configured `lsp_servers` keep
-    /// warning unconditionally.
-    pub lsp_auto_install_binaries: HashSet<String>,
-    /// Binary names with plugin-managed auto-installs currently in flight.
-    ///
-    /// Missing-binary warnings are suppressed while the install is actively
-    /// running; install failure reporting is handled by the plugin after the
-    /// background work settles.
-    pub lsp_inflight_installs: HashSet<String>,
     /// Persistent storage directory for indexes (trigram, semantic).
     /// Set by the plugin to the XDG-compliant path (e.g. ~/.local/share/opencode/storage/plugin/aft/).
     /// Falls back to ~/.cache/aft/ if not set.
@@ -1237,9 +1217,6 @@ impl Default for Config {
             lsp_user_max_servers: None,
             lsp_worker_rust_analyzers: DEFAULT_WORKER_RUST_ANALYZERS,
             lsp_user_worker_rust_analyzers: None,
-            lsp_paths_extra: Vec::new(),
-            lsp_auto_install_binaries: HashSet::new(),
-            lsp_inflight_installs: HashSet::new(),
             storage_dir: None,
             url_fetch_allow_private: false,
             disabled_tools: crate::feature_config::DEFAULT_DISABLED_TOOLS

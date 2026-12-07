@@ -262,8 +262,12 @@ fn pyright_diagnostics_for(
     file: &std::path::Path,
     source_text: &str,
     config: &Config,
+    binary: Option<PathBuf>,
 ) -> Vec<StoredDiagnostic> {
     let ctx = pyright_context(config);
+    if let Some(binary) = binary {
+        ctx.lsp().override_binary(ServerKind::Python, binary);
+    }
     // Start the server first so its startup does not use up the edit's
     // diagnostics budget, which production caps at 10 seconds.
     assert!(
@@ -371,13 +375,14 @@ fn pyright_uses_pyrightconfig_extra_paths_above_nearer_requirements_marker() {
         ..Config::default()
     };
 
-    let ignored_diagnostics = pyright_diagnostics_for(&source, &source_text, &ignored_config);
+    let ignored_diagnostics = pyright_diagnostics_for(&source, &source_text, &ignored_config, None);
     assert!(
         has_fakepkg_missing_import(&ignored_diagnostics),
         "control should report a missing import when pyrightconfig.json is outside the LSP root; diagnostics: {ignored_diagnostics:?}"
     );
 
-    let resolved_diagnostics = pyright_diagnostics_for(&source, &source_text, &default_config);
+    let resolved_diagnostics =
+        pyright_diagnostics_for(&source, &source_text, &default_config, None);
     assert!(
         !has_fakepkg_missing_import(&resolved_diagnostics),
         "pyright should honor pyrightconfig.json extraPaths from the selected workspace root; diagnostics: {resolved_diagnostics:?}"
@@ -431,11 +436,10 @@ fn pyright_uses_nested_workspace_virtualenv_for_imports() {
     fs::write(&source, source_text).expect("write source");
     let config = Config {
         project_root: Some(repository),
-        lsp_paths_extra: vec![pyright.parent().unwrap().to_path_buf()],
         ..Config::default()
     };
 
-    let diagnostics = pyright_diagnostics_for(&source, source_text, &config);
+    let diagnostics = pyright_diagnostics_for(&source, source_text, &config, Some(pyright));
 
     assert!(
         !has_fakepkg_missing_import(&diagnostics),

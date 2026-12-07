@@ -1261,8 +1261,7 @@ fn rejected_cache_config<'a>(
 
 /// Resolve raw config tiers into the core-domain config and RESET it onto an
 /// existing `base`, preserving only `base`'s process-state fields (storage_dir,
-/// harness, lsp_paths_extra, bash_permissions, …). This is the configure-path
-/// entry.
+/// harness, bash_permissions, …). This is the configure-path entry.
 ///
 /// RESET, not overlay: the core-domain config is rebuilt from DEFAULT + the
 /// supplied tiers, so a field absent from the tiers returns to its default —
@@ -1357,9 +1356,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.search_index_max_file_size = base.search_index_max_file_size;
     resolved.storage_dir = base.storage_dir.clone();
     resolved.storage_lease = base.storage_lease.clone();
-    resolved.lsp_paths_extra = base.lsp_paths_extra.clone();
-    resolved.lsp_auto_install_binaries = base.lsp_auto_install_binaries.clone();
-    resolved.lsp_inflight_installs = base.lsp_inflight_installs.clone();
 }
 
 /// Log, once per config file and set of retired and removed keys in this
@@ -7447,7 +7443,6 @@ mod tests {
         // via flat configure params right after this call).
         let mut config = Config {
             storage_dir: Some(std::path::PathBuf::from("/tmp/aft-store")),
-            lsp_paths_extra: vec![std::path::PathBuf::from("/tmp/lsp-bin")],
             bash_permissions: true,
             project_root: Some(std::path::PathBuf::from("/tmp/proj")),
             ..Default::default()
@@ -7461,10 +7456,6 @@ mod tests {
         assert_eq!(
             config.storage_dir,
             Some(std::path::PathBuf::from("/tmp/aft-store"))
-        );
-        assert_eq!(
-            config.lsp_paths_extra,
-            vec![std::path::PathBuf::from("/tmp/lsp-bin")]
         );
         assert!(config.bash_permissions);
         assert_eq!(

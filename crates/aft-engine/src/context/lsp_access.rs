@@ -1,4 +1,29 @@
 use super::*;
+use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle};
+
+impl App {
+    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
+        self.lsp_child_registry.clone()
+    }
+
+    pub fn installer_state(&self) -> InstallerStateHandle {
+        self.installer.handle()
+    }
+
+    pub fn request_lsp_install(&self, root: PathBuf) -> Option<BindTicket> {
+        // No coordinator runs yet, so the request settles immediately and the published state stays empty.
+        // This releases the warning worker without waiting for cache validation.
+        let ticket = self.installer.bind(root)?;
+        self.installer.settle(&ticket);
+        Some(ticket)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.installer.shutdown();
+    }
+}
 
 impl AppContext {
     #[doc(hidden)]
@@ -81,5 +106,57 @@ impl AppContext {
         let mut lsp = self.lsp_manager.try_lock()?;
         lsp.deliver_pending_watched_backlog();
         Some(lsp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_installer_publication_reaches_existing_manager_without_config_publication() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(project.path());
+        let source = root.join("sample.appinstall");
+        std::fs::write(&source, "sample\n").unwrap();
+        let marker = "app-install-root.json";
+        std::fs::write(root.join(marker), "{}\n").unwrap();
+        let binary = "aft-test-app-install-lsp";
+        crate::executable_cache::write_executable(
+            &cache.path().join(binary),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        let app = App::default_shared();
+        let ctx = AppContext::from_app(
+            Arc::clone(&app),
+            Config {
+                project_root: Some(root),
+                lsp_servers: vec![crate::config::UserServerDef {
+                    id: "app-install-test".into(),
+                    binary: binary.into(),
+                    extensions: vec!["appinstall".into()],
+                    args: Vec::new(),
+                    root_markers: vec![marker.into()],
+                    env: Default::default(),
+                    initialization_options: None,
+                    disabled: false,
+                }],
+                ..Config::default()
+            },
+        );
+        let config = ctx.config();
+        assert!(!ctx
+            .lsp()
+            .navigation_requires_deferred_execution(&source, &config));
+
+        let mut draft = app.installer.draft();
+        draft.snapshot.folders.push(cache.path().to_path_buf());
+        assert!(app.installer.publish(draft));
+        assert!(ctx
+            .lsp()
+            .navigation_requires_deferred_execution(&source, &config));
+        assert!(Arc::ptr_eq(&config, &ctx.config()));
     }
 }
