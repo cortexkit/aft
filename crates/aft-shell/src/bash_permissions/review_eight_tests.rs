@@ -124,7 +124,7 @@ fn review_eight_posix_special_builtin_prefixes_never_name_a_command() {
         assert!(unreadable_in(line, ShellSyntax::Bash, true), "{line}");
     }
     for syntax in [ShellSyntax::Posix, ShellSyntax::Bash] {
-        assert!(!unreadable_in("x=git :; git status", syntax, false));
+        assert!(!unreadable_in("TERM=git :; git status", syntax, false));
     }
 }
 

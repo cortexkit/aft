@@ -125,7 +125,7 @@ fn literal_launcher_targets_reach_command_rules() {
         "/bin/bash -lc 'git status'",
         "sh -c 'git status'",
         "command git status",
-        "env -u NAME demo=1 git status",
+        "env -u NAME TERM=xterm git status",
         "nohup git status",
         "xargs -n 1 git status --",
         "find . -exec git status \\;",
