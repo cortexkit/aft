@@ -621,7 +621,13 @@ async fn npm_two_processes_make_one_install_and_valid_metadata() {
     );
     assert!(matches!(
         validator
-            .validate(server(PKG).unwrap(), HOST, Some(PIN), now(), || false)
+            .validate(
+                server("typescript").unwrap(),
+                HOST,
+                Some(PIN),
+                now(),
+                || false
+            )
             .await
             .unwrap(),
         CacheStatus::Hit(_)
