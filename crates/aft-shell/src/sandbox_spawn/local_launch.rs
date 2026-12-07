@@ -230,3 +230,7 @@ pub(crate) fn restore_local_launch(
 #[cfg(all(test, target_os = "linux"))]
 #[path = "local_launch_pin_tests.rs"]
 mod pin_tests;
+
+#[cfg(all(test, unix))]
+#[path = "local_launch_tests.rs"]
+mod tests;
