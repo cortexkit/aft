@@ -52,7 +52,7 @@ fn profile_health_rollup_with_task_history() {
     }
 }
 
-fn task_history_fixture(
+pub(super) fn task_history_fixture(
     root_count: usize,
     standing: bool,
 ) -> (Executor, Arc<App>, tempfile::TempDir) {
