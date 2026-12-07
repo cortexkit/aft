@@ -5195,6 +5195,21 @@ mod tests {
         settings
             .lsp_versions
             .insert("pyright".into(), "1.1.1".into());
+        // Request both missing binaries explicitly so the warning assertion
+        // does not depend on which file types the source inventory includes.
+        settings.lsp_servers = [("texlab", "texlab"), ("python", "pyright-langserver")]
+            .into_iter()
+            .map(|(id, binary)| crate::config::UserServerDef {
+                id: id.into(),
+                binary: binary.into(),
+                extensions: Vec::new(),
+                args: Vec::new(),
+                root_markers: Vec::new(),
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            })
+            .collect();
         app.post_lsp_install_settings(2, &settings);
         let settings = Arc::new(settings);
         let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), (*settings).clone()));
@@ -5271,6 +5286,11 @@ mod tests {
         started_rx.recv_timeout(remaining()).unwrap();
         let (_, frame) = rx.recv_timeout(remaining()).unwrap();
         assert_eq!(frame.frame_type, "configure_warnings");
+        let inflight = &state.snapshot().inflight_by_root[&root_b];
+        assert!(
+            inflight.contains("pyright-langserver") && !inflight.contains("texlab"),
+            "unexpected flight for the new bind: {inflight:?}"
+        );
         let missing = |binary: &str| {
             frame
                 .warnings
@@ -5279,14 +5299,13 @@ mod tests {
         };
         assert!(
             missing("texlab"),
-            "a previous generation install did not schedule this bind"
+            "a previous generation install did not schedule this bind: {:?}",
+            frame.warnings
         );
         assert!(
             !missing("pyright-langserver"),
             "this bind validated a relevant busy cache"
         );
-        let inflight = &state.snapshot().inflight_by_root[&root_b];
-        assert!(inflight.contains("pyright-langserver") && !inflight.contains("texlab"));
         drop(stalled);
     }
 
