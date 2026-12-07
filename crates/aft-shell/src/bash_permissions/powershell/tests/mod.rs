@@ -1,0 +1,201 @@
+// Ported from OpenCode (packages/core/test/shell-scan/powershell-{syntax,safety,runtime}.test.ts, 5b84793fac).
+// Copyright (c) 2025 opencode. MIT License; see ../../../../THIRD-PARTY-NOTICES.txt.
+
+use super::{scan, Command, Opaque};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{io::Write, path::PathBuf, process::Stdio};
+
+#[derive(Deserialize)]
+struct Fixture {
+    input: String,
+    expected: Value,
+    #[serde(default)]
+    supported: bool,
+}
+
+fn fixtures(jsonl: &str) -> impl Iterator<Item = Fixture> + '_ {
+    jsonl
+        .lines()
+        .filter(|line| !line.starts_with("//"))
+        .map(|line| serde_json::from_str(line).expect("valid OpenCode fixture"))
+}
+
+fn upstream_shape(result: Result<Vec<Command>, Opaque>) -> Value {
+    match result {
+        Ok(commands) => {
+            let commands: Vec<Value> = commands
+                .into_iter()
+                .map(|command| {
+                    let mut value = json!({
+                        "resource": command.resource,
+                        "words": command.words,
+                        "rawWords": command.raw_words,
+                        "wordEnds": command.word_ends,
+                    });
+                    if command.statement_head {
+                        value["statementHead"] = true.into();
+                    }
+                    value
+                })
+                .collect();
+            json!({"kind": "scanned", "commands": commands})
+        }
+        Err(reason) => json!({"kind": "opaque", "reason": match reason {
+            Opaque::InvalidStructure => "invalid-structure",
+            Opaque::InvalidRedirect => "invalid-redirect",
+            Opaque::UnterminatedEscape => "unterminated-escape",
+            Opaque::UnterminatedQuote => "unterminated-quote",
+            Opaque::DynamicCommandName => "dynamic-command-name",
+        }}),
+    }
+}
+
+fn assert_upstream(fixtures: impl Iterator<Item = Fixture>) {
+    for Fixture {
+        input,
+        expected,
+        supported,
+    } in fixtures
+    {
+        let result = scan(&input);
+        if supported {
+            assert!(result.is_ok(), "supported input: {input:?}");
+        }
+        assert_eq!(upstream_shape(result), expected, "input: {input:?}");
+    }
+}
+
+#[test]
+fn opencode_syntax() {
+    assert_upstream(fixtures(include_str!("syntax.jsonl")));
+}
+
+#[test]
+fn opencode_safety() {
+    assert_upstream(fixtures(include_str!("safety.jsonl")));
+    assert!(matches!(
+        scan(&format!("Write-Output {}", "x".repeat(64 * 1024))),
+        Err(Opaque::InvalidStructure)
+    ));
+}
+
+#[test]
+fn opencode_runtime_fixtures() {
+    assert_upstream(fixtures(include_str!("runtime.jsonl")));
+}
+
+fn oracle_binary() -> Option<PathBuf> {
+    std::env::var_os("SHELL_SCAN_PWSH")
+        .map(PathBuf::from)
+        .or_else(|| which::which("pwsh").ok())
+}
+
+#[test]
+fn opencode_runtime_oracle() {
+    #[derive(Deserialize)]
+    struct OracleCommand {
+        name: Option<String>,
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct OracleResult {
+        source: String,
+        commands: Vec<OracleCommand>,
+        errors: Vec<String>,
+        executed: Vec<String>,
+    }
+
+    let Some(pwsh) = oracle_binary() else {
+        eprintln!("skipped OpenCode's PowerShell parser oracle: pwsh not found");
+        return;
+    };
+    let fixtures: Vec<_> = fixtures(include_str!("runtime.jsonl")).collect();
+    let sources: Vec<_> = fixtures
+        .iter()
+        .map(|fixture| fixture.input.as_str())
+        .collect();
+    let mut child = std::process::Command::new(pwsh)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("oracle.ps1"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start PowerShell oracle");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(&serde_json::to_vec(&sources).unwrap())
+        .expect("send fixtures");
+    let output = child
+        .wait_with_output()
+        .expect("wait for PowerShell oracle");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<OracleResult> =
+        serde_json::from_slice(&output.stdout).expect("read PowerShell oracle results");
+    assert_eq!(results.len(), fixtures.len());
+
+    let mut scanned = 0;
+    let mut executed = 0;
+    let mut failures = Vec::new();
+    for (result, fixture) in results.into_iter().zip(fixtures) {
+        assert_eq!(result.source, fixture.input);
+        let scan = scan(&result.source);
+        if fixture.supported {
+            assert!(
+                result.errors.is_empty(),
+                "{:?}: {:?}",
+                result.source,
+                result.errors
+            );
+            assert!(scan.is_ok(), "{:?}", result.source);
+        }
+        let Ok(commands) = scan else { continue };
+        if !result.errors.is_empty() {
+            continue;
+        }
+        scanned += 1;
+        executed += result.executed.len();
+        for expected in result.commands {
+            if let Some(name) = expected.name {
+                if !commands.iter().any(|command| {
+                    command.words[0].eq_ignore_ascii_case(&name)
+                        && command.resource == expected.text.trim()
+                }) {
+                    failures.push(format!(
+                        "{:?}: missed parser command {:?}",
+                        result.source, expected.text
+                    ));
+                }
+            }
+        }
+        for name in result.executed {
+            if !commands
+                .iter()
+                .any(|command| command.words[0].eq_ignore_ascii_case(&name))
+            {
+                failures.push(format!(
+                    "{:?}: missed executed command {name}",
+                    result.source
+                ));
+            }
+        }
+    }
+    assert!(
+        scanned > 100 && executed > 100,
+        "scanned {scanned} fixtures, observed {executed} probe executions"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

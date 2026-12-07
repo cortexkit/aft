@@ -29,6 +29,8 @@ mod indirect_word;
 pub(crate) mod locale;
 mod parse_coverage;
 mod path_resolution;
+#[cfg(any(windows, test))]
+mod powershell;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
