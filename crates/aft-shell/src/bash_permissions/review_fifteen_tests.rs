@@ -3,9 +3,12 @@
 use super::{
     executable_case::ExecutableNames,
     indirect::ShellSyntax,
+    scan::scan_with_syntax,
     token_boundaries_tests::{assert_programs_with_names, assert_unreadable, in_launch_modes},
     PermissionKind,
 };
+use glob::Pattern;
+use std::path::Path;
 
 const BASH: &[ShellSyntax] = &[ShellSyntax::Bash];
 const POSIX: &[ShellSyntax] = &[ShellSyntax::Posix];
@@ -63,17 +66,73 @@ fn comments_and_hashes_inside_words_stay_readable() {
 
 #[test]
 fn delegated_time_reports_the_original_permission_spelling() {
-    let line = "env time -p printf sample";
-    let expected = [line, "time -p printf sample", "printf sample"];
     for names in NAMES {
-        in_launch_modes(line, BOTH, names, |asks| {
-            let patterns: Vec<_> = asks
-                .iter()
-                .flat_map(|ask| ask.patterns.iter().map(String::as_str))
-                .collect();
-            !asks.iter().any(|ask| ask.unreadable) && patterns == expected
-        });
+        for expected in [
+            [
+                "env time -p printf sample",
+                "time -p printf sample",
+                "printf sample",
+            ],
+            [
+                "env time -o /dev/null printf sample",
+                "time -o /dev/null printf sample",
+                "printf sample",
+            ],
+            [
+                "xargs time -p printf sample",
+                "time -p printf sample",
+                "printf sample",
+            ],
+        ] {
+            in_launch_modes(expected[0], BOTH, names, |asks| {
+                let patterns: Vec<_> = asks
+                    .iter()
+                    .flat_map(|ask| ask.patterns.iter().map(String::as_str))
+                    .collect();
+                !asks.iter().any(|ask| ask.unreadable) && patterns == expected
+            });
+        }
     }
+}
+
+#[test]
+fn time_quotes_written_in_shell_code_still_reach_host_rules() {
+    let quoted = "'time' -p printf sample";
+    for names in NAMES {
+        for line in [quoted, r#"sh -c "'time' -p printf sample""#] {
+            in_launch_modes(line, BOTH, names, |asks| {
+                !asks.iter().any(|ask| ask.unreadable)
+                    && asks.iter().any(|ask| ask.patterns == [quoted])
+            });
+        }
+    }
+}
+
+#[test]
+fn delegated_time_matches_the_host_rule_and_saved_approval() {
+    let cwd = Path::new(".");
+    // The host asks only if a resource is not covered by an allow rule.
+    let pending = |line, rules: &[&str]| {
+        let allows = |resource: &str| {
+            rules
+                .iter()
+                .any(|rule| Pattern::new(rule).unwrap().matches(resource))
+        };
+        scan_with_syntax(line, cwd, cwd, None, ShellSyntax::Bash)
+            .into_iter()
+            .filter(|ask| ask.unreadable || !ask.patterns.iter().all(|pattern| allows(pattern)))
+            .collect::<Vec<_>>()
+    };
+    let line = "env time -p printf sample";
+    assert!(pending(line, &["env *", "printf *", "time *"]).is_empty());
+
+    let asks = pending(line, &["env *", "printf *"]);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].patterns, ["time -p printf sample"]);
+    assert_eq!(asks[0].always, ["time *"]);
+    let saved = ["env *", "printf *", asks[0].always[0].as_str()];
+    assert!(pending(line, &saved).is_empty());
+    assert!(pending("env time -p printf next", &saved).is_empty());
 }
 
 #[test]

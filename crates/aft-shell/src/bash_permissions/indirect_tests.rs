@@ -386,6 +386,16 @@ fn input_placeholder_is_internal_to_launcher_analysis() {
     assert!(asks.iter().any(|ask| ask.patterns == [genuine]), "{asks:?}");
 }
 
+#[test]
+fn input_placeholder_is_not_part_of_an_exact_approval() {
+    let cwd = Path::new(".");
+    let code = r#"cd "$TARGET"; cat sample"#;
+    let asks = scan_with_project_root(&format!("parallel '{code}' ::: file"), cwd, cwd);
+    let exact: Vec<_> = asks.iter().filter(|ask| ask.reason.is_some()).collect();
+    assert_eq!(exact.len(), 1, "{asks:?}");
+    assert_eq!(exact[0].patterns, [code]);
+}
+
 /// Passes when the hidden `git status` reaches the rules as its own pattern, or
 /// when the scan is marked unreadable. Either is an acceptable fix; a readable
 /// scan without that pattern is the bypass.

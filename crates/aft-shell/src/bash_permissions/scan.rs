@@ -288,6 +288,7 @@ pub(super) fn scan_with_syntax_and_names(
         read_exemption,
         0,
         false,
+        false,
         syntax,
         names,
         launch_names,
@@ -302,6 +303,7 @@ fn scan_at_depth(
     read_exemption: Option<ReadExemption<'_>>,
     depth: usize,
     input_tail: bool,
+    quoted_argv_time: bool,
     syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
@@ -565,7 +567,7 @@ fn scan_at_depth(
                 .join(" ");
             host_patterns(&argv, Some(0..head_len), names)
         } else {
-            command_patterns(command, node, names)
+            command_patterns(command, node, names, quoted_argv_time)
         };
         if let Some(part) = omitted {
             for pattern in &mut patterns {
@@ -606,6 +608,7 @@ fn scan_at_depth(
                 read_exemption,
                 depth + 1,
                 script.input_tail,
+                script.quoted_argv_time,
                 script.syntax.unwrap_or(syntax),
                 names,
                 // A launcher can change the environment or source startup files.
@@ -623,7 +626,7 @@ fn scan_at_depth(
         push_bash_ask(
             &mut asks,
             &mut seen,
-            command_patterns(command, node, ExecutableNames::EXACT),
+            command_patterns(command, node, ExecutableNames::EXACT, quoted_argv_time),
             &[head.to_owned()],
         );
     }
@@ -635,12 +638,19 @@ fn scan_at_depth(
         asks.push(parse_failed_ask(true));
     }
     if unknown_cwd {
+        // Even an exact approval must omit the word added for launcher analysis.
+        let visible_command = if input_tail {
+            super::indirect::without_input_word(command)
+        } else {
+            command
+        };
         // A relative folder approval has no stable identity after a dynamic cd.
         // Add exact-command approval without replacing the individual command
         // resources that the host checks against its allow and deny rules.
         asks.push(PermissionAsk {
             kind: PermissionKind::Bash,
-            patterns: vec![command.to_string()],
+            patterns: vec![without_argv_time_quotes(visible_command, quoted_argv_time)
+                .unwrap_or_else(|| visible_command.to_owned())],
             always: Vec::new(),
             reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
             unreadable: false,
@@ -1748,16 +1758,32 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     out
 }
 
-fn command_patterns(command: &str, node: Node<'_>, names: ExecutableNames) -> Vec<String> {
+fn command_patterns(
+    command: &str,
+    node: Node<'_>,
+    names: ExecutableNames,
+    quoted_argv_time: bool,
+) -> Vec<String> {
     let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")
         .unwrap_or(node);
     let offset = statement.start_byte();
+    let text = node_text(command, statement);
+    if let Some(text) = without_argv_time_quotes(text, quoted_argv_time && offset == 0) {
+        return host_patterns(&text, Some(0.."time".len()), names);
+    }
     let head = node
         .child_by_field_name("name")
         .map(|head| head.start_byte() - offset..head.end_byte() - offset);
-    host_patterns(node_text(command, statement), head, names)
+    host_patterns(text, head, names)
+}
+
+fn without_argv_time_quotes(text: &str, quoted_argv_time: bool) -> Option<String> {
+    // Drop only the quotes added to parse argv, not quotes from shell code.
+    text.strip_prefix(super::indirect::QUOTED_ARGV_TIME)
+        .filter(|_| quoted_argv_time)
+        .map(|tail| format!("time{tail}"))
 }
 
 fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {

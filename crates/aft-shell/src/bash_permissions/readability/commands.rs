@@ -288,6 +288,7 @@ impl Checker<'_> {
                         remote: false,
                         input_tail: false,
                         syntax: None,
+                        quoted_argv_time: false,
                     }],
                 );
                 // A trap runs in this shell and may source a file between commands.

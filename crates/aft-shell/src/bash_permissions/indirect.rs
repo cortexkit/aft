@@ -64,7 +64,11 @@ pub(super) struct Script {
     pub remote: bool,
     pub input_tail: bool,
     pub syntax: Option<ShellSyntax>,
+    /// Only argv rendering adds quotes around `time` to avoid parsing a keyword.
+    pub quoted_argv_time: bool,
 }
+
+pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellSyntax {
@@ -110,6 +114,7 @@ impl Delegation {
                 remote: false,
                 input_tail,
                 syntax,
+                quoted_argv_time: false,
             });
         }
     }
@@ -119,7 +124,7 @@ impl Delegation {
             // The executable must be known. Its arguments can keep their
             // shell spelling as input to the scanner, which applies the
             // target's own rules (including checks for code-bearing flags).
-            word(args, 0)?;
+            let quoted_argv_time = word(args, 0)? == "time";
             let code = args
                 .iter()
                 .enumerate()
@@ -129,10 +134,10 @@ impl Delegation {
                         |value| {
                             if index > 0 {
                                 quote_argument(value)
-                            } else if value == "time" {
+                            } else if quoted_argv_time {
                                 // An argv launcher names the utility, not a
                                 // reserved word in the shell parsing this copy.
-                                "'time'".to_owned()
+                                QUOTED_ARGV_TIME.to_owned()
                             } else {
                                 quote(value)
                             }
@@ -141,12 +146,14 @@ impl Delegation {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.code_with_tail(
+            self.scripts.push(Script {
                 code,
                 same_directory,
-                args.last().is_some_and(|word| word.input_placeholder),
-                None,
-            );
+                remote: false,
+                input_tail: args.last().is_some_and(|word| word.input_placeholder),
+                syntax: None,
+                quoted_argv_time,
+            });
         }
         Ok(())
     }
@@ -957,6 +964,13 @@ const SCALAR_INPUT: &str = "\"$AFT_LAUNCHER_ARGUMENT\"";
 
 pub(super) fn is_input_word(raw: &str) -> bool {
     matches!(raw, SPLIT_INPUT | SCALAR_INPUT)
+}
+
+pub(super) fn without_input_word(code: &str) -> &str {
+    code.strip_suffix(SPLIT_INPUT)
+        .or_else(|| code.strip_suffix(SCALAR_INPUT))
+        .and_then(|prefix| prefix.strip_suffix(' '))
+        .unwrap_or(code)
 }
 
 fn input_word(multiple: bool) -> Word {
