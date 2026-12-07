@@ -394,6 +394,7 @@ fn installer_acceptance_live_disable_ty_and_version_pin() {
 #[test]
 #[ignore = "requires outbound network and a genuine npm >= 7; run on linux,net"]
 fn installer_acceptance_opt_in_live_npm_and_github() {
+    let _ = env_logger::builder().is_test(true).try_init();
     let cache = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     put(&project.path().join("config.yaml"), "test: true\n");
@@ -408,7 +409,7 @@ fn installer_acceptance_opt_in_live_npm_and_github() {
         cache_root: cache.path().into(),
         github_token: None,
         lease_window: PASS_WINDOW,
-        clock: Arc::new(Utc::now),
+        clock: Arc::new(|| std::time::SystemTime::now().into()),
     })
     .unwrap();
     app.post_lsp_install_settings(1, &Config::default());
