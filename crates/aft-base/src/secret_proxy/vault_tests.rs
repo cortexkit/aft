@@ -1220,6 +1220,35 @@ async fn live_vault_h2_client_timeout_allows_an_identical_retry_on_the_same_phon
     );
 }
 
+fn negotiated_h2_proxy(daemon: &FakeClaustrum, server: &Server, clock: Arc<Clock>) -> SecretProxy {
+    SecretProxy::start_with_tls(
+        live_config(daemon, server.address.port(), clock),
+        server.client_tls.clone(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn negotiated_h2_fixture_allows_a_pre_card_socket_gap() {
+    let daemon = FakeClaustrum::start();
+    let server = Server::new("echo-request").await;
+    let proxy = negotiated_h2_proxy(&daemon, &server, Clock::new());
+    let (socket, mut peer) = tokio::io::duplex(1);
+    let mut socket = limits::IdleIo::new(socket, proxy.state.idle_timeout())
+        .with_approval_waits(proxy.state.approvals.activity());
+
+    // Model a scheduling gap after CONNECT, before TLS or HTTP/2 can make
+    // progress. No approval is pending yet to suspend the socket deadline.
+    socket.write_u8(1).await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    socket
+        .write_u8(2)
+        .await
+        .expect("the negotiated h2 fixture must not close before the vault request");
+    assert_eq!(peer.read_u8().await.unwrap(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_vault_negotiated_h2_client_holds_then_returns_clean_responses() {
     for (mode, decision, refusal) in [
@@ -1251,15 +1280,7 @@ async fn live_vault_negotiated_h2_client_holds_then_returns_clean_responses() {
         let phone = PhoneGuard::install();
         let server = Server::new(mode).await;
         let clock = Clock::new();
-        let proxy = SecretProxy::start_with_tls(
-            live_config(&daemon, server.address.port(), clock.clone()),
-            server.client_tls.clone(),
-        )
-        .unwrap();
-        proxy
-            .state
-            .test_idle_timeout_ms
-            .store(100, Ordering::Release);
+        let proxy = negotiated_h2_proxy(&daemon, &server, clock.clone());
         let mut client = Client::spawn(&proxy, &server);
         proxy.arm_command(client.process.id()).unwrap();
         let curl = client.command(json!({"op":"curl_available"}))["available"] == true;
@@ -1267,17 +1288,19 @@ async fn live_vault_negotiated_h2_client_holds_then_returns_clean_responses() {
             let negotiated = client.command(json!({"op":"connect", "negotiate":true}));
             assert_eq!(negotiated["alpn"], "h2", "{negotiated}");
         }
-        let worker = std::thread::spawn(move || {
+        let mut worker = tokio::task::spawn_blocking(move || {
             let reply = client.command(if curl { json!({"op":"curl"}) } else {
                 json!({"op":"request", "method":"DELETE", "headers":{"authorization":format!("Bearer {MARKER}")}})
             });
             (reply, client)
         });
-        phone.phone.card(1).await;
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        if worker.is_finished() {
-            let (reply, _) = worker.join().unwrap();
-            panic!("the h2 approval hold must outlive several socket idle intervals: {reply}");
+        tokio::select! {
+            biased;
+            finished = &mut worker => {
+                let (reply, _) = finished.unwrap();
+                panic!("the h2 client finished before approval ({mode}, {decision:?}): {reply}");
+            }
+            _ = phone.phone.card(1) => {}
         }
         assert!(
             server.seen.lock().is_empty(),
@@ -1288,7 +1311,7 @@ async fn live_vault_negotiated_h2_client_holds_then_returns_clean_responses() {
         } else {
             clock.advance(600_000);
         }
-        let (reply, _client) = worker.join().unwrap();
+        let (reply, _client) = worker.await.unwrap();
         let expected_status = if !refusal.is_empty() {
             403
         } else if mode == "no-content" {

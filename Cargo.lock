@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aft-base"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-secret-rules",
  "aft-store",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -290,7 +290,6 @@ dependencies = [
  "tree-sitter-yaml",
  "tree-sitter-zig",
  "ts-parser-perl",
- "unicode-normalization",
  "url",
  "vt100",
  "vte",
@@ -301,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -339,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -400,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -438,7 +437,6 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-rust",
- "unicode-normalization",
  "url",
  "which",
  "windows-sys 0.61.2",
@@ -446,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -511,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "idna",
  "serde",
@@ -522,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -590,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -609,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -686,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -697,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -753,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -768,6 +766,9 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "chrono",
+ "cortexkit-doctor",
+ "cortexkit-doctor-conformance",
  "cortexkit-paths",
  "cortexkit-role-agent-data",
  "cortexkit-role-harness",
@@ -1728,6 +1729,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-doctor"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01de9851913275c2b4a90120b4cc781f073096f6f076fa29f5ac48ba9c1ea4c"
+dependencies = [
+ "cortexkit-log",
+ "cortexkit-store-types",
+ "hmac",
+ "libc",
+ "regex",
+ "ryu-js 0.2.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-presence",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cortexkit-doctor-conformance"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ae74e9275f67868e6869057fa2b9e97a71e98e3dec1f209fdeafedaa067ebcf"
+dependencies = [
+ "cortexkit-doctor",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cortexkit-exec-remote-types"
 version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1752,9 +1785,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a648326f343dd8592fe12e46b3c04783ce0cb352f0c4a5f34d9595264b4746c"
+checksum = "8a57138f104249fb102f9844a24eeefe434bfb0665269028f4e207cea850f9be"
 dependencies = [
  "chrono",
  "cortexkit-lease",
@@ -5990,9 +6023,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.17"
+version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bbd42b360c41c2616117dcc66b9e376fb84dfa1bc3cd3efede95986ef1592d8"
+checksum = "4584db61548d5b83570932e2f0b9197daccc93b865e26e6557541112b8255697"
 dependencies = [
  "regex",
  "ryu",
@@ -6394,21 +6427,6 @@ dependencies = [
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "tinyvec"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e61e67053d25a4e82c844e8424039d9745781b3fc4f32b8d55ed50f5f667ef3"
-dependencies = [
- "tinyvec_macros",
-]
-
-[[package]]
-name = "tinyvec_macros"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokenizers"
@@ -7074,15 +7092,6 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
-
-[[package]]
-name = "unicode-normalization"
-version = "0.1.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
-dependencies = [
- "tinyvec",
-]
 
 [[package]]
 name = "unicode-normalization-alignments"

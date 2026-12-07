@@ -424,7 +424,7 @@ def submit(args: argparse.Namespace) -> str:
             time.sleep(poll)
         state.update(admitted_at=datetime.now(timezone.utc).isoformat(), groups=[], seen_queued=False, removed=False)
         save(path, state)
-        command = [str(ROOT / "scripts/merge-pr.sh"), str(state["pr"]), "--expected-head", head]
+        command = [str(ROOT / "scripts/merge-pr.sh"), "-R", repo, str(state["pr"]), "--expected-head", head]
         env = os.environ.copy()
         if args.legacy_merge:
             command.append("--legacy-merge")

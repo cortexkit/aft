@@ -10,7 +10,14 @@ fn fixture() -> PathBuf {
 }
 
 fn command(root: &Path, download: bool) -> Command {
-    let mut command = Command::new(crate::test_helpers::aft_binary::source_binary());
+    configure(
+        Command::new(crate::test_helpers::aft_binary::source_binary()),
+        root,
+        download,
+    )
+}
+
+fn configure(mut command: Command, root: &Path, download: bool) -> Command {
     command
         .arg("grammar-smoke")
         .arg("--storage-dir")
@@ -116,6 +123,38 @@ fn grammar_loader_parse_timeout_is_typed_for_the_file_and_has_no_partial_answer(
     assert_eq!(error["code"], "grammar_parse_timeout");
     assert_eq!(error["path"], source.to_string_lossy().as_ref());
     assert_eq!(error["timeout_ms"], 1);
+}
+
+/// Compiling a WebAssembly grammar runs Cranelift, whose recursive rewriting
+/// needs most of a MiB of stack in debug builds. Windows gives a process main
+/// thread 1 MiB, Linux and macOS usually 8 MiB, so a parse that worked here
+/// ended the process on Windows with a stack overflow. AFT must not depend on
+/// the operating system's main-thread size: run the binary with a 512 KiB
+/// main thread and expect the parse to succeed.
+#[cfg(unix)]
+#[test]
+fn grammar_loader_parses_when_the_os_main_thread_stack_is_small() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("storage/grammars");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::copy(fixture(), directory.join(format!("{HASH}.wasm"))).unwrap();
+    let source = root.path().join("source.luau");
+    std::fs::write(&source, "local function f() return 1 end").unwrap();
+    // The shell lowers its stack limit, then execs AFT with that limit, which
+    // sets the size of AFT's main thread.
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg("ulimit -s 512 && exec \"$0\" \"$@\"")
+        .arg(crate::test_helpers::aft_binary::source_binary());
+    let parsed = result(
+        configure(shell, root.path(), false)
+            .arg("--file")
+            .arg(&source)
+            .output()
+            .unwrap(),
+    );
+    assert!(parsed["tree"].as_str().unwrap().starts_with("(chunk "));
 }
 
 fn result(output: Output) -> serde_json::Value {

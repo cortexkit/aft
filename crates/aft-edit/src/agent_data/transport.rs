@@ -170,8 +170,20 @@ pub struct EntorhinalRegistry(pub ModuleTransport);
 
 impl EntorhinalRegistry {
     #[doc(hidden)]
+    pub async fn resolve_async(self, path: &Path) -> Result<ResolveReply, String> {
+        self.read_async(resolve_request(path)?).await
+    }
+
+    #[doc(hidden)]
     pub async fn enumerate_async(self) -> Result<EnumerateReply, String> {
-        let body = serde_json::to_vec(&enumerate_request()).map_err(|error| error.to_string())?;
+        self.read_async(enumerate_request()).await
+    }
+
+    async fn read_async<P: serde::Serialize, R: DeserializeOwned>(
+        self,
+        request: Request<P>,
+    ) -> Result<R, String> {
+        let body = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
         let reply = self
             .0
             .request_async(body, Duration::from_secs(30))
@@ -203,14 +215,18 @@ impl EntorhinalRegistry {
 
 impl ProjectRegistry for EntorhinalRegistry {
     fn resolve(&self, path: &Path) -> Result<ResolveReply, String> {
-        self.read(Request::new(
-            "resolve",
-            ResolveParams::new(path.to_str().ok_or("non-UTF8 path")?.to_owned(), None),
-        ))
+        self.read(resolve_request(path)?)
     }
     fn enumerate(&self) -> Result<EnumerateReply, String> {
         self.read(enumerate_request())
     }
+}
+
+fn resolve_request(path: &Path) -> Result<Request<ResolveParams>, String> {
+    Ok(Request::new(
+        "resolve",
+        ResolveParams::new(path.to_str().ok_or("non-UTF8 path")?.to_owned(), None),
+    ))
 }
 
 fn enumerate_request() -> Request<EnumerateParams> {

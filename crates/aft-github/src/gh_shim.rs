@@ -72,7 +72,9 @@ mod variable_rows;
 mod worker_reads;
 mod workflow_approval;
 
-use api_rules::{api_rule_matches_path, api_tuple, is_api_tuple};
+use api_rules::{
+    api_request_shape, api_rule_matches_path, api_tuple, is_api_tuple, ApiRequestShape,
+};
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
@@ -919,6 +921,11 @@ fn run_with_native(
         && !is_unbound_safe(args)
     {
         return refuse(RefusalCode::WorkerWriteRefused, WORKER_WRITE_REFUSED_TEXT);
+    }
+    // The pull request PATCH cannot edit labels. Refuse it before Plexus can
+    // route a bot write or the unbound bypass can run the operator's gh.
+    if operator_bypass_requested() && api_rules::targets_pull_patch(args) {
+        return refuse(RefusalCode::UnsupportedFlag, OPERATOR_PR_LABEL_ROW_TEXT);
     }
     if workflow_approval::targets_approval(args) {
         return workflow_approval::dispatch(args, &paths, now, delegate);
@@ -4769,100 +4776,6 @@ fn api_method_and_path(args: &[OsString]) -> Option<(String, String, bool)> {
         shape.path,
         shape.has_fields,
     ))
-}
-
-/// A `gh api` call as the shim reads it (arguments from `api` on).
-struct ApiRequestShape {
-    /// The method named by `--method`/`-X`, upper-cased; `None` when unnamed.
-    method: Option<String>,
-    /// The endpoint, with the leading slash upstream `gh` treats as implied.
-    path: String,
-    /// Whether any field or `--input` payload is given.
-    has_fields: bool,
-}
-
-impl ApiRequestShape {
-    /// The method upstream `gh` sends: the named one, else POST when a field
-    /// or `--input` payload is given, else GET.
-    fn effective_method(&self) -> String {
-        match &self.method {
-            Some(method) => method.clone(),
-            None if self.has_fields => "POST".to_string(),
-            None => "GET".to_string(),
-        }
-    }
-}
-
-fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
-    let mut method = None;
-    let mut path = None;
-    let mut has_fields = false;
-    let mut index = 1;
-    while index < args.len() {
-        let value = args[index].to_str()?;
-        if matches!(value, "--method" | "-X") {
-            method = Some(args.get(index + 1)?.to_str()?.to_ascii_uppercase());
-            index += 2;
-            continue;
-        }
-        if let Some(method_value) = value
-            .strip_prefix("--method=")
-            .or_else(|| value.strip_prefix("-X="))
-            .or_else(|| value.strip_prefix("-X").filter(|rest| !rest.is_empty()))
-        {
-            method = Some(method_value.to_ascii_uppercase());
-            index += 1;
-            continue;
-        }
-        if is_api_field_argument(value) {
-            has_fields = true;
-            if matches!(value, "--input" | "--raw-field" | "--field" | "-F" | "-f") {
-                args.get(index + 1)?.to_str()?;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if value.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        if path.is_none() {
-            path = Some(value.to_string());
-        }
-        index += 1;
-    }
-    let path = path?;
-    if path == "-" {
-        return None;
-    }
-    // `gh api` accepts the endpoint with or without a leading slash
-    // (`repos/o/r/...` and `/repos/o/r/...` are the same request), and the
-    // slash-less spelling is the common one. Manifest globs are written with
-    // the leading slash, so normalize here; otherwise the everyday form of a
-    // declared admin endpoint reads as undeclared and refuses with the wrong
-    // reason (v13 round trip, 2026-09-07).
-    let path = if path.starts_with('/') || path.starts_with("http") {
-        path
-    } else {
-        format!("/{path}")
-    };
-    Some(ApiRequestShape {
-        method,
-        path,
-        has_fields,
-    })
-}
-
-fn is_api_field_argument(value: &str) -> bool {
-    ["--input", "--raw-field", "--field"]
-        .iter()
-        .any(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
-        || value == "-F"
-        || value.starts_with("-F")
-        || value == "-f"
-        || value.starts_with("-f")
 }
 
 /// Pre-routing refusal produced while turning argv into a governed request.

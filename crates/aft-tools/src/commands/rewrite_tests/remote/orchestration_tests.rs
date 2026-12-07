@@ -490,12 +490,12 @@ async fn local_fallback_refusal_detail_is_rendered_and_sanitized() {
 
 #[tokio::test]
 async fn prefix_routing_executor_refusal_still_spawns_locally_with_advisory() {
-    for (script, reason) in [
-        (Script::KnownRefused, "unreachable"),
-        (Script::WorkspaceSetupRefused, "workspace_setup_failed"),
-        (Script::Refused, "future_refusal"),
-    ] {
-        let daemon = daemon(script, "exec-remote/v1").await;
+    for reason in ["unreachable", "workspace_setup_failed", "future_refusal"] {
+        let daemon = daemon(
+            Script::GatedPreStartRefusal { reason, detail: None },
+            "exec-remote/v1",
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("local-fallback");
         let ctx = remote_test_context(dir.path());
@@ -511,11 +511,40 @@ async fn prefix_routing_executor_refusal_still_spawns_locally_with_advisory() {
             }),
         );
         assert!(response.success, "{response:?}");
-        let done = terminal(
-            ctx.bash_background(),
-            response.data["task_id"].as_str().unwrap(),
-        )
-        .await;
+        let task = response.data["task_id"].as_str().unwrap();
+        let registry = ctx.bash_background();
+        daemon.wait_for_requests("exec.run", 1).await;
+        let done = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                tokio::select! {
+                    // Subscribe before checking status so an exit between the
+                    // check and the await cannot strand the waiter.
+                    biased;
+                    _ = registry.terminal_transition_notified() => {},
+                    Some(done) = async {
+                        let snapshot = registry.observed_status(task, "session", 8192)
+                            .expect("the prefix-routed task must stay registered");
+                        snapshot.info.status.is_terminal().then_some(snapshot)
+                    } => break done,
+                }
+            }
+        });
+        tokio::pin!(done);
+
+        // A refusal delayed beyond the polling helper's 30-second budget
+        // still needs to trigger local fallback. Hold the reply while moving
+        // only the test clock; the child and remote worker use real time.
+        tokio::time::pause();
+        assert!(futures_util::poll!(&mut done).is_pending());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(futures_util::poll!(&mut done).is_pending());
+        tokio::time::resume();
+        assert!(!marker.exists(), "local fallback started before refusal: {reason}");
+        daemon.acceptance_gate().notify_one();
+        let done = done.await.unwrap_or_else(|_| {
+            panic!("local fallback did not finish after {reason}: {:?}",
+                registry.observed_status(task, "session", 8192))
+        });
         assert!(
             marker.exists(),
             "prefix routing must run locally after {reason}"
@@ -1104,7 +1133,6 @@ async fn runon_restart_reattach_unknown_job_ends_the_first_watch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1134,7 +1162,6 @@ async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1152,7 +1179,6 @@ async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1170,7 +1196,6 @@ async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
-    let _storage_env = crate::test_env::without_storage_override();
     let mut other_owner = owner_scope("unknown-outcome");
     other_owner.scope_epoch = 10;
     other_owner.owner = subc_protocol::Principal::Reserved {
@@ -1199,7 +1224,6 @@ async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
-    let _storage_env = crate::test_env::without_storage_override();
     for other_harness in [false, true] {
         let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
         let dir = tempfile::tempdir().unwrap();
@@ -1227,7 +1251,6 @@ async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1246,7 +1269,6 @@ async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_past_timeout_keeps_finished_answer() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =

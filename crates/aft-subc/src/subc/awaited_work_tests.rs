@@ -67,6 +67,7 @@ mod bash_background {
         bash, drain, test_support, BindTrust, DispatchPathMetrics, Executor,
         PersistentCancelSignal, RouteChannel,
     };
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
@@ -822,7 +823,7 @@ mod bash_background {
         kill_live_awaited(false).await;
     }
 
-    fn restored(f: &Fixture) -> (Arc<Executor>, Arc<AppContext>) {
+    fn restored(f: &Fixture, key: &str) -> (Arc<Executor>, Arc<AppContext>) {
         let restarted = Arc::new(AppContext::from_app(
             App::default_shared(),
             Config {
@@ -831,10 +832,25 @@ mod bash_background {
                 ..Default::default()
             },
         ));
-        restarted
-            .bash_background()
-            .replay_session_for_project(f.dir.path(), "shell-session", f.root.as_path())
+        let registry = restarted.bash_background();
+        let storage = f.dir.path();
+        let root = f.root.as_path();
+        // A one-entry scan opens the session directory but doesn't read the task.
+        registry.set_project_replay_scan_budget_for_test(1, Duration::MAX);
+        registry
+            .replay_session_for_project(storage, "shell-session", root)
             .unwrap();
+        assert!(registry.project_replay_pending(storage, root));
+        assert!(!registry.task_registration_exists(key));
+        // The provider recovers known tasks by ID before reconciling awaited
+        // work, even when the bounded project scan did not reach them.
+        registry
+            .recover_watch_task(storage, "shell-session", key, Some(root), None)
+            .unwrap();
+        assert!(
+            registry.task_registration_exists(key),
+            "fixture task was not replayed"
+        );
         let executor = Arc::new(Executor::new());
         executor.register_actor(f.root.clone(), restarted.clone());
         (executor, restarted)
@@ -847,7 +863,7 @@ mod bash_background {
         if opening {
             registry.seed_awaited_opening_for_test(&key);
         }
-        let (executor, restarted) = restored(&f);
+        let (executor, restarted) = restored(&f, &key);
         let (service, wire, mut calls) = fake(Answer::Open, Vec::new());
         *service.wire.write() = None;
         reconcile(&service, wire, &executor).await.unwrap();
@@ -884,7 +900,7 @@ mod bash_background {
         let key = registry.seed_awaited_task_for_test(f.dir.path(), f.root.as_path());
         let open = record_test_open(registry, &key);
         // Simulate an AFT restart before the first scoped open's reply was read.
-        let (executor, _restarted) = restored(&f);
+        let (executor, _restarted) = restored(&f, &key);
         let (mut service, wire, mut calls) = fake(Answer::Open, Vec::new());
         Arc::get_mut(&mut service).unwrap().instance = "after-restart".into();
         *wire.commit_on_sync.lock() = Some(key.clone());
@@ -981,7 +997,7 @@ mod bash_background {
             .ctx
             .bash_background()
             .seed_awaited_task_for_test(f.dir.path(), f.root.as_path());
-        let (executor, restarted) = restored(&f);
+        let (executor, restarted) = restored(&f, &key);
         let (service, wire, mut calls) = fake(Answer::Open, Vec::new());
         wire.warming.store(true, Ordering::SeqCst);
         *service.wire.write() = None;
@@ -1044,7 +1060,7 @@ mod bash_background {
             Duration::from_secs(24 * 60 * 60 + 60),
             call_scope(true),
         );
-        let (executor, restarted) = restored(&f);
+        let (executor, restarted) = restored(&f, &key);
         let (service, wire, mut calls) = fake(Answer::Open, vec![key.clone()]);
         wire.cancel_offline.store(true, Ordering::SeqCst);
         *service.wire.write() = None;
@@ -1088,7 +1104,7 @@ mod bash_background {
         let key = registry.seed_awaited_task_for_test(f.dir.path(), f.root.as_path());
         let open = record_test_open(registry, &key);
         assert!(!registry.settle_awaited_open(&key, OpenOutcome::Unknown));
-        let (executor, restarted) = restored(&f);
+        let (executor, restarted) = restored(&f, &key);
         let (service, wire, mut calls) = fake(Answer::Open, Vec::new());
         wire.seen_opens.lock().insert(key.clone());
         reconcile(&service, wire.clone(), &executor).await.unwrap();

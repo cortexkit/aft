@@ -1074,7 +1074,9 @@ mod tests {
     }
 
     fn wait_for_raw_path(rx: &mpsc::Receiver<notify::Result<Event>>, path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The native callback shares a serial queue with other streams, so it
+        // can take longer to receive an event than the configured FSEvents latency.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))

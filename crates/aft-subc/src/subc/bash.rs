@@ -6744,7 +6744,7 @@ mod grant_path_tests {
             .lock()
             .unwrap()
             .insert(dir.path().into(), daemon.connection().clone());
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")
@@ -7249,7 +7249,7 @@ mod grant_path_tests {
         )
         .await;
         let (dir, root) = super::super::test_support::test_root("runon-capture");
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")

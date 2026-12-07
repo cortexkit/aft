@@ -6,6 +6,7 @@ use super::{
     StorageBinding, StorageKind, StorageScope, Tool, TrustTier, Value,
     MODULE_CONTROL_OP_HEALTH_CHECK, PROTOCOL_VERSION,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 
 #[cfg(test)]
 use subc_protocol::manifest::ExecutionMode;
@@ -13,6 +14,41 @@ use subc_protocol::manifest::ExecutionMode;
 pub(super) const FLOW_OPERATIONS: &[&str] = &[super::diagnostics_findings::OPERATION];
 /// Management queries whose reply is a stream that ends only on cancel.
 const SHELLS_STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output"];
+
+/// Management operations a paired release iPhone may call through Callosum
+/// without a person granting each one by hand. The daemon publishes them for
+/// device grants only alongside `hosts_third_party_code(false)` on a
+/// spawn-bound module.
+const PHONE_OPERATIONS: &[&str] = &["shells.list", "shells.output", "shells.watch"];
+
+/// Builds the `callosum` provider declarations AFT's HELLO carries. Panics
+/// when a named operation is not a management operation AFT declares, so
+/// removing or renaming one fails loudly instead of silently dropping the
+/// phone grant.
+fn phone_provider_declarations(declared_management_operations: &[String]) -> ProviderDeclarations {
+    for name in PHONE_OPERATIONS {
+        assert!(
+            declared_management_operations
+                .iter()
+                .any(|operation| operation.as_str() == *name),
+            "phone operation `{name}` must be a management operation AFT declares",
+        );
+    }
+    serde_json::from_value(json!({
+        "callosum": {
+            "version": 1,
+            "phone_operations": PHONE_OPERATIONS
+                .iter()
+                .map(|name| json!({
+                    "surface": "management",
+                    "name": name,
+                    "audience": ["app", "phone"],
+                }))
+                .collect::<Vec<_>>(),
+        },
+    }))
+    .expect("phone provider declarations hold provider-owned objects")
+}
 
 pub(super) fn is_bash_family_tool(name: &str) -> bool {
     name == "bash" || name == "powershell" || name.starts_with("bash_")
@@ -667,6 +703,23 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             },
         ])
         .build();
+    // AFT loads no plugin or user-supplied code into its own process.
+    // Downloaded grammars run in a WebAssembly sandbox and are
+    // signature-checked; ONNX Runtime is a pinned library AFT ships; language
+    // servers, formatters and shells run as separate processes.
+    manifest.hosts_third_party_code = Some(false);
+    let management_names: Vec<String> = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .expect("AFT declares a management surface")
+        .iter()
+        .map(|operation| operation.name.clone())
+        .collect();
+    manifest.provider_declarations = Some(phone_provider_declarations(&management_names));
     if crate::agent_data::CATALOG_ENABLED {
         if let Some(capabilities) = &mut manifest.capabilities {
             capabilities
@@ -1458,6 +1511,28 @@ mod tests {
             None
         );
         assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
+        // AFT hosts no third-party code and declares its Callosum phone
+        // operations for paired-device grants (see `phone_provider_declarations`).
+        assert_eq!(
+            top.insert("hosts_third_party_code".to_owned(), json!(false)),
+            None
+        );
+        assert_eq!(
+            top.insert(
+                "provider_declarations".to_owned(),
+                json!({
+                    "callosum": {
+                        "version": 1,
+                        "phone_operations": [
+                            {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
+                            {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
+                            {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
+                        ],
+                    },
+                }),
+            ),
+            None
+        );
         // Project the original HELLO snapshot onto the current inventory.
         let tools = expected["provides"][0]["tools"]
             .as_array_mut()
@@ -1485,6 +1560,47 @@ mod tests {
             }),
         );
         assert_eq!(actual, expected);
+    }
+
+    /// AFT's HELLO declares `hosts_third_party_code(false)` and its Callosum
+    /// phone operations, so a paired release iPhone gets them with no person
+    /// granting them by hand. The expected value matches the Connected Devices
+    /// target JSON for AFT (`provider_declarations` plus `hosts_third_party_code`)
+    /// exactly.
+    #[test]
+    fn hello_manifest_declares_phone_operations_for_paired_iphone() {
+        let manifest = build_manifest_for_host(true);
+        assert_eq!(manifest.hosts_third_party_code, Some(false));
+        let wire = serde_json::to_value(&manifest).expect("serialize manifest");
+        assert_eq!(wire["hosts_third_party_code"], json!(false));
+        assert_eq!(
+            wire["provider_declarations"],
+            json!({
+                "callosum": {
+                    "version": 1,
+                    "phone_operations": [
+                        {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
+                        {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
+                        {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
+                    ],
+                },
+            })
+        );
+        // Each phone operation is a management operation AFT already declares.
+        let operations = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .expect("management surface role");
+        for name in PHONE_OPERATIONS {
+            assert!(
+                operations.iter().any(|operation| operation.name == *name),
+                "phone operation {name} must be a management operation AFT declares"
+            );
+        }
     }
 
     #[test]

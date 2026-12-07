@@ -180,7 +180,17 @@ impl RefreshBudget {
         let sites_only = self.sites_only();
         let count = count.unwrap_or(self.files.len() + sites_only);
         #[cfg(test)]
-        if RECORD.lock().unwrap().is_some() {
+        if let Some(record) = RECORD.lock().unwrap().as_mut() {
+            if count > threshold
+                && !record
+                    .iter()
+                    .any(|entry| entry.starts_with("count crossing"))
+            {
+                record.push(format!(
+                    "count crossing: {} {count}/{threshold}",
+                    stage.name()
+                ));
+            }
             return Ok(());
         }
         if count > threshold {

@@ -63,6 +63,8 @@ mod remote_shell_test;
 // Stands in shell scripts for Apple's developer-tools launcher.
 #[cfg(unix)]
 mod developer_tools_git_test;
+#[cfg(debug_assertions)]
+mod doctor_conformance;
 // Syscall census of store durability; uses dyld interposition, so macOS only.
 #[cfg(target_os = "macos")]
 mod durability_census_test;
@@ -117,6 +119,8 @@ mod issue_827_828_repro_test;
 #[cfg(target_os = "linux")]
 mod landlock_storage_test;
 mod lexical_score_test;
+#[cfg(target_os = "linux")]
+mod linux_allocator_mode_test;
 mod locks_test;
 mod log_ctx_test;
 mod lsp_commands_test;

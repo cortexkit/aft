@@ -174,6 +174,10 @@ pub trait BgTaskRegistryTestExt: Sized {
     fn shell_revision(&self, task_id: &str, fingerprint: &str) -> Result<u64, String>;
 
     fn scan_task_watch_output(&self, task: &Arc<BgTask>) -> bool;
+
+    fn note_shell_output(&self, task: &BgTask);
+
+    fn watchdog_started_for_test(&self) -> bool;
 }
 
 impl BgTaskRegistryTestExt for BgTaskRegistry {
@@ -452,6 +456,14 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
     fn scan_task_watch_output(&self, task: &Arc<BgTask>) -> bool {
         BgTaskRegistry::scan_task_watch_output(self, task)
     }
+
+    fn note_shell_output(&self, task: &BgTask) {
+        BgTaskRegistry::note_shell_output(self, task)
+    }
+
+    fn watchdog_started_for_test(&self) -> bool {
+        BgTaskRegistry::watchdog_started_for_test(self)
+    }
 }
 
 pub trait SpawnReceiptTestExt: Sized {
@@ -712,6 +724,7 @@ pub trait BgTaskTestExt {
     fn state(&self) -> &std::sync::Mutex<super::BgTaskState>;
     fn paths(&self) -> &TaskPaths;
     fn last_reminder_at(&self) -> &std::sync::Mutex<Option<Instant>>;
+    fn shell_output_revision(&self) -> Option<u64>;
 }
 
 impl BgTaskTestExt for BgTask {
@@ -739,6 +752,9 @@ impl BgTaskTestExt for BgTask {
     }
     fn last_reminder_at(&self) -> &std::sync::Mutex<Option<Instant>> {
         &self.last_reminder_at
+    }
+    fn shell_output_revision(&self) -> Option<u64> {
+        BgTask::shell_output_revision(self)
     }
 }
 

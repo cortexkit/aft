@@ -2,11 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use aft::commands::{inspect::handle_inspect, outline::handle_outline};
 use aft::config::Config;
+use aft::context::AppContext;
 use aft::inspect::scanners::metrics::run_metrics_scan;
 use aft::inspect::{InspectCategory, InspectJob, JobKey, JobScope};
 use aft::parser::{SharedSymbolCache, SymbolCache};
+use aft::protocol::RawRequest;
 use aft::symbols::{Range, Symbol, SymbolKind};
+use serde_json::{json, Value};
 
 fn write_file(root: &Path, relative_path: &str, content: &str) -> PathBuf {
     let path = root.join(relative_path);
@@ -88,6 +92,43 @@ fn metrics_payload(job: &InspectJob) -> serde_json::Value {
         .aggregate
 }
 
+fn inspect_metrics(ctx: &AppContext, scope: &str) -> Value {
+    let request: RawRequest = serde_json::from_value(json!({
+        "id": scope, "command": "inspect", "scope": scope, "sections": "metrics",
+    }))
+    .expect("inspect request");
+    let response = handle_inspect(&request, ctx);
+    assert!(response.success, "{response:?}");
+    response.data
+}
+
+#[test]
+fn inspect_metrics_cold_counts_both_exported_functions() {
+    let project = tempfile::tempdir().expect("temp project");
+    write_file(
+        project.path(),
+        "src/app.ts",
+        "export function alpha() {}\nexport function beta() {}\n",
+    );
+    let ctx = super::inspect_command_test::configured_context(project.path());
+
+    let cold = inspect_metrics(&ctx, "src/app.ts");
+    let outline: RawRequest = serde_json::from_value(json!({
+        "id": "warm-symbols", "command": "outline", "file": "src/app.ts",
+    }))
+    .expect("outline request");
+    let response = handle_outline(&outline, &ctx);
+    assert!(response.success, "{response:?}");
+    // The directory selects the same file with a different inspect cache key.
+    let warm = inspect_metrics(&ctx, "src");
+
+    for shape in ["summary", "details"] {
+        assert_eq!(warm[shape]["metrics"]["symbols"], 2, "warm: {warm:#}");
+        assert_eq!(cold[shape]["metrics"]["symbols"], 2, "cold: {cold:#}");
+    }
+    assert_eq!(cold["complete"], true, "cold: {cold:#}");
+}
+
 #[test]
 fn inspect_metrics_empty_project_reports_zero_files() {
     let project = tempfile::tempdir().expect("temp project");
@@ -134,7 +175,7 @@ fn inspect_metrics_mixed_rust_and_typescript_uses_cached_symbol_counts() {
 }
 
 #[test]
-fn inspect_metrics_symbols_name_files_missing_from_the_parse_cache() {
+fn inspect_metrics_combines_cached_and_new_symbol_tables() {
     let project = tempfile::tempdir().expect("temp project");
     let parsed = write_file(project.path(), "src/parsed.rs", "pub fn alpha() {}\n");
     let unparsed = write_file(
@@ -149,9 +190,9 @@ fn inspect_metrics_symbols_name_files_missing_from_the_parse_cache() {
     let payload = metrics_payload(&job);
 
     assert_eq!(payload["files"], 2);
-    assert_eq!(payload["symbols"], 1);
-    assert_eq!(payload["symbols_complete"], false);
-    assert_eq!(payload["symbols_counted_files"], 1);
+    assert_eq!(payload["symbols"], 3);
+    assert_eq!(payload["symbols_complete"], true);
+    assert_eq!(payload["symbols_counted_files"], 2);
 }
 
 #[test]

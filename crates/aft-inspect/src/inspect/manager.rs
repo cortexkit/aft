@@ -13,7 +13,7 @@ use super::cache::{
     InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, Tier2ContributionUpdates,
     WRITER_RETRY_BACKOFF,
 };
-use super::dispatch::{default_worker, InspectDispatcher, InspectWorker};
+use super::dispatch::{default_worker, DeadlineWorker, InspectDispatcher, InspectWorker};
 use super::freshness::{verify_contribution_file, ContributionFreshness};
 use super::job::{
     is_test_tree_file, CallgraphSnapshot, ExcludedTestTally, FileContribution, InspectCategory,
@@ -655,7 +655,7 @@ impl InspectManager {
         heavy_root_work_allowed: Arc<AtomicBool>,
     ) -> Self {
         Self::with_worker_and_gates(
-            worker,
+            Arc::new(move |job, _| worker(job)),
             soft_deadline,
             heavy_root_work_allowed,
             Arc::new(AtomicBool::new(false)),
@@ -663,7 +663,7 @@ impl InspectManager {
     }
 
     fn with_worker_and_gates(
-        worker: InspectWorker,
+        worker: DeadlineWorker,
         soft_deadline: Duration,
         heavy_root_work_allowed: Arc<AtomicBool>,
         semantic_cold_seed_active: Arc<AtomicBool>,
@@ -687,7 +687,7 @@ impl InspectManager {
                 .collect(),
         );
         let worker_file_progress = file_progress.clone();
-        let guarded_worker: InspectWorker = Arc::new(move |job| {
+        let guarded_worker: DeadlineWorker = Arc::new(move |job, deadline| {
             let _files = worker_file_progress
                 .get(&job.category)
                 .map(|progress| progress.enter());
@@ -713,7 +713,7 @@ impl InspectManager {
                     Duration::ZERO,
                 );
             }
-            let mut result = worker(job);
+            let mut result = worker(job, deadline);
             // Publication may need a writer lease. Finish it on the inspect
             // worker before notifying the request/reply loop of completion.
             if let Err(message) = Self::store_completion(
@@ -726,7 +726,7 @@ impl InspectManager {
             }
             result
         });
-        let dispatcher = InspectDispatcher::new(guarded_worker);
+        let dispatcher = InspectDispatcher::with_deadline_worker(guarded_worker);
         Self {
             file_progress,
             root_work_cancellation,
@@ -3434,6 +3434,7 @@ impl InspectManager {
             caller_scope,
             key.clone(),
             callgraph_snapshot,
+            None,
         ) {
             if let Ok(mut in_flight) = self.in_flight.lock() {
                 in_flight.remove(&key);
@@ -3441,37 +3442,6 @@ impl InspectManager {
             self.clear_builder_state(&key);
             return Err(message);
         }
-        Ok(())
-    }
-
-    fn enqueue_new_job(
-        &self,
-        snapshot: InspectSnapshot,
-        category: InspectCategory,
-        caller_scope: JobScope,
-        key: JobKey,
-        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
-    ) -> Result<(), String> {
-        let scan_scope = if category.is_tier2() {
-            JobScope::for_project(snapshot.project_root.clone())
-        } else {
-            caller_scope
-        };
-        let scope_files = scope_files(&snapshot.project_root, &scan_scope);
-        let job = InspectJob {
-            job_id: self.next_job_id.fetch_add(1, Ordering::Relaxed),
-            key,
-            category,
-            scope_files,
-            project_root: snapshot.project_root,
-            inspect_dir: snapshot.inspect_dir,
-            config: snapshot.config,
-            symbol_cache: snapshot.symbol_cache,
-            inspect_writer: snapshot.inspect_writer,
-            callgraph_writer: snapshot.callgraph_writer,
-            callgraph_snapshot,
-        };
-        self.dispatcher.submit(job);
         Ok(())
     }
 

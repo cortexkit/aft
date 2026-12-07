@@ -317,7 +317,10 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
 
     common = ["cargo", "nextest", "list", "--workspace-remap", str(ROOT), "--profile", "gate", "-T", "json"]
     # Extract the archive once. Each hash partition lists the same test executables.
-    with tempfile.TemporaryDirectory(dir=archive_path.parent) as extraction:
+    # Windows can keep a just-listed test executable locked for a moment after
+    # its process exits, so a failed cleanup of this job-local directory must
+    # not fail a proof that already passed.
+    with tempfile.TemporaryDirectory(dir=archive_path.parent, ignore_cleanup_errors=True) as extraction:
         archive_entries = parse_nextest_list(run_command([
             *common, "--archive-file", str(archive_path), "--extract-to", extraction,
         ]), {"lib", "bin", "test"})
