@@ -139,12 +139,24 @@ fn launch_shell_syntax() -> Option<ShellSyntax> {
 }
 
 /// The grammar of the shell that runs a bash tool command on Windows, where
-/// the command runs in the first of `candidates` that starts.
+/// the command runs in the first of `candidates` that starts. That is often
+/// PowerShell or cmd, whose grammar is not Bash: PowerShell runs
+/// `iex 'git push'` as `git push`. Only Git Bash's `bash` and `sh` (and
+/// `dash`) get the Bash rules; ksh and zsh read some words differently, so
+/// they get none.
 #[cfg(any(windows, test))]
 pub(super) fn windows_launch_syntax(
-    _candidates: &[crate::windows_shell::WindowsShell],
+    candidates: &[crate::windows_shell::WindowsShell],
 ) -> Option<ShellSyntax> {
-    Some(shell_syntax(Path::new("cmd.exe")))
+    let crate::windows_shell::WindowsShell::Posix(path) = candidates.first()? else {
+        return None;
+    };
+    let name = path.file_name()?.to_str()?;
+    match program_name(name, ExecutableNames::WINDOWS).as_ref() {
+        "bash" => Some(ShellSyntax::Bash),
+        "sh" | "dash" => Some(ShellSyntax::Posix),
+        _ => None,
+    }
 }
 
 /// Scan `command` for a shell that reads it as `syntax`. Without a syntax
@@ -240,6 +252,7 @@ pub(super) fn scan_with_syntax(
 
 /// [`scan_with_syntax_and_names`] with the host's program lookup rules,
 /// letter-case folding turned on or off.
+#[cfg(test)]
 pub(super) fn scan_with_syntax_and_case(
     command: &str,
     project_root: &Path,
@@ -428,7 +441,7 @@ fn scan_at_depth(
         if readable
             .code_files(node)
             .iter()
-            .any(|file| !file.is_ordinary(code_cwd))
+            .any(|file| !file.is_ordinary(code_cwd, local_project))
         {
             return vec![parse_failed_ask(true)];
         }

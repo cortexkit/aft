@@ -65,7 +65,18 @@ pub(super) fn fold_basename(word: &str, fold: bool) -> Cow<'_, str> {
 /// removed when the host finds programs without it. A name that is only
 /// `.exe` is kept.
 pub(super) fn program_name(word: &str, names: ExecutableNames) -> Cow<'_, str> {
-    fold_basename(word, names.fold_case)
+    let folded = fold_basename(word, names.fold_case);
+    let len = folded.len();
+    if names.strip_exe
+        && basename(&folded).len() > ".exe".len()
+        && folded.as_bytes()[len - 4..].eq_ignore_ascii_case(b".exe")
+    {
+        // The four bytes are ASCII, so the cut is on a character boundary.
+        let mut stripped = folded.into_owned();
+        stripped.truncate(len - 4);
+        return Cow::Owned(stripped);
+    }
+    folded
 }
 
 pub(super) fn host_patterns(

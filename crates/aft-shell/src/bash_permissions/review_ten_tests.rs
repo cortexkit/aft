@@ -122,6 +122,57 @@ fn review_ten_dash_program_before_a_redirect_is_unreadable() {
     }
 }
 
+/// A lone `-` argument before a redirect is reparsed as a word, so the
+/// common inline script stays readable and the models see the `-`.
+#[test]
+fn review_ten_dash_argument_before_a_redirect_stays_readable() {
+    for line in [
+        "python3 - <<'PY'\nprint(1)\nPY",
+        "git log -1 && python3 - <<'PY'\nprint(1)\nPY",
+        "python3 - <<E\nE_PATH = open('$B/x.json')\nE",
+        "python3 - < script.py",
+        "cat - <<EOF\nx\nEOF",
+    ] {
+        for bounded in [false, true] {
+            let asks = asks_with(line, ExecutableNames::EXACT, bounded);
+            assert!(
+                !asks.is_empty() && !asks.iter().any(|ask| ask.unreadable),
+                "{line:?}: {:?}",
+                patterns(&asks)
+            );
+        }
+    }
+    let line = "python3 - <<'PY'\nprint(1)\nPY";
+    let tree = super::scan::parse_tree(line).unwrap();
+    let command = super::heredoc::preorder(tree.root_node())
+        .into_iter()
+        .find(|node| node.kind() == "command")
+        .unwrap();
+    let mut cursor = command.walk();
+    let arguments: Vec<&str> = command
+        .children_by_field_name("argument", &mut cursor)
+        .map(|node| &line[node.byte_range()])
+        .collect();
+    assert_eq!(arguments, ["-"]);
+    // A program named `--` is named by the resource.
+    let asks = asks_with("-- - <<EOF\nx\nEOF", ExecutableNames::EXACT, false);
+    assert!(
+        asks.iter().any(|ask| ask.unreadable)
+            || asks
+                .iter()
+                .any(|ask| ask.patterns.iter().any(|p| p.starts_with("-- -"))),
+        "{:?}",
+        patterns(&asks)
+    );
+    // Without blanks on both sides the `-` is not repaired.
+    assert!(
+        unreadable("python3 -<<'PY'\nprint(1)\nPY") || {
+            let tree = super::heredoc::parse_unchecked("python3 -<<'PY'\nprint(1)\nPY").unwrap();
+            super::parse_coverage::every_byte_parsed("python3 -<<'PY'\nprint(1)\nPY", &tree)
+        }
+    );
+}
+
 /// The `time` keyword takes only the exact word `-p`; any other word that
 /// starts with `-` is the program it runs.
 #[test]
@@ -262,7 +313,6 @@ fn review_ten_windows_exe_names_select_the_program_model() {
         ("BASH.EXE -c 'git push'", "git push"),
         ("sh.exe -c 'git push'", "git push"),
         ("/usr/bin/bash.exe -c 'git push'", "git push"),
-        ("xargs.exe git push", "git push"),
         ("nohup.exe git push", "git push"),
         ("find.exe . -exec git push \\;", "git push"),
         ("git.exe push --force", "git push --force"),
@@ -288,6 +338,10 @@ fn review_ten_windows_exe_names_select_the_program_model() {
         "env.exe GIT_SSH_COMMAND=marker git push",
         "sed.exe -n 'e marker' file",
         "Sed.exe -n 'e marker' file",
+        // xargs appends words read from its input, which may be options of
+        // `git push`, just as `xargs git push` does.
+        "xargs.exe git push",
+        "xargs git push",
     ] {
         assert!(unreadable_with(line, windows), "{line}");
     }
@@ -450,4 +504,69 @@ fn review_ten_windows_msys_root_streams_are_refused() {
         false,
         false
     ));
+}
+
+/// On Windows the folders that hold the project don't make its code files
+/// streams, but a `dev` or `proc` folder inside the project or anywhere
+/// outside it does.
+#[test]
+fn review_ten_windows_project_folders_above_the_root_do_not_count() {
+    use super::path_resolution::stream_path_in;
+    let stream = |path: &str, project: &str| {
+        stream_path_in(Path::new(path), Some(Path::new(project)), true, true)
+    };
+    let project = "C:/dev/myrepo";
+    assert!(!stream("C:/dev/myrepo/x.sh", project));
+    assert!(!stream("C:/dev/myrepo/tools/build.sh", project));
+    // Folders on the way to the project root, checked as the walk reaches them.
+    assert!(!stream("C:/dev", project));
+    assert!(!stream("C:/Dev/myrepo", "C:/Dev/myrepo"));
+    // A junction inside the project could lead into an MSYS root.
+    assert!(stream("C:/dev/myrepo/tools/dev/x.sh", project));
+    assert!(stream("C:/dev/myrepo/proc/x.sh", project));
+    // Outside the project every folder counts: an MSYS root's own streams,
+    // reached directly or after a `cd` or `workdir` into its `dev` folder,
+    // and `/dev/stdin` joined onto the drive.
+    assert!(stream("C:/Program Files/Git/dev/stdin", project));
+    assert!(stream("C:/Program Files/Git/dev/stdin", "C:/work/repo"));
+    assert!(stream("C:/dev/stdin", project));
+    assert!(stream("C:/dev/myrepo2/x.sh", project));
+}
+
+/// The same rule through the scanner, on a Windows host.
+#[cfg(windows)]
+#[test]
+fn review_ten_windows_scan_refuses_msys_root_streams() {
+    let base = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let msys_dev = base.join("Git").join("dev");
+    let project = base.join("dev").join("myrepo");
+    std::fs::create_dir_all(&msys_dev).unwrap();
+    std::fs::create_dir_all(project.join("tools").join("dev")).unwrap();
+    std::fs::write(project.join("x.sh"), "echo fixture\n").unwrap();
+    std::fs::write(
+        project.join("tools").join("dev").join("x.sh"),
+        "echo fixture\n",
+    )
+    .unwrap();
+    let scan = |line: &str, cwd: &Path| {
+        super::scan::scan_with_syntax_and_names(
+            line,
+            &project,
+            cwd,
+            None,
+            ShellSyntax::Bash,
+            ExecutableNames::WINDOWS,
+            None,
+        )
+        .iter()
+        .any(|ask| ask.unreadable)
+    };
+    let dev = msys_dev.to_string_lossy().replace('\\', "/");
+    assert!(!scan("bash x.sh", &project));
+    assert!(scan("bash tools/dev/x.sh", &project));
+    assert!(scan(&format!("bash '{dev}/stdin'"), &project));
+    assert!(scan(&format!("cd '{dev}' && bash stdin"), &project));
+    // The bash tool's `workdir` set to the MSYS `dev` folder.
+    assert!(scan("bash stdin", &msys_dev));
 }

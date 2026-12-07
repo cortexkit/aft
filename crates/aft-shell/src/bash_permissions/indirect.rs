@@ -40,7 +40,9 @@ impl CodeFile {
         })
     }
 
-    pub(super) fn is_ordinary(&self, cwd: Option<&Path>) -> bool {
+    /// Whether the file is an ordinary file, not a stream the shell serves.
+    /// `project` is the scan's project folder, when the code runs there.
+    pub(super) fn is_ordinary(&self, cwd: Option<&Path>, project: Option<&Path>) -> bool {
         let path = Path::new(&self.path);
         let absolute = if path.is_absolute() {
             path.to_owned()
@@ -49,7 +51,7 @@ impl CodeFile {
         } else {
             return false;
         };
-        super::path_resolution::resolve(&absolute, true).is_some()
+        super::path_resolution::resolve_code_file(&absolute, project).is_some()
     }
 }
 
@@ -70,8 +72,10 @@ pub(super) enum ShellSyntax {
 }
 
 impl ShellSyntax {
+    /// The grammar of the shell named `name`, a basename. A Windows `.exe`
+    /// suffix and letter case are ignored: Git Bash runs `sh` for `SH.EXE`.
     pub(super) fn for_shell_name(name: &str) -> Self {
-        match name {
+        match program_name(name, ExecutableNames::WINDOWS).as_ref() {
             "sh" | "dash" | "ash" | "posh" | "yash" => Self::Posix,
             "zsh" => Self::Zsh,
             _ => Self::Bash,
@@ -595,7 +599,19 @@ fn direct(name: &str, head: &str, mut args: Words<'_>, result: &mut Delegation) 
             ],
             &["chdir", "chroot", "group", "host", "prompt", "user"],
         )?,
-        "time" if head == "time" => options(&mut args, "p", "", &[], &[])?,
+        "time" if head == "time" => {
+            // The keyword's own options are the exact words `-p` and then
+            // `--`. Bash reads any other word, such as `-pp`, a second `-p`
+            // or a quoted `'-p'`, as the name of the program to run.
+            let mut flags = Flags::new();
+            for option in ["-p", "--"] {
+                if args.first().is_some_and(|arg| arg.raw == option) {
+                    args = &args[1..];
+                    flags.push((option, None));
+                }
+            }
+            flags
+        }
         "time" => options(
             &mut args,
             "apvqlV",

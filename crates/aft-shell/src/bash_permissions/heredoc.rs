@@ -59,24 +59,38 @@
 //! scanner fails closed.
 //!
 //! [`parse_checked`] also refuses a `${…}` expansion holding a substitution
-//! the grammar did not parse (see `substitutions_visible`).
+//! the grammar did not parse (see `substitutions_visible`), and a tree that
+//! leaves part of a word outside every token (see `super::parse_coverage`),
+//! after one reparse that repairs a dropped `-` argument before a redirect.
 
 use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser, Tree};
 
 /// Parse `command` with tree-sitter-bash and return the tree only when it has
-/// no syntax errors, every heredoc ends where the shell ends it, and no
-/// `${…}` holds a substitution the grammar did not parse.
+/// no syntax errors, every heredoc ends where the shell ends it, no `${…}`
+/// holds a substitution the grammar did not parse, and every byte that is
+/// not a blank or a line continuation lies inside a token.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
-    let tree = parse_heredocs_checked(command)?;
+    use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
+    let mut tree = parse_heredocs_checked(command, &[])?;
+    if !every_byte_parsed(command, &tree) {
+        // A lone `-` argument before a redirect is the one dropped word the
+        // grammar reads correctly once it is spelled as another word.
+        let dashes = dashes_before_redirects(command, &tree)?;
+        tree = parse_heredocs_checked(command, &dashes)?;
+        if !every_byte_parsed(command, &tree) {
+            return None;
+        }
+    }
     substitutions_visible(command, &tree).then_some(tree)
 }
 
 /// The tree when it has no syntax errors and every heredoc ends where the
-/// shell ends it.
-fn parse_heredocs_checked(command: &str) -> Option<Tree> {
-    let tree = parse(command)?;
+/// shell ends it. The grammar parses a same-length copy of `command` with
+/// `_` at each offset in `dashes`.
+fn parse_heredocs_checked(command: &str, dashes: &[usize]) -> Option<Tree> {
+    let tree = parse_patched(command, dashes)?;
     if !command.contains("<<") {
         return (!tree.root_node().has_error()).then_some(tree);
     }
@@ -91,7 +105,7 @@ fn parse_heredocs_checked(command: &str) -> Option<Tree> {
         return None;
     }
     let masked = masked_source(command, &tree)?;
-    let tree = parse(&masked)?;
+    let tree = parse_patched(&masked, dashes)?;
     (!tree.root_node().has_error()
         && plain_delimiters(command, &tree)
         && heredocs_match_shell(command, &tree))
@@ -105,6 +119,22 @@ fn parse_heredocs_checked(command: &str) -> Option<Tree> {
 pub(super) fn parse_unchecked(command: &str) -> Option<Tree> {
     let tree = parse(command)?;
     (!tree.root_node().has_error()).then_some(tree)
+}
+
+/// [`parse`] of a copy of `source` with `_` at each offset in `dashes`, each
+/// of which holds the ASCII `-`, so the copy keeps every byte offset.
+fn parse_patched(source: &str, dashes: &[usize]) -> Option<Tree> {
+    if dashes.is_empty() {
+        return parse(source);
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for &at in dashes {
+        if bytes.get(at) != Some(&b'-') {
+            return None;
+        }
+        bytes[at] = b'_';
+    }
+    parse(std::str::from_utf8(&bytes).ok()?)
 }
 
 fn parse(source: &str) -> Option<Tree> {
