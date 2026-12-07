@@ -143,7 +143,7 @@ pub(crate) fn require_gated_posix(
     environment: &HashMap<String, String>,
     pty: bool,
 ) -> Result<Launch, String> {
-    let refusal = "cannot start the selected Windows POSIX shell with a memory cap: the required cmd.exe launcher is unavailable or cannot preserve the working directory or arguments; the command did not run";
+    let refusal = "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.";
     wrap_invocation(
         program,
         [String::new(), String::new(), wrapper.display().to_string()],
@@ -156,7 +156,7 @@ pub(crate) fn require_gated_posix(
             record_exit: false,
         },
     )
-    .map_err(|error| format!("{refusal}: {error}"))?
+    .map_err(|error| format!("{refusal} {error}"))?
     .ok_or_else(|| refusal.into())
 }
 
@@ -344,11 +344,10 @@ mod tests {
             false,
         );
         let refusal = result.err().expect("capped launch must fail closed");
-        assert!(
-            refusal.contains("cannot preserve the working directory"),
-            "{refusal}"
+        assert_eq!(
+            refusal,
+            "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments."
         );
-        assert!(refusal.ends_with("the command did not run"), "{refusal}");
     }
 
     #[cfg(windows)]
