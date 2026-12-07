@@ -646,6 +646,7 @@ fn open_concurrent_reader(path: &Path, method: Method) -> io::Result<File> {
 
 fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usize, usize) {
     use std::io::Read;
+    use std::sync::mpsc::{channel, sync_channel};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.txt");
@@ -658,6 +659,8 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
     std::fs::write(&path, &old).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(Barrier::new(2));
+    let (pause_reader, pause_requests) = sync_channel(0);
+    let (resume_reader, resume_requests) = channel();
     let reader = {
         let path = path.clone();
         let stop = stop.clone();
@@ -694,15 +697,13 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
                     Err((stage, error)) => panic!("reader {stage}: {error}"),
                 }
                 reads += 1;
-                // MoveFileExW refuses to replace a file any reader holds open,
-                // even with delete sharing, and the writer retries only for a
-                // bounded time before it writes in place. A reader that reopens
-                // the file with no gap can hold it through every retry on a slow
-                // runner, so this reader leaves a short gap between reads, as
-                // real readers do. A POSIX rename never waits on readers, so that
-                // case keeps the tight loop, which reads more often.
-                if method == Method::MoveFile {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                // Accept the pause only after closing the read handle. Stay
+                // paused until replacement finishes or the writer shuts down.
+                if method == Method::MoveFile
+                    && pause_requests.try_recv().is_ok()
+                    && resume_requests.recv().is_err()
+                {
+                    break;
                 }
             }
             (reads, missing, missing_codes)
@@ -713,18 +714,34 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
         for iteration in 0..200 {
             let bytes = if iteration % 2 == 0 { &old } else { &new };
             // Early in-place exits do not call the Windows replacement policy.
-            // Clear the previous result so they cannot masquerade as a POSIX rename.
+            // Clear the previous result so those writes cannot reuse its method.
             LAST_METHOD.set(None);
             LAST_REASON.with(|reason| reason.borrow_mut().clear());
+            if method == Method::MoveFile {
+                let pause_reader = pause_reader.clone();
+                BEFORE_MOVE_FILE.set(Some(Box::new(move || {
+                    // This send cannot complete while the reader holds the file.
+                    // A disconnected reader's panic is reported when joined.
+                    let _ = pause_reader.send(());
+                })));
+            }
             let result = with_fault(fault, || atomic_write_source(&path, bytes));
             LAST_REASON.with(|reason| {
                 let reason = reason.borrow();
                 result.unwrap_or_else(|error| panic!("writer: {error}; {reason}"));
                 assert_eq!(LAST_METHOD.get(), Some(method), "{reason}");
             });
+            if method == Method::MoveFile {
+                assert!(BEFORE_MOVE_FILE.take().is_none(), "reader was not paused");
+                if resume_reader.send(()).is_err() {
+                    break;
+                }
+            }
         }
     });
+    BEFORE_MOVE_FILE.set(None);
     stop.store(true, Ordering::Release);
+    drop(resume_reader);
     let read_result = reader.join();
     if let Err(panic) = writes {
         std::panic::resume_unwind(panic);

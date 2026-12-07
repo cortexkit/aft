@@ -6412,9 +6412,8 @@ fn assert_removed_field_reported(response: &Value) {
     if still_checking {
         assert_eq!(response["complete"], false, "{response:#}");
         assert!(
-            text.starts_with(
-                "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running"
-            ),
+            text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
+                && rust_readiness::names_running_rust_check(text),
             "{text}"
         );
         return;
@@ -6736,9 +6735,8 @@ fn reported_check_still_running(response: &Value) -> bool {
         assert_eq!(response["complete"], false, "{response:#}");
         let text = response["text"].as_str().expect("rendered text");
         assert!(
-            text.starts_with(
-                "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running"
-            ),
+            text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
+                && rust_readiness::names_running_rust_check(text),
             "{text}"
         );
     }
@@ -7534,8 +7532,7 @@ fn unscoped_inspect_names_an_unfinished_cargo_check() {
         text.lines()
             .next()
             .is_some_and(|line| line.starts_with("PARTIAL — ")
-                && line
-                    .contains("diagnostics unknown: rust-analyzer @ .: cargo check still running")
+                && rust_readiness::names_running_rust_check(line)
                 && line.ends_with("; retry aft_inspect.")),
         "{text}"
     );
