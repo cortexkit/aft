@@ -1646,7 +1646,6 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
       "bash",
       "delete",
       "edit",
-      "import",
       "move",
       "patch",
       "safety",

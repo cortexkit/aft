@@ -153,8 +153,6 @@ class CacheWritePolicyTests(unittest.TestCase):
 
 class CacheRetentionTests(unittest.TestCase):
     run_env = {"GITHUB_REF": prune.MAIN, "GITHUB_RUN_ID": "127", "GITHUB_RUN_ATTEMPT": "2"}
-    now = datetime.fromisoformat("2026-11-24T18:30:00+00:00")
-    recent_since = datetime.fromisoformat("2026-11-24T12:30:00+00:00")
     lane = "aft-rust-v1-linux-conformance-dev-test-wasm-timing-hooks-Linux-x64-aaaaaaaa"
 
     def entry(self, cache_id, minute, *, lane=None, ref=prune.MAIN, accessed="2026-11-24T12:29:59Z"):
@@ -191,7 +189,7 @@ class CacheRetentionTests(unittest.TestCase):
                 self.entry(base + 4, 2, lane=three),
                 self.entry(base + 8, 8, lane=prefix + "-dddddddd"),
             ]
-            expected_deletes.extend(f"/actions/caches/{base + n}" for n in (2, 4, 5))
+            expected_deletes.extend(f"/actions/caches/{base + n}" for n in (2, 4, 5, 7))
 
         def replies(method, path, **params):
             if method == "DELETE":
@@ -204,16 +202,30 @@ class CacheRetentionTests(unittest.TestCase):
 
         api = Mock(side_effect=replies)
         with patch.dict(os.environ, self.run_env), redirect_stdout(io.StringIO()):
-            prune.main(api, now=self.now)
+            prune.main(api)
         self.assertCountEqual([args[1] for args, _ in api.call_args_list if args[0] == "DELETE"],
                               expected_deletes)
 
-    def test_prune_keeps_recently_accessed_older_key_at_window_boundary(self):
-        api = Mock()
-        entries = [self.entry(1, 3), self.entry(2, 1, accessed="2026-11-24T12:30:00Z"), self.entry(3, 2)]
-        with redirect_stdout(io.StringIO()):
-            prune.prune_dependency_family(api, "aft-rust-v", entries, self.recent_since)
-        api.assert_called_once_with("DELETE", "/actions/caches/3")
+    def test_prune_deletes_old_linux_generation_even_if_it_was_accessed_most_recently(self):
+        older = self.entry(2, 1, accessed="2026-11-24T12:31:00Z")
+        replacement = self.entry(1, 3, accessed="2026-11-24T12:30:00Z")
+
+        def replies(method, path, **params):
+            if method == "DELETE":
+                return None
+            if path == "/actions/caches":
+                entries = [older, replacement] if params["key"] == "aft-rust-v" else []
+                return {"actions_caches": entries}
+            return {"run_started_at": "2026-11-24T12:00:00Z",
+                    "active_caches_count": 2, "active_caches_size_in_bytes": 200}
+
+        api = Mock(side_effect=replies)
+        with patch.dict(os.environ, self.run_env), redirect_stdout(io.StringIO()), \
+                patch.object(prune, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-11-24T12:32:00+00:00")
+            prune.main(api)
+        self.assertEqual([args[1] for args, _ in api.call_args_list if args[0] == "DELETE"],
+                         ["/actions/caches/2"])
 
     def test_prune_handles_listing_overlap_ref_filter_and_delete_failure(self):
         entries = [
@@ -231,7 +243,7 @@ class CacheRetentionTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(prune, "PAGE_SIZE", 4), redirect_stdout(output):
             listed = prune.list_main_caches(api, "aft-rust-v")
-            prune.prune_dependency_family(api, "aft-rust-v", listed, self.recent_since)
+            prune.prune_dependency_family(api, "aft-rust-v", listed)
         self.assertEqual(api.call_args_list, [
             call("GET", "/actions/caches", key="aft-rust-v", ref=prune.MAIN, per_page=4, page=1),
             call("GET", "/actions/caches", key="aft-rust-v", ref=prune.MAIN, per_page=4, page=2),
@@ -268,7 +280,7 @@ class CacheRetentionTests(unittest.TestCase):
         api = Mock(side_effect=OSError("API unavailable"))
         output = io.StringIO()
         with patch.dict(os.environ, self.run_env), redirect_stdout(output):
-            prune.main(api, now=self.now)
+            prune.main(api)
         self.assertTrue(all(args[0] == "GET" for args, _ in api.call_args_list))
         self.assertEqual(api.call_args_list[-2:], [call("GET", "/actions/runs/127/attempts/2"),
                                                   call("GET", "/actions/cache/usage")])
@@ -287,7 +299,7 @@ class CacheRetentionTests(unittest.TestCase):
         ])
         output = io.StringIO()
         with patch.object(prune, "PAGE_SIZE", 2), patch.dict(os.environ, self.run_env), redirect_stdout(output):
-            prune.main(api, now=self.now)
+            prune.main(api)
         self.assertTrue(all(args[0] == "GET" for args, _ in api.call_args_list))
         self.assertIn("could not prune aft-rust-v: list unavailable", output.getvalue())
         self.assertIn("Repository cache total: 3 entries, 300 bytes", output.getvalue())

@@ -74,6 +74,7 @@ RANKING_FENCE_PREFIXES = (
     "crates/aft/src/semantic_index.rs",
     "crates/aft-engine/src/semantic_index.rs",
     "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-index/src/semantic_index/model.rs",
     "crates/aft-base/src/ort_pin.rs",
     "crates/aft-index/src/ort_pin.rs",
     "crates/aft/src/embed/",

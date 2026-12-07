@@ -23,7 +23,6 @@ fn run(req: &RawRequest, ctx: &AppContext) -> Response {
         "batch" => batch::handle_batch(req, ctx),
         "apply_patch" => apply_patch::handle_apply_patch(req, ctx),
         "ast_replace" => ast_replace::handle_ast_replace(req, ctx),
-        "add_import" => add_import::handle_add_import(req, ctx),
         _ => panic!("unexpected test command"),
     }
 }
@@ -247,10 +246,6 @@ fn stale_write_ast_two_roots() {
     race(Tool::Ast);
 }
 #[test]
-fn stale_write_import_two_roots() {
-    race(Tool::Import);
-}
-#[test]
 fn stale_write_append_two_roots() {
     race(Tool::Append);
 }
@@ -267,7 +262,6 @@ fn stale_write_single_writer_keeps_normal_undo() {
         Tool::Batch,
         Tool::Patch,
         Tool::Ast,
-        Tool::Import,
         Tool::Append,
         Tool::Symbol,
     ] {

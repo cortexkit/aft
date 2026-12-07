@@ -268,7 +268,7 @@ use subc_protocol::manifest::ExecutionMode;
 pub fn tool_execution_mode(name: &str) -> ExecutionMode {
     match crate::tool_gate::canonical_tool_name(name).unwrap_or(name) {
         "bash" | "powershell" | "write" | "edit" | "patch" | "apply_patch" | "ast_grep_replace"
-        | "aft_delete" | "aft_move" | "aft_import" | "aft_safety" | "bash_kill" | "bash_write" => {
+        | "aft_delete" | "aft_move" | "aft_safety" | "bash_kill" | "bash_write" => {
             ExecutionMode::Mutating
         }
         _ => ExecutionMode::Pure,

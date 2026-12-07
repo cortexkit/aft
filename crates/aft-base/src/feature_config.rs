@@ -33,11 +33,10 @@ use sha2::{Digest, Sha256};
 /// Every agent-visible tool name a registration adapter may publish, in
 /// sorted order. Known-name checks use this complete inventory, never the
 /// currently enabled subset.
-pub const CANONICAL_TOOLS: [&str; 23] = [
+pub const CANONICAL_TOOLS: [&str; 22] = [
     "aft_callgraph",
     "aft_conflicts",
     "aft_delete",
-    "aft_import",
     "aft_inspect",
     "aft_move",
     "aft_outline",
@@ -1785,7 +1784,7 @@ mod tests {
             json!(["aft_callgraph", "aft_delete", "aft_move"])
         );
         let (minimal, _) = translate(json!({"tool_surface": "minimal"}));
-        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 20);
+        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 19);
     }
 
     #[test]

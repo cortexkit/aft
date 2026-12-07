@@ -10,7 +10,7 @@ use crate::search_index::{
     cache_relative_path, cached_path_under_root_with_memo, ParentCanonicalizationMemo,
 };
 use crate::symbols::{Symbol, SymbolKind};
-use crate::synapse_embed::SynapseEmbeddingClient;
+use crate::synapse_embed::{SynapseEmbeddingClient, SynapseIdentity};
 use crate::{slog_info, slog_warn};
 
 use crate::local_embed::LocalEmbedder;
@@ -592,6 +592,7 @@ fn root_backend_probes() -> &'static Mutex<HashMap<PathBuf, RootBackendProbe>> {
     PROBES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+mod model;
 mod root_state;
 pub(crate) use root_state::try_lock_root_state;
 #[doc(hidden)]
@@ -1510,6 +1511,18 @@ impl SemanticIndexFingerprint {
         Self::from_config(config, dimension)
     }
 
+    #[doc(hidden)]
+    pub fn synapse_default_pin(&self) -> Option<SynapseIdentity> {
+        if self.backend != SemanticBackend::Synapse.as_str() || !self.model.is_empty() {
+            return None;
+        }
+        Some(SynapseIdentity {
+            fingerprint: self.synapse_fingerprint.clone()?,
+            table_epoch: self.synapse_table_epoch?,
+            equivalent_to: Vec::new(),
+        })
+    }
+
     fn matches_expected(&self, expected: &str) -> bool {
         let Ok(current) = serde_json::from_str::<Self>(expected) else {
             return false;
@@ -1902,6 +1915,7 @@ pub struct SemanticEmbeddingModel {
     per_item_ema_ms: Option<f64>,
     dimension: Option<usize>,
     engine: SemanticEmbeddingEngine,
+    synapse_default_pin: Option<SynapseIdentity>,
     query_embedding_cache: Arc<Mutex<QueryEmbeddingCache>>,
     query_flights: Arc<QueryEmbedFlights>,
     local_query_last_ok_log: Arc<Mutex<Option<Instant>>>,
@@ -2875,116 +2889,6 @@ fn query_embedding_text(query: &str, instruction: Option<&str>) -> String {
 }
 
 impl SemanticEmbeddingModel {
-    pub fn from_config(config: &SemanticBackendConfig) -> Result<Self, String> {
-        Self::from_config_with_timeout_ms(config, configured_embedding_timeout_ms(config), false)
-    }
-
-    pub fn from_config_for_query(config: &SemanticBackendConfig) -> Result<Self, String> {
-        // Keep the configured timeout for build requests; QueryBudget overrides
-        // each interactive request. Local queries select only the warm query session.
-        Self::from_config_with_timeout_ms(config, configured_embedding_timeout_ms(config), true)
-    }
-
-    fn from_config_with_timeout_ms(
-        config: &SemanticBackendConfig,
-        timeout_ms: u64,
-        local_query_only: bool,
-    ) -> Result<Self, String> {
-        let max_batch_size = if config.max_batch_size == 0 {
-            DEFAULT_MAX_BATCH_SIZE
-        } else {
-            config.max_batch_size
-        };
-
-        let api_key_env = normalize_api_key(config.api_key_env.clone());
-        let model = config.model.clone();
-
-        let query_embedding_cache = Arc::new(Mutex::new(QueryEmbeddingCache::default()));
-
-        let engine = match config.backend {
-            SemanticBackend::Fastembed => {
-                let cache_dir = config.local_cache_dir.as_deref();
-                let local = if local_query_only {
-                    LocalEmbedder::with_query_cache_dir(&model, cache_dir)?
-                } else {
-                    LocalEmbedder::with_cache_dir(&model, cache_dir)?
-                };
-                SemanticEmbeddingEngine::Local(LocalEmbeddingEngine::new(
-                    Box::new(local),
-                    Some(Box::new(LocalEmbedder::with_query_cache_dir(
-                        &model, cache_dir,
-                    )?)),
-                    Arc::clone(&query_embedding_cache),
-                )?)
-            }
-            SemanticBackend::OpenAiCompatible => {
-                let raw = config.base_url.as_ref().ok_or_else(|| {
-                    "base_url is required for openai_compatible backend".to_string()
-                })?;
-                let base_url = normalize_base_url(raw)?;
-
-                let api_key = match api_key_env {
-                    Some(var_name) => Some(env::var(&var_name).map_err(|_| {
-                        format!("missing api_key_env '{var_name}' for openai_compatible backend")
-                    })?),
-                    None => None,
-                };
-
-                SemanticEmbeddingEngine::OpenAiCompatible {
-                    client: crate::platform_tls::blocking_client()?,
-                    model,
-                    base_url,
-                    api_key,
-                }
-            }
-            SemanticBackend::Ollama => {
-                let raw = config
-                    .base_url
-                    .as_ref()
-                    .ok_or_else(|| "base_url is required for ollama backend".to_string())?;
-                let base_url = normalize_base_url(raw)?;
-
-                SemanticEmbeddingEngine::Ollama {
-                    client: crate::platform_tls::blocking_client()?,
-                    model,
-                    base_url,
-                }
-            }
-            SemanticBackend::Synapse => SemanticEmbeddingEngine::Synapse(Arc::new(Mutex::new(
-                SynapseEmbeddingClient::from_config(config).map_err(|error| error.to_string())?,
-            ))),
-        };
-        let max_batch_size = match &engine {
-            SemanticEmbeddingEngine::Synapse(client) => {
-                client
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .metadata()
-                    .recommended_rows
-            }
-            _ => max_batch_size,
-        };
-
-        Ok(Self {
-            backend: config.backend,
-            model: config.model.clone(),
-            base_url: config.base_url.clone(),
-            timeout_ms,
-            max_batch_size,
-            adaptive_build_batch_size: max_batch_size,
-            successful_build_batches_at_size: 0,
-            per_item_ema_ms: None,
-            dimension: None,
-            engine,
-            query_embedding_cache,
-            query_flights: Arc::default(),
-            local_query_last_ok_log: Arc::default(),
-            query_instruction: config.resolved_query_instruction().map(str::to_string),
-            query_instruction_logged: false,
-            query_instruction_root: config.route_project_root.clone(),
-        })
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn from_local_provider_for_test(
@@ -3007,6 +2911,7 @@ impl SemanticEmbeddingModel {
             per_item_ema_ms: None,
             dimension: None,
             engine,
+            synapse_default_pin: None,
             query_embedding_cache,
             query_flights: Arc::default(),
             local_query_last_ok_log: Arc::default(),
@@ -3022,6 +2927,11 @@ impl SemanticEmbeddingModel {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    #[doc(hidden)]
+    pub fn uses_synapse_default_pin(&self, pin: &SynapseIdentity) -> bool {
+        self.synapse_default_pin.as_ref() == Some(pin)
     }
 
     pub fn base_url(&self) -> Option<&str> {
@@ -3427,6 +3337,7 @@ impl SemanticEmbeddingModel {
             per_item_ema_ms: self.per_item_ema_ms,
             dimension: self.dimension,
             engine: self.engine.share(),
+            synapse_default_pin: self.synapse_default_pin.clone(),
             query_embedding_cache: Arc::clone(&self.query_embedding_cache),
             query_flights: Arc::clone(&self.query_flights),
             local_query_last_ok_log: Arc::clone(&self.local_query_last_ok_log),
