@@ -561,6 +561,8 @@ impl AftProcess {
             // breaking tests that simulate missing formatters/checkers by
             // building an impoverished PATH.
             .env("AFT_TEST_RAW_PATH", "1")
+            // Disable automatic LSP downloads by default so fixtures do not use the network.
+            .env("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Stderr is always piped. A drain thread (spawn_stderr_drain_thread)
@@ -597,9 +599,7 @@ impl AftProcess {
         for key in removed {
             command.env_remove(key);
         }
-        command
-            .env("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", "1")
-            .env_remove("GITHUB_TOKEN");
+        command.env_remove("GITHUB_TOKEN");
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }

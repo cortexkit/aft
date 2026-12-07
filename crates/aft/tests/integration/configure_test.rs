@@ -303,6 +303,72 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
 }
 
 #[test]
+fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
+    use std::{
+        ffi::OsStr,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let project = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join("main.tex"),
+        "\\documentclass{article}\n",
+    )
+    .unwrap();
+    fs::write(project.path().join(".texlabroot"), "").unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", OsStr::new("")),
+        ("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", OsStr::new("0")),
+        ("HTTP_PROXY", OsStr::new(&proxy_url)),
+        ("HTTPS_PROXY", OsStr::new(&proxy_url)),
+        ("http_proxy", OsStr::new(&proxy_url)),
+        ("https_proxy", OsStr::new(&proxy_url)),
+        ("NO_PROXY", OsStr::new("")),
+        ("no_proxy", OsStr::new("")),
+    ]);
+    let reply = aft.configure(project.path());
+    assert_eq!(reply["success"], true, "{reply:#}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connection = loop {
+        match proxy.accept() {
+            Ok((connection, _)) => break connection,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "install did not connect to the fixture"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("proxy accept failed: {error}"),
+        }
+    };
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&connection).read_line(&mut line).unwrap();
+    assert!(line.starts_with("CONNECT api.github.com:443 "), "{line:?}");
+    let first = aft.wait_for_configure_warnings_frame();
+    assert!(
+        warning_with_kind(&first, "lsp_binary_missing", "binary", "texlab").is_none(),
+        "{first:#}"
+    );
+
+    connection
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let matching = collect_lsp_binary_warnings(&mut aft, "texlab", Duration::from_secs(3));
+    assert_eq!(matching.len(), 1, "{matching:#?}");
+    assert_eq!(matching[0]["server"], "texlab");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_binary() {
     use crate::test_helpers::lsp_cache::record_npm_install;
 
@@ -339,20 +405,8 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
         }
         drop(peer);
 
-        let mut matching = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while let Some(frame) =
-            aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            if let Some(warning) =
-                warning_with_kind(&frame, "lsp_binary_missing", "binary", "pyright-langserver")
-            {
-                matching.push(warning.clone());
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
+        let matching =
+            collect_lsp_binary_warnings(&mut aft, "pyright-langserver", Duration::from_secs(3));
         assert_eq!(
             matching.len(),
             usize::from(!success),
@@ -363,6 +417,30 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
         }
         assert!(aft.shutdown().success());
     }
+}
+
+fn collect_lsp_binary_warnings(aft: &mut AftProcess, binary: &str, wait: Duration) -> Vec<Value> {
+    let mut matching = Vec::new();
+    let deadline = Instant::now() + wait;
+    while let Some(frame) =
+        aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if frame["type"] == "configure_warnings" {
+            let warnings = frame["warnings"].as_array().unwrap();
+            matching.extend(
+                warnings
+                    .iter()
+                    .filter(|warning| {
+                        warning["kind"] == "lsp_binary_missing" && warning["binary"] == binary
+                    })
+                    .cloned(),
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    matching
 }
 
 #[test]
