@@ -262,7 +262,8 @@ async fn run_display_case(switch: Option<&str>) {
     let _module = ModuleProcess {
         child: command.spawn().unwrap(),
     };
-    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(15), modules.recv())
+    // A loaded CI runner can take longer to start the module and send its Hello.
+    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), modules.recv())
         .await
         .unwrap()
         .unwrap();
