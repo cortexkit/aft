@@ -3,7 +3,26 @@ use std::os::unix::fs::PermissionsExt;
 use super::*;
 
 #[test]
-fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
+fn legacy_relaxed_local_launch_runs_with_its_saved_launcher() {
+    if let Ok(profile) = std::env::var("AFT_TEST_LEGACY_LAUNCHER_PROFILE") {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum LegacyMode {
+            Off,
+            Relaxed,
+            Strict,
+        }
+        #[derive(serde::Deserialize)]
+        struct LegacyProfile {
+            mode: LegacyMode,
+        }
+        let LegacyProfile { mode } =
+            serde_json::from_str(&profile).expect("old launcher rejected the profile");
+        assert!(matches!(mode, LegacyMode::Relaxed));
+        eprintln!("old launcher accepted relaxed");
+        return;
+    }
+
     let storage = tempfile::tempdir().unwrap();
     let root = storage.path().canonicalize().unwrap();
     let task = crate::bash_background::persistence::create_task_layout(
@@ -13,8 +32,18 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
     )
     .unwrap();
     let launcher_path = root.join("launcher");
-    // The test launcher forwards the target without requiring an OS sandbox backend.
-    std::fs::write(&launcher_path, b"#!/bin/sh\nshift 4\nexec \"$@\"\n").unwrap();
+    // Parse the profile with the old enum before forwarding to the target.
+    std::fs::write(
+        &launcher_path,
+        b"#!/bin/sh\n\
+          AFT_TEST_LEGACY_LAUNCHER_PROFILE=\"$3\" \"$AFT_TEST_LAUNCHER_TEST_BIN\" --exact --nocapture \
+          sandbox_spawn::local_launch::tests::legacy_relaxed_local_launch_runs_with_its_saved_launcher >&2 || exit 78\n\
+          shift 3\n\
+          if [ \"$1\" = --failure-fd ]; then shift 2; fi\n\
+          [ \"$1\" = -- ] || exit 78\n\
+          shift\nexec \"$@\"\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let command = b"printf legacy-fallback";
@@ -93,26 +122,49 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
 
     let prepared = plan.prepared_task().unwrap();
     let restored_command = std::str::from_utf8(&prepared.0.command_bytes).unwrap();
-    let (program, args, _) = command_argv_for_plan(
-        &plan,
-        shell.as_os_str(),
-        &["-c".into(), restored_command.into()],
-        &task.paths.json,
-        None,
-    )
-    .unwrap();
-    assert_eq!(program, launcher_path.as_os_str());
-    assert_eq!(args[0], "sandbox-launch");
-    assert_eq!(args[1], "--profile-json");
-    let launched_profile: SandboxProfile = serde_json::from_str(args[2].to_str().unwrap()).unwrap();
-    assert_eq!(&launched_profile, profile);
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .output()
+    let mut expected_wire = serde_json::to_value(profile).unwrap();
+    expected_wire["mode"] = "relaxed".into();
+    for marker_fds in [None, Some((CHILD_EXIT_FD, CHILD_FAILURE_FD))] {
+        let (program, args, _) = command_argv_for_plan(
+            &plan,
+            shell.as_os_str(),
+            &["-c".into(), restored_command.into()],
+            &task.paths.json,
+            marker_fds,
+        )
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"legacy-fallback");
+        let profile_arg = if marker_fds.is_some() {
+            // Restarted background fallbacks spawn through the supervisor.
+            assert_eq!(program, "/bin/sh");
+            assert_eq!(args[3], launcher_path.as_os_str());
+            &args[4]
+        } else {
+            assert_eq!(program, launcher_path.as_os_str());
+            assert_eq!(args[0], "sandbox-launch");
+            assert_eq!(args[1], "--profile-json");
+            &args[2]
+        };
+        let output = Command::new(program)
+            .args(&args)
+            .env(
+                "AFT_TEST_LAUNCHER_TEST_BIN",
+                std::env::current_exe().unwrap(),
+            )
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "launcher failed with {}: {stderr}",
+            output.status
+        );
+        assert!(stderr.contains("old launcher accepted relaxed"));
+        assert_eq!(output.stdout, b"legacy-fallback");
+        let launched_profile: serde_json::Value =
+            serde_json::from_str(profile_arg.to_str().unwrap()).unwrap();
+        assert_eq!(launched_profile, expected_wire);
+    }
 
     let saved = std::fs::read(saved_path).unwrap();
     assert_eq!(saved, bytes);
