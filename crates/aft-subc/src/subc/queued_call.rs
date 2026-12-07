@@ -53,6 +53,94 @@ fn lane_for(
 #[path = "search_queue_tests.rs"]
 mod search_queue_tests;
 
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn bash_kill_wait_does_not_block_same_root_read() {
+    use aft_engine::test_bridge::bash_remote::bash_background::registry::install_kill_signal_gate_for_test;
+
+    let (_project, root) = test_support::test_root("bash-kill-lane");
+    let storage = tempfile::tempdir().unwrap();
+    let path = root.as_path().join("read-me.txt");
+    std::fs::write(&path, "still readable\n").unwrap();
+    let ctx = test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(root.as_path().to_path_buf()));
+    let executor = Executor::with_config(crate::executor::ExecutorConfig {
+        pool_size: 4,
+        read_cap: 2,
+        actor_cap: 2,
+        heavy_permits: 1,
+        drr_quantum: 1,
+    });
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    let session = "bash-kill-lane";
+    let task_id = ctx
+        .bash_background()
+        .spawn(
+            crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "sleep 60",
+            session.into(),
+            root.as_path().to_path_buf(),
+            HashMap::new(),
+            crate::bash_background::HardKill::Default,
+            None,
+            storage.path().to_path_buf(),
+            8,
+            true,
+            false,
+            Some(root.as_path().to_path_buf()),
+        )
+        .expect("start piped background task");
+    let (waiting, release) = install_kill_signal_gate_for_test(&task_id);
+    let kill = RawRequest {
+        command: "bash_kill".into(),
+        id: "kill".into(),
+        session_id: Some(session.into()),
+        lsp_hints: None,
+        params: json!({ "task_id": task_id }),
+    };
+    let mut killed = executor.submit_async(
+        root.clone(),
+        lane(&executor, &root, &kill.command, &kill.params),
+        kill.id.clone(),
+        Box::new(move |ctx| crate::commands::bash_kill::handle(&kill, ctx)),
+    );
+    let deadline = Duration::from_secs(10);
+    waiting
+        .recv_timeout(deadline)
+        .expect("kill reaches the signal gate and stays there until released");
+
+    let read = RawRequest {
+        command: "read".into(),
+        id: "read".into(),
+        session_id: Some(session.into()),
+        lsp_hints: None,
+        params: json!({ "file": path }),
+    };
+    let read = executor.submit_async(
+        root.clone(),
+        lane(&executor, &root, &read.command, &read.params),
+        read.id.clone(),
+        Box::new(move |ctx| crate::commands::read::handle_read(&read, ctx)),
+    );
+    // The channel gate, not the command's runtime, orders the two replies.
+    // Release even if the read watchdog fires, so the task is cleaned up.
+    let read_reply = tokio::time::timeout(deadline, read).await;
+    let kill_still_waiting = matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    release.send(()).unwrap();
+    let kill_reply = tokio::time::timeout(deadline, killed)
+        .await
+        .unwrap()
+        .unwrap();
+    let read_reply = read_reply
+        .expect("same-root read must finish while bash_kill is still waiting")
+        .unwrap();
+    assert!(kill_still_waiting);
+    assert!(read_reply.success, "{:?}", read_reply.data);
+    assert!(read_reply.data.to_string().contains("still readable"));
+    assert!(kill_reply.success, "{:?}", kill_reply.data);
+    assert_eq!(kill_reply.data["status"], "killed");
+}
+
 impl PersistentCancelSignal {
     pub(super) fn cancel_once(&self) -> bool {
         if self.inner.cancelled.swap(true, Ordering::SeqCst) {

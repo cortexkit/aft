@@ -1,6 +1,6 @@
 [package]
 name = "aft-base"
-version = "0.70.0"
+version = "0.71.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -19,8 +19,8 @@ test-timing-hooks = []
 secret-test-fake = []
 
 [dependencies]
-aft-store = { path = "../aft-store", version = "0.70.0" }
-secret-rules = { path = "../secret-rules", version = "0.70.0", package = "aft-secret-rules" }
+aft-store = { path = "../aft-store", version = "0.71.0" }
+secret-rules = { path = "../secret-rules", version = "0.71.0", package = "aft-secret-rules" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -64,7 +64,7 @@ rustls.workspace = true
 rustls-platform-verifier = "0.6"
 htmd = "0.5.4"
 markup5ever_rcdom = "0.38"
-cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-tool-provider = "=0.15.27"
 schemars = "1"
 subc-protocol = "=0.39.3"
 subc-transport = { version = "=0.19.0", optional = true }

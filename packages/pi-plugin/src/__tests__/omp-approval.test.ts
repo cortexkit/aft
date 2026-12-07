@@ -91,7 +91,6 @@ const EXPECTED_TIERS: Record<string, OmpToolTier> = {
   edit: "write",
   aft_delete: "write",
   aft_move: "write",
-  aft_import: "write",
   aft_safety: "write",
   ast_grep_replace: "write",
   bash: "exec",

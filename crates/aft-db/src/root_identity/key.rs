@@ -640,6 +640,7 @@ pub(crate) fn resolve_root_identity(
         timings,
         persist,
         true,
+        None,
     )
 }
 
@@ -655,8 +656,9 @@ pub(crate) fn resolve_root_identity_with_recheck(
     timings: &mut ArtifactCacheKeyTimings,
     persist: bool,
     force: bool,
+    reader: Option<&mut crate::root_identity::LegacyPinReader>,
 ) -> Result<crate::root_identity::Identity, ArtifactCacheKeyProbeError> {
-    let bound = resolve_root_identity_for_bind(
+    let bound = resolve_root_identity_with_reader(
         probe_root,
         memo_root,
         storage_root,
@@ -664,6 +666,7 @@ pub(crate) fn resolve_root_identity_with_recheck(
         timings,
         persist,
         force,
+        reader,
     )?;
     if bound.provisional {
         return Err(ArtifactCacheKeyProbeError {
@@ -699,6 +702,29 @@ pub(crate) fn resolve_root_identity_for_bind(
     timings: &mut ArtifactCacheKeyTimings,
     persist: bool,
     force: bool,
+) -> Result<crate::root_identity::BoundIdentity, ArtifactCacheKeyProbeError> {
+    resolve_root_identity_with_reader(
+        probe_root,
+        memo_root,
+        storage_root,
+        git_common_dir,
+        timings,
+        persist,
+        force,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_root_identity_with_reader(
+    probe_root: &Path,
+    memo_root: &Path,
+    storage_root: &Path,
+    git_common_dir: Option<&Path>,
+    timings: &mut ArtifactCacheKeyTimings,
+    persist: bool,
+    force: bool,
+    reader: Option<&mut crate::root_identity::LegacyPinReader>,
 ) -> Result<crate::root_identity::BoundIdentity, ArtifactCacheKeyProbeError> {
     // A `storage.cache_dir` cache root keeps no identity records; resolve and
     // save them on the durable root that owns it, where configure memoizes
@@ -825,9 +851,9 @@ pub(crate) fn resolve_root_identity_for_bind(
                 identity,
                 provisional: false,
             }),
-            Ok(None) => {
-                crate::root_identity::select(probe_root, storage_root, |pin| choose(pin, None))
-            }
+            Ok(None) => crate::root_identity::select(probe_root, storage_root, reader, |pin| {
+                choose(pin, None)
+            }),
             Err(error) => Err(error),
         }
     };

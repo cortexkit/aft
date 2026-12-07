@@ -35,8 +35,9 @@ const RECENT_POSITIONS: usize = 1024;
 
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
-        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "aft_import" | "bash"
-        | "powershell" => true,
+        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "bash" | "powershell" => {
+            true
+        }
         "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
         "aft_safety" => matches!(
             args.get("op").and_then(Value::as_str),

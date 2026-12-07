@@ -2103,6 +2103,22 @@ pub mod tests {
     }
     #[cfg(test)]
     #[test]
+    fn writer_sqlite_sync_pragmas() {
+        let dir = tempdir().unwrap();
+        let conn = open(&dir.path().join("aft.db")).unwrap();
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+            ("synchronous", 1), // NORMAL
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+    #[cfg(test)]
+    #[test]
     fn open_readonly_does_not_create_a_missing_database() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("missing-aft.db");

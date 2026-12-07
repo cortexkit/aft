@@ -243,7 +243,35 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
                 ReadError::Vendor { status: status as u16, message: message.into() }
             }
             "job_not_finished" | "job_log_unavailable" | "job_log_redirect_refused" | "job_log_read_limit" | "job_log_download_failed" => ReadError::JobLog { code: code.into(), message: message.into() },
-            "read_dispatch_failed" => ReadError::Retryable { code: code.into(), message: message.into() },
+            "read_dispatch_failed" => {
+                let outcome = &error["outcome"];
+                let mut retryable = true;
+                for (member, value) in [
+                    ("error.retryable", error.get("retryable")),
+                    ("error.outcome.retryable", outcome.get("retryable")),
+                ] {
+                    if let Some(value) = value {
+                        retryable &= value.as_bool().ok_or_else(|| {
+                            malformed(code, format!("{member} must be a boolean"))
+                        })?;
+                    }
+                }
+                // The Plexus read service marks permanent not-sent refusals so
+                // callers can stop retrying and see why.
+                if retryable {
+                    ReadError::Retryable { code: code.into(), message: message.into() }
+                } else if transmission == "not_sent" {
+                    let reason = outcome["code"]
+                        .as_str()
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or(message);
+                    ReadError::Refused(format!(
+                        "{code}: the GitHub read was not sent, and trying again won't help ({reason})"
+                    ))
+                } else {
+                    ReadError::Refused(format!("{code}: {message}"))
+                }
+            }
             _ => malformed(code, "unknown error code"),
         });
     }
