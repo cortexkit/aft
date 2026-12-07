@@ -7,7 +7,7 @@
  * few seconds but the process lived on for another minute (and forever with a
  * second extension installed). These tests run the real extension in a child
  * process (see fixtures/headless-exit-harness.ts), shut the session down while
- * an LSP auto-install is still running, and watch what the process does next.
+ * eager warmup is waiting for ONNX Runtime, and check that the host exits.
  * A second suite sends SIGTERM to a host that has another SIGTERM listener
  * which never exits, and checks the plugin still ends the process. A last
  * suite loads the extension with no session at all, the way `omp plugin
@@ -17,7 +17,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { __test__ } from "../index.js";
@@ -34,17 +34,7 @@ interface HarnessRun {
   events: Array<{ name: string; detail: string; at: number }>;
   exitedAfterShutdownMs: number | null;
   killedAsHung: boolean;
-  npmPid: number | null;
   stderr: string;
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const tempDirs: string[] = [];
@@ -61,49 +51,17 @@ function spawnHarness(
     | "session-repeat"
     | "notification-upgrade"
     | "notification-headless"
-    | "notification-summary"
     | "notification-retry"
     | "notification-log-retry",
 ) {
   const tempDir = mkdtempSync(join(tmpdir(), "aft-pi-headless-exit-"));
   tempDirs.push(tempDir);
-  const binDir = join(tempDir, "bin");
   const projectDir = join(tempDir, "project");
   const configDir = join(tempDir, "config");
-  const npmMarker = join(tempDir, "npm.pid");
-  mkdirSync(binDir, { recursive: true });
-  const npmRoot = join(binDir, "node_modules", "npm");
-  const npmCli = join(npmRoot, "bin", "npm-cli.js");
-  mkdirSync(join(npmRoot, "bin"), { recursive: true });
-  writeFileSync(
-    join(npmRoot, "package.json"),
-    JSON.stringify({ name: "npm", version: "10.9.2", bin: { npm: "bin/npm-cli.js" } }),
-  );
   mkdirSync(projectDir, { recursive: true });
   mkdirSync(join(configDir, "cortexkit"), { recursive: true });
-  // Only the install should sleep and record its PID. A stalled version probe
-  // could overwrite the marker and make shutdown assertions check the wrong child.
-  writeFileSync(
-    npmCli,
-    [
-      "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then echo 10.9.2; exit 0; fi',
-      'if [ "$1" != "install" ]; then exit 0; fi',
-      'echo $$ > "$HARNESS_NPM_MARKER"',
-      "exec sleep 60",
-      "",
-    ].join("\n"),
-    { mode: 0o755 },
-  );
-  symlinkSync(npmCli, join(binDir, "npm"));
-  // A TypeScript project makes typescript-language-server relevant; pinning
-  // its version and disabling the other relevant servers avoids registry lookups.
   writeFileSync(join(projectDir, "a.ts"), "export const a = 1;\n");
-  writeFileSync(join(projectDir, "package.json"), '{ "name": "headless-exit" }\n');
-  writeFileSync(
-    join(configDir, "cortexkit", "aft.jsonc"),
-    '{ "indexes": { "semantic": true }, "lsp": { "disabled": ["typescript-sdk", "biome"], "versions": { "typescript-language-server": "4.3.3" } } }\n',
-  );
+  writeFileSync(join(configDir, "cortexkit", "aft.jsonc"), '{ "indexes": { "semantic": true } }');
 
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -116,8 +74,6 @@ function spawnHarness(
     XDG_CACHE_HOME: join(tempDir, "cache"),
     XDG_DATA_HOME: join(tempDir, "data"),
     XDG_STATE_HOME: join(tempDir, "state"),
-    PATH: `${binDir}:/usr/bin:/bin`,
-    HARNESS_NPM_MARKER: npmMarker,
     HARNESS_PLUGIN: resolve(import.meta.dir, "../index.ts"),
     HARNESS_MODE: mode,
   });
@@ -140,25 +96,16 @@ function spawnHarness(
     ["run", resolve(import.meta.dir, "fixtures/headless-exit-harness.ts")],
     { cwd: projectDir, env, stdio: ["ignore", "pipe", "pipe"] },
   );
-  return { child, npmMarker };
-}
-
-function readNpmPid(npmMarker: string): number | null {
-  try {
-    return Number.parseInt(readFileSync(npmMarker, "utf8").trim(), 10);
-  } catch {
-    return null;
-  }
+  return { child };
 }
 
 function runHarness(): Promise<HarnessRun> {
   runPromise ??= new Promise<HarnessRun>((resolveRun, rejectRun) => {
-    const { child, npmMarker } = spawnHarness("session-shutdown");
+    const { child } = spawnHarness("session-shutdown");
     const run: HarnessRun = {
       events: [],
       exitedAfterShutdownMs: null,
       killedAsHung: false,
-      npmPid: null,
       stderr: "",
     };
     let shutdownAt: number | null = null;
@@ -199,7 +146,6 @@ function runHarness(): Promise<HarnessRun> {
       if (shutdownAt !== null && !run.killedAsHung) {
         run.exitedAfterShutdownMs = Date.now() - shutdownAt;
       }
-      run.npmPid = readNpmPid(npmMarker);
       resolveRun(run);
     });
   });
@@ -212,27 +158,20 @@ interface SigtermRun {
   exitSignal: NodeJS.Signals | null;
   exitedAfterSignalMs: number | null;
   killedAsHung: boolean;
-  npmPid: number | null;
   stderr: string;
 }
 
 /** Longest the process may live after SIGTERM: the plugin's bound plus slack. */
 const SIGTERM_EXIT_BOUND_MS = 8_000;
-let sigtermNpmPid: number | null = null;
-let validateNpmPid: number | null = null;
-let warmupNpmPid: number | null = null;
-let repeatNpmPid: number | null = null;
-
 function runSigtermHarness(): Promise<SigtermRun> {
   return new Promise<SigtermRun>((resolveRun, rejectRun) => {
-    const { child, npmMarker } = spawnHarness("sigterm");
+    const { child } = spawnHarness("sigterm");
     const run: SigtermRun = {
       events: [],
       exitCode: null,
       exitSignal: null,
       exitedAfterSignalMs: null,
       killedAsHung: false,
-      npmPid: null,
       stderr: "",
     };
     let signalledAt: number | null = null;
@@ -274,8 +213,6 @@ function runSigtermHarness(): Promise<SigtermRun> {
       if (signalledAt !== null && !run.killedAsHung) {
         run.exitedAfterSignalMs = Date.now() - signalledAt;
       }
-      run.npmPid = readNpmPid(npmMarker);
-      sigtermNpmPid = run.npmPid;
       resolveRun(run);
     });
   });
@@ -283,12 +220,7 @@ function runSigtermHarness(): Promise<SigtermRun> {
 
 // Removing the sandboxes can be slow on a loaded machine (the full workspace
 // suite runs packages in parallel), so allow more than the default hook time.
-afterAll(async () => {
-  const run = await runPromise?.catch(() => undefined);
-  // Never leave the stand-in npm behind if a regression orphaned it.
-  for (const pid of [run?.npmPid, sigtermNpmPid, validateNpmPid, warmupNpmPid, repeatNpmPid]) {
-    if (pid && isAlive(pid)) process.kill(pid, "SIGKILL");
-  }
+afterAll(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
 }, 30_000);
 
@@ -300,10 +232,11 @@ const eventsAfterShutdown = (run: HarnessRun) => {
 describe.skipIf(process.platform === "win32")(
   "headless Pi run exits after session_shutdown",
   () => {
-    test("the process exits promptly once session_shutdown returns with an LSP install in flight", async () => {
+    test("the process exits promptly once session_shutdown returns with eager warmup pending", async () => {
       const run = await runHarness();
       const names = run.events.map((event) => event.name);
-      expect(names).toContain("npm-started");
+      expect(names.indexOf("onnx-prepare")).toBeGreaterThan(-1);
+      expect(names.indexOf("shutdown-done")).toBeGreaterThan(names.indexOf("onnx-prepare"));
       expect(names).toContain("shutdown-done");
       if (run.killedAsHung) console.error(`harness stderr tail:\n${run.stderr}`);
       expect(run.killedAsHung).toBe(false);
@@ -317,13 +250,6 @@ describe.skipIf(process.platform === "win32")(
         (event) => event.name === "pool-revived" || event.name === "bridge-spawn",
       );
       expect(late).toEqual([]);
-    }, 70_000);
-
-    test("the in-flight npm install is stopped with the session instead of left running", async () => {
-      const run = await runHarness();
-      expect(run.npmPid).not.toBeNull();
-      expect(run.events.map((event) => event.name)).toContain("npm-stopped");
-      expect(isAlive(run.npmPid ?? -1)).toBe(false);
     }, 70_000);
   },
 );
@@ -339,10 +265,6 @@ describe.skipIf(process.platform === "win32")("SIGTERM ends a Pi host running th
     expect(run.killedAsHung).toBe(false);
     expect({ code: run.exitCode, signal: run.exitSignal }).toEqual({ code: 143, signal: null });
     expect(run.exitedAfterSignalMs ?? Number.POSITIVE_INFINITY).toBeLessThan(SIGTERM_EXIT_BOUND_MS);
-    // The real terminator confirmed the install's exit before the host exited.
-    expect(run.npmPid).not.toBeNull();
-    expect(run.events).toContain("npm-stopped");
-    expect(isAlive(run.npmPid ?? -1)).toBe(false);
   }, 70_000);
 });
 
@@ -350,19 +272,17 @@ interface SubagentRun {
   events: Array<{ name: string; detail: string }>;
   exitCode: number | null;
   killedAsHung: boolean;
-  npmPid: number | null;
   stderr: string;
 }
 
 function runSubagentHarness(): Promise<SubagentRun> {
   return new Promise<SubagentRun>((resolveRun, rejectRun) => {
-    const { child, npmMarker } = spawnHarness("subagent");
+    const { child } = spawnHarness("subagent");
     const run: SubagentRun = {
       events: [],
       exitCode: null,
       killedAsHung: false,
       npmPid: null,
-      stderr: "",
     };
     let stdoutBuf = "";
     child.stdout.on("data", (chunk) => {
@@ -387,8 +307,6 @@ function runSubagentHarness(): Promise<SubagentRun> {
     child.on("exit", (code) => {
       clearTimeout(overallTimer);
       run.exitCode = code;
-      run.npmPid = readNpmPid(npmMarker);
-      sigtermNpmPid ??= run.npmPid;
       resolveRun(run);
     });
   });
@@ -407,15 +325,13 @@ const eventsBefore = (run: SubagentRun, marker: string) => {
 describe.skipIf(process.platform === "win32")(
   "pi-magic-context subagent (MAGIC_CONTEXT_PI_SUBAGENT=1)",
   () => {
-    test("startup runs no warmup, no ONNX Runtime preparation and no LSP install", async () => {
+    test("startup runs no warmup or ONNX Runtime preparation", async () => {
       const run = await subagentRun();
       if (run.killedAsHung || run.exitCode !== 0) console.error(`harness stderr:\n${run.stderr}`);
       expect(run.events.map((event) => event.name)).toContain("startup-quiet");
       const startup = eventsBefore(run, "startup-quiet").map((event) => event.name);
       expect(startup).not.toContain("bridge-spawn");
       expect(startup).not.toContain("onnx-prepare");
-      expect(startup).toContain("npm-never-started");
-      expect(run.npmPid).toBeNull();
     }, 60_000);
 
     test("an AFT tool call still reaches a lazily spawned bridge", async () => {
@@ -444,7 +360,6 @@ interface ValidateRun {
   exitCode: number | null;
   exitedAfterValidateMs: number | null;
   killedAsHung: boolean;
-  npmPid: number | null;
   stderr: string;
 }
 
@@ -458,13 +373,12 @@ function runValidateHarness(
   mode: "plugin-validate" | "session-warmup" | "session-repeat" = "plugin-validate",
 ): Promise<ValidateRun> {
   return new Promise<ValidateRun>((resolveRun, rejectRun) => {
-    const { child, npmMarker } = spawnHarness(mode);
+    const { child } = spawnHarness(mode);
     const run: ValidateRun = {
       events: [],
       exitCode: null,
       exitedAfterValidateMs: null,
       killedAsHung: false,
-      npmPid: null,
       stderr: "",
     };
     let validatedAt: number | null = null;
@@ -504,10 +418,6 @@ function runValidateHarness(
       if (validatedAt !== null && !run.killedAsHung) {
         run.exitedAfterValidateMs = Date.now() - validatedAt;
       }
-      run.npmPid = readNpmPid(npmMarker);
-      if (mode === "plugin-validate") validateNpmPid = run.npmPid;
-      else if (mode === "session-repeat") repeatNpmPid = run.npmPid;
-      else warmupNpmPid = run.npmPid;
       resolveRun(run);
     });
   });
@@ -531,12 +441,11 @@ describe.skipIf(process.platform === "win32")(
       expect(run.exitedAfterValidateMs ?? Number.POSITIVE_INFINITY).toBeLessThan(EXIT_BOUND_MS);
     }, 60_000);
 
-    test("no bridge, ONNX Runtime preparation or LSP install starts without a session", async () => {
+    test("no bridge or ONNX Runtime preparation starts without a session", async () => {
       const run = await validateRun();
       const names = run.events.map((event) => event.name);
       expect(names).not.toContain("bridge-spawn");
       expect(names).not.toContain("onnx-prepare");
-      expect(run.npmPid).toBeNull();
     }, 60_000);
   },
 );
@@ -555,6 +464,13 @@ describe.skipIf(process.platform === "win32")("a real session still warms its br
     expect(sessionStarted).toBeGreaterThan(names.indexOf("plugin-ready"));
     expect(warmupSpawn).toBeGreaterThan(sessionStarted);
     expect(names).not.toContain("bridge-tool-call");
+    const overrides = run.events.find((event) => event.name === "configure-override-keys");
+    expect(overrides).toBeDefined();
+    const keys = JSON.parse(overrides?.detail ?? "[]") as string[];
+    expect(keys).toContain("config");
+    for (const key of ["lsp_paths_extra", "lsp_auto_install_binaries", "lsp_inflight_installs"]) {
+      expect(keys).not.toContain(key);
+    }
     expect(run.killedAsHung).toBe(false);
     expect(run.exitCode).toBe(0);
   }, 60_000);
@@ -587,7 +503,6 @@ describe.skipIf(process.platform === "win32")("approved session UI binding", () 
     mode:
       | "notification-upgrade"
       | "notification-headless"
-      | "notification-summary"
       | "notification-retry"
       | "notification-log-retry",
   ) {
@@ -641,7 +556,7 @@ describe.skipIf(process.platform === "win32")("approved session UI binding", () 
   );
 
   test(
-    "pending announcements and install summaries retry once on a later UI context",
+    "pending announcements retry once on a later UI context",
     async () => {
       const run = await notifications("notification-retry");
       expect(run.code).toBe(0);
@@ -652,60 +567,7 @@ describe.skipIf(process.platform === "win32")("approved session UI binding", () 
         .map((line) => JSON.parse(line.slice("EVENT ui-toast ".length)));
       expect(toasts.map((toast) => [toast.sessionId, toast.type])).toEqual([
         ["retry-session", "info"],
-        ["retry-session", "warning"],
       ]);
-      expect(toasts[1].message).toContain("fixture install failed");
-      expect(toasts[1].message).not.toContain("routine-server");
-    },
-    SUBPROCESS_TEST_MS,
-  );
-
-  test(
-    "install completion notifies the active session UI rather than the factory API",
-    async () => {
-      const run = await notifications("notification-summary");
-      expect(run.code).toBe(0);
-      const toasts = run.stdout
-        .split("\n")
-        .filter((line) => line.startsWith("EVENT ui-toast "))
-        .map(
-          (line) =>
-            JSON.parse(line.slice("EVENT ui-toast ".length)) as {
-              sessionId: string;
-              message: string;
-              type: string;
-            },
-        );
-      const warnings = toasts.filter((toast) => toast.type === "warning");
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]?.sessionId).toBe("harness-session");
-      expect(warnings[0]?.message).toContain("fixture install failed");
-      expect(warnings[0]?.message).not.toContain("routine-server");
-    },
-    SUBPROCESS_TEST_MS,
-  );
-
-  test(
-    "headless install-summary retries log once and deliver once when UI becomes available",
-    async () => {
-      const run = await notifications("notification-log-retry");
-      expect(run.code).toBe(0);
-      expect(run.stdout).toContain("EVENT headless-turns-done");
-      expect(run.stdout).toContain("EVENT ui-turns-done");
-      expect(run.stdout.split("EVENT headless-turns-done")[0]).not.toContain("EVENT ui-toast ");
-      const summaryLogs = run.stderr.match(
-        /\] WARN \[aft-pi\] \[lsp\] skipped or failed to install \d+ server\(s\):/g,
-      );
-      expect(summaryLogs).toHaveLength(1);
-      const warnings = run.stdout
-        .split("\n")
-        .filter((line) => line.startsWith("EVENT ui-toast "))
-        .map((line) => JSON.parse(line.slice("EVENT ui-toast ".length)))
-        .filter((toast) => toast.type === "warning");
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]?.sessionId).toBe("retry-session");
-      expect(warnings[0]?.message).toContain("fixture install failed");
-      expect(warnings[0]?.message).not.toContain("routine-server");
     },
     SUBPROCESS_TEST_MS,
   );

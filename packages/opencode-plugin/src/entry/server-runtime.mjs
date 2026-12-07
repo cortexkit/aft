@@ -86,7 +86,7 @@ async function bootLocation(context, location, dependencies) {
 
   const pluginVersion = dependencies.resolveVersion();
   const environment = await prepareBridgeEnvironment(
-    { configRoot: directory, lspDirectory: directory, config, pluginVersion, notify },
+    { configRoot: directory, config, pluginVersion, notify },
     dependencies,
   );
   let liveConfig = config;

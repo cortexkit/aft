@@ -55,6 +55,7 @@ pub fn resolve_server_binary(
     server: &ServerDef,
     workspace_root: Option<&Path>,
     config: &Config,
+    folders: &[PathBuf],
 ) -> Option<PathBuf> {
     if server.kind == ServerKind::Oxlint && server.binary == "oxlint" {
         // Older npm releases ship a standalone server, including versions before
@@ -108,15 +109,12 @@ pub fn resolve_server_binary(
         config.project_root.as_deref()
     };
     if server.kind == ServerKind::Dockerfile && server.binary == "docker-langserver" {
-        if let Some(preferred) = resolve_lsp_binary(
-            "docker-language-server",
-            project_root,
-            &config.lsp_paths_extra,
-        ) {
+        if let Some(preferred) = resolve_lsp_binary("docker-language-server", project_root, folders)
+        {
             return Some(preferred);
         }
     }
-    resolve_lsp_binary(&server.binary, project_root, &config.lsp_paths_extra)
+    resolve_lsp_binary(&server.binary, project_root, folders)
 }
 
 /// Find `binary` in the nearest `node_modules/.bin` from `workspace_root` up
@@ -1866,10 +1864,18 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary,
-        resolve_server_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
+        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary, servers_for_file,
+        ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
+
+    fn resolve_server_binary(
+        server: &ServerDef,
+        workspace_root: Option<&Path>,
+        config: &Config,
+    ) -> Option<PathBuf> {
+        super::resolve_server_binary(server, workspace_root, config, &[])
+    }
 
     /// `servers_for_file` runs for every file an LSP path looks at; it must
     /// not rebuild every built-in definition each time.
@@ -3456,7 +3462,6 @@ mod tests {
         touch_exe(&cache.join("pyright-langserver"));
         let config = Config {
             project_root: Some(repository.to_path_buf()),
-            lsp_paths_extra: vec![cache],
             ..Config::default()
         };
         let server = builtin_servers()
@@ -3464,7 +3469,7 @@ mod tests {
             .find(|server| server.kind == ServerKind::Python)
             .unwrap();
 
-        let resolved = resolve_server_binary(&server, Some(&backend), &config);
+        let resolved = super::resolve_server_binary(&server, Some(&backend), &config, &[cache]);
 
         assert_eq!(
             resolved.as_deref(),
