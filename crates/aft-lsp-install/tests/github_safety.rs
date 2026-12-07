@@ -407,6 +407,42 @@ async fn serve_tar(fixture: &mut Fixture, body: Vec<u8>) {
     fixture.next("/download").await.respond(Reply::ok(body));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn retries_after_an_abandoned_partial_download() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let archive = cache.archive();
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, b"partial download").unwrap();
+
+    let lock = InstallLock::try_acquire(&cache.paths, REPO, now())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        finish(start(&fixture, &cache, Some("v1"))).await.unwrap(),
+        GithubOutcome::Busy
+    ));
+    assert_eq!(fs::read(&archive).unwrap(), b"partial download");
+    fixture.assert_no_request();
+    drop(lock);
+
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n";
+    let attempt = start(&fixture, &cache, Some("v1"));
+    serve_tar(
+        &mut fixture,
+        tar_gz(&[("texlab", tar::EntryType::Regular, "", script)]),
+    )
+    .await;
+    let result = finish(attempt).await.unwrap();
+    let GithubOutcome::Installed { install, .. } = result else {
+        panic!("expected a successful retry, got {result:?}");
+    };
+    assert_eq!(fs::read(install.folder.join("texlab")).unwrap(), script);
+    assert!(!cache.paths.github("texlab").join(FAILED_FILE).exists());
+    cache.assert_clean();
+}
+
 #[tokio::test]
 async fn extraction_refuses_traversal_outside_hardlinks_and_all_symlinks() {
     let mut fixture = Fixture::new().await;
