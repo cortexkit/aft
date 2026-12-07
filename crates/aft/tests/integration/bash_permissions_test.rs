@@ -6,8 +6,8 @@ use tempfile::TempDir;
 fn spawn_bash_fixture() -> AftProcess {
     #[cfg(windows)]
     {
-        // These cases assert Bash grammar and path handling. Windows otherwise
-        // prefers PowerShell, whose lines have no Bash permission patterns.
+        // These cases assert Bash grammar and path handling. Pin Git Bash so
+        // a different $SHELL on the test host cannot change the grammar.
         let output = std::process::Command::new("git")
             .arg("--exec-path")
             .output()

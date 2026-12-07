@@ -16943,7 +16943,7 @@ mod tests {
     #[cfg(unix)]
     const QUICK_SUCCESS_COMMAND: &str = "true";
     #[cfg(windows)]
-    const QUICK_SUCCESS_COMMAND: &str = "cmd /c exit 0";
+    const QUICK_SUCCESS_COMMAND: &str = "exit 0";
 
     #[cfg(unix)]
     #[test]
@@ -16985,7 +16985,7 @@ mod tests {
 
     /// Upper bound for "a trivial child terminates". This asserts liveness, not
     /// speed: under a parallel libtest run on a contended Windows CI runner a
-    /// `cmd /c exit 0` spawn has taken longer than the 5s these tests once
+    /// trivial shell spawn has taken longer than the 5s these tests once
     /// allowed, and the scheduler's delay is not the product's.
     const CHILD_EXIT_LIVENESS_BOUND: Duration = Duration::from_secs(30);
 
@@ -22344,11 +22344,7 @@ mod tests {
         let registry = BgTaskRegistry::default();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
-        } else {
-            "sleep 30"
-        };
+        let command = "sleep 30";
         let task_id = registry
             .spawn_pty(
                 SpawnPlan::Unsandboxed,
@@ -25674,7 +25670,7 @@ mod tests {
             || {
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
-                    "cmd /d /c set",
+                    "printenv",
                     request_environment(),
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
@@ -25698,7 +25694,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_zero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 0");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 0");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25709,7 +25705,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_nonzero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 42");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 42");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25786,7 +25782,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_captures_stdout_to_disk() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c echo hello");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("echo hello");
         let task = registry.task_for_session(&task_id, "session").unwrap();
         let stdout_path = task.paths.stdout.clone();
         let exit_path = task.paths.exit.clone();
@@ -25799,10 +25795,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_spawn_uses_pwsh_when_available() {
-        // Without $SHELL set, $SHELL probe yields None and pwsh wins.
-        // (We intentionally pass None for shell_env to keep this test
-        // independent of the runner's actual env.)
+    fn windows_prefers_pwsh_when_no_posix_shell_is_available() {
+        // Simulate a host that has both PowerShell versions but no POSIX shell.
         let candidates = crate::windows_shell::shell_candidates_with(
             |binary| match binary {
                 "pwsh.exe" => Some(std::path::PathBuf::from(r"C:\pwsh\pwsh.exe")),

@@ -1,19 +1,5 @@
-//! Windows-specific bash behavior. These tests run as part of the standard
-//! `cargo test` suite, but their bodies are gated to `#[cfg(target_os = "windows")]`
-//! so they only execute on Windows builders. On Unix builders they compile to
-//! empty test bodies and pass trivially.
-//!
-//! Why this file exists separately from `bash_test.rs`:
-//!   - The Windows shell is `powershell.exe`, not `/bin/sh`. Process spawn
-//!     overhead is materially higher (typically 200-2000ms cold, vs <50ms on
-//!     Unix). Issue #26 reported bash timing out at 65s; the bridge transport
-//!     timeout is `max(30s, requested+5s)`, which leaves only 5s of headroom
-//!     for spawn + initial read on top of the requested timeout.
-//!   - PowerShell quoting differs from sh; verify our shell_command() shape
-//!     handles common command syntax without escaping bugs.
-//!   - The blocked_env_var() check uses case-insensitive comparison ONLY on
-//!     Windows (per #[cfg(windows)] in commands/bash.rs:183) — this test
-//!     locks that contract in.
+//! Native Windows coverage for bash shell selection, spawn and transport
+//! latency, wrapper paths, and case-insensitive environment filtering.
 
 #![allow(unused_imports)]
 
@@ -33,7 +19,7 @@ fn windows_bash_echo_completes_quickly() {
 
     let started = Instant::now();
     let frames = aft.send_until(
-        r#"{"id":"win-bash-1","method":"bash","params":{"command":"Write-Output hello"}}"#,
+        r#"{"id":"win-bash-1","method":"bash","params":{"command":"echo hello"}}"#,
         |value| value["id"] == "win-bash-1",
     );
     let elapsed = started.elapsed();
@@ -43,6 +29,7 @@ fn windows_bash_echo_completes_quickly() {
         .find(|frame| frame["id"] == "win-bash-1")
         .expect("expected response for win-bash-1");
     assert_eq!(response["success"], true, "bash command should succeed");
+    assert_eq!(response["exit_code"], 0, "{response}");
 
     // Be generous — Windows runners (esp. GH Actions) can be slow under load.
     // The point isn't to assert a specific upper bound; it's to catch a
@@ -54,17 +41,14 @@ fn windows_bash_echo_completes_quickly() {
     );
 }
 
-/// PowerShell + cmd-style command separators should both work. The shell
-/// command wrapper uses `-Command` which expects PowerShell syntax; this
-/// guards against accidentally switching to `cmd.exe /c` and breaking
-/// existing user invocations.
+/// With Git for Windows installed, Bash syntax must work without setting $SHELL.
 #[test]
 #[cfg(target_os = "windows")]
-fn windows_bash_handles_powershell_pipe() {
-    let mut aft = AftProcess::spawn();
+fn windows_bash_prefers_git_bash_for_posix_pipe() {
+    let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
 
     let frames = aft.send_until(
-        r#"{"id":"win-pipe","method":"bash","params":{"command":"Write-Output hello | Select-String hello"}}"#,
+        r#"{"id":"win-pipe","method":"bash","params":{"command":"printf '%s\\n' hello | grep -Fx hello"}}"#,
         |value| value["id"] == "win-pipe",
     );
 
@@ -72,11 +56,12 @@ fn windows_bash_handles_powershell_pipe() {
         .iter()
         .find(|frame| frame["id"] == "win-pipe")
         .expect("expected response for win-pipe");
-    assert_eq!(response["success"], true);
-    let output = response["data"]["output"].as_str().unwrap_or_default();
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["exit_code"], 0, "{response}");
+    let output = response["output"].as_str().unwrap_or_default();
     assert!(
-        output.contains("hello"),
-        "expected pipe output to contain 'hello', got: {output}"
+        output.lines().any(|line| line == "hello"),
+        "expected a pipe output line of 'hello', got: {output}"
     );
 }
 
@@ -103,7 +88,7 @@ fn windows_bash_30s_sleep_completes_under_transport_budget() {
 
     let started = Instant::now();
     let frames = aft.send_until(
-        r#"{"id":"win-sleep-30","method":"bash","params":{"command":"Start-Sleep -Seconds 30; Write-Output done","timeout":60000}}"#,
+        r#"{"id":"win-sleep-30","method":"bash","params":{"command":"Start-Sleep -Seconds 30; Write-Output done","shell":"powershell","timeout":60000}}"#,
         |value| value["id"] == "win-sleep-30",
     );
     let elapsed = started.elapsed();
@@ -144,7 +129,7 @@ fn windows_bash_blocks_path_env_case_insensitively() {
     // the canonical blocklist entry is `PATH`. Sending it should produce a
     // permission/error response, not let the user override PATH silently.
     let frames = aft.send_until(
-        r#"{"id":"win-env-block","method":"bash","params":{"command":"Write-Output ok","env":{"path":"C:\\evil"}}}"#,
+        r#"{"id":"win-env-block","method":"bash","params":{"command":"echo ok","env":{"path":"C:\\evil"}}}"#,
         |value| value["id"] == "win-env-block",
     );
 
@@ -175,7 +160,7 @@ fn windows_bash_blocks_path_env_case_insensitively() {
 
 #[test]
 #[cfg(target_os = "windows")]
-fn windows_cmd_background_wrapper_allows_bang_in_path() {
+fn windows_bash_background_wrapper_allows_bang_in_path() {
     let parent = tempfile::tempdir().unwrap();
     let project = parent.path().join("project!bang");
     std::fs::create_dir_all(&project).unwrap();
@@ -202,7 +187,7 @@ fn windows_cmd_background_wrapper_allows_bang_in_path() {
         &json!({
             "id":"spawn-win-bang",
             "command":"bash",
-            "params":{"command":"cmd /D /C exit /B 0","background":true}
+            "params":{"command":"exit 0","background":true}
         })
         .to_string(),
     );

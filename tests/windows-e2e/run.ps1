@@ -693,7 +693,7 @@ function Invoke-AftNdjsonScenario {
             id = "bg-spawn"
             command = "bash"
             params = @{
-                command = "cmd /c echo hello-bg"
+                command = "echo hello-bg"
                 background = $true
             }
         } | ConvertTo-Json -Compress -Depth 5
@@ -1297,28 +1297,27 @@ Check "background bash direct aft binary completes" {
 # cmd happened to be the chosen shell (issue #27 SKUs), we'd see exit
 # 0 in the marker even though the user command exited 42.
 #
-# On dev machines with PowerShell, the wrapper is PowerShell rather than
-# cmd, so this scenario validates the PowerShell wrapper exit-code path
-# too. Both paths must report exit 42 for "completed: false / failed".
+# This scenario checks whichever shell the Windows resolver selects. The
+# next scenario isolates the cmd-only discovery path.
 # ---------------------------------------------------------------------------
 
 Write-Host ""
 Write-Host "-- Scenario 2d: Background bash exit-code correctness (P2-2) --"
 Write-Host ""
 
-Check "bg bash records non-zero exit code (cmd /c exit 42)" {
+Check "bg bash records non-zero exit code (exit 42)" {
     Invoke-AftBgBashScenario `
         -ProjectDir $ProjectDir `
-        -Command "cmd /c exit 42" `
+        -Command "exit 42" `
         -ExpectedExitCode 42 `
         -WaitSeconds 10 | Out-Null
     return $true
 }
 
-Check "bg bash records zero exit code (cmd /c exit 0)" {
+Check "bg bash records zero exit code (exit 0)" {
     Invoke-AftBgBashScenario `
         -ProjectDir $ProjectDir `
-        -Command "cmd /c exit 0" `
+        -Command "exit 0" `
         -ExpectedExitCode 0 `
         -WaitSeconds 10 | Out-Null
     return $true
@@ -1327,12 +1326,8 @@ Check "bg bash records zero exit code (cmd /c exit 0)" {
 # ---------------------------------------------------------------------------
 # Scenario 2e: Background bash forced cmd.exe fallback (v0.19.4 P2-1)
 #
-# Issue #27: stripped Windows SKUs (IoT LTSC), restricted PATH, ASR rules,
-# and AppLocker policies can make pwsh.exe / powershell.exe unavailable
-# at runtime even when which::which() believed they were on PATH. Before
-# v0.19.4, bg-bash had no runtime fallback — it would fail outright.
-# After v0.19.4, the spawn loop walks pwsh -> powershell -> cmd and
-# retries on NotFound.
+# Issue #27: some Windows SKUs and restricted PATHs lack PowerShell. When
+# discovery also finds no POSIX shell, cmd.exe is the shell of last resort.
 #
 # We can't actually delete PowerShell from the test VM (it would break
 # other test infrastructure), but we CAN simulate the SKU-stripped case
@@ -1388,7 +1383,7 @@ foreach ($dir in $PathEntries) {
 if (-not $CmdResolved) {
     Write-Skip "cmd.exe not reachable via filtered PATH; harness misconfigured (skipping forced-fallback scenario)"
 } else {
-    Check "bg bash succeeds when PATH excludes pwsh / powershell" {
+    Check "bg bash succeeds when discovery finds only cmd.exe" {
         # ExtraEnv overrides PATH for the spawned aft process only. Aft's
         # which::which() probe will not find PowerShell, leaving Cmd as the
         # sole candidate. The wrapper script uses cmd semantics and the new
@@ -1398,7 +1393,7 @@ if (-not $CmdResolved) {
             -Command "cmd /c echo cmd-fallback-ok" `
             -ExpectedExitCode 0 `
             -WaitSeconds 10 `
-            -ExtraEnv @{ PATH = $NoShellPath } | Out-Null
+            -ExtraEnv @{ PATH = $NoShellPath; SHELL = 'cmd.exe' } | Out-Null
         return $true
     }
 
@@ -1411,7 +1406,7 @@ if (-not $CmdResolved) {
             -Command "cmd /c exit 42" `
             -ExpectedExitCode 42 `
             -WaitSeconds 10 `
-            -ExtraEnv @{ PATH = $NoShellPath } | Out-Null
+            -ExtraEnv @{ PATH = $NoShellPath; SHELL = 'cmd.exe' } | Out-Null
         return $true
     }
 }

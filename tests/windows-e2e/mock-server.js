@@ -121,39 +121,23 @@ async function main() {
     // max(30s, 65s+5s) = 70s — exactly the issue #26 boundary.
     // -------------------------------------------------------------------
 
-    // Important: AFT bash on Windows runs via PowerShell, NOT cmd.exe (the
-    // earlier mental model was wrong). PowerShell does NOT search the
-    // current directory for executables by default (security feature), so
-    // `bash-timing-test.cmd` resolves to nothing and exits 1 without
-    // running. We bypass that by issuing a self-contained PowerShell
-    // pipeline that:
-    //   1. writes the START timestamp
-    //   2. sleeps 60 seconds via `Start-Sleep`
-    //   3. writes the END timestamp
-    //
-    // This is identical in semantic to bash-timing-test.cmd from the
-    // run.ps1 setup, but executable directly without depending on the
-    // PowerShell PATH/cwd-search rules. The .cmd file is no longer used
-    // (we keep it created so a future cmd.exe-based AFT shell can use
-    // it without changing the harness).
-    //
-    // The single-line semicolon-separated form keeps everything in ONE
-    // PowerShell process, so the START / sleep / END are atomic from
-    // the harness's perspective — no race between the .cmd interpreter
-    // and the shell.
+    // Run the timestamp fixture in a single explicit PowerShell child. Git
+    // Bash passes the quoted script without expanding its PowerShell variables.
     mock.onTurn(0, /bash-timing-test/, {
         toolCalls: [
             {
                 name: "bash",
                 arguments: JSON.stringify({
                     command:
+                        "powershell.exe -NoProfile -NonInteractive -Command '" +
                         '$marker = Join-Path $env:TEMP "bash-timing-marker.txt"; ' +
                         '[DateTime]::UtcNow.ToString("o") | Set-Content $marker; ' +
                         '"START" | Add-Content $marker; ' +
                         "Start-Sleep -Seconds 60; " +
                         '"END" | Add-Content $marker; ' +
                         '[DateTime]::UtcNow.ToString("o") | Add-Content $marker; ' +
-                        'Write-Output "bash-timing-test done"',
+                        'Write-Output "bash-timing-test done"' +
+                        "'",
                     // 75s timeout (was 65s — too tight): PowerShell 5.1
                     // cold-start under detached spawn can take 5-7s before
                     // Start-Sleep begins. With a 60s sleep, that pushes the

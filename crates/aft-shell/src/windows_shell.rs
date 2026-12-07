@@ -1,23 +1,18 @@
 //! Shared Windows shell selection for foreground and background bash commands.
 //!
-//! Mirrors OpenCode's resolver:
-//!   1. `$SHELL` env var (typically points at git-bash on Windows dev setups).
-//!   2. `pwsh.exe` (PowerShell 7+).
-//!   3. `powershell.exe` (Windows PowerShell 5.1).
-//!   4. Git-for-Windows `bash.exe` discovered next to `git` on PATH (catches
-//!      users who installed Git for Windows but never set `$SHELL`).
+//! Prefer a POSIX shell so bash syntax is interpreted as bash:
+//!   1. `$SHELL`, if it resolves to a recognized POSIX shell.
+//!   2. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
+//!   3. `pwsh.exe` (PowerShell 7+).
+//!   4. `powershell.exe` (Windows PowerShell 5.1).
 //!   5. `cmd.exe` (universal floor — always reachable on every Windows SKU).
 //!
 //! POSIX shells (bash, sh, zsh, ksh, dash) are invoked as `<shell> -c <cmd>`
 //! the same way Unix does. PowerShell variants take their `-Command` shape;
 //! cmd.exe takes `/D /C`.
 //!
-//! Compiled on all platforms so the cross-platform retry-decision unit
-//! tests in `commands::bash::try_spawn_with_fallback` (test-only — see the
-//! Windows foreground bash path in `crate::commands::bash`) can run on
-//! macOS/Linux dev machines. The production Windows background spawn path
-//! at `bash_background::registry::detached_shell_command_for` is the live
-//! caller.
+//! Compiled on all platforms so shell selection and retry decisions can be
+//! tested without launching a Windows process.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -357,10 +352,10 @@ pub(crate) fn bash_tool_candidates_with(
 /// in priority order. Always non-empty on Windows because cmd.exe is the
 /// floor. Order:
 ///
-///   1. `$SHELL` env var (typically points at git-bash on Windows dev setups).
-///   2. `pwsh.exe`.
-///   3. `powershell.exe`.
-///   4. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
+///   1. `$SHELL`, if it resolves to a recognized POSIX shell.
+///   2. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
+///   3. `pwsh.exe`.
+///   4. `powershell.exe`.
 ///   5. `cmd.exe`.
 ///
 /// Cached after the first resolution so scanning and launching see the same
@@ -405,33 +400,27 @@ where
         }
     }
 
-    // 2-3. PowerShell variants.
-    if which_for("pwsh.exe").is_some() {
-        crate::slog_info!(
-            "bash candidate: pwsh.exe (PowerShell 7+; supports && pipeline operator)"
-        );
-        candidates.push(WindowsShell::Pwsh);
-    }
-    if which_for("powershell.exe").is_some() {
-        crate::slog_info!("bash candidate: powershell.exe (Windows PowerShell 5.1; && in pipelines unsupported, will surface as parse error)");
-        candidates.push(WindowsShell::Powershell);
-    }
-
-    // 4. Git for Windows auto-detect — find bash.exe next to git on PATH.
-    //    Catches the common case of "user installed Git for Windows but
-    //    didn't set $SHELL". Skipped when $SHELL already produced a POSIX
-    //    candidate (no point adding the same git-bash twice).
-    let already_posix = candidates
-        .iter()
-        .any(|c| matches!(c, WindowsShell::Posix(_)));
-    if !already_posix {
+    // 2. Look for Git Bash when $SHELL did not resolve to a POSIX shell.
+    if candidates.is_empty() {
         if let Some(git_bash) = locate_git_bash(&which_for) {
             crate::slog_info!(
-                "bash candidate: git-bash auto-detected at {} (POSIX, invoked as -c)",
+                "bash candidate: auto-detected Git Bash at {} (POSIX, invoked as -c)",
                 git_bash.display()
             );
             candidates.push(WindowsShell::Posix(git_bash));
         }
+    }
+
+    // 3-4. PowerShell variants.
+    if which_for("pwsh.exe").is_some() {
+        crate::slog_info!("bash candidate after POSIX shells: pwsh.exe (PowerShell 7+)");
+        candidates.push(WindowsShell::Pwsh);
+    }
+    if which_for("powershell.exe").is_some() {
+        crate::slog_info!(
+            "bash candidate after POSIX shells: powershell.exe (Windows PowerShell 5.1)"
+        );
+        candidates.push(WindowsShell::Powershell);
     }
 
     // 5. cmd.exe is always added as the floor, regardless of PATH probe
@@ -487,8 +476,7 @@ where
 
     if !is_posix_shell_name(&candidate) {
         crate::slog_info!(
-            "$SHELL points at {} which isn't a recognized POSIX shell; \
-         falling back to PowerShell/cmd resolution.",
+            "Ignoring $SHELL at {}: not a recognized POSIX shell. Checking for Git Bash next.",
             candidate.display()
         );
         return None;
@@ -1624,7 +1612,7 @@ mod tests {
     #[test]
     fn user_shell_pointing_at_non_posix_binary_is_ignored() {
         // SHELL=C:\Windows\System32\cmd.exe — not in POSIX_NAMES, so
-        // we should fall back to PowerShell/cmd resolution.
+        // we should continue to Git Bash and the remaining candidates.
         let tmp = tempfile::tempdir().expect("tempdir");
         let cmd = tmp.path().join("cmd.exe");
         std::fs::write(&cmd, b"").unwrap();
@@ -1716,64 +1704,57 @@ mod tests {
         assert_eq!(candidates, vec![WindowsShell::Cmd]);
     }
 
-    // ---------------------------------------------------------------
-    // git-bash auto-detect: when $SHELL is unset but the user installed
-    // Git for Windows, we should still pick up the bundled bash.exe.
-    // ---------------------------------------------------------------
+    fn fake_git_for_windows(root: &Path) -> (PathBuf, PathBuf) {
+        // Mirror the Git for Windows layout: <root>/cmd/git.exe and
+        // <root>/bin/bash.exe.
+        std::fs::create_dir_all(root.join("cmd")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let git = root.join("cmd/git.exe");
+        std::fs::write(&git, b"git").unwrap();
+        let bash = root.join("bin/bash.exe");
+        std::fs::write(&bash, b"shebang").unwrap();
+        (git, bash)
+    }
 
     #[test]
     fn git_bash_auto_detect_when_shell_unset() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        // Mirror the Git for Windows layout: <root>/cmd/git.exe and
-        // <root>/bin/bash.exe.
-        std::fs::create_dir_all(tmp.path().join("cmd")).unwrap();
-        std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
-        let git = tmp.path().join("cmd").join("git.exe");
-        std::fs::write(&git, b"git").unwrap();
-        let bash = tmp.path().join("bin").join("bash.exe");
-        std::fs::write(&bash, b"shebang").unwrap();
-
-        let which = |query: &str| -> Option<PathBuf> {
-            match query {
+        let tmp = tempfile::tempdir().unwrap();
+        let (git, bash) = fake_git_for_windows(tmp.path());
+        let candidates = shell_candidates_with(
+            |query| match query {
                 "git.exe" | "git" => Some(git.clone()),
+                "pwsh.exe" | "powershell.exe" => Some(tmp.path().join(query)),
                 _ => None,
-            }
-        };
-        let candidates = shell_candidates_with(which, || None);
-
-        // First candidate is the auto-detected git-bash.
-        assert!(matches!(&candidates[0], WindowsShell::Posix(p) if p == &bash));
-        // cmd.exe is still the floor.
-        assert_eq!(*candidates.last().unwrap(), WindowsShell::Cmd);
+            },
+            || None,
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                WindowsShell::Posix(bash),
+                WindowsShell::Pwsh,
+                WindowsShell::Powershell,
+                WindowsShell::Cmd,
+            ]
+        );
     }
 
     #[test]
     fn git_bash_skipped_when_user_shell_already_posix() {
-        // $SHELL points at git-bash → no need to auto-detect a second
-        // POSIX candidate. The candidate list should not contain two
-        // Posix entries.
         let tmp = tempfile::tempdir().expect("tempdir");
-        let bash = tmp.path().join("bash.exe");
-        std::fs::write(&bash, b"shebang").unwrap();
+        let (git, bash) = fake_git_for_windows(tmp.path());
 
         let candidates = shell_candidates_with(
-            // git is reachable, but git-bash should NOT be added because
-            // we already have a Posix from $SHELL.
             |query: &str| match query {
-                "git.exe" | "git" => Some(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")),
+                "git.exe" | "git" => Some(git.clone()),
                 _ => None,
             },
             || Some(bash.clone()),
         );
 
-        let posix_count = candidates
-            .iter()
-            .filter(|c| matches!(c, WindowsShell::Posix(_)))
-            .count();
         assert_eq!(
-            posix_count, 1,
-            "exactly one Posix candidate when $SHELL is already set: got {:?}",
-            candidates
+            candidates,
+            vec![WindowsShell::Posix(bash), WindowsShell::Cmd]
         );
     }
 
