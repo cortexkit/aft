@@ -1,3 +1,10 @@
+fn fleet_consumer_env() -> Vec<EnvVarGuard> {
+    vec![
+        set_test_env("SUBC_MODULE_ID", "aft"),
+        set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
+    ]
+}
+
 fn run_status_consumer_bridge_test<F, Fut>(name: &'static str, driver: F)
 where
     F: FnOnce(FakeDaemonInput) -> Fut + Send + 'static,
@@ -8,12 +15,7 @@ where
     run_subc_bridge_test_inner(
         name,
         Duration::from_secs(30),
-        || {
-            vec![
-                set_test_env("SUBC_MODULE_ID", "aft"),
-                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
-            ]
-        },
+        fleet_consumer_env,
         driver,
         |_, _, _| {},
         true,
