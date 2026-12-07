@@ -1,13 +1,13 @@
 # Agent Foundational Toolkit
 
-Agent Foundational Toolkit (AFT) is the CortexKit module that gives agents fast code search, structure-aware reading and editing, code health checks, shell tools and undo backups. `ck setup` installs it, and agents running under CortexKit receive its tools without a separate plugin. You control AFT on CortexKit's Settings page or in its JSONC settings files, and check whether it is running and healthy with `ck health aft`.
+Agent Foundational Toolkit (AFT) is the CortexKit module that gives agents fast code search, structure-aware reading and editing, code health checks, shell tools and undo backups. `ck setup` installs it, and agents running under CortexKit receive its tools without a separate plugin. You control AFT on CortexKit's Settings page or in its JSONC (JSON with comments) settings files. Run `ck health aft` to check whether it is running and healthy.
 
 ## What it does
 
 AFT gives an agent a practical programming environment instead of making it read whole files and parse noisy command output:
 
 - **Understand code:** outline files and directories, inspect one symbol, search by words or meaning, follow calls and data flow, and inspect errors, unused code, duplicates and dependency cycles.
-- **Change code:** read and write files, replace text or named symbols, apply multi-file patches, organize imports, and make structural syntax-tree edits. AFT can format and validate changes and keeps undo history.
+- **Change code:** read and write files, replace text or named symbols, apply multi-file patches, and make structural syntax-tree edits. AFT can format and validate changes and keeps undo history.
 - **Run commands:** run foreground, background and interactive terminal commands, compress command output, and inspect, wait for or stop tasks.
 - **Work with GitHub:** when enabled, read issue and pull-request discussions and post or edit conversation comments.
 - **Recover:** use per-file undo history and named checkpoints, and restore earlier file contents without depending on the agent's chat history.
@@ -34,7 +34,7 @@ Once the module is installed, ask for the outcome in ordinary language. For exam
 
 ### Change settings
 
-Use CortexKit's Settings page, or edit JSONC directly. Comments are allowed.
+Use CortexKit's Settings page, or edit the JSONC files directly:
 
 - User settings: `~/.config/cortexkit/aft.jsonc`
 - Project settings: `<project>/.cortexkit/aft.jsonc`
@@ -72,25 +72,26 @@ With CortexKit, run `ck health aft` to confirm that the module is running and he
 ### Search
 
 - Regex search and file discovery use a persistent text index, with a filesystem scan as a disclosed fallback.
-- Hybrid search combines exact code matching with semantic retrieval. The default local embedding backend can download a model and use CPU; OpenAI-compatible and Ollama backends are also available.
-- Optional local or remote reranking can reorder the leading search results. Exact matches retain their priority.
+- Hybrid search combines exact code matching with search by meaning. Under CortexKit, AFT uses Local AI Engine for embeddings by default. Standalone AFT uses fastembed on the CPU and can download its model. You can also choose an OpenAI-compatible or Ollama embedding provider.
+- CortexKit uses Local AI Engine by default to rerank the top results for plain-language queries. Standalone AFT leaves reranking off unless configured. Exact matches retain their priority.
 - Indexes honor `.gitignore` and an optional `.aftignore` file.
 
 ### Editing and recovery
 
 - Replace exact or fuzzy text, replace a complete named symbol, batch edits, and apply changes across files.
-- Use syntax-tree patterns for structural search and replacement, and language-aware import management.
+- Use syntax-tree patterns for structural search and replacement. Agents change import statements with `edit`, just like other code.
 - Create parent directories during writes, run a configured formatter or checker, and request language-server diagnostics after edits.
 - Undo, restore and checkpoint operations use persistent per-file backups. Move and delete tools are available but off by default.
 
-AFT provides source outlines and edits for TypeScript, JavaScript, Python, Rust, Go, C, C++, C#, CUDA, Metal, Java, Kotlin, Scala, Swift, Ruby, PHP, Lua, Perl, Zig, Bash, HTML, Markdown, YAML, JSON, TOML, Nix, Solidity, Pascal, R, Groovy, Objective-C and Vue. Support for AST patterns, imports, refactoring and semantic chunking varies by language. Text search works across text files regardless of language.
+AFT provides source outlines and edits for TypeScript, JavaScript, Python, Rust, Go, C, C++, C#, CUDA, Metal, Java, Kotlin, Scala, Swift, Ruby, PHP, Lua, Perl, Zig, Bash, HTML, Markdown, YAML, JSON, TOML, Nix, Solidity, Pascal, R, Groovy, Objective-C and Vue. Support for syntax-tree patterns, refactoring and search by meaning varies by language. Text search works across text files regardless of language.
 
 ### Shell and remote runs
 
-- Run commands with output compression and optional command rewriting into AFT's structured tools.
+- Run commands with output compression and optional command rewriting into AFT's structured tools. The `bash` tool requires a short, human-readable `description` of the command.
 - Start background tasks and interactive terminal sessions, inspect their output, write to a terminal, wait for completion or stop a task.
 - Optionally report files changed while a command ran, load a project environment through `mise`, `direnv` or a custom provider, and limit local command memory.
-- In daemon-managed OpenCode and Pi sessions on macOS and Linux, remote runs can be enabled so an agent can explicitly send a command to a Linux, Windows or macOS build runner. Linux jobs can request CPU, memory and network resources; Windows and macOS jobs use their fixed runners and do not accept those options. Standalone sessions and Windows hosts do not offer `runon`. Nothing runs remotely unless the agent requests it or an existing deployed automation explicitly routes it there.
+- The `bash` tool offers `runon` and `return_paths` only in sessions configured to offer remote builds. `runon` sends a command to a remote build machine; `return_paths` lists files to copy back. Standalone sessions and sessions hosted on Windows do not offer either argument. Nothing runs remotely unless the agent requests it or an existing automation routes it there.
+- Remote Linux jobs can request CPU, memory and outbound network access. Windows jobs run in Git Bash and can request memory, but not CPU or network access. macOS jobs take no resource options.
 
 Pi and OMP do not register AFT's `apply_patch` or `glob` tools; their other supported AFT tools remain available. On OMP, you can choose top-level tools or the host's default tool placement.
 
@@ -104,7 +105,7 @@ AFT checks protected paths independently of the shell sandbox. Credentials, Cort
 
 ### Shell sandbox levels
 
-The sandbox profile is selected separately for delegated workers and other sessions. Authenticated delegated workers default to `relaxed`; other sessions default to `off`. Connections from unverified clients, including MCP clients, always use `strict`. A project can select a stricter profile but cannot loosen the user's choice, and only user settings can add writable folders.
+The sandbox profile is selected separately for delegated workers and other sessions. Authenticated delegated workers default to `relaxed`; other sessions default to `off`. Unverified clients always use `strict`. This includes Model Context Protocol (MCP) clients, which are apps that connect to AFT to call its tools. A project can select a stricter profile but cannot loosen the user's choice, and only user settings can add writable folders.
 
 | Platform | `off` | `relaxed` | `strict` |
 | --- | --- | --- | --- |
@@ -128,7 +129,7 @@ Agent child environments do not inherit daemon credentials. Before an off-host r
 
 AFT stores indexes, databases, undo backups, background-task records and logs locally. On macOS and Linux the default is `~/.local/share/cortexkit/aft`, with `XDG_DATA_HOME` and `AFT_STORAGE_DIR` overrides. On Windows the default is `%LOCALAPPDATA%/cortexkit/aft`, with documented folder fallbacks and the same environment override. Unix storage is opened with owner-only permissions. A separate existing cache parent can be selected with `storage.cache_dir`; durable state remains in the storage root.
 
-The default local meaning-search backend keeps embedding work on your computer, although it may download its runtime and model. An OpenAI-compatible embedding provider receives the code chunks AFT sends for embedding. A remote reranker receives the query and candidate text needed for reranking. A requested remote run works on a copy of the checkout on the selected build runner. URL tools fetch the requested remote document, and private, loopback and link-local addresses are refused unless `url_fetch_allow_private` is enabled.
+Under CortexKit, Local AI Engine runs the default embedding and ranking models on your computer. Standalone AFT also computes embeddings locally by default, using fastembed on the CPU, and may download its runtime and model. If you configure a remote embedding provider, it receives the code chunks needed for embedding. A remote reranker receives the query and candidate text needed for reranking. A requested remote run works on a copy of the checkout on the selected build runner. URL tools fetch the requested remote document, and private, loopback and link-local addresses are refused unless `url_fetch_allow_private` is enabled.
 
 `doctor --issue` writes a local report first, removes secrets, your username and home path from its logs, and asks you to review it. Nothing is submitted until you explicitly confirm.
 
@@ -538,7 +539,7 @@ Interpose the governed gh shim in agent child PATHs.
 
 ### `/github/read`
 
-Enable structured issue:// and pr:// reads. github.write=true also enables this to keep comment ordinals visible.
+Enable structured `issue://` and `pr://` reads. Setting `github.write` to `true` also enables these reads so agents can see each comment's numbered position in the discussion and refer to it when editing.
 
 - **Default:** `false`.
 - **Allowed values:** `true` or `false`.
@@ -626,7 +627,7 @@ Choose the sandbox level for each kind of session.
 
 ### `/sandbox/profile/worker`
 
-Ordered from least to most restrictive for project-tier hardening.
+Choose the shell sandbox level for a delegated worker. Project settings can move up from `off` to `relaxed` to `strict`, but cannot move down from the level set in user settings.
 
 - **Default:** `"relaxed"`.
 - **Allowed values:** `"off"`, `"relaxed"`, `"strict"`.
@@ -634,7 +635,7 @@ Ordered from least to most restrictive for project-tier hardening.
 
 ### `/sandbox/profile/head`
 
-Ordered from least to most restrictive for project-tier hardening.
+Choose the shell sandbox level for sessions other than delegated workers. Project settings can make this level stricter, but not less restrictive than the level set in user settings.
 
 - **Default:** `"off"`.
 - **Allowed values:** `"off"`, `"relaxed"`, `"strict"`.
@@ -1066,17 +1067,17 @@ Choose the service that powers meaning search, and how AFT connects to it.
 
 ### `/semantic/backend`
 
-Choose the provider that turns code into embeddings for meaning search.
+Choose the embedding provider for meaning search; the default is Local AI Engine.
 
-- **Default:** `"fastembed"`.
-- **Allowed values:** `"fastembed"`, `"openai_compatible"`, `"ollama"`, `"synapse"`.
+- **Default:** `"synapse"` (Local AI Engine) under CortexKit; `"fastembed"` (CPU) in standalone AFT.
+- **Allowed values:** `"synapse"` (Local AI Engine), `"fastembed"` (local CPU), `"openai_compatible"` (OpenAI-compatible API), `"ollama"` (Ollama endpoint).
 - **When it applies:** After an AFT module restart.
 
 ### `/semantic/model`
 
-Choose the embedding model; the Local AI Engine provider needs one. Applies to sessions that start after the change.
+Choose the embedding model; Local AI Engine uses its default model when none is set. Applies to sessions that start after the change.
 
-- **Default:** `all-MiniLM-L6-v2` for `fastembed`; otherwise not set. Local AI Engine requires a model.
+- **Default:** Local AI Engine chooses its own model. Other backends receive `all-MiniLM-L6-v2` unless you specify a model. If you select `openai_compatible` or `ollama`, choose a model your provider supports.
 - **Allowed values:** A non-empty model identifier.
 - **When it applies:** New sessions after the change.
 
@@ -1154,25 +1155,25 @@ Settings for AFT's code search.
 
 ### `/search/rerank`
 
-Reorder the top search results with a ranking model; off by default.
+Reorder the top search results with a ranking model; on with Local AI Engine by default.
 
-- **Default:** Uses the member defaults below.
+- **Default:** On with Local AI Engine under CortexKit; off in standalone AFT.
 - **Allowed values:** An object with the member settings below.
 - **When it applies:** Live for subsequent operations.
 
 ### `/search/rerank/backend`
 
-Choose the provider that reorders search results: off, a local model, a remote server or Local AI Engine.
+Choose the reranking provider; the default is Local AI Engine.
 
-- **Default:** `off`.
-- **Allowed values:** `"off"`, `"onnx"`, `"remote"`, `"synapse"`.
+- **Default:** `"synapse"` (Local AI Engine) under CortexKit; `"off"` in standalone AFT.
+- **Allowed values:** `"off"`, `"onnx"` (local model), `"remote"` (remote server), `"synapse"` (Local AI Engine). Project settings can only select `"off"`.
 - **When it applies:** Live for subsequent operations.
 
 ### `/search/rerank/model`
 
-Choose the reranking model; the remote and Local AI Engine providers need one.
+Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.
 
-- **Default:** `bge-reranker-base` for `onnx`; otherwise not set. Remote reranking and Local AI Engine require a model.
+- **Default:** The Local AI Engine's default reranking model for `"synapse"`; `bge-reranker-base` for `"onnx"`; not set for other backends. You must set a model for `"remote"`.
 - **Allowed values:** A non-empty model identifier. For `onnx`: `bge-reranker-base`, `bge-reranker-v2-m3`, `jina-reranker-v1-turbo` or `gte-reranker-modernbert-base`.
 - **When it applies:** Live for subsequent operations.
 
@@ -1266,7 +1267,7 @@ Run commands on a remote build server when an agent asks for it.
 
 ### `/remote_exec/enabled`
 
-Let agents run commands on the remote Linux build server. Daemon-managed OpenCode and Pi sessions on macOS and Linux can offer `runon`; standalone sessions and Windows hosts do not.
+Let agents request commands on a remote build machine. Enable it in user settings for CortexKit sessions on macOS or Linux. A project can turn it off but cannot turn it on.
 
 - **Default:** `false`.
 - **Allowed values:** `true` or `false`.
@@ -1274,10 +1275,10 @@ Let agents run commands on the remote Linux build server. Daemon-managed OpenCod
 
 ### `/remote_exec/default_demand`
 
-Choose the runner that a remote run uses when the agent names none.
+Choose the remote build runner and its options when a `bash` call requests a remote run with an empty `runon` argument. Omitting `runon` does not use this default.
 
-- **Default:** Not set; a remote call must name its runner.
-- **Allowed values:** A runner demand: `linux`, `windows` or `macos`. Linux also accepts comma-separated CPU (`Nc`), memory (`Ngb`) and `net` options; Windows and macOS accept no options.
+- **Default:** Not set; an explicit remote run must name its runner.
+- **Allowed values:** `linux`, `windows` or `macos`. Linux accepts comma-separated CPU (`Nc`), memory (`Ngb`) and `net` options. Windows accepts memory (`Ngb`) only. macOS accepts no options.
 - **When it applies:** After an AFT module restart.
 
 ### `/harnesses`
@@ -1762,7 +1763,7 @@ Settings for AFT's code search.
 
 ### `/harnesses/search/rerank`
 
-Reorder the top search results with a ranking model; off by default.
+Reorder the top search results with a ranking model; on with Local AI Engine by default.
 
 - **Default:** No override; the base setting applies.
 - **Allowed values:** An object with the member settings below.
@@ -1770,15 +1771,15 @@ Reorder the top search results with a ranking model; off by default.
 
 ### `/harnesses/search/rerank/backend`
 
-Choose the provider that reorders search results: off, a local model, a remote server or Local AI Engine.
+Choose the reranking provider; the default is Local AI Engine.
 
 - **Default:** No override; the base setting applies.
-- **Allowed values:** `"off"`, `"onnx"`, `"remote"`, `"synapse"`.
+- **Allowed values:** `"off"`, `"onnx"` (local model), `"remote"` (remote server), `"synapse"` (Local AI Engine). Project settings can only select `"off"`.
 - **When it applies:** Live for subsequent operations.
 
 ### `/harnesses/search/rerank/model`
 
-Choose the reranking model; the remote and Local AI Engine providers need one.
+Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.
 
 - **Default:** No override; the base setting applies.
 - **Allowed values:** A non-empty model identifier. For `onnx`: `bge-reranker-base`, `bge-reranker-v2-m3`, `jina-reranker-v1-turbo` or `gte-reranker-modernbert-base`.
@@ -1826,7 +1827,7 @@ Choose what agents can do on GitHub.
 
 ### `/harnesses/github/read`
 
-Enable structured issue:// and pr:// reads. github.write=true also enables this to keep comment ordinals visible.
+Enable structured `issue://` and `pr://` reads. Setting `github.write` to `true` also enables these reads so agents can see each comment's numbered position in the discussion and refer to it when editing.
 
 - **Default:** No override; the base setting applies.
 - **Allowed values:** `true` or `false`.
@@ -1908,9 +1909,11 @@ Choose the instruction that AFT sends to the embedding model with each search qu
 
 AFT adds no `ck` subcommands of its own. CortexKit's standard `ck health aft`, `ck doctor` and `ck module logs aft` commands work with the module. The following commands are available through `npx @cortexkit/aft@latest`; where noted, the installed native program accepts the equivalent `aft` command.
 
+Add `--help` to a command to see its options. For example, run `npx @cortexkit/aft@latest doctor filters trust --help` or `aft cache --help`.
+
 ### Setup
 
-- `npx @cortexkit/aft@latest setup` detects hosts, registers AFT and configures features interactively. The native equivalent is `aft setup`.
+- `npx @cortexkit/aft@latest setup` detects hosts, registers AFT and configures features interactively. The native `aft setup` modes below configure features but do not register plugins.
 - `aft setup --plan` prints each feature, its default, your value and its current state as JSON.
 - `aft setup --answers <file|->` applies a versioned JSON answers document; omitted features keep their current settings.
 - `aft setup --yes` saves proposed defaults for settings not already present.
@@ -1922,12 +1925,17 @@ AFT adds no `ck` subcommands of its own. CortexKit's standard `ck health aft`, `
 - `npx @cortexkit/aft@latest doctor --fix` proposes supported repairs, including missing plugin registration or program downloads, compatible plugin updates, retired configuration keys and local model runtime repair. It asks before changing state.
 - `npx @cortexkit/aft@latest doctor --reconfigure` reruns the feature wizard.
 - `npx @cortexkit/aft@latest doctor lsp <file>` shows which language servers apply to a file, how their programs and project roots resolve, and why startup or diagnostics failed.
-- `npx @cortexkit/aft@latest doctor --clear` interactively selects plugin, binary, language-server or semantic caches to clear.
+- `npx @cortexkit/aft@latest doctor filters [--show <name>]` lists command-output filters and shows whether the current project's filters are trusted. Use `--show` to read a filter's source.
+- `npx @cortexkit/aft@latest doctor filters trust` trusts the current project's filters so AFT can use them. Add `--list` to see trusted projects without changing trust. Use `npx @cortexkit/aft@latest doctor filters untrust` to remove that trust.
+- `npx @cortexkit/aft@latest doctor reset-build-breaker --root <root> --domain <domain> --fingerprint <fingerprint>` lifts the pause on an index build suspended after repeated failures. Use the values reported by `doctor` to select the suspension.
+- `npx @cortexkit/aft@latest doctor --clear` lets you choose which caches to clear: plugin packages, language-server downloads, or older AFT binaries.
+- `npx @cortexkit/aft@latest doctor --force` runs the health check and clears the plugin cache without changing plugin registration.
 - `npx @cortexkit/aft@latest doctor --issue` creates a sanitized diagnostic report for review and submits it only after confirmation.
+- `npx @cortexkit/aft@latest doctor --profile [<seconds>]` profiles a running AFT service. Pass `--memory` for memory use or `--writes` for disk writes. CPU sampling is available on Linux and macOS, not Windows. The native form is `aft profile`, which takes `--seconds` instead of a positional duration.
 
 ### Backup and cache maintenance
 
-- `npx @cortexkit/aft@latest backups purge --path <path> [--session <id>] [--yes]` selects undo backups by path and optionally by session. The native form is `aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--yes] [--json]`. At least one selector is required. Without `--yes`, it only reports what would be removed; `--json` emits the report as JSON.
+- `npx @cortexkit/aft@latest backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--yes] [--json]` selects undo backups by path, by session, or by both. The native form is `aft backups purge` with the same options. At least one of `--path` or `--session` is required. Without `--yes`, it only reports what would be removed; `--json` emits the report as JSON.
 - `npx @cortexkit/aft@latest cache prune-legacy [--yes]` selects index folders used before AFT 0.64. The native form is `aft cache prune-legacy [--yes]`. Without `--yes`, it is a dry run. It preserves current data, downloaded models, settings and backups.
 
 ## Troubleshooting

@@ -452,7 +452,7 @@ Offer bash's runon argument, which runs a command line on the remote Linux build
 
 ## remote_exec.default_demand
 
-The runner demand a runon call without specifics runs under ("linux", "windows" or "macos"). Never makes a call remote by itself. User-scoped only.
+Choose the remote build runner ("linux", "windows" or "macos") and its options when a `bash` call requests a remote run with an empty `runon` argument. Omitting `runon` does not use this default. User settings only.
 
 ## harnesses
 
