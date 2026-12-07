@@ -68,7 +68,7 @@ fn vault_references_do_not_block_managed_index_switches() {
 #[test]
 fn vault_key_reaches_parent_folder_query_on_live_reload() {
     use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     struct Vault;
@@ -89,6 +89,7 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         for (key, body) in [
             ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
             ("second", r#"{"data":[{"embedding":[0.0,1.0]}]}"#),
+            ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
         ] {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut stream = loop {
@@ -106,6 +107,7 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
                 .unwrap();
             let mut reader = BufReader::new(&stream);
             let mut authorized = false;
+            let mut length = 0;
             loop {
                 let mut line = String::new();
                 assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -115,9 +117,13 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
                 if let Some((name, value)) = line.split_once(':') {
                     authorized |= name.eq_ignore_ascii_case("authorization")
                         && value.trim() == format!("Bearer {key}");
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
             }
             assert!(authorized, "provider did not receive the expected key");
+            reader.read_exact(&mut vec![0; length]).unwrap();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
@@ -159,6 +165,16 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
     let session = crate::parent_search::session_for(&ctx).unwrap();
     assert!(session.wait_rounds(1, Duration::from_secs(10)));
     assert!(ctx.data_checkout().is_none());
+    let (previous, previous_key) = session.embedding_for_query();
+    let previous_plane = previous.semantic();
+    let mut in_flight = previous_plane
+        .ready()
+        .unwrap()
+        .model
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
 
     doc["semantic"]["api_key"] = json!("{vault:second}");
     settings.replace(approved_tier(doc));
@@ -167,7 +183,8 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         matches!(&outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"semantic.api_key")),
         "{outcome:?}"
     );
-    let semantic = session.semantic.read().unwrap().clone();
+    let (embedding, _embedding_key) = session.embedding_for_query();
+    let semantic = embedding.semantic();
     let model = semantic.ready().expect("parent's meaning model is ready");
     let vector = model
         .model
@@ -177,10 +194,18 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         .unwrap()
         .embed_query_cached(
             "query after key change",
-            crate::semantic_index::QueryBudget::from_config(&session.semantic_config),
+            crate::semantic_index::QueryBudget::from_config(&embedding.config),
         )
         .expect("parent query must use the replacement credential");
     assert_eq!(vector, [0.0, 1.0]);
+    let vector = in_flight
+        .embed_query_cached(
+            "query admitted before key change",
+            crate::semantic_index::QueryBudget::from_config(&previous.config),
+        )
+        .expect("an in-flight parent query keeps its original credential");
+    assert_eq!(vector, [1.0, 0.0]);
+    drop(previous_key);
     provider.join().unwrap();
     crate::parent_search::deactivate(&root);
 }

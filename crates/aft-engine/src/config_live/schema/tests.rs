@@ -75,7 +75,8 @@ fn config_settings_editor_output_is_unchanged() {
 #[test]
 fn module_page_documents_every_live_setting() {
     let page = include_str!("../../../../../docs/module/aft.md");
-    let coverage = subc_config::settings_coverage(&settings_declaration(), page).unwrap();
+    let declaration = settings_declaration();
+    let coverage = subc_config::settings_coverage(&declaration, page).unwrap();
     assert_eq!(
         coverage,
         subc_config::SettingsCoverage {
@@ -85,6 +86,13 @@ fn module_page_documents_every_live_setting() {
             duplicate: vec![],
         }
     );
+    for path in ["/semantic/api_key", "/search/rerank/api_key"] {
+        let schema_path = format!("{}/x-ck-apply", path.replace('/', "/properties/"));
+        assert_eq!(declaration.pointer(&schema_path), Some(&json!("live")));
+        let (_, section) = page.split_once(&format!("### `{path}`\n")).unwrap();
+        let section = section.split("\n### ").next().unwrap();
+        assert!(section.contains("- **When it applies:** Live for subsequent operations."));
+    }
 }
 
 #[test]

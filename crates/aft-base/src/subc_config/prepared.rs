@@ -108,6 +108,7 @@ impl PreparedBindConfig {
             resolution.config.user_formatting = crate::config::UserFormatting::resolve(
                 Some(&approved.user_snapshot()),
                 Some(harness),
+                ConfigMode::Subc(None),
             );
         }
         let tiers = files.map(|file| file.tier.clone()).collect();

@@ -1103,9 +1103,9 @@ Name the CortexKit vault credential that holds the API key for the embedding pro
 
 - **Default:** Not set.
 - **Allowed values:** A vault reference such as `{vault:apikey:voyage}`.
-- **When it applies:** After an AFT module restart.
+- **When it applies:** Live for subsequent operations.
 
-AFT reads the key from the vault when it starts and every five minutes after, so the key never sits in a settings file. Standalone plugins have no vault; they use the environment variable setting.
+If the embedding backend or server address changes at the same time, the new reference waits until the next connection so it is not sent to the old provider. AFT reads the key from the vault when it starts and every five minutes after, so the key never sits in a settings file. Standalone plugins have no vault; they use the environment variable setting.
 
 ### `/semantic/timeout_ms`
 
