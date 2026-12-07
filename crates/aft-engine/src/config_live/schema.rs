@@ -148,6 +148,28 @@ fn setup_sections(fields: &mut Value) {
     }
 }
 
+fn annotate_dependencies(node: &mut serde_json::Map<String, Value>, path: &str) {
+    match path {
+        "remote_exec" => {
+            node.insert("x-ck-requires".into(), json!(["exec-remote/v1"]));
+        }
+        "remote_exec.default_demand" => {
+            node.insert(
+                "x-ck-shown-when".into(),
+                json!({"setting": "/remote_exec/enabled", "equals": true}),
+            );
+        }
+        _ => {}
+    }
+    let platforms: &[&str] = match path {
+        "bash.disclaim_privacy" | "durability.macos_full_sync" => &["macos"],
+        "bash.linux_scope" | "bash.linux_scope_max_runtime_secs" => &["linux"],
+        "bash.runon_env" | "remote_exec" | "sandbox.write_allow" => &["macos", "linux"],
+        _ => return,
+    };
+    node.insert("x-ck-platforms".into(), json!(platforms));
+}
+
 fn declare(
     schema: &mut Value,
     path: &str,
@@ -159,6 +181,7 @@ fn declare(
     if let Some(title) = titles::title(path) {
         node.insert("title".into(), json!(title));
     }
+    annotate_dependencies(node, path);
     let positional_default = node.remove("default");
     let default = if harness {
         None
