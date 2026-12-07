@@ -67,8 +67,12 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
     assert!(json.contains(r#""mode":"strict""#));
     let legacy = json.replacen(r#""mode":"strict""#, r#""mode":"relaxed""#, 1);
     let bytes = legacy.as_bytes();
-    crate::bash_background::persistence::create_control_file(&task.dirs, REMOTE_LOCAL_LAUNCH, bytes)
-        .unwrap();
+    crate::bash_background::persistence::create_control_file(
+        &task.dirs,
+        REMOTE_LOCAL_LAUNCH,
+        bytes,
+    )
+    .unwrap();
     let mut hash = blake3::Hasher::new();
     hash.update(task.paths.task_id.as_bytes());
     hash.update(bytes);

@@ -70,6 +70,13 @@ fn sandbox_profile_only_user_rewrite_is_once_and_empty_config_is_untouched() {
     assert!(backups(dir.path()).is_empty());
 
     let old = "{\"sandbox\":{\"profile\":{\n// Keep this comment\n\"worker\":\"relaxed\"}}}\n";
+    let raw = parse_document(old).unwrap();
+    let error =
+        serde_json::from_value::<crate::config::SandboxConfig>(raw["sandbox"].clone()).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown variant `relaxed`"),
+        "{error}"
+    );
     fs::write(&path, old).unwrap();
     let (tiers, migration) = load();
     let Some(UserConfigMigration::Migrated { backup, notice, .. }) = migration else {
