@@ -75,6 +75,10 @@ pub struct PhaseTrace {
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
+    dispatch_polled: bool,
+    pre_dispatch_wait: Option<(&'static str, Instant)>,
+    pre_dispatch_attributed: Duration,
+    pre_dispatch_stages: Vec<(&'static str, Duration)>,
     executor_submitted: Option<Instant>,
     job_admitted: Option<Instant>,
     queue_observation: Option<crate::executor::QueueObservation>,
@@ -164,6 +168,10 @@ impl PhaseTrace {
             arrival_order: 0,
             stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
+            dispatch_polled: false,
+            pre_dispatch_wait: None,
+            pre_dispatch_attributed: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             executor_submitted: None,
             job_admitted: None,
             queue_observation: None,
@@ -183,7 +191,50 @@ impl PhaseTrace {
         }
     }
 
+    /// Mark when the shared ingress loop first handles the frame or resumes it
+    /// after a deferred admission stage.
+    pub fn mark_dispatch_poll(&mut self) {
+        if !self.dispatch_polled {
+            self.dispatch_polled = true;
+            self.note_pre_dispatch_wait("ingress", self.frame_decoded.elapsed());
+        }
+        self.finish_pre_dispatch_wait();
+    }
+
+    pub fn begin_pre_dispatch_wait(&mut self, stage: &'static str) {
+        self.finish_pre_dispatch_wait();
+        self.pre_dispatch_wait = Some((stage, Instant::now()));
+    }
+
+    fn finish_pre_dispatch_wait(&mut self) {
+        if let Some((stage, started)) = self.pre_dispatch_wait.take() {
+            self.note_pre_dispatch_wait(stage, started.elapsed());
+        }
+    }
+
+    fn note_pre_dispatch_wait(&mut self, stage: &'static str, elapsed: Duration) {
+        self.pre_dispatch_attributed += elapsed;
+        self.note_pre_dispatch_stage(stage, elapsed);
+    }
+
+    pub fn note_pre_dispatch_stage(&mut self, stage: &'static str, elapsed: Duration) {
+        // Avoid allocating on the common path for a sub-millisecond stage.
+        if elapsed < Duration::from_millis(1) {
+            return;
+        }
+        if let Some((_, total)) = self
+            .pre_dispatch_stages
+            .iter_mut()
+            .find(|(name, _)| *name == stage)
+        {
+            *total += elapsed;
+        } else {
+            self.pre_dispatch_stages.push((stage, elapsed));
+        }
+    }
+
     pub fn mark_executor_submitted(&mut self) {
+        self.finish_pre_dispatch_wait();
         self.executor_submitted = Some(Instant::now());
     }
 
@@ -294,6 +345,7 @@ impl PhaseTrace {
         let execute_done = self.execute_done?;
         let format_done = self.format_done?;
         let finalize_done = self.finalize_done?;
+        let pre_dispatch = executor_submitted.duration_since(self.frame_decoded);
         // A call refused before argument translation started has no setup
         // mark; all of its pre-dispatch time then counts as translate.
         let (setup_done, cpu_setup_done) = match self.setup_done {
@@ -313,6 +365,9 @@ impl PhaseTrace {
                 finalize: ThreadCpuSample::elapsed(self.cpu.format_done, self.cpu.finalize_done),
                 egress_prepare: egress.prepare_cpu,
             },
+            pre_dispatch,
+            pre_dispatch_other: pre_dispatch.saturating_sub(self.pre_dispatch_attributed),
+            pre_dispatch_stages: self.pre_dispatch_stages,
             queue: job_admitted.duration_since(executor_submitted),
             queue_observation: self.queue_observation,
             setup: setup_done.duration_since(job_admitted),

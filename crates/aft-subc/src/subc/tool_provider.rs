@@ -2822,6 +2822,7 @@ impl LedgerEdge {
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
+        use persistence::timing;
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let Some(identity) = routes
             .get(&route)
@@ -2970,43 +2971,17 @@ impl LedgerEdge {
             Some(step_order::Resume::Replay(result)) => Some(*result),
             _ => None,
         };
-        let decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
-            let id = format!("step-key-{}-{}", route.channel, decoded.frame.header.corr);
+        let mut decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
             self.note_received(&decoded, routes);
-            match metrics
-                .step_order
-                .begin_key_check(decoded, &identity, candidate.clone())
-            {
-                Ok(check) => {
-                    let sweep_due = self.sweep_due(&identity.root, Instant::now());
-                    let (result_tx, result_rx) = oneshot::channel();
-                    let rx = executor.submit_async(
-                        identity.root.clone(),
-                        Lane::CallLedger,
-                        id.clone(),
-                        Box::new(move |ctx| {
-                            let result = ledger_admission::run(
-                                ctx,
-                                &id,
-                                candidate,
-                                None,
-                                include_tool_result_body,
-                                sweep_due,
-                            )
-                            .map(|result| result.map(|(admission, _)| admission));
-                            let _ = result_tx.send(result);
-                            Response::success(id, json!({}))
-                        }),
-                    );
-                    let metrics = metrics.clone();
-                    tokio::spawn(async move {
-                        let response = await_executor_response(rx, "ledger-admission".into()).await;
-                        metrics
-                            .step_order
-                            .key_checked(&check, result_rx.await.unwrap_or(Err(response)));
-                    });
-                    return Ok(());
-                }
+            match self.check_step_key(
+                decoded,
+                &identity,
+                candidate.clone(),
+                executor,
+                metrics,
+                include_tool_result_body,
+            ) {
+                Ok(()) => return Ok(()),
                 Err(decoded) => decoded,
             }
         } else {
@@ -3035,10 +3010,14 @@ impl LedgerEdge {
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        decoded.phase_trace.begin_pre_dispatch_wait("call_ledger");
         let rx = if let Some(replay) = replay {
             // A probe that found a row already selected the replay under the
             // durable admission transaction. Do not retry it as a new call.
-            let _ = result_tx.send(replay.map(|admission| (admission, None)));
+            let _ = result_tx.send((
+                replay.map(|admission| (admission, None)),
+                Default::default(),
+            ));
             None
         } else {
             let sweep_due = self.sweep_due(&root, Instant::now());
@@ -3053,15 +3032,17 @@ impl LedgerEdge {
                     } else {
                         State::DispatchStarted
                     };
-                    let result = ledger_admission::run(
-                        ctx,
-                        &request_id,
-                        candidate,
-                        Some(state),
-                        include_tool_result_body,
-                        sweep_due,
-                    )
-                    .map(|result| result.expect("fresh admission permits creating a row"));
+                    let result = timing::measure(|| {
+                        ledger_admission::run(
+                            ctx,
+                            &request_id,
+                            candidate,
+                            Some(state),
+                            include_tool_result_body,
+                            sweep_due,
+                        )
+                        .map(|result| result.expect("fresh admission permits creating a row"))
+                    });
                     let _ = result_tx.send(result);
                     Response::success(request_id, json!({}))
                 }),
@@ -3072,9 +3053,18 @@ impl LedgerEdge {
                 Some(rx) => Some(await_executor_response(rx, "ledger-admission".into()).await),
                 None => None,
             };
-            let result = result_rx
-                .await
-                .unwrap_or_else(|_| Err(response.expect("probe already sent its result")));
+            let (result, timing) = result_rx.await.unwrap_or_else(|_| {
+                (
+                    Err(response.expect("probe already sent its result")),
+                    Default::default(),
+                )
+            });
+            timing.record(
+                &mut decoded.phase_trace,
+                "call_ledger_worker",
+                "call_ledger_db_slot",
+                "call_ledger_db_lock",
+            );
             match result {
                 Ok((Admission::New, mut undispatched)) => {
                     let admitted = {

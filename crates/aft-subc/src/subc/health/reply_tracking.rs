@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::{route_key, DecodedFrame, FrameType};
 use super::{Arc, DispatchPathMetrics, Duration, Frame, Instant, RouteChannel, Value};
+use crate::bash_background::SpawnReceipt;
 use crate::blocking_wait::ReplyBudget;
 use crate::commands::bash_watch::WatchReplyTimingSink;
 
@@ -17,6 +18,7 @@ pub(super) struct UnansweredTool {
     warned: bool,
     shell_reply_queued: bool,
     watch_timing: Option<WatchReplyTimingSink>,
+    spawn_timing: Option<Arc<SpawnReceipt>>,
 }
 
 impl UnansweredTool {
@@ -142,6 +144,7 @@ impl DispatchPathMetrics {
                     warned: false,
                     shell_reply_queued: false,
                     watch_timing: (name == "bash_watch").then(Arc::default),
+                    spawn_timing: None,
                 },
             );
         }
@@ -192,6 +195,19 @@ impl DispatchPathMetrics {
             .get(&(route, corr))?
             .watch_timing
             .clone()
+    }
+
+    pub(in crate::subc) fn record_bash_startup_timing(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        receipt: &Arc<SpawnReceipt>,
+    ) {
+        if let Ok(mut tools) = self.unanswered_tools.lock() {
+            if let Some(tool) = tools.get_mut(&(route, corr)).filter(|tool| tool.is_shell()) {
+                tool.spawn_timing = Some(receipt.clone());
+            }
+        }
     }
 
     /// The independent watchdog must still leave evidence if dispatch or writing stalls.
@@ -249,13 +265,23 @@ impl DispatchPathMetrics {
             // The carrier got a held frame, not the command's result.
             log(&tool.settlement_line(route, corr, "held"));
         } else if tool.is_shell() || tool.name == "bash_watch" {
+            let elapsed = now.saturating_duration_since(tool.received_at);
             let mut line = format!(
                 "tool_call reply written name={} channel={} epoch={} corr={corr} total_ms={} destination=subc_daemon",
                 tool.name, route.channel, route.epoch,
-                now.saturating_duration_since(tool.received_at).as_millis(),
+                elapsed.as_millis(),
             );
             if let Some(timing) = tool.watch_timing.as_ref().and_then(|sink| sink.get()) {
                 timing.append_log_fields(&mut line);
+            }
+            if elapsed > Duration::from_millis(250) {
+                if let Some(git_policy) = tool
+                    .spawn_timing
+                    .and_then(|steps| steps.try_git_policy_elapsed())
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(line, " git_policy_ms={}", git_policy.as_millis());
+                }
             }
             log(&line);
         }
@@ -398,5 +424,34 @@ mod tests {
         assert_eq!(*lines.borrow(), [
             "tool_call reply written name=bash_watch channel=15 epoch=2 corr=4 total_ms=6423 destination=subc_daemon recovery_ms=0 scan_ms=0 status_ms=0 preview_ms=0 format_ms=0",
         ]);
+    }
+
+    #[test]
+    fn shell_reply_tracking_includes_git_policy_on_slow_bash_reply() {
+        use crate::bash_background::BashStartupStep::{GitPolicy, Profile};
+
+        let metrics = DispatchPathMetrics::new();
+        let received = Instant::now();
+        let receipt = Arc::new(SpawnReceipt::new_with_start_time(
+            received + Duration::from_secs(10),
+            received,
+        ));
+        receipt.enter_startup_step(GitPolicy);
+        receipt.enter_startup_step(Profile);
+        let lines = RefCell::new(Vec::new());
+        let sink = |line: &str| lines.borrow_mut().push(line.to_owned());
+        for (corr, elapsed) in [(1, 200), (2, 300)] {
+            let frame = reply("bash", corr, &metrics, received);
+            metrics.record_bash_startup_timing(route_key(15, 2), corr, &receipt);
+            metrics.tool_replied_with(
+                &frame,
+                false,
+                received + Duration::from_millis(elapsed),
+                &sink,
+            );
+        }
+        let lines = lines.into_inner();
+        assert!(!lines[0].contains("git_policy_ms="), "{lines:?}");
+        assert!(lines[1].contains("git_policy_ms="), "{lines:?}");
     }
 }
