@@ -29,6 +29,19 @@ does not fall back to the file. A refusal from the daemon never permits file
 fallback. Standalone AFT and older daemons that do not advertise `config.gate`
 keep the existing file-based settings behavior.
 
+`dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
+it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
+example `{"dev":{"text_overrides":{"short-bash":"/srv/bench/short-bash.json"}}}`.
+Select one for a `tool.catalog` request with `params.text_override`, and check
+the reply's `text_override` for the name and SHA-256 digest of the loaded file.
+The file must have `"v": 1`; its optional `tools`, `system_text`, and `guides`
+objects replace catalog text. `system_text` accepts `code`, `commands`, and
+`scope`, and replaces only sections that would otherwise render. Tool parameter
+paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
+Files reload when changed; `aft.status` shows loaded and invalid overrides.
+Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
+an override that hides `read`, since the model can no longer get the line tags that edits need.
+
 For the removal order and harness-specific registration steps, see [Uninstall](../README.md#uninstall).
 
 OMP uses this same CortexKit user file; register its Pi-compatible plugin with `npx @cortexkit/aft@latest setup --harness omp`.

@@ -588,6 +588,7 @@ struct FrameOperation {
 }
 
 pub(super) struct DispatchPathMetrics {
+    pub(super) text_overrides: Arc<super::tool_provider::text_overrides::Registry>,
     pub(super) watch_delivery: Arc<super::watch_delivery::WatchDelivery>,
     pub(super) completion_delivery: super::push::CompletionDelivery,
     unanswered_tools: StdMutex<HashMap<(super::RouteChannel, u64), UnansweredTool>>,
@@ -660,6 +661,7 @@ impl DispatchPathMetrics {
     pub(super) fn new() -> Self {
         Self {
             watch_delivery: Arc::default(),
+            text_overrides: Arc::default(),
             completion_delivery: Default::default(),
             unanswered_tools: StdMutex::new(HashMap::new()),
             origin: Instant::now(),

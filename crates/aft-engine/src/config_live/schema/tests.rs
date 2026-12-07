@@ -564,6 +564,23 @@ fn config_settings_layer_policy_golden() {
 }
 
 #[test]
+fn config_settings_text_overrides_are_hidden_live_and_user_only() {
+    let schema = validated();
+    let dev = &schema.normalized()["properties"]["dev"];
+    let field = &dev["properties"]["text_overrides"];
+    assert_eq!(dev["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-apply"], "live");
+    assert!(field.get("x-ck-level").is_none());
+    let value = json!({"dev": {"text_overrides": {"": "must reach AFT to be reported invalid", "short": "/srv/bench/short.json"}}});
+    let context = ValidationContext::default();
+    assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &value, &context).is_err());
+    }
+}
+
+#[test]
 fn gh_shim_default_off_in_settings_declaration() {
     let declaration = settings_declaration();
     assert_eq!(
