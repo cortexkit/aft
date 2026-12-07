@@ -601,6 +601,12 @@ fn windows_posix_attributes_survive_metadata_guard_in_place() {
 
 #[test]
 fn windows_posix_concurrent_reader_never_loses_destination() {
+    // On NTFS, an open already racing FileRenameInfoEx with POSIX semantics
+    // can reach the removed file and return STATUS_FILE_DELETED as Win32
+    // ERROR_ACCESS_DENIED, even with compatible sharing. The instrumented
+    // Windows reproduction retried successfully with Defender real-time
+    // protection off: https://github.com/kunobi-ninja/kunobi-daemon/pull/91
+    // Allow brief refusals, not a missing name or a torn read.
     let (reads, missing) = concurrent_reader_observes_whole_files(Fault::None, Method::PosixRename);
     assert_eq!(missing, 0, "destination disappeared during {reads} reads");
 }
@@ -618,28 +624,34 @@ fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
     }
 }
 
-fn open_concurrent_reader(path: &Path, method: Method) -> io::Result<File> {
-    if method != Method::MoveFile {
-        return File::open(path);
-    }
-
+fn open_concurrent_reader(
+    path: &Path,
+    method: Method,
+    retries_by_code: &mut std::collections::BTreeMap<u32, usize>,
+) -> io::Result<File> {
     // Legacy Windows replacement does not promise that a racing open succeeds.
     // An open during delete-pending can report access denied even with delete
-    // sharing. Retry only opens, and fail if the refusal persists.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // sharing, and a sharing violation is also possible on this path.
+    let budget = if method == Method::MoveFile {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(25)
+    };
+    let deadline = Instant::now() + budget;
     loop {
         let result = File::open(path);
+        let Some(code) = result.as_ref().err().and_then(io::Error::raw_os_error) else {
+            return result;
+        };
+        let code = code as u32;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero()
-            || !result.as_ref().is_err_and(|error| {
-                matches!(
-                    error.raw_os_error().map(|code| code as u32),
-                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING)
-                )
-            })
+            || !(matches!(code, ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
+                || method == Method::MoveFile && code == ERROR_SHARING_VIOLATION)
         {
             return result;
         }
+        *retries_by_code.entry(code).or_default() += 1;
         std::thread::sleep(Duration::from_millis(1).min(remaining));
     }
 }
@@ -669,10 +681,11 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
         std::thread::spawn(move || {
             let mut missing = 0;
             let mut missing_codes = std::collections::BTreeMap::new();
+            let mut retries_by_code = std::collections::BTreeMap::new();
             let mut reads = 0;
             ready.wait();
             while !stop.load(Ordering::Acquire) {
-                let result = open_concurrent_reader(&path, method)
+                let result = open_concurrent_reader(&path, method, &mut retries_by_code)
                     .map_err(|error| ("open", error))
                     .and_then(|mut file| {
                         let mut content = Vec::with_capacity(old.len());
@@ -706,7 +719,7 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
                     break;
                 }
             }
-            (reads, missing, missing_codes)
+            (reads, missing, missing_codes, retries_by_code)
         })
     };
     ready.wait();
@@ -746,10 +759,10 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
     if let Err(panic) = writes {
         std::panic::resume_unwind(panic);
     }
-    let (reads, missing, missing_codes) = read_result.unwrap();
+    let (reads, missing, missing_codes, retries_by_code) = read_result.unwrap();
     LAST_REASON.with(|reason| {
         eprintln!(
-            "concurrent-reader reads={reads} missing_by_stage_and_os_code={missing_codes:?} last_writer_reason={}",
+            "concurrent-reader reads={reads} missing_by_stage_and_os_code={missing_codes:?} open_retries_by_os_code={retries_by_code:?} last_writer_reason={}",
             reason.borrow(),
         );
     });
