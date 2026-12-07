@@ -4920,7 +4920,10 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             .await
             .unwrap();
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), wire.next())
+        // A positive wait: a loaded runner can take seconds to record the
+        // failed authorization. A prompt expiry instead would answer with a
+        // different text, which the assertions below reject.
+        let reply = tokio::time::timeout(Duration::from_secs(30), wire.next())
             .await
             .expect("durable authorization failure must answer before prompt expiry")
             .unwrap();
