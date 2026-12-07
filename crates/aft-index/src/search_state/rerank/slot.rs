@@ -46,12 +46,24 @@ pub struct BuildInputs {
 impl BuildInputs {
     #[doc(hidden)]
     pub fn from_config(config: &Config, under_subc: bool) -> Self {
+        // Only ONNX reads the local model cache. A remote build may keep
+        // retrying after its root closes and must not keep that cache in use.
+        let backend = config
+            .search
+            .rerank
+            .as_ref()
+            .and_then(|rerank| rerank.backend);
+        let cache_lease = if backend == Some(RerankBackendKind::Onnx) {
+            config.cache_lease.clone()
+        } else {
+            None
+        };
         Self {
             search: config.search.clone(),
             semantic: config.semantic.clone(),
             under_subc,
             cache_unavailable: aft_db::root_cache::cache_unavailable(config).is_some(),
-            cache_lease: config.cache_lease.clone(),
+            cache_lease,
             cache_epoch: config.cache_epoch,
         }
     }
