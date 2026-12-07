@@ -8,6 +8,8 @@ mod credentials;
 mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod root_listing;
 mod socket;
 
 use aft_base::config::SandboxMode;

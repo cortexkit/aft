@@ -92,7 +92,12 @@ impl Shell {
         transcript
     }
 
-    fn run_task(&self, mode: SandboxMode, script: &str, check_call_socket: bool) -> String {
+    pub(super) fn run_task(
+        &self,
+        mode: SandboxMode,
+        script: &str,
+        check_call_socket: bool,
+    ) -> String {
         // A distinct level on the other role makes a wrong selection observable.
         let other = if mode == SandboxMode::Off {
             SandboxMode::Standard
