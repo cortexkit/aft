@@ -397,28 +397,18 @@ fn queue_gated_worker_wait(
     let release = crate::test_helpers::ReleaseOnDrop::new(project.join("release"));
     let quote = |path: &std::path::Path| {
         let path = path.to_string_lossy();
-        if cfg!(windows) {
-            path.replace('\\', "/").replace('\'', "''")
-        } else {
-            path.replace('\'', "'\\''")
-        }
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        path.replace('\'', "'\\''")
     };
-    let command = if cfg!(windows) {
-        format!(
-            "Set-Content -Path '{}' -Value started; {}; Write-Output done",
-            quote(&marker),
-            crate::test_helpers::test_gate::powershell_gate(&release.0.to_string_lossy(), 10)
+    let command = format!(
+        "printf started > '{}'; {}; printf 'done\\n'",
+        quote(&marker),
+        crate::test_helpers::test_gate::gate_exists(
+            &format!("'{}'", quote(&release.0)),
+            "sleep 0.01"
         )
-    } else {
-        format!(
-            "printf started > '{}'; {}; printf 'done\\n'",
-            quote(&marker),
-            crate::test_helpers::test_gate::gate_exists(
-                &format!("'{}'", quote(&release.0)),
-                "sleep 0.01"
-            )
-        )
-    };
+    );
     aft.send_silent(
         &json!({
             "id": "gated-worker-wait", "command": "bash", "session_id": SESSION,

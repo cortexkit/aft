@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { type BinaryBridge, type BridgeOptions, BridgePool } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { Effect } from "effect";
@@ -34,7 +34,7 @@ const maybeDescribe = describe.skipIf(!initialBinary.binaryPath);
 
 // Every test here starts a real AFT binary and a real shell. On a loaded
 // Windows runner the first test pays cold start: the binary load, its
-// antivirus scan and PowerShell's first launch together can exceed bun's 5 s
+// antivirus scan and the shell's first launch together can exceed bun's 5 s
 // default. This is a positive wait for work to finish, so it can be generous.
 const E2E_TEST_TIMEOUT_MS = 30_000;
 
@@ -44,15 +44,12 @@ const E2E_TEST_TIMEOUT_MS = 30_000;
 // behavior under test; saved bash artifacts retain their original bytes.
 const IS_WINDOWS = process.platform === "win32";
 const eol = (text: string): string => text.replace(/\r\n/g, "\n");
-const WAIT_DETACH_COMMAND = IS_WINDOWS
-  ? "Start-Sleep -Milliseconds 1500; Write-Output detached"
-  : "sleep 1.5 && echo detached";
+const WAIT_DETACH_COMMAND = "sleep 1.5 && echo detached";
 
 // Tests that assert Unix-shell output SEMANTICS — exact raw byte equality,
 // POSIX `pwd` path shape, or `cat`/`grep` rewrite output over forward-slash
-// paths — are not this job's contract on Windows. AFT's hoisted bash uses
-// backslash Windows paths and PowerShell, and the rewrite scenarios are already
-// documented as Unix-only (see crates/aft/tests/integration/bash_rewrite_test.rs).
+// paths — are not this job's contract on Windows. The Windows rewrite scenarios
+// are separate from the POSIX fixtures in crates/aft/tests/integration/bash_rewrite_test.rs.
 // Linux + macOS cover these shell semantics; Windows native E2E covers real
 // Windows product integration. This Windows Bun job's contract is the bash
 // PERMISSION FLOW, which is platform-relevant and kept blocking below.
@@ -60,8 +57,7 @@ const skipOnWindows = IS_WINDOWS ? test.skip : test;
 
 function readableBashBridgeOptions(): BridgeOptions {
   if (!IS_WINDOWS) return {};
-  // Windows normally prefers PowerShell. These tests need the Bash grammar
-  // so that the permission request names the commands it would run.
+  // Pin Bash grammar so permission requests are independent of the test host's $SHELL.
   // Git's executable can be in cmd/ or ucrt64/bin/. Walk up from Git's exec
   // path so either layout leads to the installation's bin/bash.exe.
   const git = Bun.spawnSync(["git", "--exec-path"]);
@@ -1039,8 +1035,19 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       if (!Bun.which("pwsh.exe") && !Bun.which("powershell.exe")) {
         throw new Error("This permission fixture requires PowerShell on PATH");
       }
-      // Without a SHELL override, the Windows shell resolver prefers PowerShell to Git Bash.
-      const { h, bash, pool, ctx } = await pluginHarness({}, { childEnv: { SHELL: undefined } });
+      // Hide Git from the child resolver to exercise PowerShell on a host without Git Bash.
+      const pathWithoutGit = (process.env.PATH ?? "")
+        .split(delimiter)
+        .filter(
+          (dir) =>
+            dir &&
+            !["git.exe", "git"].some((git) => statSync(join(dir, git), { throwIfNoEntry: false })),
+        )
+        .join(delimiter);
+      const { h, bash, pool, ctx } = await pluginHarness(
+        {},
+        { childEnv: { PATH: pathWithoutGit, SHELL: undefined } },
+      );
       ctx.client = {
         session: {
           get: async () => ({ data: { id: "e2e-session", directory: h.tempDir } }),

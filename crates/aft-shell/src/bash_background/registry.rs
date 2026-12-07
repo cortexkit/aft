@@ -11,10 +11,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
-#[cfg(windows)]
-use std::process::Stdio;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,9 +43,6 @@ use crate::protocol::BashLongRunningFrame;
 use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 use super::buffer::{combine_streams, BgBuffer, DiskTruncation, StreamKind, TokenCountInput};
 use super::output::{
@@ -16245,110 +16238,6 @@ pub(crate) fn resolve_posix_shell() -> PathBuf {
         .clone()
 }
 
-#[cfg(windows)]
-fn detached_shell_command_for(
-    shell: crate::windows_shell::WindowsShell,
-    command: &str,
-    exit_path: &Path,
-    paths: &TaskPaths,
-    creation_flags: u32,
-    memory_gated: bool,
-    workdir: &Path,
-    environment: &HashMap<String, String>,
-) -> Result<(Command, Option<(String, String)>, bool), String> {
-    use crate::windows_shell::WindowsShell;
-    // User command text stays in a private file. Only generated loader text
-    // and paths are transported to the shell and its exit-status waiter.
-    let wrapper_ext = match shell {
-        WindowsShell::Pwsh | WindowsShell::Powershell => "ps1",
-        WindowsShell::Cmd => "bat",
-        // POSIX shells (git-bash etc.) execute the wrapper through `-c`,
-        // so the file extension is purely cosmetic; `.sh` matches what an
-        // operator would expect when grepping the spill directory.
-        WindowsShell::Posix(_) => "sh",
-    };
-    let wrapper_path = paths.dir.join(format!(
-        "{}.{}",
-        paths
-            .json
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wrapper"),
-        wrapper_ext
-    ));
-    let wrapper_body = if memory_gated {
-        shell.memory_gated_wrapper_bytes(command, exit_path)
-    } else {
-        shell.wrapper_script_bytes(command, exit_path)
-    };
-    crate::private_storage::write(&wrapper_path, wrapper_body)
-        .map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
-
-    let mut cmd = Command::new(shell.binary().as_ref());
-    match shell {
-        WindowsShell::Pwsh | WindowsShell::Powershell => {
-            cmd.args(["-NoLogo", "-ExecutionPolicy", "Bypass"]);
-            cmd.args(shell.wrapper_file_args(&wrapper_path));
-        }
-        WindowsShell::Cmd => {
-            // `cmd /D /C "<bat-file-path>"` — invoking a .bat
-            // file via /C is well-defined; the file's contents are
-            // read line-by-line by cmd's batch processor, NOT
-            // re-interpreted by the /C parser. This avoids the
-            // "filename syntax incorrect" errors that came from
-            // having complex compound commands on the cmd line.
-            cmd.args(["/D", "/C"]);
-            cmd.arg(&wrapper_path);
-        }
-        WindowsShell::Posix(_) => {
-            // git-bash and other POSIX shells run the wrapper script with
-            // `<binary> <wrapper-path>` (the wrapper is just a shell
-            // script). No special flags needed — the `trap` and atomic
-            // exit-marker rename in `wrapper_script` are POSIX-standard.
-            cmd.arg(&wrapper_path);
-        }
-    }
-
-    let mut waiter_environment = None;
-    let mut memory_file_gate = shell.uses_memory_file_gate();
-    if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
-        let args = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
-        if let Some(waiter) = super::windows_waiter::wrap(
-            cmd.get_program(),
-            &args,
-            paths,
-            workdir,
-            environment,
-            false,
-            memory_gated,
-        )
-        .map_err(|error| format!("failed to prepare PowerShell waiter: {error}"))?
-        {
-            cmd = Command::new(waiter.program);
-            cmd.args(waiter.args);
-            waiter_environment = Some(waiter.environment);
-            // The cmd root blocks on stdin before creating PowerShell. Attach
-            // the Job Object to that root before the parent releases the gate.
-            memory_file_gate = false;
-            if memory_gated {
-                shell
-                    .write_wrapper(command, exit_path, &wrapper_path)
-                    .map_err(|error| format!("failed to write PowerShell payload: {error}"))?;
-            }
-        } else {
-            shell
-                .write_direct_wrapper(command, exit_path, &wrapper_path, memory_gated)
-                .map_err(|error| format!("failed to write direct PowerShell wrapper: {error}"))?;
-        }
-    }
-
-    // Win32 process creation flags. Caller selects whether to include
-    // CREATE_BREAKAWAY_FROM_JOB — see `detached_shell_command_for` callers
-    // for the breakaway-fallback strategy.
-    cmd.creation_flags(creation_flags);
-    Ok((cmd, waiter_environment, memory_file_gate))
-}
-
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum LocalIdentityGate {
@@ -16943,7 +16832,7 @@ mod tests {
     #[cfg(unix)]
     const QUICK_SUCCESS_COMMAND: &str = "true";
     #[cfg(windows)]
-    const QUICK_SUCCESS_COMMAND: &str = "cmd /c exit 0";
+    const QUICK_SUCCESS_COMMAND: &str = "exit 0";
 
     #[cfg(unix)]
     #[test]
@@ -16985,7 +16874,7 @@ mod tests {
 
     /// Upper bound for "a trivial child terminates". This asserts liveness, not
     /// speed: under a parallel libtest run on a contended Windows CI runner a
-    /// `cmd /c exit 0` spawn has taken longer than the 5s these tests once
+    /// trivial shell spawn has taken longer than the 5s these tests once
     /// allowed, and the scheduler's delay is not the product's.
     const CHILD_EXIT_LIVENESS_BOUND: Duration = Duration::from_secs(30);
 
@@ -22344,11 +22233,7 @@ mod tests {
         let registry = BgTaskRegistry::default();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
-        } else {
-            "sleep 30"
-        };
+        let command = "sleep 30";
         let task_id = registry
             .spawn_pty(
                 SpawnPlan::Unsandboxed,
@@ -25667,14 +25552,15 @@ mod tests {
     #[test]
     fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         use crate::sandbox_spawn::environment_tests::{
-            assert_stripped_environment, request_environment, with_daemon_environment,
+            assert_stripped_environment_with_path_check, request_environment,
+            with_daemon_environment,
         };
         with_daemon_environment(
             "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
             || {
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
-                    "cmd /d /c set",
+                    "MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c set",
                     request_environment(),
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
@@ -25690,7 +25576,13 @@ mod tests {
                     .filter_map(|line| line.split_once('='))
                     .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
                     .collect();
-                assert_stripped_environment(environment, true);
+                assert_stripped_environment_with_path_check(environment, true, |path, expected| {
+                    // A native child of Git Bash gets Windows paths again, but
+                    // MSYS can normalize their spelling and prepend its own bins.
+                    let normalize = |path: PathBuf| path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                    let actual: HashSet<_> = std::env::split_paths(path).map(normalize).collect();
+                    std::env::split_paths(expected).map(normalize).all(|entry| actual.contains(&entry))
+                });
             },
         );
     }
@@ -25698,7 +25590,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_zero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 0");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 0");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25709,7 +25601,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_nonzero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 42");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 42");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25786,7 +25678,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_captures_stdout_to_disk() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c echo hello");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("echo hello");
         let task = registry.task_for_session(&task_id, "session").unwrap();
         let stdout_path = task.paths.stdout.clone();
         let exit_path = task.paths.exit.clone();
@@ -25799,10 +25691,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_spawn_uses_pwsh_when_available() {
-        // Without $SHELL set, $SHELL probe yields None and pwsh wins.
-        // (We intentionally pass None for shell_env to keep this test
-        // independent of the runner's actual env.)
+    fn windows_prefers_pwsh_when_no_posix_shell_is_available() {
+        // Simulate a host that has both PowerShell versions but no POSIX shell.
         let candidates = crate::windows_shell::shell_candidates_with(
             |binary| match binary {
                 "pwsh.exe" => Some(std::path::PathBuf::from(r"C:\pwsh\pwsh.exe")),

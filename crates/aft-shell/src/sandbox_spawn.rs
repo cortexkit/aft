@@ -7052,6 +7052,21 @@ pub(crate) mod environment_tests {
         environment: HashMap<String, String>,
         through_shell: bool,
     ) {
+        assert_stripped_environment_with_path_check(
+            environment,
+            through_shell,
+            |path, expected| {
+                // PowerShell can prepend its installation directory to PATH.
+                path == expected || (through_shell && path.ends_with(&format!(";{expected}")))
+            },
+        );
+    }
+
+    pub(crate) fn assert_stripped_environment_with_path_check(
+        environment: HashMap<String, String>,
+        through_shell: bool,
+        preserves_path: impl FnOnce(&str, &str) -> bool,
+    ) {
         assert!(
             !environment.contains_key("AWS_SECRET_ACCESS_KEY"),
             "daemon secret leaked into relaxed-unenforced child"
@@ -7062,11 +7077,8 @@ pub(crate) mod environment_tests {
         );
         let path = environment.get("PATH").expect("child PATH");
         let expected_path = crate::effective_path::effective_path().to_str().unwrap();
-        // PowerShell prepends its installation directory to PATH and may append
-        // extensions to PATHEXT. Direct adapter checks still require exact values.
         assert!(
-            path == expected_path
-                || (through_shell && path.ends_with(&format!(";{expected_path}"))),
+            preserves_path(path, expected_path),
             "child lost AFT's effective PATH"
         );
         assert_eq!(

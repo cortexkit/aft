@@ -246,7 +246,9 @@ pub(crate) fn spawn_pty_for_command(
 
         let candidates = crate::windows_shell::bash_tool_candidates(shell_kind);
         let attempt = crate::windows_shell::spawn_pty_candidates(&candidates, |shell| {
-            let wrapper_body = if launch_gated {
+            use crate::windows_shell::WindowsShell;
+            let gated_posix = memory_monitor.is_some() && matches!(shell, WindowsShell::Posix(_));
+            let wrapper_body = if launch_gated && !gated_posix {
                 shell.memory_gated_wrapper_bytes(user_command, &paths.exit)
             } else {
                 shell.wrapper_script_bytes(user_command, &paths.exit)
@@ -277,13 +279,20 @@ pub(crate) fn spawn_pty_for_command(
                 .into_iter()
                 .map(OsString::from)
                 .collect();
-            let mut waiter_environment = None;
             let mut memory_file_gate = shell.uses_memory_file_gate();
-            let (program, args) = if matches!(
-                shell,
-                crate::windows_shell::WindowsShell::Pwsh
-                    | crate::windows_shell::WindowsShell::Powershell
-            ) {
+            let waiter = if gated_posix {
+                Some(
+                    super::windows_waiter::require_gated_posix(
+                        std::ffi::OsStr::new(shell.binary().as_ref()),
+                        &wrapper_path,
+                        paths,
+                        workdir,
+                        env,
+                        true,
+                    )
+                    .map_err(crate::windows_shell::PtyAttemptError::Wrapper)?,
+                )
+            } else if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
                 super::windows_waiter::wrap(
                     std::ffi::OsStr::new(shell.binary().as_ref()),
                     &args,
@@ -293,22 +302,23 @@ pub(crate) fn spawn_pty_for_command(
                     true,
                     launch_gated,
                 )
-                .map_err(|error| crate::windows_shell::PtyAttemptError::Wrapper(error.to_string()))?
-                .map(|waiter| {
-                    waiter_environment = Some(waiter.environment);
-                    (waiter.program, waiter.args)
-                })
-                .unwrap_or_else(|| (OsString::from(shell.binary().as_ref()), args))
+                .map_err(|error| {
+                    crate::windows_shell::PtyAttemptError::Wrapper(error.to_string())
+                })?
             } else {
-                (OsString::from(shell.binary().as_ref()), args)
+                None
+            };
+            let (program, args, waiter_environment) = match waiter {
+                Some(waiter) => (waiter.program, waiter.args, Some(waiter.environment)),
+                None => (OsString::from(shell.binary().as_ref()), args, None),
             };
             let mut waiter_env;
             let memory_cmd_waiter = waiter_environment.is_some();
             let env = if let Some((key, value)) = waiter_environment {
                 // The job is attached to the cmd root before its stdin gate is
-                // released. PowerShell must not wait on a second file gate.
+                // released. The underlying shell must not wait on a second gate.
                 memory_file_gate = false;
-                if launch_gated {
+                if launch_gated && !gated_posix {
                     shell
                         .write_wrapper(user_command, &paths.exit, &wrapper_path)
                         .map_err(|error| {
@@ -319,11 +329,7 @@ pub(crate) fn spawn_pty_for_command(
                 waiter_env.insert(key, value);
                 &waiter_env
             } else {
-                if matches!(
-                    shell,
-                    crate::windows_shell::WindowsShell::Pwsh
-                        | crate::windows_shell::WindowsShell::Powershell
-                ) {
+                if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
                     shell
                         .write_direct_wrapper(
                             user_command,
