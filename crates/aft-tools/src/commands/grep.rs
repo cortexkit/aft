@@ -1982,6 +1982,10 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let external = tempfile::tempdir().unwrap();
         let root = external.path().canonicalize().unwrap();
+        // A consent grant carries the path the ask showed, which has no Windows
+        // `\\?\` prefix; canonicalize adds one there.
+        #[cfg(windows)]
+        let root = crate::windows_path::normalize_windows_path(&root);
         let blocked = root.join("blocked.rs");
         std::fs::write(root.join("allowed.rs"), "grep_witness_token\n").unwrap();
         std::fs::write(&blocked, "grep_witness_token\n").unwrap();

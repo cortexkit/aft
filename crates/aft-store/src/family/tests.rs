@@ -56,6 +56,19 @@ fn segment(session: &mut WriteSession<'_>, bytes: &[u8]) -> Result<SegmentId, Fa
 
 /// Publishes one generation that replaces every segment with a new one
 /// holding `bytes`, and sets `checkout`'s state to `state`.
+/// Disk usage reuses a measurement while directory times are unchanged. Windows
+/// records file times at the system timer's resolution (about 16 ms), so a file
+/// written in the same tick as the measurement leaves the directory's time as it
+/// was. Let the clock move past the directory's time first, as it has by the
+/// time a real later change happens.
+fn wait_past_directory_time(dir: &Path) {
+    let stamp = std::fs::metadata(dir).unwrap().modified().unwrap();
+    let past = stamp + std::time::Duration::from_millis(20);
+    while std::time::SystemTime::now() <= past {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn publish(family: &Family, bytes: &[u8], state: &[u8]) -> Generation {
     let mut session = family.try_write().unwrap().unwrap();
     let id = segment(&mut session, bytes).unwrap();
@@ -176,6 +189,7 @@ fn disk_usage_counts_published_segments_at_their_actual_file_lengths() {
     let kept = dir.path().join("kept");
     std::fs::create_dir(&kept).unwrap();
     let empty = measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).unwrap();
+    wait_past_directory_time(&kept);
     let kept_graph = kept.join("graph.seg");
     std::fs::write(&kept_graph, b"earlier graph bytes").unwrap();
     let with_kept =
