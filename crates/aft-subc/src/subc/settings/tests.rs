@@ -1,6 +1,70 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
+#[tokio::test]
+async fn settings_refresh_publishes_text_overrides_without_any_bound_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.json");
+    std::fs::write(&path, br#"{"v":1}"#).unwrap();
+    let (writer, mut written) = mpsc::channel(16);
+    let replies = readiness::PendingControlReplies::default();
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let control = readiness::DaemonControl::new(
+        writer,
+        metrics.clone(),
+        PROTOCOL_VERSION,
+        vec![],
+        vec![],
+        replies.clone(),
+        2,
+    );
+    let executor = Arc::new(Executor::new());
+    let view = |generation, effective| {
+        ConfigView::new(
+            generation,
+            effective,
+            Default::default(),
+            vec![],
+            ConfigStatus::Active,
+        )
+    };
+    let initial = view(1, json!({}));
+    let session = Session::new(
+        Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap()),
+        validate_user(&initial.effective).unwrap(),
+        initial,
+        false,
+    );
+    for (generation, effective) in [
+        (2, json!({"dev":{"text_overrides":{"bench":path}}})),
+        (3, json!({})),
+    ] {
+        let daemon = async {
+            let (corr, _) = next(&mut written).await;
+            let next_view = view(generation, effective);
+            assert!(replies.resolve(frame(
+                FrameType::Response,
+                corr,
+                json!(ConfigGetReply::new(Some(next_view), None))
+            )));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session.refresh(&control, &executor), daemon)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let status = metrics.text_overrides.status();
+        if generation == 2 {
+            let status = status.unwrap();
+            assert_eq!(status[0]["name"], "bench");
+            assert_eq!(status[0]["valid"], true);
+        } else {
+            assert!(status.is_none());
+        }
+    }
+}
+
 #[test]
 fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
     use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};

@@ -4,6 +4,8 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
     match path {
         "memory" => Some("Memory profile"),
         "durability" => Some("Disk write safety"),
+        "dev" => Some("Benchmark development settings"),
+        "dev.text_overrides" => Some("Tool catalog text overrides"),
         "durability.macos_full_sync" => Some("Full macOS disk flush"),
         "storage" => Some("Storage"),
         "storage.cache_dir" => Some("Cache folder"),

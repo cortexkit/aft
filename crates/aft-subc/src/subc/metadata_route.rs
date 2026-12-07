@@ -1,5 +1,28 @@
 use super::*;
 
+pub(super) fn provider_read(
+    operation: &str,
+    body: Value,
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    executor: &Arc<Executor>,
+    overrides: &tool_provider::text_overrides::Registry,
+) -> Result<Value, ErrorBody> {
+    match operation {
+        "role.describe" => Ok(tool_provider::describe_with_overrides(overrides)),
+        "tool.views" => tool_views::answer(body),
+        op if op.starts_with("grants.") && ctx.database_runtime_initializing() => Err(
+            ErrorBody::new("grants_unavailable", "scope persistence unavailable"),
+        ),
+        op if op.starts_with("grants.") => {
+            access_grants::operation(body, op, identity, ctx, |scope, path| {
+                permissions::stop_folder_tasks(executor, scope, path);
+            })
+        }
+        _ => remote_policy::catalog_with_overrides(body, identity, ctx, overrides),
+    }
+}
+
 pub(super) fn is_occipital(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "occipital")
 }
@@ -105,20 +128,25 @@ pub(super) async fn handle_metadata_route_request(
             return Ok(());
         }
     }
+    let overrides = &metrics.text_overrides;
     let result = match operation.as_deref() {
-        Some("role.describe") => Ok(tool_provider::describe()),
+        Some("role.describe") => Ok(tool_provider::describe_with_overrides(overrides)),
         Some("tool.views") => tool_views::answer(arguments),
         Some("tool.catalog") => {
             tool_provider::validate_catalog_request(arguments).and_then(|(request, preset)| {
-                tool_provider::catalog_for_request(
+                let selected = overrides.resolve(&request)?;
+                tool_provider::catalog_for_route_with_override(
                     request,
                     preset,
                     &[],
                     false,
-                    false,
-                    false,
+                    (false, false),
                     crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                    false,
+                    tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+                    selected.as_ref(),
                 )
+                .map(|rendered| rendered.answer)
             })
         }
         _ => match &identity.admission {

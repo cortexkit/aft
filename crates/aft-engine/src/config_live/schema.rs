@@ -45,6 +45,21 @@ pub fn settings_declaration() -> Value {
         idle.insert("type".into(), json!("integer"));
     }
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
+    // AFT reports invalid names individually, so the daemon passes the map through intact.
+    schema["properties"]["dev"] = json!({
+        "type": "object",
+        "description": "Development settings for AFT benchmarks.",
+        "x-ck-hidden": true,
+        "properties": {
+            "text_overrides": {
+                "type": "object",
+                "description": "Map benchmark catalog text override names to absolute file paths.",
+                "additionalProperties": {"type": "string"},
+                "x-ck-hidden": true,
+                "x-ck-kind": "json"
+            }
+        }
+    });
     declare(&mut schema, "", Some(&defaults::values()), "", false);
     annotate_string_choices(&mut schema);
     annotate_backend_choices(&mut schema["properties"]);

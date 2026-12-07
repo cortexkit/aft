@@ -144,7 +144,7 @@ fn config_settings_editor_keeps_plugin_preferences() {
 }
 
 #[test]
-fn config_settings_named_stack_settings_have_levels() {
+fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
             return;
@@ -156,7 +156,7 @@ fn config_settings_named_stack_settings_have_levels() {
                 } else {
                     format!("{parent}.{key}")
                 };
-                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) {
+                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || field["x-ck-hidden"] == true {
                     continue;
                 }
                 let index = match field["x-ck-level"].as_str() {
@@ -561,6 +561,23 @@ fn config_settings_layer_policy_golden() {
         include_str!("../../../tests/fixtures/settings_wire/layers.golden")
     );
     validated();
+}
+
+#[test]
+fn config_settings_text_overrides_are_hidden_live_and_user_only() {
+    let schema = validated();
+    let dev = &schema.normalized()["properties"]["dev"];
+    let field = &dev["properties"]["text_overrides"];
+    assert_eq!(dev["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-apply"], "live");
+    assert!(field.get("x-ck-level").is_none());
+    let value = json!({"dev": {"text_overrides": {"": "must reach AFT to be reported invalid", "short": "/srv/bench/short.json"}}});
+    let context = ValidationContext::default();
+    assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &value, &context).is_err());
+    }
 }
 
 #[test]
