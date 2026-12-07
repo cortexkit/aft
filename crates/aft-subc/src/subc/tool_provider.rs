@@ -1252,9 +1252,13 @@ fn drop_absent_clauses(sentence: &str, served: &[String]) -> Option<String> {
 
 /// `text` with each reference to a served tool spelled as it is served.
 fn rename_served_tools(text: &str, served: &[String]) -> String {
+    render_tool_reference_names(text, tool_references(text, served))
+}
+
+fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    for reference in tool_references(text, served) {
+    for reference in references {
         if let Some(name) = reference.served {
             let before = &text[copied..reference.start];
             // "an aft_safety checkpoint" becomes "a safety checkpoint".
@@ -1568,7 +1572,7 @@ fn render_catalog_answer(
         if !direct {
             narrowed = select(&mut answer.tools)?;
         }
-        let guides = catalog_guides::for_tools(&answer.tools);
+        let guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
         answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {
@@ -7302,26 +7306,30 @@ mod tests {
                     }
                     request["params"][key] = value;
                 }
+                let direct = request["params"].get("direct").is_some();
                 let reply = catalog(request, &[], true);
                 if kind == "accept" {
-                    // The vectors pin selection and entry metadata, not description wording.
-                    let without_description = |entry: &Value| {
+                    // Published tool-provider conformance requires legacy selections
+                    // to keep the full entries. Direct selections can reword descriptions.
+                    let comparable_entry = |entry: &Value| {
                         let mut entry = entry.clone();
-                        entry.as_object_mut().unwrap().remove("description");
+                        if direct {
+                            entry.as_object_mut().unwrap().remove("description");
+                        }
                         entry
                     };
                     let expected: Vec<_> = case["selected"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|name| without_description(aliases[name.as_str().unwrap()]))
+                        .map(|name| comparable_entry(aliases[name.as_str().unwrap()]))
                         .collect();
                     let reply = reply.unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
                     let actual: Vec<_> = reply["tools"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(without_description)
+                        .map(comparable_entry)
                         .collect();
                     assert_eq!(
                         serde_json::to_vec(&actual).unwrap(),
@@ -7329,7 +7337,9 @@ mod tests {
                         "{}",
                         case["name"]
                     );
-                    assert!(unresolved_references(&reply).is_empty(), "{}", case["name"]);
+                    if direct {
+                        assert!(unresolved_references(&reply).is_empty(), "{}", case["name"]);
+                    }
                     if expected.is_empty() {
                         assert!(reply["system_text"]["text"].is_string());
                         assert_eq!(reply["system_text"]["tool_names"], json!([]));
