@@ -17,7 +17,6 @@ import { registerBashCompanionTools, registerBashTool } from "./tools/bash.js";
 import { registerConflictsTool } from "./tools/conflicts.js";
 import { registerFsTools } from "./tools/fs.js";
 import { registerHoistedTools } from "./tools/hoisted.js";
-import { registerImportTools } from "./tools/imports.js";
 import { registerInspectTool } from "./tools/inspect.js";
 import { registerNavigateTool } from "./tools/navigate.js";
 import { registerReadingTools } from "./tools/reading.js";
@@ -45,7 +44,6 @@ export interface PiToolSurface {
   inspect: boolean;
   navigate: boolean;
   conflicts: boolean;
-  importTool: boolean;
   safety: boolean;
   delete: boolean;
   move: boolean;
@@ -195,7 +193,6 @@ export function resolvePiToolSurface(config: AftConfig, pi?: ExtensionAPI): PiTo
     inspect: ok("aft_inspect"),
     navigate: ok("aft_callgraph"),
     conflicts: ok("aft_conflicts"),
-    importTool: ok("aft_import"),
     safety: ok("aft_safety"),
     delete: ok("aft_delete"),
     move: ok("aft_move"),
@@ -328,7 +325,6 @@ export function registerPiToolSurface(
   if (surface.inspect) registerInspectTool(boundPi, ctx);
   if (surface.navigate) registerNavigateTool(boundPi, ctx);
   if (surface.conflicts) registerConflictsTool(boundPi, ctx);
-  if (surface.importTool) registerImportTools(boundPi, ctx);
   if (surface.safety) registerSafetyTool(boundPi, ctx);
   if (surface.astSearch || surface.astReplace) registerAstTools(boundPi, ctx, surface);
   if (surface.delete || surface.move) registerFsTools(boundPi, ctx, surface);

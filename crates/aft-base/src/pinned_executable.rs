@@ -260,7 +260,23 @@ fn publish_owner_directory(directory: &Path) -> io::Result<std::fs::File> {
 
 impl PinnedExecutable {
     fn path(&self) -> io::Result<PathBuf> {
+        self.path_observed(|_| {})
+    }
+
+    fn path_observed(&self, mut enter: impl FnMut(TaskImageStep)) -> io::Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            // These metadata probes can stall on filesystem I/O. A healthy
+            // pin needs no mutable state and must not queue behind another
+            // task's probe. The locked recheck still serializes repair.
+            enter(TaskImageStep::PinCheck);
+            if self.executable.is_file() && self.directory.is_dir() {
+                return Ok(self.executable.clone());
+            }
+        }
+        enter(TaskImageStep::PinRepairWait);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        enter(TaskImageStep::PinCheck);
         #[cfg(target_os = "linux")]
         let has_image = self
             .executable
@@ -271,6 +287,7 @@ impl PinnedExecutable {
         if has_image && self.directory.is_dir() {
             return Ok(self.executable.clone());
         }
+        enter(TaskImageStep::PinRepair);
         crate::slog_warn!(
             "startup executable pin missing; restoring {}",
             self.executable.display()
@@ -316,8 +333,13 @@ impl PinnedExecutable {
     }
     }
 
-    fn task_image(&self, task_io: &Path) -> io::Result<PathBuf> {
-        let executable = self.path()?;
+    fn task_image(
+        &self,
+        task_io: &Path,
+        mut enter: impl FnMut(TaskImageStep),
+    ) -> io::Result<PathBuf> {
+        let executable = self.path_observed(&mut enter)?;
+        enter(TaskImageStep::Retain);
         let directory = task_io.join(TASK_IMAGE_DIR);
         crate::private_storage::create_dir(&directory)?;
         let destination = task_executable(task_io);
@@ -380,14 +402,32 @@ impl PinnedExecutable {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TaskImageStep {
+    PinCheck,
+    PinRepairWait,
+    PinRepair,
+    Retain,
+}
+
 /// Freeze the launcher and shim into the task's own artifact lifetime before
 /// constructing a native profile or launching an unconfined shell. Foreground
 /// tasks need the same lifetime because they can be promoted to background.
 pub fn with_task_image<R>(task_io: &Path, run: impl FnOnce() -> R) -> io::Result<R> {
+    with_task_image_observed(task_io, |_| {}, run)
+}
+
+#[doc(hidden)]
+pub fn with_task_image_observed<R>(
+    task_io: &Path,
+    enter: impl FnMut(TaskImageStep),
+    run: impl FnOnce() -> R,
+) -> io::Result<R> {
     let Some(pin) = PINNED.get() else {
         return Ok(run());
     };
-    let directory = pin.task_image(task_io)?;
+    let directory = pin.task_image(task_io, enter)?;
     struct Scope(Option<PathBuf>);
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -855,7 +895,7 @@ pub mod tests {
         let pin = prepare(storage.path()).unwrap();
         std::fs::create_dir(pin.directory.join("shims")).unwrap();
         std::os::unix::fs::symlink(&pin.executable, pin.directory.join("shims/gh")).unwrap();
-        let image = pin.task_image(task.path()).unwrap();
+        let image = pin.task_image(task.path(), |_| {}).unwrap();
         pin.cleanup_at_exit();
         assert!(!pin.directory.exists());
         assert_eq!(
@@ -882,7 +922,7 @@ pub mod tests {
             crate::gh_shim_paths::windows_gh_cmd(&pin.executable),
         )
         .unwrap();
-        let image = pin.task_image(task.path()).unwrap();
+        let image = pin.task_image(task.path(), |_| {}).unwrap();
         pin.cleanup_at_exit();
         assert!(!pin.directory.exists());
         assert_eq!(
@@ -918,6 +958,64 @@ pub mod tests {
         assert_eq!(original, digest(&pin.executable));
         assert!(pin.directory.join(OWNER_LOCK).exists());
         pin.cleanup_at_exit();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pinned_executable_healthy_probe_does_not_block_another_task_image() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::{Duration, Instant};
+
+        let storage = tempfile::tempdir().unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let pin = prepare(storage.path()).unwrap();
+        std::thread::scope(|scope| {
+            let (probing, in_probe) = channel();
+            let (release, resume) = channel();
+            let first = scope.spawn(|| {
+                pin.path_observed(move |step| {
+                    if step == TaskImageStep::PinCheck {
+                        probing.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                })
+                .unwrap()
+            });
+            in_probe.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let (completed, completion) = channel();
+            let started = Instant::now();
+            let pin_ref = &pin;
+            let task_path = task.path();
+            let second = scope.spawn(move || {
+                completed
+                    .send(pin_ref.task_image(task_path, |_| {}))
+                    .unwrap()
+            });
+            // Only the first lookup is paused; the second must finish while
+            // the first is still held at the healthy-pin metadata probe.
+            let before_release = completion.recv_timeout(Duration::from_secs(2));
+            let held_for = started.elapsed();
+            release.send(()).unwrap();
+            let finished_before_release = before_release.is_ok();
+            let image = match before_release {
+                Ok(result) => result.unwrap(),
+                Err(RecvTimeoutError::Timeout) => completion.recv().unwrap().unwrap(),
+                Err(error) => panic!("second task image failed: {error}"),
+            };
+            assert_eq!(first.join().unwrap(), pin.executable);
+            second.join().unwrap();
+            assert!(image.join("aft").is_file());
+            eprintln!(
+                "second task image: finished_before_release={finished_before_release}, held_probe_ms={:.3}, total_ms={:.3}",
+                held_for.as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            assert!(
+                finished_before_release,
+                "a healthy pin probe queued behind another launch"
+            );
+        });
     }
 
     #[cfg(unix)]
@@ -1017,7 +1115,7 @@ pub mod tests {
         let task = tempfile::tempdir_in(beside).unwrap();
         let before = std::fs::metadata(&image).unwrap();
         let pin = prepare(storage.path()).unwrap();
-        pin.task_image(task.path()).unwrap();
+        pin.task_image(task.path(), |_| {}).unwrap();
         let pinned = std::fs::metadata(&pin.executable).unwrap();
         let after = std::fs::metadata(&image).unwrap();
         assert_ne!(

@@ -725,9 +725,10 @@ impl TrackedConnection {
         store: SqliteStore,
         root_id: impl Into<String>,
     ) -> rusqlite::Result<Self> {
-        if connection.path().is_some_and(|path| {
+        let protected = connection.path().is_some_and(|path| {
             !path.is_empty() && crate::production_storage::protected(Path::new(path))
-        }) {
+        });
+        if protected {
             connection.pragma_update(None, "query_only", true)?;
         }
         // Register before the first PRAGMA: it can enter WAL recovery and fault
@@ -796,6 +797,12 @@ impl TrackedConnection {
             background_close: AtomicBool::new(false),
             file_identity_key,
         };
+        #[cfg(target_os = "macos")]
+        if !protected && tracked.path() != Some("") && !tracked.is_readonly(rusqlite::MAIN_DB)? {
+            // macOS fsync can leave data in the drive cache. Request F_FULLFSYNC
+            // at checkpoints without changing the commit sync policy.
+            tracked.pragma_update(None, "checkpoint_fullfsync", true)?;
+        }
         tracked.reset_write_page_sample();
         Ok(tracked)
     }

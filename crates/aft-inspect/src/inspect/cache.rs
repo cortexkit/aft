@@ -3023,6 +3023,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scope_cache_sqlite_sync_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let inspect = dir.path().join("inspect");
+        fs::create_dir(&root).unwrap();
+        let cache = InspectCache::open(inspect, root).unwrap();
+        let conn = cache.conn.lock().unwrap();
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+            ("synchronous", 1), // NORMAL
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+
+    #[test]
     fn aggregate_reads_share_retained_storage_without_changing_json() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
