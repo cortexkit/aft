@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use aft_base::log_redact::aft_redactor;
+use aft_base::path_identity::normalize_path;
 use aft_lsp_install::validate::LOCK_TIMEOUT_REASON;
 
 use super::schedule::{Outcome, Server};
@@ -150,10 +151,12 @@ impl Warnings {
             Kind::Failed => "failed",
             Kind::Skipped | Kind::PolicySkip => "skipped",
         };
-        let root = root.to_string_lossy();
+        // Strip Windows verbatim prefixes for display without changing the
+        // path that keys the coordinator's state.
+        let root = normalize_path(root);
         aft_base::slog_warn!(
             "[lsp] install {status} server={server} root={:?} reason={:?}",
-            aft_redactor(&root).as_ref(),
+            aft_redactor(&root.to_string_lossy()).as_ref(),
             reason.as_ref(),
         );
         self.0.insert(server, (kind, reason.into_owned()));
