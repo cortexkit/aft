@@ -1133,7 +1133,6 @@ async fn runon_restart_reattach_unknown_job_ends_the_first_watch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1163,7 +1162,6 @@ async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1181,7 +1179,6 @@ async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1199,7 +1196,6 @@ async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
-    let _storage_env = crate::test_env::without_storage_override();
     let mut other_owner = owner_scope("unknown-outcome");
     other_owner.scope_epoch = 10;
     other_owner.owner = subc_protocol::Principal::Reserved {
@@ -1228,7 +1224,6 @@ async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
-    let _storage_env = crate::test_env::without_storage_override();
     for other_harness in [false, true] {
         let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
         let dir = tempfile::tempdir().unwrap();
@@ -1256,7 +1251,6 @@ async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1275,7 +1269,6 @@ async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_past_timeout_keeps_finished_answer() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =

@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn suffix_fixture() -> Fixture {
     fixture_with_worker_directory(
         FakeCingulate::up(),
-        tempfile::tempdir().unwrap(),
+        fixture_dir(),
         Arc::new(Executor::new()),
         "broca-call-yield",
     )

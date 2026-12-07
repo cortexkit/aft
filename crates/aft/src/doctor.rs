@@ -5,6 +5,7 @@ mod logs;
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,6 +17,18 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, Severit
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 
 pub fn run(args: &[OsString]) -> ExitCode {
+    let code = run_module(args);
+    if code == ExitCode::FAILURE {
+        // The doctor library returns only an exit code for validation and output errors.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "aft doctor: could not validate the manifest or produce output"
+        );
+    }
+    code
+}
+
+fn run_module(args: &[OsString]) -> ExitCode {
     let original = RefCell::new(None);
     let check = |_: cortexkit_doctor::Mode| {
         let mut findings = Vec::new();

@@ -402,6 +402,58 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         .expect("expected field to compare");
     assert_eq!(*actual, json!(after), "{name}");
     *actual = json!(before);
+
+    let symbols_complete = match name {
+        "clean/inspect-dead-code" => true,
+        "invalid-utf8/inspect-dead-code" => false,
+        _ => return,
+    };
+    // The pinned recording predates #1688, which deliberately reports
+    // symbol-count completeness in the metrics fields, the partial headline,
+    // and the incomplete-metrics line.
+    let mut additions = json!({
+        "symbols_complete": symbols_complete,
+        "symbols_counted_files": 3,
+    });
+    if !symbols_complete {
+        let mut gap = json!({
+            "kind": "analysis_incomplete",
+            "reason": "1 file skipped (analysis did not finish)",
+        });
+        additions["complete"] = json!(false);
+        additions["gaps"] = json!([gap.clone()]);
+        additions["skipped_files"] = json!([{"file": "b.rs", "reason": "analysis did not finish"}]);
+        additions["skipped_files_count"] = json!(1);
+        gap["categories"] = json!(["metrics"]);
+        let gaps = found["gaps"].as_array_mut().expect("expected inspect gaps");
+        assert_eq!(gaps.first(), Some(&gap), "{name}: metrics gap");
+        gaps.remove(0);
+
+        let text = found["text"].as_str().expect("expected inspect text");
+        let text = text
+            .strip_prefix(concat!(
+                "PARTIAL — ",
+                "metrics incomplete: 1 file skipped (analysis did not finish); "
+            ))
+            .expect("expected metrics gap at the start of the partial headline");
+        let (headline, body) = text.split_once('\n').expect("expected inspect headline");
+        let body = body
+            .strip_prefix("Incomplete metrics: 1 file skipped (analysis did not finish)\n")
+            .expect("expected incomplete metrics line just after the headline");
+        found["text"] = json!(format!("PARTIAL — {headline}\n{body}"));
+    }
+    let metrics = found["summary"]["metrics"]
+        .as_object_mut()
+        .expect("expected inspect metrics");
+    let additions = additions.as_object().unwrap();
+    for (key, value) in additions {
+        assert!(
+            reference["summary"]["metrics"].get(key).is_none(),
+            "{name}: pinned metrics {key}"
+        );
+        assert_eq!(metrics.get(key), Some(value), "{name}: metrics {key}");
+    }
+    metrics.retain(|key, _| !additions.contains_key(key));
 }
 
 fn compare_recordings(expected: &str, actual: &str) -> Vec<String> {

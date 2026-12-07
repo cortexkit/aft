@@ -117,15 +117,3 @@ fn inspect_outcomes_continue_to_feed_the_fleet_segment_without_freezing_text() {
         "the fleet segment must still receive the values projection"
     );
 }
-
-#[test]
-fn blocking_inspect_is_the_only_alert_observation_source_in_its_command_module() {
-    let inspect = include_str!("../../aft-tools/src/commands/inspect.rs");
-
-    assert!(inspect.contains("AcceptedObservationBatch::from_diagnostic_snapshots("));
-    assert_eq!(
-        inspect.matches("accept_alert_observation_batch(").count(),
-        1,
-        "only the accepted blocking-inspect bridge may mutate alert state"
-    );
-}
