@@ -1,6 +1,8 @@
 # Ported from OpenCode (packages/core/test/shell-scan/powershell-runtime.test.ts, 5b84793fac).
 # Copyright (c) 2025 opencode. MIT License; see ../../../../THIRD-PARTY-NOTICES.txt.
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $probe = 'Invoke-ProbeB'
 $script:seen = [System.Collections.Generic.List[string]]::new()
 function Invoke-ProbeA { [void]$script:seen.Add('Invoke-ProbeA'); 1 }

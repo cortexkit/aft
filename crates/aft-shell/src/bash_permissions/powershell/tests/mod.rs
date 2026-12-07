@@ -1,7 +1,7 @@
 // Ported from OpenCode (packages/core/test/shell-scan/powershell-{syntax,safety,runtime}.test.ts, 5b84793fac).
 // Copyright (c) 2025 opencode. MIT License; see ../../../../THIRD-PARTY-NOTICES.txt.
 
-use super::{scan, Command, Opaque};
+use super::{scan, Opaque, ScannedCommand};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Write, path::PathBuf, process::Stdio};
@@ -21,12 +21,13 @@ fn fixtures(jsonl: &str) -> impl Iterator<Item = Fixture> + '_ {
         .map(|line| serde_json::from_str(line).expect("valid OpenCode fixture"))
 }
 
-fn upstream_shape(result: Result<Vec<Command>, Opaque>) -> Value {
+fn upstream_shape(result: Result<Vec<ScannedCommand>, Opaque>) -> Value {
     match result {
         Ok(commands) => {
             let commands: Vec<Value> = commands
                 .into_iter()
                 .map(|command| {
+                    let command = command.into_text().expect("UTF-8 fixture resource");
                     let mut value = json!({
                         "resource": command.resource,
                         "words": command.words,
@@ -83,6 +84,13 @@ fn opencode_safety() {
 #[test]
 fn opencode_runtime_fixtures() {
     assert_upstream(fixtures(include_str!("runtime.jsonl")));
+}
+
+#[test]
+fn retains_unpaired_utf16_escapes_in_lexical_words() {
+    let commands = scan("Write-Output `u{d800}").unwrap();
+    assert_eq!(commands[0].words[1], [0xd800]);
+    assert!(commands.into_iter().next().unwrap().into_text().is_none());
 }
 
 fn oracle_binary() -> Option<PathBuf> {
@@ -171,7 +179,8 @@ fn opencode_runtime_oracle() {
         for expected in result.commands {
             if let Some(name) = expected.name {
                 if !commands.iter().any(|command| {
-                    command.words[0].eq_ignore_ascii_case(&name)
+                    String::from_utf16(&command.words[0])
+                        .is_ok_and(|word| word.eq_ignore_ascii_case(&name))
                         && command.resource == expected.text.trim()
                 }) {
                     failures.push(format!(
@@ -182,10 +191,10 @@ fn opencode_runtime_oracle() {
             }
         }
         for name in result.executed {
-            if !commands
-                .iter()
-                .any(|command| command.words[0].eq_ignore_ascii_case(&name))
-            {
+            if !commands.iter().any(|command| {
+                String::from_utf16(&command.words[0])
+                    .is_ok_and(|word| word.eq_ignore_ascii_case(&name))
+            }) {
                 failures.push(format!(
                     "{:?}: missed executed command {name}",
                     result.source

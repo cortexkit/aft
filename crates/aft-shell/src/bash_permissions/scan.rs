@@ -107,7 +107,8 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    if !safe_locale {
+    let syntax = launch_shell_syntax();
+    if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
         return vec![parse_failed_ask(true)];
     }
     let registry = ctx.bash_background();
@@ -117,15 +118,23 @@ pub fn scan_with_cwd_for_session_and_launch_env(
         &project_root,
         cwd,
         Some(&owned_artifact),
-        launch_shell_syntax(),
+        syntax,
         ExecutableNames::HOST,
         launch_names,
     )
 }
 
-/// The grammar of the shell that runs a bash tool command, or `None` when
-/// that shell is not one the Bash rules describe.
-fn launch_shell_syntax() -> Option<ShellSyntax> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LaunchSyntax {
+    Posix(ShellSyntax),
+    #[cfg(any(windows, test))]
+    PowerShell {
+        legacy: bool,
+    },
+}
+
+/// The grammar of the shell that runs a bash tool command, if supported.
+fn launch_shell_syntax() -> Option<LaunchSyntax> {
     #[cfg(windows)]
     {
         windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
@@ -134,24 +143,28 @@ fn launch_shell_syntax() -> Option<ShellSyntax> {
     }
     #[cfg(not(windows))]
     {
-        Some(default_shell_syntax())
+        Some(LaunchSyntax::Posix(default_shell_syntax()))
     }
 }
 
 /// The grammar of the preferred Windows shell. The command can only launch
-/// in that shell. PowerShell and cmd don't use Bash grammar, and ksh and zsh
-/// read some words differently, so only bash, sh and dash get these rules.
+/// in that shell. Use the PowerShell reader for pwsh and Windows PowerShell;
+/// cmd and unsupported POSIX variants do not share either scanner's grammar.
 #[cfg(any(windows, test))]
 pub(super) fn windows_launch_syntax(
     candidates: &[crate::windows_shell::WindowsShell],
-) -> Option<ShellSyntax> {
-    let crate::windows_shell::WindowsShell::Posix(path) = candidates.first()? else {
-        return None;
+) -> Option<LaunchSyntax> {
+    use crate::windows_shell::WindowsShell;
+    let path = match candidates.first()? {
+        WindowsShell::Pwsh => return Some(LaunchSyntax::PowerShell { legacy: false }),
+        WindowsShell::Powershell => return Some(LaunchSyntax::PowerShell { legacy: true }),
+        WindowsShell::Cmd => return None,
+        WindowsShell::Posix(path) => path,
     };
     let name = path.file_name()?.to_str()?;
     match program_name(name, ExecutableNames::WINDOWS).as_ref() {
-        "bash" => Some(ShellSyntax::Bash),
-        "sh" | "dash" => Some(ShellSyntax::Posix),
+        "bash" => Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
+        "sh" | "dash" => Some(LaunchSyntax::Posix(ShellSyntax::Posix)),
         _ => None,
     }
 }
@@ -163,12 +176,17 @@ pub(super) fn scan_in_launch_shell(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
-    syntax: Option<ShellSyntax>,
+    syntax: Option<LaunchSyntax>,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
 ) -> Vec<PermissionAsk> {
-    let Some(syntax) = syntax else {
-        return vec![parse_failed_ask(true)];
+    let syntax = match syntax {
+        None => return vec![parse_failed_ask(true)],
+        Some(LaunchSyntax::Posix(syntax)) => syntax,
+        #[cfg(any(windows, test))]
+        Some(LaunchSyntax::PowerShell { legacy }) => {
+            return super::powershell::policy::permission_asks(command, project_root, cwd, legacy);
+        }
     };
     scan_with_syntax_and_names(
         command,
@@ -663,7 +681,7 @@ fn scan_at_depth(
 /// The fail-closed ask: one bash ask for `*`. `unreadable` marks a command
 /// the scanner could not parse; a parsed command with no command word (a
 /// bare redirect or assignment) gets the same ask without the mark.
-fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
+pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
     PermissionAsk {
         kind: PermissionKind::Bash,
         patterns: vec!["*".to_string()],
@@ -2193,7 +2211,7 @@ fn dynamic(text: &str) -> bool {
         || text.contains('$')
 }
 
-fn resolve_existing(path: &Path) -> PathBuf {
+pub(super) fn resolve_existing(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| super::normalize_path(path))
 }
 
@@ -2245,7 +2263,7 @@ fn is_device_file(s: &str) -> bool {
         .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn push_external_path(
+pub(super) fn push_external_path(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     project_root: &Path,
@@ -2288,7 +2306,11 @@ fn push_external_path(
     );
 }
 
-fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: PermissionAsk) {
+pub(super) fn push_ask(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    ask: PermissionAsk,
+) {
     let key = format!("{:?}:{:?}:{:?}", ask.kind, ask.patterns, ask.always);
     if seen.insert(key) {
         asks.push(ask);

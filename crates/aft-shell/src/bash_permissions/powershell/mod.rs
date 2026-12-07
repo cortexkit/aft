@@ -1,7 +1,12 @@
 // Ported from OpenCode (packages/core/src/shell/scan.ts, 5b84793fac).
 // Copyright (c) 2025 opencode. MIT License; see ../../../THIRD-PARTY-NOTICES.txt.
 
+mod aliases;
 mod lex;
+mod paths;
+pub(super) mod policy;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 
@@ -22,26 +27,57 @@ pub(super) enum Opaque {
 }
 
 #[derive(Debug)]
-pub(super) struct RedirectTarget {
-    pub word: String,
+pub(super) struct RedirectTarget<W> {
+    pub word: W,
     pub raw: String,
 }
 
 #[derive(Debug)]
-pub(super) struct Command {
+pub(super) struct Command<W = String> {
     pub resource: String,
-    pub words: Vec<String>,
+    pub words: Vec<W>,
     pub raw_words: Vec<String>,
-    #[allow(dead_code)] // Retained as lexical source information, not a permission decision.
     pub word_ends: Vec<usize>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Retained as lexical source information, not a permission decision.
     pub statement_head: bool,
     pub invocation: bool,
-    pub redirects: Vec<RedirectTarget>,
+    pub redirects: Vec<RedirectTarget<W>>,
     pub method: bool,
 }
 
-pub(super) fn scan(text: &str) -> Result<Vec<Command>, Opaque> {
+type ScannedCommand = Command<Vec<u16>>;
+
+impl ScannedCommand {
+    pub fn into_text(self) -> Option<Command> {
+        // A Unicode escape may spell an unpaired UTF-16 surrogate. The
+        // lexical scan preserves it, but a permission resource needs UTF-8.
+        Some(Command {
+            resource: self.resource,
+            words: self
+                .words
+                .iter()
+                .map(|word| String::from_utf16(word).ok())
+                .collect::<Option<_>>()?,
+            raw_words: self.raw_words,
+            word_ends: self.word_ends,
+            statement_head: self.statement_head,
+            invocation: self.invocation,
+            redirects: self
+                .redirects
+                .into_iter()
+                .map(|target| {
+                    Some(RedirectTarget {
+                        word: String::from_utf16(&target.word).ok()?,
+                        raw: target.raw,
+                    })
+                })
+                .collect::<Option<_>>()?,
+            method: self.method,
+        })
+    }
+}
+
+pub(super) fn scan(text: &str) -> Result<Vec<ScannedCommand>, Opaque> {
     if text.encode_utf16().count() > MAX_INPUT_LENGTH
         || text.chars().any(|c| matches!(c, '\0' | '\u{85}' | '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}' | '\u{feff}'))
     {
@@ -91,17 +127,17 @@ enum Indexable {
 }
 
 struct List {
-    commands: Vec<Command>,
+    commands: Vec<ScannedCommand>,
     end: usize,
 }
 
 struct State {
-    commands: Vec<Command>,
-    nested: Vec<Command>,
-    words: Vec<String>,
+    commands: Vec<ScannedCommand>,
+    nested: Vec<ScannedCommand>,
+    words: Vec<Vec<u16>>,
     raw_words: Vec<String>,
     word_ends: Vec<usize>,
-    redirects: Vec<RedirectTarget>,
+    redirects: Vec<RedirectTarget<Vec<u16>>>,
     segment: usize,
     word: Vec<u16>,
     started: bool,
@@ -166,7 +202,7 @@ impl State {
         if self.started {
             self.word.last().copied()
         } else {
-            u16::try_from(self.words.last()?.chars().next_back()? as u32).ok()
+            self.words.last()?.last().copied()
         }
     }
 
@@ -185,10 +221,10 @@ impl State {
         if !self.started {
             return Ok(());
         }
-        let word = String::from_utf16(&self.word).map_err(|_| Opaque::InvalidStructure)?;
+        let word = std::mem::take(&mut self.word);
         let raw = input.slice(self.word_start, end);
         // A generic token, but not a literal string, can spell --% with quotes or escapes.
-        if word == "--%"
+        if word == [b'-' as u16, b'-' as u16, b'%' as u16]
             && !self.words.is_empty()
             && !self.expression
             && self.clause == Clause::None
@@ -214,7 +250,6 @@ impl State {
         }
         self.command_end = end;
         self.redirect_target = false;
-        self.word.clear();
         self.started = false;
         Ok(())
     }
@@ -487,7 +522,9 @@ fn scan_list(
             && (if s.words.is_empty() {
                 !s.expression
             } else {
-                s.words.iter().all(|word| word.starts_with('['))
+                s.words
+                    .iter()
+                    .all(|word| word.first() == Some(&(b'[' as u16)))
             })
             && c.is_ascii_alphabetic()
         {
@@ -699,7 +736,10 @@ fn scan_list(
                 ];
                 s.nested.push(Command {
                     resource: input.slice(member_start, index),
-                    words: raw_words.clone(),
+                    words: raw_words
+                        .iter()
+                        .map(|word| word.encode_utf16().collect())
+                        .collect(),
                     raw_words,
                     word_ends: vec![opener - member_start, index - member_start],
                     statement_head: false,
@@ -866,7 +906,7 @@ fn scan_list(
     }
     if s.commands
         .iter()
-        .any(|command| command.words.first().is_none_or(String::is_empty))
+        .any(|command| command.words.first().is_none_or(Vec::is_empty))
     {
         return Err(Opaque::DynamicCommandName);
     }

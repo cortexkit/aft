@@ -70,7 +70,7 @@ pub(super) struct Script {
 
 pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellSyntax {
     Bash,
     Bun,

@@ -1,0 +1,264 @@
+use std::{collections::HashSet, path::Path};
+
+use super::{aliases, paths, scan, Command};
+use crate::bash_permissions::{
+    arity,
+    scan::{parse_failed_ask, push_ask, push_external_path, resolve_existing},
+    PermissionAsk, PermissionKind,
+};
+
+pub(in crate::bash_permissions) fn permission_asks(
+    source: &str,
+    project_root: &Path,
+    cwd: &Path,
+    legacy: bool,
+) -> Vec<PermissionAsk> {
+    let Some(commands) = scan(source).ok().and_then(|commands| {
+        commands
+            .into_iter()
+            .map(super::ScannedCommand::into_text)
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return vec![parse_failed_ask(true)];
+    };
+    if commands.is_empty() {
+        return if source.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![parse_failed_ask(false)]
+        };
+    }
+    let root = resolve_existing(project_root);
+    let cwd = resolve_existing(cwd);
+    let names: Vec<_> = commands
+        .iter()
+        .map(|command| aliases::canonical(basename(&command.words[0]), legacy))
+        .collect();
+    let directory_changes = names
+        .iter()
+        .filter(|name| paths::changes_directory(name))
+        .count();
+    let mut asks = Vec::new();
+    let mut seen = HashSet::new();
+    for (command, canonical) in commands.iter().zip(names) {
+        let literal_block = command.invocation && is_block(&command.raw_words[0]);
+        if command.method
+            || (!literal_block
+                && (unknown_head(command) || runs_unreadable_code(command, canonical)))
+        {
+            return vec![parse_failed_ask(true)];
+        }
+        // Nested commands are reported with their enclosing command, not in
+        // execution order. A directory change can invalidate relative paths
+        // anywhere else in the line, including in an argument substitution.
+        let path_cwd = (directory_changes == 0
+            || (directory_changes == 1 && paths::changes_directory(canonical)))
+        .then_some(cwd.as_path());
+        let redirect_cwd = (directory_changes == 0).then_some(cwd.as_path());
+        let Some(targets) = paths::targets(command, canonical, path_cwd, redirect_cwd) else {
+            return vec![parse_failed_ask(true)];
+        };
+        for path in targets {
+            push_external_path(&mut asks, &mut seen, &root, &path, None);
+        }
+        if !literal_block {
+            push_ask(&mut asks, &mut seen, bash_ask(command, canonical, legacy));
+        }
+    }
+    if asks.is_empty() {
+        asks.push(parse_failed_ask(false));
+    }
+    asks
+}
+
+fn basename(head: &str) -> &str {
+    head.rsplit(['/', '\\']).next().unwrap_or(head)
+}
+
+fn powershell_name(head: &str) -> &str {
+    basename(head).trim_end_matches([' ', '.'])
+}
+
+fn program(head: &str) -> String {
+    let head = powershell_name(head).to_ascii_lowercase();
+    if let Some(head) = head
+        .strip_suffix(".exe")
+        .or_else(|| head.strip_suffix(".com"))
+    {
+        head.to_owned()
+    } else {
+        head
+    }
+}
+
+fn unknown_head(command: &Command) -> bool {
+    let head = &command.words[0];
+    let raw = &command.raw_words[0];
+    !basename(head).is_ascii()
+        || head.contains('\0')
+        || !is_static_word(raw)
+        || (command.invocation && (head.starts_with('@') || head.contains(['*', '?', '[', ']'])))
+}
+
+pub(super) fn is_static_word(raw: &str) -> bool {
+    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        // A single-quoted string uses pairs of quotes for literal quotes.
+        let mut chars = raw[1..raw.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\'' && chars.next() != Some('\'') {
+                return false;
+            }
+        }
+        return true;
+    }
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        // Neither interpolation nor a backtick may hide a computed operand.
+        return !raw[1..raw.len() - 1].contains(['$', '"', '`']);
+    }
+    !raw.is_empty() && !raw.contains(['$', '(', ')', '{', '}', '\'', '"', '`'])
+}
+
+fn is_block(raw: &str) -> bool {
+    raw.starts_with('{') && raw.ends_with('}')
+}
+
+fn shell_name(name: &str) -> bool {
+    matches!(
+        program(name).as_str(),
+        "pwsh"
+            | "powershell"
+            | "powershell_ise"
+            | "cmd"
+            | "bash"
+            | "sh"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "fish"
+            | "wsl"
+    )
+}
+
+fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
+    let args = &command.raw_words[1..];
+    match program(canonical).as_str() {
+        "invoke-expression" | "add-type" | "invoke-history" => true,
+        "set-alias" | "new-alias" | "import-alias" | "new-psdrive" | "remove-psdrive" => {
+            !args.is_empty()
+        }
+        "pwsh" | "powershell" => !literal_child_shell(&command.words[1..], args),
+        "invoke-command" | "start-job" | "start-threadjob" => !literal_job(args),
+        "start-process" => {
+            if args.is_empty() {
+                return false;
+            }
+            // Treat a dynamically chosen executable the same as a dynamically
+            // chosen invocation target. Only inspect the simplest binding forms.
+            let target = if args[0].eq_ignore_ascii_case("-FilePath") {
+                1
+            } else {
+                0
+            };
+            let Some(raw_target) = args.get(target) else {
+                return true;
+            };
+            let name = &command.words[target + 1];
+            !is_static_word(raw_target)
+                || raw_target.starts_with('-')
+                || (shell_name(name) && args.len() > target + 1)
+        }
+        _ => shell_name(canonical) && !args.is_empty(),
+    }
+}
+
+fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        let option = word.trim_start_matches(['-', '/']).to_ascii_lowercase();
+        if option.is_empty() || option.len() == word.len() || !is_static_word(&raw[index]) {
+            return false;
+        }
+        match option.as_str() {
+            "nologo" | "noprofile" | "nop" | "noninteractive" | "noni" => {}
+            "executionpolicy" | "ep"
+                if raw
+                    .get(index + 1)
+                    .is_some_and(|word| is_static_word(word) && !word.starts_with('-')) =>
+            {
+                index += 1
+            }
+            _ if "command".starts_with(&option) => {
+                return index + 2 == raw.len() && is_block(&raw[index + 1])
+            }
+            // Reject other forms, including every spelling of -EncodedCommand
+            // and -File, rather than trying to reimplement the host's binder.
+            _ => return false,
+        }
+        index += 1;
+    }
+    true
+}
+
+fn literal_job(args: &[String]) -> bool {
+    // These simple bindings cannot select an additional script or a file
+    // through remoting parameters, splatting or an initialization script.
+    match args {
+        [block] => is_block(block),
+        [flag, block] => flag.eq_ignore_ascii_case("-ScriptBlock") && is_block(block),
+        _ => false,
+    }
+}
+
+fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
+    let mut patterns = Vec::new();
+    let mut always = Vec::new();
+    let mut push = |pattern: String| {
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    };
+    push(command.resource.clone());
+
+    let raw_head_end = command.word_ends[0];
+    let suffix = command
+        .resource
+        .char_indices()
+        .scan(0, |offset, (byte, ch)| {
+            let start = *offset;
+            *offset += ch.len_utf16();
+            Some((start, byte))
+        })
+        .find(|(offset, _)| *offset == raw_head_end)
+        .map_or("", |(_, byte)| &command.resource[byte..]);
+    let literal = &command.words[0];
+    let folded = literal.to_ascii_lowercase();
+    let folded_canonical = canonical.to_ascii_lowercase();
+    let executable = program(literal);
+    for candidate in [
+        literal.as_str(),
+        &folded,
+        canonical,
+        &folded_canonical,
+        &executable,
+    ]
+    .into_iter()
+    .chain(aliases::alternates(canonical, legacy))
+    {
+        push(format!("{candidate}{suffix}"));
+        let mut decoded = command.words.clone();
+        decoded[0] = candidate.to_owned();
+        push(decoded.join(" "));
+        let prefix = format!("{} *", arity::prefix(&decoded).join(" "));
+        if !always.contains(&prefix) {
+            always.push(prefix);
+        }
+    }
+    PermissionAsk {
+        kind: PermissionKind::Bash,
+        patterns,
+        always,
+        reason: None,
+        unreadable: false,
+        targets: Vec::new(),
+    }
+}

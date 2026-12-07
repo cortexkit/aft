@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::LazyLock};
 
 use regex::Regex;
 
-use super::{scan_list, spend, Block, Command, Opaque};
+use super::{scan_list, spend, Block, Opaque, ScannedCommand};
 
 // JavaScript's source positions, length bound and work budget count UTF-16 code units.
 pub(super) struct Source<'a> {
@@ -421,7 +421,7 @@ pub(super) fn here_string(
     depth: usize,
     budget: &mut usize,
     skipped: &HashSet<usize>,
-) -> Result<(Vec<u16>, Vec<Command>, usize), Opaque> {
+) -> Result<(Vec<u16>, Vec<ScannedCommand>, usize), Opaque> {
     let quote = input.at(start + 1);
     let mut body = start + 2;
     while is_space(input.at(body)) && !matches!(input.at(body), '\r' | '\n') {
