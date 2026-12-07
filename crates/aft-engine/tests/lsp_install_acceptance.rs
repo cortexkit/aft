@@ -11,6 +11,7 @@ use aft_base::lsp_install_state::{BindTicket, InstallerSnapshot, InstallerStateH
 use aft_base::subc_config::PreparedBindConfig;
 use aft_engine::config::Config;
 use aft_engine::config_live::{self, ConfigSources, ReloadOutcome};
+use aft_engine::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
 use aft_engine::context::{App, AppContext};
 use aft_engine::harness::Harness;
 use aft_engine::lsp::manager::{ensure_file_open_unlocked, LspManager};
@@ -102,13 +103,25 @@ impl Fixture {
 
     fn bind(&self, lsp: Value) -> (AppContext, BindTicket) {
         self.write_settings(lsp);
+        let harness = Harness::Opencode;
         let prepared =
-            PreparedBindConfig::read(Some(&self.settings), &self.root, &Harness::Opencode).unwrap();
-        let config = Config {
+            PreparedBindConfig::read(Some(&self.settings), &self.root, &harness).unwrap();
+        let mut config = Config {
             project_root: Some(self.root.clone()),
             storage_dir: Some(self.root.with_file_name("storage")),
-            ..prepared.resolved().clone()
+            harness: Some(harness.clone()),
+            ..Config::default()
         };
+        // Configure uses the prepared tiers, but resolves defaults in the App's
+        // runtime mode. The snapshot itself was prepared with daemon defaults.
+        let connection = self.app.subc_connection_file();
+        let diagnostics = resolve_config_onto_with_diagnostics_for_mode(
+            prepared.tiers(),
+            Some(&harness),
+            &mut config,
+            ConfigMode::from_daemon_connection(connection.as_deref()),
+        );
+        assert!(diagnostics.errors.is_empty(), "{:?}", diagnostics.errors);
         let ctx = AppContext::from_app(Arc::clone(&self.app), config.clone());
         config_live::stage_configure_sources(ConfigSources {
             owns_user_watch: false,
