@@ -635,8 +635,13 @@ mod tests {
         );
         assert_eq!(fs::read(paths.install_lock(package)).unwrap(), before);
         // A stale-looking owner record alone would not block this long.
+        let written: DateTime<Utc> = fs::metadata(paths.install_lock(package))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
         assert!(
-            InstallLock::try_acquire(&paths, package, now() + TimeDelta::hours(1))
+            InstallLock::try_acquire(&paths, package, written + TimeDelta::hours(1))
                 .unwrap()
                 .is_none()
         );

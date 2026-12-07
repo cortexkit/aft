@@ -41,6 +41,7 @@ pub fn validator(root: &Path) -> CacheValidator {
 }
 
 pub fn offline(candidates: Vec<NpmCandidate>) -> NpmInstaller {
+    aft_base::platform_tls::install_default_provider();
     NpmInstaller::new(
         aft_lsp_install::http::client_builder()
             .no_proxy()

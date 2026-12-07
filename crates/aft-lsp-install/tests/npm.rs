@@ -42,7 +42,7 @@ async fn npm_identity_fallback_installs_under_anchor_and_stamps_binary() {
     let fallback = real_layout(&root.join("real"), "7.0.0", INSTALL_BODY);
     let installer = offline(vec![preferred.clone(), preferred, fallback]);
     let validator = validator(root);
-    let spec = server(PKG).unwrap();
+    let spec = server("typescript").unwrap();
     let paths = validator.paths();
     let result = installer
         .install(&validator, spec, options(Some(PIN)), || false, || {})
@@ -107,7 +107,7 @@ async fn npm_shim_bypasses_batch_file_and_runs_adjacent_node_with_declared_cli()
         let result = offline(vec![candidate])
             .install(
                 &validator(cache.path()),
-                server(PKG).unwrap(),
+                server("typescript").unwrap(),
                 options(Some(PIN)),
                 || false,
                 || {},
@@ -146,7 +146,7 @@ async fn npm_old_and_non_npm_candidates_are_refused_with_preferred_reason() {
         let result = offline(vec![preferred, fallback])
             .install(
                 &validator(root),
-                server(PKG).unwrap(),
+                server("typescript").unwrap(),
                 options(Some(PIN)),
                 || false,
                 || {},
@@ -268,7 +268,7 @@ async fn npm_empty_candidates_do_not_block_github_install() {
     let result = npm
         .install(
             &validator,
-            server(PKG).unwrap(),
+            server("typescript").unwrap(),
             options(None),
             || false,
             || {},
@@ -350,7 +350,7 @@ async fn npm_unpinned_uses_eligible_version_cutoff_and_writes_probe_record() {
     let validator = validator(root.path());
     let install = installer.install(
         &validator,
-        server(PKG).unwrap(),
+        server("typescript").unwrap(),
         options(None),
         || false,
         || {},
@@ -377,7 +377,7 @@ async fn npm_failed_registry_probe_does_not_write_and_keeps_legacy_install() {
     let root = tempfile::tempdir().unwrap();
     let real = real_layout(&root.path().join("npm"), "10.1.0", INSTALL_BODY);
     let validator = validator(root.path());
-    let spec = server(PKG).unwrap();
+    let spec = server("typescript").unwrap();
     assert!(matches!(
         offline(vec![real.clone()])
             .install(&validator, spec, options(Some(PIN)), || false, || {})
@@ -460,7 +460,7 @@ async fn npm_cutoff_failed_probe_uses_selected_command() {
     ])
     .install(
         &validator,
-        server(PKG).unwrap(),
+        server("typescript").unwrap(),
         options(None),
         || false,
         || {},
@@ -500,7 +500,7 @@ async fn npm_deadline_terminates_tree_before_releasing_lock() {
         installer
             .install(
                 &validator,
-                server(PKG).unwrap(),
+                server("typescript").unwrap(),
                 options(Some(PIN)),
                 || false,
                 || {},
@@ -550,7 +550,7 @@ async fn npm_cancel_after_probe_preserves_written_and_existing_records() {
             installer
                 .install(
                     &validator,
-                    server(PKG).unwrap(),
+                    server("typescript").unwrap(),
                     options(pinned.then_some(PIN)),
                     move || stop.load(Ordering::Relaxed),
                     || {},
@@ -643,7 +643,7 @@ async fn npm_peer_worker() {
             match installer
                 .install(
                     &validator,
-                    server(PKG).unwrap(),
+                    server("typescript").unwrap(),
                     options(Some(PIN)),
                     || false,
                     || {},

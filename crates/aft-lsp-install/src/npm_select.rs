@@ -74,7 +74,7 @@ fn genuine(candidate: &NpmCandidate) -> Result<SelectedNpm, String> {
     if windows_shim {
         let root = parent.join("node_modules/npm");
         if let Some((manifest, cli)) = manifest_cli(&root) {
-            return verify(candidate, &manifest, cli, true);
+            return verify(parent, &manifest, cli, true);
         }
     } else {
         for root in parent.ancestors() {
@@ -82,7 +82,7 @@ fn genuine(candidate: &NpmCandidate) -> Result<SelectedNpm, String> {
                 if cli != executable {
                     return Err("not npm: command is not npm's declared CLI".into());
                 }
-                return verify(candidate, &manifest, cli, false);
+                return verify(&candidate.bin_dir, &manifest, cli, false);
             }
         }
     }
@@ -102,7 +102,7 @@ fn manifest_cli(root: &Path) -> Option<(Value, PathBuf)> {
 }
 
 fn verify(
-    candidate: &NpmCandidate,
+    bin_dir: &Path,
     manifest: &Value,
     cli: PathBuf,
     shim: bool,
@@ -117,19 +117,19 @@ fn verify(
         return Err(format!("old npm: {version} (requires npm 7 or newer)"));
     }
     if shim || (cfg!(windows) && extension_is(&cli, &["js", "cjs", "mjs"])) {
-        let node = candidate.bin_dir.join("node.exe");
+        let node = bin_dir.join("node.exe");
         if !node.is_file() {
             return Err("probe failed: adjacent Node is missing".into());
         }
         return Ok(SelectedNpm {
             command: node,
-            bin_dir: candidate.bin_dir.clone(),
+            bin_dir: bin_dir.to_owned(),
             cli: Some(cli),
         });
     }
     Ok(SelectedNpm {
         command: cli,
-        bin_dir: candidate.bin_dir.clone(),
+        bin_dir: bin_dir.to_owned(),
         cli: None,
     })
 }
@@ -162,13 +162,9 @@ pub fn npm_candidates() -> Vec<NpmCandidate> {
         .flat_map(env::split_paths)
         .filter(|p| p.is_absolute())
         .collect();
-    if let Some(dir) = dirs
-        .iter()
-        .find(|dir| {
-            dir.join(if cfg!(windows) { "node.exe" } else { "node" })
-                .is_file()
-        })
-        .cloned()
+    if let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_owned))
     {
         dirs.push(dir);
     }
