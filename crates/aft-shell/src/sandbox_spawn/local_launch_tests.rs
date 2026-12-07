@@ -41,55 +41,62 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
         root.clone(),
     )
     .unwrap();
-    let snapshot = SavedLocalLaunch {
-        policy: SavedSpawnPolicy::Launcher {
-            profile: profile.clone(),
-            #[cfg(target_os = "linux")]
-            launcher_identity: super::super::launcher_image::LauncherIdentity::capture(
-                &launcher_path,
-            ),
-            launcher_path: launcher_path.clone(),
-        },
-        root: root.clone(),
-        cwd: root.clone(),
-        principal,
-        shell_path: shell_path.into(),
-        environment: prepared.environment().clone().into_iter().collect(),
-        command: command.to_vec(),
-        payload_digest: *prepared.0.digest.as_bytes(),
-        linux_scope: false,
-        linux_scope_max_runtime_secs: default_scope_max_runtime_secs(),
-        memory_limit_mib: None,
+    let plan = SpawnPlan::Launcher {
+        profile,
+        launcher_path: launcher_path.clone(),
+        task_launcher: None,
+    }
+    .with_prepared_task(prepared);
+    let SpawnPlan::Launcher { profile, .. } = plan.policy() else {
+        panic!("expected a prepared launcher plan");
     };
+    save_local_launch(
+        &plan,
+        &root,
+        &root,
+        &principal,
+        shell_path,
+        false,
+        None,
+        default_scope_max_runtime_secs(),
+    )
+    .unwrap();
     // The pre-upgrade writer had the same JSON fields; the newer linux_mounts
     // field is absent here. Substitute only the old enum's wire spelling.
-    let json = serde_json::to_string(&snapshot).unwrap();
+    let saved_path = task.paths.control_dir.join(REMOTE_LOCAL_LAUNCH);
+    let json = std::fs::read_to_string(&saved_path).unwrap();
     assert!(json.contains(r#""mode":"strict""#));
     let legacy = json.replacen(r#""mode":"strict""#, r#""mode":"relaxed""#, 1);
     let bytes = legacy.as_bytes();
-    crate::bash_background::persistence::create_control_file(
-        &task.dirs,
-        REMOTE_LOCAL_LAUNCH,
-        bytes,
-    )
-    .unwrap();
+    std::fs::write(&saved_path, bytes).unwrap();
     let mut hash = blake3::Hasher::new();
     hash.update(task.paths.task_id.as_bytes());
     hash.update(bytes);
 
     let (plan, shell, _, _, _, _) =
         restore_local_launch(&task, hash.finalize().to_hex().as_str()).unwrap();
-    let mut expected = profile;
+    let mut expected = profile.clone();
     expected.mode = SandboxMode::Standard;
     let SpawnPlan::Launcher { profile, .. } = plan.policy() else {
         panic!("expected a restored launcher plan");
     };
-    assert_eq!(profile, &expected);
+    let distinct_read_grants = |mut profile: SandboxProfile| {
+        // Linux adds the payload's exact read grants again when it reattaches it.
+        profile.data_policy.read_allow.sort_unstable();
+        profile.data_policy.read_allow.dedup();
+        profile
+    };
+    assert_eq!(
+        distinct_read_grants(profile.clone()),
+        distinct_read_grants(expected)
+    );
 
+    let prepared = plan.prepared_task().unwrap();
+    let restored_command = std::str::from_utf8(&prepared.0.command_bytes).unwrap();
     let (program, args, _) = command_argv_for_plan(
         &plan,
         shell.as_os_str(),
-        &["-c".into(), std::str::from_utf8(command).unwrap().into()],
+        &["-c".into(), restored_command.into()],
         &task.paths.json,
         None,
     )
@@ -98,7 +105,7 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
     assert_eq!(args[0], "sandbox-launch");
     assert_eq!(args[1], "--profile-json");
     let launched_profile: SandboxProfile = serde_json::from_str(args[2].to_str().unwrap()).unwrap();
-    assert_eq!(launched_profile, expected);
+    assert_eq!(&launched_profile, profile);
     let output = Command::new(program)
         .args(args)
         .current_dir(root)
@@ -107,6 +114,6 @@ fn legacy_relaxed_local_launch_restores_and_passes_standard_to_the_launcher() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"legacy-fallback");
 
-    let saved = std::fs::read(task.paths.control_dir.join(REMOTE_LOCAL_LAUNCH)).unwrap();
+    let saved = std::fs::read(saved_path).unwrap();
     assert_eq!(saved, bytes);
 }
