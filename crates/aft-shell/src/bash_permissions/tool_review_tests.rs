@@ -794,12 +794,29 @@ fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
     assert_eq!(asks[0].always, ["git --git-dir=repo *"]);
     let asks = scan("git \"--git-dir=repo\" status");
     assert!(
-        asks.iter()
-            .any(|ask| ask.patterns.iter().any(|p| p == "git --git-dir=repo status")),
+        asks.iter().any(|ask| ask
+            .patterns
+            .iter()
+            .any(|p| p == "git --git-dir=repo status")),
         "{asks:?}"
     );
-    // A word that starts with `=` (zsh equals expansion) or holds a space
-    // still needs its quotes to stay the same single argument.
+    // A launcher hands its command to a nested scan as shell text, and that
+    // text keeps the same spelling, so the nested ask also matches the rule.
+    let asks = scan("nice -n 10 git --git-dir=repo status");
+    assert!(
+        asks.iter()
+            .any(|ask| ask.patterns == ["git --git-dir=repo status"]),
+        "{asks:?}"
+    );
+    assert!(
+        asks.iter()
+            .all(|ask| ask.patterns.iter().all(|p| !p.contains('\''))),
+        "{asks:?}"
+    );
+    // A word that starts with `=` can be changed by zsh's equals expansion
+    // (`=name` becomes the path of the program `name`), and a word with a
+    // space would split in two; both still need quotes to stay the same
+    // single argument.
     for (command, unquoted) in [("echo '=x'", "echo =x"), ("echo 'a=b c'", "echo a=b c")] {
         let asks = scan(command);
         assert!(

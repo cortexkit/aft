@@ -115,7 +115,19 @@ impl Delegation {
             word(args, 0)?;
             let code = args
                 .iter()
-                .map(|word| word.as_deref().map_or_else(|| word.raw.clone(), quote))
+                .enumerate()
+                .map(|(index, word)| {
+                    word.as_deref().map_or_else(
+                        || word.raw.clone(),
+                        |value| {
+                            if index > 0 {
+                                quote_argument(value)
+                            } else {
+                                quote(value)
+                            }
+                        },
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
             self.code_with_tail(
@@ -387,8 +399,8 @@ pub(super) fn normalized_words(raw: &[String]) -> Vec<String> {
             decode_literal_word(word).map_or_else(
                 || word.clone(),
                 |value| {
-                    if index > 0 && bare_argument(&value) {
-                        value
+                    if index > 0 {
+                        quote_argument(&value)
                     } else {
                         quote(&value)
                     }
@@ -398,14 +410,22 @@ pub(super) fn normalized_words(raw: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// An argument such as `--git-dir=repo` reads the same unquoted: an `=` after
-/// the first character is literal in every shell the host may use. Users write
-/// such words unquoted in rules (`git --git-dir=repo *`), and the host allows
-/// an ask only when an allow rule matches every one of its patterns.
-fn bare_argument(word: &str) -> bool {
-    !word.starts_with('=')
+/// Quote a word that follows the program name. An argument such as
+/// `--git-dir=repo` reads the same unquoted there: an `=` after the first
+/// character is literal in every shell the host may use. Users write such
+/// words unquoted in rules (`git --git-dir=repo *`), and the host allows an
+/// ask only when an allow rule matches every one of its patterns. The program
+/// name itself keeps its quotes, because a leading `NAME=value` word would be
+/// read as an assignment.
+fn quote_argument(word: &str) -> String {
+    let bare_with_equals = !word.starts_with('=')
         && word.contains('=')
-        && word.split('=').all(|part| part.is_empty() || bare(part))
+        && word.split('=').all(|part| part.is_empty() || bare(part));
+    if bare_with_equals {
+        word.to_owned()
+    } else {
+        quote(word)
+    }
 }
 
 type Flags<'a> = Vec<(&'a str, Option<&'a str>)>;
