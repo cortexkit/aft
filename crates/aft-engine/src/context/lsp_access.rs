@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn app_installer_publication_reaches_existing_manager_without_config_publication() {
+    fn lsp_install_publication_refreshes_project_status_without_config_publication() {
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let unrelated_cache = tempfile::tempdir().unwrap();
@@ -220,7 +220,7 @@ mod tests {
         let binary = "aft-test-app-install-lsp";
         let app = validation_app(cache.path());
         let independent = validation_app(unrelated_cache.path());
-        let ctx = AppContext::from_app(
+        let ctx = Arc::new(AppContext::from_app(
             Arc::clone(&app),
             Config {
                 project_root: Some(root.clone()),
@@ -236,7 +236,14 @@ mod tests {
                 }],
                 ..Config::default()
             },
-        );
+        ));
+        ctx.bind_status_context();
+        ctx.set_config((*ctx.config()).clone());
+        assert!(ctx.wait_for_project_applicability(Duration::from_secs(5)));
+        let missing = ctx.status_bar_count_values();
+        assert_eq!(missing.diagnostics, Some("producer_missing"));
+        assert_eq!(missing.diagnostics_gaps.len(), 1);
+        assert_eq!(missing.diagnostics_gaps[0]["producer"], binary);
         let config = ctx.config();
         assert!(!ctx
             .lsp()
@@ -255,6 +262,16 @@ mod tests {
         assert!(ctx
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = ctx.status_bar_count_values();
+            if status.diagnostics != Some("producer_missing") || Instant::now() >= deadline {
+                assert_eq!(status.diagnostics, Some("pending"));
+                assert!(status.diagnostics_gaps.is_empty());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let executable = folder.join(format!(
             "pyright-langserver{}",
