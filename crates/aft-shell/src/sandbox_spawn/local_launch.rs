@@ -151,7 +151,12 @@ pub(crate) fn restore_local_launch(
     if hash.finalize().to_hex().as_str() != expected {
         return Err(SNAPSHOT_DIGEST_MISMATCH.into());
     }
-    let snapshot: SavedLocalLaunch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let snapshot: SavedLocalLaunch = aft_base::config::persisted_sandbox::decode(
+        json,
+        &[&["policy", "Launcher", "profile", "mode"]],
+    )
+    .map_err(|e| e.to_string())?;
     let environment: ChildEnvironment = snapshot.environment.into_iter().collect();
     let plan = match snapshot.policy {
         SavedSpawnPolicy::Unsandboxed => SpawnPlan::Unsandboxed,

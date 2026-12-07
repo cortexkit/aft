@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
+pub mod persisted_sandbox;
+
 pub const DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS: u64 = 3_000;
 /// `auto`: on the production lane (Bionic / Qwen3-Embedding-0.6B) the model-card
 /// instruction on queries only left concept MRR and exact recall flat within noise,
