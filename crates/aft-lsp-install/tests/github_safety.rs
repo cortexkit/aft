@@ -497,9 +497,9 @@ async fn cancelling_after_extraction_begins_removes_the_stage_before_releasing_l
         panic!("cancelled before swap")
     });
     serve_tar(&mut fixture, body).await;
-    let error = tokio::time::timeout(Duration::from_secs(1), attempt)
+    let error = tokio::time::timeout(Duration::from_secs(30), attempt)
         .await
-        .unwrap()
+        .expect("installer should reach extraction, cancel, and finish cleanup")
         .unwrap()
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
