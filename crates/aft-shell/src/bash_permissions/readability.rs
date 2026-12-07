@@ -9,7 +9,7 @@ use tree_sitter::Node;
 mod commands;
 mod numbers;
 mod words;
-use super::indirect::ShellSyntax;
+use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
 use commands::Assignment;
 pub(super) use numbers::integer;
 use words::{children, fields, fixed, name, text};
@@ -61,7 +61,7 @@ impl Readable {
 struct Checker<'a> {
     source: &'a str,
     input_tail: bool,
-    fold_executable_case: bool,
+    names: ExecutableNames,
     launch_names: Option<&'a HashSet<String>>,
     functions: HashSet<&'a str>,
     may_change_cwd: bool,
@@ -73,7 +73,7 @@ pub(super) fn check(
     source: &str,
     input_tail: bool,
     syntax: ShellSyntax,
-    fold_executable_case: bool,
+    names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
 ) -> Option<Readable> {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
@@ -93,7 +93,7 @@ pub(super) fn check(
         let mut checker = Checker {
             source,
             input_tail,
-            fold_executable_case,
+            names,
             launch_names,
             functions: HashSet::new(),
             may_change_cwd: false,

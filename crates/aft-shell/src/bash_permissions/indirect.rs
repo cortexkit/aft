@@ -4,7 +4,7 @@
 //! point where a launcher selects its command must not hide that command.
 
 use super::{
-    executable_case::{basename, fold_basename},
+    executable_case::{basename, program_name, ExecutableNames},
     indirect_word::Word,
 };
 use crate::bash_parse::decode_literal_word;
@@ -176,7 +176,7 @@ pub(super) fn inspect(
     scalar: impl Iterator<Item = bool>,
     nested: bool,
     input_tail: bool,
-    fold_executable_case: bool,
+    names: ExecutableNames,
 ) -> Delegation {
     let mut result = Delegation::default();
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
@@ -185,7 +185,7 @@ pub(super) fn inspect(
     };
     // macOS ships executable wrappers for some shell builtins. Match those
     // by basename too, so using an explicit path does not change the model.
-    let basename = fold_basename(basename(&head), fold_executable_case);
+    let basename = program_name(basename(&head), names);
     let Some(name) = launcher_name(&basename) else {
         return result;
     };

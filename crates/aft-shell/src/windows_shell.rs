@@ -335,6 +335,18 @@ fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
     )
 }
 
+/// The shells a bash tool request for `shell` tries on Windows, in order. The
+/// command runs in the first one that starts. The spawn and the permission
+/// scan both take the list from here, so the scan reads the command in the
+/// grammar of the shell that runs it.
+pub(crate) fn bash_tool_candidates(shell: crate::bash_background::BashShell) -> Vec<WindowsShell> {
+    if shell.is_powershell() {
+        vec![WindowsShell::Pwsh]
+    } else {
+        shell_candidates()
+    }
+}
+
 /// All Windows shells that the PATH probe believes are reachable, returned
 /// in priority order. Always non-empty on Windows because cmd.exe is the
 /// floor. Order:

@@ -123,7 +123,6 @@ pub(super) fn spawn_detached_child(
     #[cfg(windows)]
     {
         let _ = (shell_path, scope);
-        use crate::windows_shell::shell_candidates;
         match spawn_plan {
             SpawnPlan::Unsandboxed | SpawnPlan::RelaxedUnenforced | SpawnPlan::Host { .. } => {}
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
@@ -139,11 +138,7 @@ pub(super) fn spawn_detached_child(
         // process-flag layer (CREATE_NO_WINDOW instead of DETACHED_PROCESS,
         // see flag block below), so we no longer need to misroute PS
         // commands through cmd.
-        let candidates: Vec<crate::windows_shell::WindowsShell> = if shell.is_powershell() {
-            vec![crate::windows_shell::WindowsShell::Pwsh]
-        } else {
-            shell_candidates()
-        };
+        let candidates = crate::windows_shell::bash_tool_candidates(shell);
         // Win32 process creation flags. We try with CREATE_BREAKAWAY_FROM_JOB
         // first (so the bg child outlives the AFT process when AFT is killed),
         // then fall back without it for environments where the parent is in a

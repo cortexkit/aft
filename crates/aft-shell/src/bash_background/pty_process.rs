@@ -243,13 +243,8 @@ pub(crate) fn spawn_pty_for_command(
     #[cfg(windows)]
     {
         let _ = (shell_path, scope);
-        use crate::windows_shell::shell_candidates;
 
-        let candidates = if shell_kind.is_powershell() {
-            vec![crate::windows_shell::WindowsShell::Pwsh]
-        } else {
-            shell_candidates()
-        };
+        let candidates = crate::windows_shell::bash_tool_candidates(shell_kind);
         let attempt = crate::windows_shell::spawn_pty_candidates(&candidates, |shell| {
             let wrapper_body = if launch_gated {
                 shell.memory_gated_wrapper_bytes(user_command, &paths.exit)

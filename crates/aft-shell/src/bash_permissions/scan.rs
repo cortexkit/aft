@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
-use super::executable_case::{basename, fold_basename, host_patterns, FOLD_EXECUTABLE_CASE};
+use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
@@ -112,13 +112,62 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     }
     let registry = ctx.bash_background();
     let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_with_syntax_and_case(
+    scan_in_launch_shell(
         command,
         &project_root,
         cwd,
         Some(&owned_artifact),
-        default_shell_syntax(),
-        FOLD_EXECUTABLE_CASE,
+        launch_shell_syntax(),
+        ExecutableNames::HOST,
+        launch_names,
+    )
+}
+
+/// The grammar of the shell that runs a bash tool command, or `None` when
+/// that shell is not one the Bash rules describe.
+fn launch_shell_syntax() -> Option<ShellSyntax> {
+    #[cfg(windows)]
+    {
+        windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
+            crate::bash_background::BashShell::Bash,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(default_shell_syntax())
+    }
+}
+
+/// The grammar of the shell that runs a bash tool command on Windows, where
+/// the command runs in the first of `candidates` that starts.
+#[cfg(any(windows, test))]
+pub(super) fn windows_launch_syntax(
+    _candidates: &[crate::windows_shell::WindowsShell],
+) -> Option<ShellSyntax> {
+    Some(shell_syntax(Path::new("cmd.exe")))
+}
+
+/// Scan `command` for a shell that reads it as `syntax`. Without a syntax
+/// the scanner can't read any of the command, so it is unreadable as a whole.
+pub(super) fn scan_in_launch_shell(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+    read_exemption: Option<ReadExemption<'_>>,
+    syntax: Option<ShellSyntax>,
+    names: ExecutableNames,
+    launch_names: Option<&HashSet<String>>,
+) -> Vec<PermissionAsk> {
+    let Some(syntax) = syntax else {
+        return vec![parse_failed_ask(true)];
+    };
+    scan_with_syntax_and_names(
+        command,
+        project_root,
+        cwd,
+        read_exemption,
+        syntax,
+        names,
         launch_names,
     )
 }
@@ -131,7 +180,13 @@ pub fn scan_with_project_root(
     if !crate::agent_child_env::bash_launch_locale_is_safe(None) {
         return vec![parse_failed_ask(true)];
     }
-    scan_with_read_exemption(command, project_root, cwd, None, FOLD_EXECUTABLE_CASE)
+    scan_with_read_exemption(
+        command,
+        project_root,
+        cwd,
+        None,
+        super::executable_case::FOLD_EXECUTABLE_CASE,
+    )
 }
 
 fn default_shell_syntax() -> ShellSyntax {
@@ -147,13 +202,13 @@ fn scan_with_read_exemption(
     read_exemption: Option<ReadExemption<'_>>,
     fold_executable_case: bool,
 ) -> Vec<PermissionAsk> {
-    scan_with_syntax_and_case(
+    scan_with_syntax_and_names(
         command,
         project_root,
         cwd,
         read_exemption,
         default_shell_syntax(),
-        fold_executable_case,
+        ExecutableNames::with_case_folding(fold_executable_case),
         None,
     )
 }
@@ -172,17 +227,19 @@ pub(super) fn scan_with_syntax(
     read_exemption: Option<ReadExemption<'_>>,
     syntax: ShellSyntax,
 ) -> Vec<PermissionAsk> {
-    scan_with_syntax_and_case(
+    scan_with_syntax_and_names(
         command,
         project_root,
         cwd,
         read_exemption,
         syntax,
-        FOLD_EXECUTABLE_CASE,
+        ExecutableNames::HOST,
         None,
     )
 }
 
+/// [`scan_with_syntax_and_names`] with the host's program lookup rules,
+/// letter-case folding turned on or off.
 pub(super) fn scan_with_syntax_and_case(
     command: &str,
     project_root: &Path,
@@ -190,6 +247,26 @@ pub(super) fn scan_with_syntax_and_case(
     read_exemption: Option<ReadExemption<'_>>,
     syntax: ShellSyntax,
     fold_executable_case: bool,
+    launch_names: Option<&HashSet<String>>,
+) -> Vec<PermissionAsk> {
+    scan_with_syntax_and_names(
+        command,
+        project_root,
+        cwd,
+        read_exemption,
+        syntax,
+        ExecutableNames::with_case_folding(fold_executable_case),
+        launch_names,
+    )
+}
+
+pub(super) fn scan_with_syntax_and_names(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+    read_exemption: Option<ReadExemption<'_>>,
+    syntax: ShellSyntax,
+    names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(&project_root);
@@ -202,7 +279,7 @@ pub(super) fn scan_with_syntax_and_case(
         0,
         false,
         syntax,
-        fold_executable_case,
+        names,
         launch_names,
     )
 }
@@ -216,7 +293,7 @@ fn scan_at_depth(
     depth: usize,
     input_tail: bool,
     syntax: ShellSyntax,
-    fold_executable_case: bool,
+    names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
@@ -230,14 +307,9 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) = super::readability::check(
-        root,
-        command,
-        input_tail,
-        syntax,
-        fold_executable_case,
-        launch_names,
-    ) else {
+    let Some(readable) =
+        super::readability::check(root, command, input_tail, syntax, names, launch_names)
+    else {
         return vec![parse_failed_ask(true)];
     };
     // A signal trap's handler may `cd` between any two commands, so no
@@ -360,7 +432,7 @@ fn scan_at_depth(
         {
             return vec![parse_failed_ask(true)];
         }
-        let head = fold_basename(basename(decoded), fold_executable_case);
+        let head = program_name(basename(decoded), names);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
@@ -403,7 +475,7 @@ fn scan_at_depth(
         // can't be told from the spelling, so the line is unreadable. The
         // command's redirects and the line's other commands keep their own
         // asks, so folder and deny rules still match them.
-        let non_ascii_head = fold_executable_case && !basename(decoded).is_ascii();
+        let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
         if let Some(project_root) = local_project {
             if FILE_COMMANDS.contains(&head) {
@@ -480,9 +552,9 @@ fn scan_at_depth(
                 .chain(tokens[1..].iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            host_patterns(&argv, Some(0..head_len), fold_executable_case)
+            host_patterns(&argv, Some(0..head_len), names)
         } else {
-            command_patterns(command, node, fold_executable_case)
+            command_patterns(command, node, names)
         };
         if let Some(part) = omitted {
             for pattern in &mut patterns {
@@ -524,7 +596,7 @@ fn scan_at_depth(
                 depth + 1,
                 script.input_tail,
                 script.syntax.unwrap_or(syntax),
-                fold_executable_case,
+                names,
                 // A launcher can change the environment or source startup files.
                 None,
             ) {
@@ -540,7 +612,7 @@ fn scan_at_depth(
         push_bash_ask(
             &mut asks,
             &mut seen,
-            command_patterns(command, node, false),
+            command_patterns(command, node, ExecutableNames::EXACT),
             &[head.to_owned()],
         );
     }
@@ -1666,7 +1738,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     out
 }
 
-fn command_patterns(command: &str, node: Node<'_>, fold_executable_case: bool) -> Vec<String> {
+fn command_patterns(command: &str, node: Node<'_>, names: ExecutableNames) -> Vec<String> {
     let statement = node
         .parent()
         .filter(|parent| parent.kind() == "redirected_statement")
@@ -1675,7 +1747,7 @@ fn command_patterns(command: &str, node: Node<'_>, fold_executable_case: bool) -
     let head = node
         .child_by_field_name("name")
         .map(|head| head.start_byte() - offset..head.end_byte() - offset);
-    host_patterns(node_text(command, statement), head, fold_executable_case)
+    host_patterns(node_text(command, statement), head, names)
 }
 
 fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {

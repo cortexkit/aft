@@ -1,5 +1,5 @@
 use super::super::{
-    executable_case::{basename, fold_basename},
+    executable_case::{basename, program_name},
     heredoc_args, indirect, indirect_word, locale,
 };
 use super::words::{name_operand, path_head};
@@ -151,7 +151,7 @@ impl Checker<'_> {
         // deny and folder rules match. A shell function runs in this shell,
         // where its body may change state the scan models, so calling one by
         // such a name leaves the whole line unreadable.
-        let unknown_program = self.fold_executable_case && !basename(&head).is_ascii();
+        let unknown_program = self.names.fold_case && !basename(&head).is_ascii();
         if unknown_program && self.functions.contains(head.as_str()) {
             return None;
         }
@@ -321,7 +321,7 @@ impl Checker<'_> {
                 // executables that run the builtin of the same name, so their
                 // name operands are evaluated just as the builtin's are. The
                 // wrapper runs in a child shell, so no name is written here.
-                match fold_basename(basename(&head), self.fold_executable_case).as_ref() {
+                match program_name(basename(&head), self.names).as_ref() {
                     "read" => {
                         read_names(&args, self.source, |_| false)?;
                     }
@@ -407,13 +407,7 @@ impl Checker<'_> {
                 arg.end_byte() == self.source.len()
                     && indirect::is_input_word(text(*arg, self.source))
             });
-        let result = indirect::inspect(
-            &raw,
-            scalar,
-            true,
-            passes_input_tail,
-            self.fold_executable_case,
-        );
+        let result = indirect::inspect(&raw, scalar, true, passes_input_tail, self.names);
         if result.unreadable {
             return None;
         }
