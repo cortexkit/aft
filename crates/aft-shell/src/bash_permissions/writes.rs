@@ -764,7 +764,9 @@ mod tests {
     #[test]
     fn bare_comparison_arguments_are_write_targets() {
         let project = tempfile::tempdir().unwrap();
-        let root = project.path();
+        // macOS temp folders sit behind the /var -> /private/var link, and
+        // the scanner reports resolved paths.
+        let root = &project.path().canonicalize().unwrap();
         for (command, operator) in [("rm a == b", "=="), ("(rm a =~ b )", "=~")] {
             let targets = literal_write_targets(command, root, &Path::is_dir);
             let paths: Vec<_> = targets.into_iter().map(|target| target.path).collect();
