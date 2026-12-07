@@ -629,29 +629,40 @@ fn open_concurrent_reader(
     method: Method,
     retries_by_code: &mut std::collections::BTreeMap<u32, usize>,
 ) -> io::Result<File> {
+    let mut previous_code = None;
+    let mut open = || {
+        if let Some(code) = previous_code {
+            *retries_by_code.entry(code).or_default() += 1;
+        }
+        let result = File::open(path);
+        previous_code = result
+            .as_ref()
+            .err()
+            .and_then(io::Error::raw_os_error)
+            .map(|code| code as u32);
+        result
+    };
+    if method == Method::PosixRename {
+        return aft_base::windows_open_retry::retry_read_open(open);
+    }
+
     // Legacy Windows replacement does not promise that a racing open succeeds.
     // An open during delete-pending can report access denied even with delete
     // sharing, and a sharing violation is also possible on this path.
-    let budget = if method == Method::MoveFile {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_millis(25)
-    };
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let result = File::open(path);
-        let Some(code) = result.as_ref().err().and_then(io::Error::raw_os_error) else {
-            return result;
-        };
-        let code = code as u32;
+        let result = open();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero()
-            || !(matches!(code, ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
-                || method == Method::MoveFile && code == ERROR_SHARING_VIOLATION)
+            || !result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING)
+                )
+            })
         {
             return result;
         }
-        *retries_by_code.entry(code).or_default() += 1;
         std::thread::sleep(Duration::from_millis(1).min(remaining));
     }
 }

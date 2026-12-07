@@ -2422,6 +2422,9 @@ fn open_content_file_opened(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(windows)]
+    let file = crate::windows_open_retry::retry_read_open(|| options.open(path))?;
+    #[cfg(not(windows))]
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     // A checked read refuses a final link with its usual refusal, the same
