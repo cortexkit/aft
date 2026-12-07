@@ -308,11 +308,7 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
         .rerank
         .as_ref()
         .ok_or("synapse rerank configuration is missing")?;
-    let model = config
-        .model
-        .as_ref()
-        .filter(|model| !model.trim().is_empty())
-        .ok_or("synapse rerank model is required")?;
+    let model = config.model.clone().unwrap_or_default();
     let timeout = RerankSettings::resolve(&inputs.search)
         .timeout
         .min(Duration::from_secs(5));
@@ -322,7 +318,7 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
     let max_queue_ms = 100;
     let backend = super::synapse::SynapseReranker::connect(
         &inputs.semantic,
-        model.clone(),
+        model,
         required_fingerprint,
         max_queue_ms,
         inputs.under_subc,
