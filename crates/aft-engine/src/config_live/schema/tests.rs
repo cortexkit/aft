@@ -103,6 +103,30 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
             fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
             json!(["macos", "linux"])
         );
+
+        for (backend, values) in [
+            (
+                &fields["semantic"]["properties"]["backend"],
+                ["fastembed", "openai_compatible", "ollama", "synapse"],
+            ),
+            (
+                &fields["search"]["properties"]["rerank"]["properties"]["backend"],
+                ["off", "onnx", "remote", "synapse"],
+            ),
+        ] {
+            assert!(backend.get("x-ck-requires").is_none());
+            let branches = backend["oneOf"].as_array().expect("titled backend choices");
+            assert_eq!(branches.len(), values.len());
+            for (branch, value) in branches.iter().zip(values) {
+                assert_eq!(branch["const"], value);
+                assert!(branch["title"].as_str().is_some_and(|s| !s.is_empty()));
+                if value == "synapse" {
+                    assert_eq!(branch["x-ck-requires"], json!(["local-embed-rerank/v1"]));
+                } else {
+                    assert!(branch.get("x-ck-requires").is_none(), "{value}");
+                }
+            }
+        }
     }
 }
 
