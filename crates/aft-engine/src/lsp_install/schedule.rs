@@ -188,7 +188,9 @@ impl Attempts {
                 self.backoff
                     .insert(server, at.unwrap_or_else(|| now + TimeDelta::hours(6)));
             }
-            Outcome::Busy | Outcome::Cancelled => self.invalidate(server),
+            Outcome::Busy | Outcome::Cancelled | Outcome::TerminationUnconfirmed(_) => {
+                self.invalidate(server);
+            }
         }
     }
 }
@@ -196,8 +198,20 @@ impl Attempts {
 pub(super) enum Outcome {
     Success(Option<At>),
     Failed(Option<At>, String),
+    TerminationUnconfirmed(&'static str),
     Busy,
     Cancelled,
+}
+
+impl Outcome {
+    pub fn log(&self, server: Server) {
+        match self {
+            Self::Failed(_, reason) => log::warn!("[lsp] {server}: {reason}"),
+            Self::TerminationUnconfirmed(reason) => log::warn!("[lsp] {server}: {reason}"),
+            Self::Busy => log::warn!("[lsp] {server}: install lock contended"),
+            Self::Success(_) | Self::Cancelled => {}
+        }
+    }
 }
 
 impl From<io::Error> for Outcome {
@@ -219,6 +233,7 @@ impl From<NpmOutcome> for Outcome {
             NpmOutcome::Kept { recheck_at } => Self::Success(Some(recheck_at)),
             NpmOutcome::Failed { retry_at, reason } => Self::Failed(retry_at, reason),
             NpmOutcome::Skipped { reason } => Self::Failed(None, reason),
+            NpmOutcome::TerminationUnconfirmed { reason } => Self::TerminationUnconfirmed(reason),
             NpmOutcome::Busy => Self::Busy,
         }
     }

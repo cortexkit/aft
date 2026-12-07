@@ -235,6 +235,7 @@ aft-edit = { path = "../aft-edit", version = "0.70.0", features = ["test-support
 aft-github = { path = "../aft-github", version = "0.70.0", features = ["test-support"] }
 aft-index = { path = "../aft-index", version = "0.70.0", features = ["test-support"] }
 aft-inspect = { path = "../aft-inspect", version = "0.70.0", features = ["test-support"] }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.70.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.70.0", features = ["test-support"] }
 aft-shell = { path = "../aft-shell", version = "0.70.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"

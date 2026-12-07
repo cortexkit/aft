@@ -5125,6 +5125,167 @@ thread_local! {
 #[cfg(test)]
 mod tests {
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configure_warnings_do_not_wait_for_pending_installer_generation() {
+        use super::{ConfigureWarningWork, WarningBoundary};
+        use aft_engine::context::App;
+        use aft_engine::executor::{ExecutorConfig, Lane};
+        use std::fs::{self, File};
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::AsyncReadExt;
+
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let maintenance_root = tempfile::tempdir().unwrap();
+        let root_a = aft_engine::path_identity::canonicalize_normalized(a.path());
+        let root_b = aft_engine::path_identity::canonicalize_normalized(b.path());
+        for root in [&root_a, &root_b] {
+            fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+            fs::write(root.join(".texlabroot"), "").unwrap();
+        }
+        fs::write(root_b.join("main.py"), "print(1)\n").unwrap();
+        fs::write(root_b.join("pyproject.toml"), "").unwrap();
+        let pyright_pkg = cache.path().join("lsp-packages/pyright");
+        fs::create_dir_all(&pyright_pkg).unwrap();
+        let peer = File::create(pyright_pkg.join(".aft-installing.guard")).unwrap();
+        peer.lock().unwrap();
+
+        let app = Arc::new(
+            App::new_with_lsp_installer_for_test(aft_engine::LspInstallerInputs {
+                client,
+                registry: "https://npm-fixture.invalid".parse().unwrap(),
+                npm_candidates: Vec::new(),
+                cache_root: cache.path().to_owned(),
+                github_token: None,
+                lease_window: Duration::from_secs(60),
+                clock: Arc::new(|| std::time::SystemTime::now().into()),
+            })
+            .unwrap(),
+        );
+        let mut settings = Config::default();
+        settings
+            .lsp_versions
+            .insert("latex-lsp/texlab".into(), "v1".into());
+        app.post_lsp_install_settings(1, &settings);
+        app.request_lsp_install(root_a.clone()).unwrap();
+        // Hold the HTTPS tunnel open without replying. No traffic leaves the fixture.
+        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut connect = [0; 31];
+        stalled.read_exact(&mut connect).await.unwrap();
+        assert!(connect.starts_with(b"CONNECT api.github.com:443 "));
+        assert!(app.installer_state().snapshot().inflight_by_root[&root_a].contains("texlab"));
+
+        settings.project_root = Some(root_b.clone());
+        settings
+            .lsp_versions
+            .insert("pyright".into(), "1.1.1".into());
+        app.post_lsp_install_settings(2, &settings);
+        let settings = Arc::new(settings);
+        let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), (*settings).clone()));
+        let maintenance = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
+        ctx.mark_subc_bound();
+        maintenance.mark_subc_bound();
+        let executor = crate::context::Executor::with_config(ExecutorConfig {
+            pool_size: 2,
+            read_cap: 1,
+            actor_cap: 1,
+            heavy_permits: 1,
+            drr_quantum: 1,
+        });
+        let root_id = aft_engine::path_identity::ProjectRootId::from_path(&root_b).unwrap();
+        let maintenance_id =
+            aft_engine::path_identity::ProjectRootId::from_path(maintenance_root.path()).unwrap();
+        assert!(executor.register_actor(root_id.clone(), ctx));
+        assert!(executor.register_actor(maintenance_id.clone(), maintenance));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let state = app.installer_state();
+        let start = Instant::now();
+        let bind = executor.submit_async(
+            root_id,
+            Lane::Mutating,
+            "fixture-bind".into(),
+            Box::new({
+                let app = Arc::clone(&app);
+                let root = root_b.clone();
+                move |_| {
+                    let ticket = app.request_lsp_install(root.clone()).unwrap();
+                    let work = ConfigureWarningWork {
+                        root: root.clone(),
+                        installer_root: root,
+                        installer: (app.installer_state(), ticket),
+                        config: settings,
+                        generation_flag: Arc::new(AtomicU64::new(1)),
+                        generation: 1,
+                        tx,
+                        session_id: Some("fixture-session".into()),
+                    };
+                    std::thread::spawn(move || {
+                        work.run(|boundary| {
+                            if boundary == WarningBoundary::Discovery {
+                                started_tx.send(()).unwrap();
+                            }
+                        })
+                    });
+                    Response::success("fixture-bind", json!({}))
+                }
+            }),
+        );
+        let finished = executor.submit_maintenance_async(
+            maintenance_id,
+            Lane::MaintenanceCommit,
+            "fixture-maintenance".into(),
+            Box::new(|_| Response::success("fixture-maintenance", json!({}))),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), bind)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), finished)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        let remaining = || Duration::from_secs(5).saturating_sub(start.elapsed());
+        started_rx.recv_timeout(remaining()).unwrap();
+        let (_, frame) = rx.recv_timeout(remaining()).unwrap();
+        assert_eq!(frame.frame_type, "configure_warnings");
+        let missing = |binary: &str| {
+            frame
+                .warnings
+                .iter()
+                .any(|w| w["kind"] == "lsp_binary_missing" && w["binary"] == binary)
+        };
+        assert!(
+            missing("texlab"),
+            "a previous generation install did not schedule this bind"
+        );
+        assert!(
+            !missing("pyright-langserver"),
+            "this bind validated a relevant busy cache"
+        );
+        let inflight = &state.snapshot().inflight_by_root[&root_b];
+        assert!(inflight.contains("pyright-langserver") && !inflight.contains("texlab"));
+        drop(stalled);
+    }
+
     #[test]
     fn watcher_spawn_failure_leaves_runtime_uninstalled() {
         let root = tempfile::tempdir().unwrap();

@@ -4066,7 +4066,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 

@@ -1,7 +1,14 @@
 //! App-owned installer runtime and request boundary.
 
+mod cancel;
 mod coordinator;
 mod schedule;
+
+pub(crate) use cancel::unbind_context;
+
+#[cfg(test)]
+#[path = "../../tests/lsp_install_coordinator.rs"]
+mod coordinator_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +54,8 @@ enum Request {
     Bind(PathBuf, BindTicket),
     Settings(u64, Settings),
     Unbind(PathBuf),
+    #[cfg(test)]
+    PassCounts(std::sync::mpsc::SyncSender<(u64, u64)>),
     Shutdown,
 }
 
@@ -219,16 +228,22 @@ impl InstallCoordinator {
     }
 
     pub(crate) fn shutdown(&self) {
+        let mut owner = self.owner.lock();
+        let Some(thread) = owner.take() else { return };
         {
             let _post = self.posts.lock();
             self.writer.shutdown();
             let _ = self.tx.send(Request::Shutdown);
         }
-        if let Some(owner) = self.owner.lock().take() {
-            if owner.join().is_err() {
-                log::warn!("[lsp] installer owner thread panicked");
-            }
+        if thread.join().is_err() {
+            log::warn!("[lsp] installer owner thread panicked");
         }
+    }
+}
+
+impl Drop for InstallCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

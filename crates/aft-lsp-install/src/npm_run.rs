@@ -37,6 +37,8 @@ pub struct NpmInstaller {
     registry: Registry,
     candidates: Arc<[NpmCandidate]>,
     probes: Arc<ProbeCache>,
+    #[cfg(any(test, feature = "test-support"))]
+    unconfirmed_for_test: bool,
 }
 
 pub struct NpmInstallOptions<'a> {
@@ -72,6 +74,10 @@ pub enum NpmOutcome {
     Skipped {
         reason: String,
     },
+    /// The package lock remains held until host exit; it is unsafe to retry.
+    TerminationUnconfirmed {
+        reason: &'static str,
+    },
     Busy,
 }
 
@@ -85,7 +91,16 @@ impl NpmInstaller {
             registry: Registry::new(client, registry_base)?,
             candidates: candidates.into(),
             probes: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            unconfirmed_for_test: false,
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_unconfirmed_termination_for_test(mut self) -> Self {
+        self.unconfirmed_for_test = true;
+        self
     }
 
     pub fn from_environment() -> io::Result<Self> {
@@ -203,7 +218,17 @@ impl NpmInstaller {
             command.arg(format!("--before={cutoff}"));
         }
         command.arg(format!("{}@{version}", npm.package));
-        let run = run_install(command, lock.pin_for_blocking_task(), cancelled.clone()).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        let unconfirmed_for_test = self.unconfirmed_for_test;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let unconfirmed_for_test = false;
+        let run = run_install(
+            command,
+            lock.pin_for_blocking_task(),
+            cancelled.clone(),
+            unconfirmed_for_test,
+        )
+        .await?;
         match run {
             Run::Finished => {}
             Run::Cancelled => {
@@ -216,6 +241,11 @@ impl NpmInstaller {
                 return Ok(NpmOutcome::Failed {
                     retry_at: None,
                     reason,
+                })
+            }
+            Run::TerminationUnconfirmed => {
+                return Ok(NpmOutcome::TerminationUnconfirmed {
+                    reason: QUARANTINE_REASON,
                 })
             }
         }
@@ -534,6 +564,7 @@ enum Run {
     Finished,
     Cancelled,
     Failed(String),
+    TerminationUnconfirmed,
 }
 
 fn cancel_error() -> io::Error {
@@ -571,6 +602,7 @@ async fn run_install(
     mut command: Command,
     lock: InstallLock,
     cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    unconfirmed_for_test: bool,
 ) -> io::Result<Run> {
     let stop = CancelOnDrop::default();
     let flag = Arc::clone(&stop.0);
@@ -597,7 +629,9 @@ async fn run_install(
         } else {
             result
         };
-        Ok(finish_install(guard, result, confirmed || tree.terminate(&mut child, true).await))
+        let confirmed = confirmed || tree.terminate(&mut child, true).await;
+        // The fixture still terminates the real child; only confirmation is faulted.
+        Ok(finish_install(guard, result, confirmed && !(interrupted && unconfirmed_for_test)))
     }).await.map_err(io::Error::other)?
 }
 
@@ -606,7 +640,7 @@ fn finish_install(mut guard: ProcessLock, result: Run, confirmed: bool) -> Run {
         guard.confirm();
         result
     } else {
-        Run::Failed(QUARANTINE_REASON.into())
+        Run::TerminationUnconfirmed
     }
 }
 
@@ -630,9 +664,7 @@ mod tests {
             .unwrap();
         let before = fs::read(paths.install_lock(package)).unwrap();
         let outcome = finish_install(ProcessLock(Some(lock)), Run::Cancelled, false);
-        assert!(
-            matches!(outcome, Run::Failed(reason) if reason == "install blocked after unconfirmed npm termination; restart the host to retry")
-        );
+        assert!(matches!(outcome, Run::TerminationUnconfirmed));
         assert_eq!(fs::read(paths.install_lock(package)).unwrap(), before);
         // A stale-looking owner record alone would not block this long.
         let written: DateTime<Utc> = fs::metadata(paths.install_lock(package))

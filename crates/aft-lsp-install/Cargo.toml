@@ -7,6 +7,9 @@ license = "MIT"
 repository = "https://github.com/cortexkit/aft"
 description = "Managed language server installation for Agent Foundational Toolkit"
 
+[features]
+test-support = []
+
 [dependencies]
 aft-base = { path = "../aft-base", version = "0.70.0" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

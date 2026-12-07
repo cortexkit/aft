@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter};
@@ -19,11 +18,13 @@ use chrono::TimeDelta;
 use parking_lot::Mutex;
 use tokio::{sync::mpsc, task::JoinSet};
 
+use super::cancel::Cancel;
 use super::schedule::{ordered, At, Attempts, Outcome, Publication, Server, Settings};
 use super::{Clock, Installers, Request};
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
 const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
+static UNSUPPORTED: LazyLock<Mutex<HashSet<Server>>> = LazyLock::new(Mutex::default);
 
 pub(super) async fn run(
     writer: Arc<InstallerStateWriter>,
@@ -46,15 +47,18 @@ pub(super) async fn run(
         generation: Arc::default(),
         roots: HashMap::new(),
         next_request: 0,
-        unsupported: HashSet::new(),
+        discoveries: JoinSet::new(),
         tasks: JoinSet::new(),
         pass: None,
+        #[cfg(test)]
+        pass_count: 0,
         own_stamp: None,
         lease_retry: None,
         probes: HashMap::new(),
         busy: HashMap::new(),
         installing: HashMap::new(),
-        finishing: HashSet::new(),
+        finishing: HashMap::new(),
+        quarantined: HashSet::new(),
         attempts: Attempts::default(),
         attempted: HashSet::new(),
     };
@@ -67,7 +71,20 @@ pub(super) async fn run(
                 Some(Request::Bind(root, ticket)) => coordinator.bind(root, ticket),
                 Some(Request::Settings(sequence, settings)) => coordinator.change_settings(sequence, settings),
                 Some(Request::Unbind(root)) => coordinator.unbind(root),
+                #[cfg(test)]
+                Some(Request::PassCounts(reply)) => {
+                    let _ = reply.send((*coordinator.generation.lock(), coordinator.pass_count));
+                }
                 Some(Request::Shutdown) | None => break,
+            },
+            found = coordinator.discoveries.join_next(), if !coordinator.discoveries.is_empty() => {
+                match found.expect("pending relevance walk") {
+                    Ok((path, request, discovery)) => coordinator.discovered(path, request, discovery),
+                    Err(error) => {
+                        log::warn!("[lsp] relevance walk failed: {error}");
+                        break;
+                    }
+                }
             },
             event = coordinator.tasks.join_next(), if !coordinator.tasks.is_empty() => {
                 match event.expect("pending installer task") {
@@ -98,10 +115,14 @@ struct Pass {
     generation: u64,
 }
 
-type Cancel = Arc<AtomicBool>;
+struct Install {
+    cancel: Cancel,
+    generation: u64,
+}
 
 struct Probe {
     cancel: Cancel,
+    for_ticket: bool,
     // A post-claim scan needs to observe writes made by the last lease owner,
     // even if an earlier validation was already in progress.
     again: bool,
@@ -112,8 +133,12 @@ struct Busy {
     deadline: At,
 }
 
+struct LeaseRetry {
+    at: At,
+    roots: HashSet<PathBuf>,
+}
+
 enum Event {
-    Discovered(PathBuf, u64, Discovery),
     Validated(&'static ServerSpec, u64, io::Result<CacheStatus>),
     Installed(&'static ServerSpec, u64, Outcome),
 }
@@ -133,15 +158,18 @@ struct Coordinator {
     generation: Arc<Mutex<u64>>,
     roots: HashMap<PathBuf, Root>,
     next_request: u64,
-    unsupported: HashSet<Server>,
+    discoveries: JoinSet<(PathBuf, u64, Discovery)>,
     tasks: JoinSet<Event>,
     pass: Option<Pass>,
+    #[cfg(test)]
+    pass_count: u64,
     own_stamp: Option<At>,
-    lease_retry: Option<At>,
+    lease_retry: Option<LeaseRetry>,
     probes: HashMap<Server, Probe>,
     busy: HashMap<Server, Busy>,
-    installing: HashMap<Server, Cancel>,
-    finishing: HashSet<Server>,
+    installing: HashMap<Server, Install>,
+    finishing: HashMap<Server, u64>,
+    quarantined: HashSet<Server>,
     attempts: Attempts,
     // Do not loop on a due result, a lock timeout, or a cache that disappears
     // just as an attempt completes. The next bind or generation can retry.
@@ -177,7 +205,7 @@ impl Coordinator {
             self.publication.busy(spec, &self.settings);
         }
         for probe in self.probes.values() {
-            probe.cancel.store(true, Ordering::Release);
+            probe.cancel.request();
         }
         self.scan(true);
     }
@@ -190,19 +218,25 @@ impl Coordinator {
         root.discovery_pending = true;
         root.ticket = Some(ticket);
         let host = self.host;
-        self.tasks.spawn_blocking(move || {
+        self.discoveries.spawn_blocking(move || {
             let discovery = relevance::discover(&path, host);
-            Event::Discovered(path, request, discovery)
+            (path, request, discovery)
         });
         self.scan(false);
     }
 
     fn unbind(&mut self, root: PathBuf) {
         self.roots.remove(&root);
+        if let Some(retry) = &mut self.lease_retry {
+            retry.roots.remove(&root);
+            if retry.roots.is_empty() {
+                self.lease_retry = None;
+            }
+        }
         self.cancel_unneeded();
         if self.roots.is_empty() {
             for probe in self.probes.values() {
-                probe.cancel.store(true, Ordering::Release);
+                probe.cancel.request();
             }
             self.busy.clear();
             self.finishing.clear();
@@ -215,13 +249,13 @@ impl Coordinator {
             // Until the walk returns this root may still need a running job.
             return;
         }
-        for (&server, cancel) in &self.installing {
+        for (&server, install) in &self.installing {
             if !self
                 .roots
                 .values()
                 .any(|root| root.relevant.contains(server))
             {
-                cancel.store(true, Ordering::Release);
+                install.cancel.request();
             }
         }
     }
@@ -229,19 +263,23 @@ impl Coordinator {
     fn scan(&mut self, again: bool) {
         if !self.roots.is_empty() {
             for spec in ordered() {
-                self.probe(spec, again);
+                self.probe(spec, again, true);
             }
         }
     }
 
-    fn probe(&mut self, spec: &'static ServerSpec, again: bool) {
+    fn probe(&mut self, spec: &'static ServerSpec, again: bool, for_ticket: bool) {
         // An install's own lock is not contention. Its completion will probe
         // the cache under whatever settings are current at that point.
-        if !spec.supports(self.host) || self.installing.contains_key(spec.id) {
+        if !spec.supports(self.host)
+            || self.installing.contains_key(spec.id)
+            || self.quarantined.contains(spec.id)
+        {
             return;
         }
         if let Some(probe) = self.probes.get_mut(spec.id) {
-            probe.again |= again || probe.cancel.load(Ordering::Acquire);
+            probe.again |= again;
+            probe.for_ticket |= for_ticket;
             return;
         }
         let (Some(validator), Some(host)) = (self.validator.clone(), self.host) else {
@@ -250,44 +288,45 @@ impl Coordinator {
         let pin = self.settings.pin(spec).map(str::to_owned);
         let generation = *self.generation.lock();
         let now = (self.clock)();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Cancel::default();
         self.probes.insert(
             spec.id,
             Probe {
-                cancel: Arc::clone(&cancel),
+                cancel: cancel.clone(),
+                for_ticket,
                 again: false,
             },
         );
         self.tasks.spawn(async move {
             let status = validator
-                .validate(spec, host, pin.as_deref(), now, move || {
-                    cancel.load(Ordering::Acquire)
-                })
+                .validate(spec, host, pin.as_deref(), now, move || cancel.requested())
                 .await;
             Event::Validated(spec, generation, status)
         });
     }
 
+    fn discovered(&mut self, path: PathBuf, request: u64, discovery: Discovery) {
+        let Some(root) = self
+            .roots
+            .get_mut(&path)
+            .filter(|root| root.request == request)
+        else {
+            return;
+        };
+        root.discovery_pending = false;
+        root.relevant = discovery.supported.iter().map(|spec| spec.id).collect();
+        self.attempted
+            .retain(|server| !root.relevant.contains(server));
+        for spec in discovery.unsupported {
+            if UNSUPPORTED.lock().insert(spec.id) {
+                log::warn!("[lsp] {}: unsupported installer platform", spec.id);
+            }
+        }
+        self.cancel_unneeded();
+    }
+
     fn complete(&mut self, event: Event) {
         match event {
-            Event::Discovered(path, request, discovery) => {
-                let Some(root) = self
-                    .roots
-                    .get_mut(&path)
-                    .filter(|root| root.request == request)
-                else {
-                    return;
-                };
-                root.discovery_pending = false;
-                root.relevant = discovery.supported.iter().map(|spec| spec.id).collect();
-                for spec in discovery.unsupported {
-                    if self.unsupported.insert(spec.id) {
-                        log::warn!("[lsp] {}: unsupported installer platform", spec.id);
-                    }
-                }
-                self.attempted.clear();
-                self.cancel_unneeded();
-            }
             Event::Validated(spec, generation, status) => self.validated(spec, generation, status),
             Event::Installed(spec, generation, outcome) => {
                 self.installed(spec, generation, outcome)
@@ -306,9 +345,9 @@ impl Coordinator {
             .remove(spec.id)
             .expect("one validation per server");
         let current = *self.generation.lock();
-        if generation != current || probe.cancel.load(Ordering::Acquire) {
+        if generation != current || probe.cancel.requested() {
             if !self.roots.is_empty() {
-                self.probe(spec, false);
+                self.probe(spec, false, probe.for_ticket);
             }
             return;
         }
@@ -351,26 +390,29 @@ impl Coordinator {
             self.publication.validated(spec.id, hit);
         }
         if probe.again {
-            self.probe(spec, false);
+            self.probe(spec, false, probe.for_ticket);
         }
     }
 
     fn installed(&mut self, spec: &'static ServerSpec, generation: u64, outcome: Outcome) {
         self.installing.remove(spec.id);
-        match &outcome {
-            Outcome::Failed(_, reason) => log::warn!("[lsp] {}: {reason}", spec.id),
-            Outcome::Busy => log::warn!("[lsp] {}: install lock contended", spec.id),
-            Outcome::Success(_) | Outcome::Cancelled => {}
+        outcome.log(spec.id);
+        if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
+            self.quarantined.insert(spec.id);
+            self.publication.validated(spec.id, None);
+            return;
         }
         if generation == *self.generation.lock() {
             self.attempts.record(spec.id, &outcome, (self.clock)());
-            if !matches!(outcome, Outcome::Busy | Outcome::Cancelled) {
+            if !matches!(outcome, Outcome::Cancelled) {
                 self.attempted.insert(spec.id);
             }
         }
         if !self.roots.is_empty() {
-            self.finishing.insert(spec.id);
-            self.probe(spec, false);
+            if matches!(outcome, Outcome::Success(_)) {
+                self.finishing.insert(spec.id, generation);
+            }
+            self.probe(spec, false, false);
         }
     }
 
@@ -389,12 +431,24 @@ impl Coordinator {
         };
         available
             && self.needed(spec)
+            && !self.quarantined.contains(spec.id)
             && !self.attempted.contains(spec.id)
             && self.attempts.due(spec.id, now)
     }
 
     fn has_waiters(&self) -> bool {
         !self.roots.is_empty() && (!self.busy.is_empty() || self.lease_retry.is_some())
+    }
+
+    fn lease_roots(&self, now: At) -> HashSet<PathBuf> {
+        self.roots
+            .iter()
+            .filter(|(_, root)| {
+                !root.discovery_pending
+                    && ordered().any(|spec| root.relevant.contains(spec.id) && self.due(spec, now))
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     fn busy_timeout(&mut self, server: Server) {
@@ -416,7 +470,7 @@ impl Coordinator {
                 if busy.deadline <= now {
                     self.busy_timeout(spec.id);
                 } else if busy.next <= now {
-                    self.probe(spec, false);
+                    self.probe(spec, false, false);
                 }
             }
         }
@@ -430,8 +484,22 @@ impl Coordinator {
             self.pass = None;
         }
         if self.auto() && ordered().any(|spec| self.due(spec, now)) {
-            if self.pass.is_none() && self.lease_retry.is_none_or(|retry| retry <= now) {
-                self.claim_pass(now, generation);
+            if self.pass.is_none() {
+                let roots = self.lease_roots(now);
+                if let Some(retry) = &mut self.lease_retry {
+                    if retry.roots.is_disjoint(&roots) {
+                        self.lease_retry = None;
+                    } else {
+                        retry.roots = roots.clone();
+                    }
+                }
+                if self
+                    .lease_retry
+                    .as_ref()
+                    .is_none_or(|retry| retry.at <= now)
+                {
+                    self.claim_pass(now, generation, roots);
+                }
             }
             if self
                 .pass
@@ -455,35 +523,11 @@ impl Coordinator {
             }
         }
 
-        let current_pass = self
-            .pass
-            .as_ref()
-            .is_some_and(|pass| pass.generation == generation);
-        let inflight = self
-            .roots
-            .iter()
-            .filter_map(|(path, root)| {
-                let binaries: HashSet<_> = ordered()
-                    .filter(|spec| {
-                        root.relevant.contains(spec.id)
-                            && (self.busy.contains_key(spec.id)
-                                || (self.auto()
-                                    && self.settings.enabled(spec)
-                                    && (self.installing.contains_key(spec.id)
-                                        || self.finishing.contains(spec.id)
-                                        || (current_pass && self.due(spec, now)))))
-                    })
-                    .map(|spec| spec.binary.to_owned())
-                    .collect();
-                (!binaries.is_empty()).then(|| (path.clone(), binaries))
-            })
-            .collect();
-        self.publication.inflight(inflight);
+        self.publish_inflight(generation);
 
-        // A probe never waits for a peer lock, and neither a busy wait nor an
-        // install belongs to the ticket. All non-busy checks are already
-        // published when the warning worker wakes.
-        if self.probes.is_empty() {
+        // A ticket waits for its non-busy scan, not for background polls or
+        // an install's post-completion validation unless its scan joined it.
+        if !self.probes.values().any(|probe| probe.for_ticket) {
             for root in self
                 .roots
                 .values_mut()
@@ -496,12 +540,41 @@ impl Coordinator {
         }
     }
 
-    fn claim_pass(&mut self, now: At, generation: u64) {
+    fn publish_inflight(&self, generation: u64) {
+        let inflight = self
+            .roots
+            .iter()
+            .filter(|(_, root)| !root.discovery_pending)
+            .filter_map(|(path, root)| {
+                let binaries: HashSet<_> = ordered()
+                    .filter(|spec| {
+                        root.relevant.contains(spec.id)
+                            && (self.busy.contains_key(spec.id)
+                                || (self.auto()
+                                    && self.settings.enabled(spec)
+                                    && (self.installing.get(spec.id).is_some_and(|install| {
+                                        install.generation == generation
+                                            && !install.cancel.requested()
+                                    }) || self.finishing.get(spec.id) == Some(&generation))))
+                    })
+                    .map(|spec| spec.binary.to_owned())
+                    .collect();
+                (!binaries.is_empty()).then(|| (path.clone(), binaries))
+            })
+            .collect();
+        self.publication.inflight(inflight);
+    }
+
+    fn claim_pass(&mut self, now: At, generation: u64, roots: HashSet<PathBuf>) {
         let Some(validator) = self.validator.as_ref().filter(|_| self.host.is_some()) else {
             return;
         };
         match PassLease::try_acquire(validator.paths(), now, self.window, self.own_stamp) {
             Ok(PassClaim::Claimed(lease)) => {
+                #[cfg(test)]
+                {
+                    self.pass_count += 1;
+                }
                 self.own_stamp = Some(lease.stamp());
                 self.lease_retry = None;
                 self.pass = Some(Pass {
@@ -510,11 +583,16 @@ impl Coordinator {
                 });
                 self.scan(true);
             }
-            Ok(PassClaim::Busy { retry_at }) => self.lease_retry = Some(retry_at),
+            Ok(PassClaim::Busy { retry_at }) => {
+                self.lease_retry = Some(LeaseRetry {
+                    at: retry_at,
+                    roots,
+                });
+            }
             Err(error) => {
                 log::warn!("[lsp] could not claim install pass: {error}");
-                self.lease_retry =
-                    Some(now + TimeDelta::from_std(self.window).expect("bounded lease window"));
+                let at = now + TimeDelta::from_std(self.window).expect("bounded lease window");
+                self.lease_retry = Some(LeaseRetry { at, roots });
             }
         }
     }
@@ -528,11 +606,20 @@ impl Coordinator {
         let clock = Arc::clone(&self.clock);
         let current = Arc::clone(&self.generation);
         let publication = Arc::clone(&self.publication);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.installing.insert(spec.id, Arc::clone(&cancel));
+        let cancel = Cancel::default();
+        self.installing.insert(
+            spec.id,
+            Install {
+                cancel: cancel.clone(),
+                generation,
+            },
+        );
+        // The installer can withdraw a folder as soon as it starts. Readers
+        // must already see which roots scheduled that work.
+        self.publish_inflight(generation);
         self.tasks.spawn(async move {
             let now = || clock();
-            let cancelled = move || cancel.load(Ordering::Acquire);
+            let cancelled = move || cancel.requested();
             let withdraw = move || publication.validated(spec.id, None);
             let pin = settings.pin(spec);
             let grace_days = settings.grace_days;
@@ -581,20 +668,27 @@ impl Coordinator {
 
     async fn shutdown(mut self) {
         self.writer.shutdown();
+        self.publication.inflight(HashMap::new());
         for cancel in self
             .installing
             .values()
+            .map(|install| &install.cancel)
             .chain(self.probes.values().map(|probe| &probe.cancel))
         {
-            cancel.store(true, Ordering::Release);
+            cancel.request();
         }
+        // Relevance walks do not own installer locks. Don't let a slow disk
+        // walk hold the shutdown open beyond the runtime's blocking-pool bound.
+        self.discoveries.abort_all();
         // Do not abort install tasks: their process and file cleanup must
         // finish before the pass lease and the runtime are dropped.
         while let Some(joined) = self.tasks.join_next().await {
-            if let Ok(Event::Installed(spec, _, Outcome::Failed(_, reason))) = joined {
-                log::warn!("[lsp] {}: {reason}", spec.id);
+            if let Ok(Event::Installed(spec, _, outcome)) = joined {
+                if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
+                    self.publication.validated(spec.id, None);
+                }
+                outcome.log(spec.id);
             }
         }
-        self.publication.inflight(HashMap::new());
     }
 }
