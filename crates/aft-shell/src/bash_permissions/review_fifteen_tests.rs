@@ -62,6 +62,21 @@ fn comments_and_hashes_inside_words_stay_readable() {
 }
 
 #[test]
+fn delegated_time_reports_the_original_permission_spelling() {
+    let line = "env time -p printf sample";
+    let expected = [line, "time -p printf sample", "printf sample"];
+    for names in NAMES {
+        in_launch_modes(line, BOTH, names, |asks| {
+            let patterns: Vec<_> = asks
+                .iter()
+                .flat_map(|ask| ask.patterns.iter().map(String::as_str))
+                .collect();
+            !asks.iter().any(|ask| ask.unreadable) && patterns == expected
+        });
+    }
+}
+
+#[test]
 fn external_time_lists_the_utility_after_shared_options() {
     for line in [
         r"\time -o /dev/null printf %s sample",
