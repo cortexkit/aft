@@ -348,3 +348,229 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
         "writer inventory did not visit known production SQL sites: {count}"
     );
 }
+
+/// Collects with the given facts and reports the artifact opens, persistence
+/// file and directory opens, and wall time that one collection cost.
+fn measured(
+    executor: &Executor,
+    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    facts: DbFacts,
+) -> (Collected, u64, usize, Duration) {
+    use aft_engine::test_bridge::bash_remote::work_counts;
+    with_artifact_opens(|count| count.set(0));
+    work_counts::reset();
+    let started = Instant::now();
+    let collected = collect_at_revision(executor, Some(db), true, facts, 0);
+    let elapsed = started.elapsed();
+    (
+        collected,
+        with_artifact_opens(|count| count.get()),
+        work_counts::get().opens,
+        elapsed,
+    )
+}
+
+pub(super) fn append(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+/// Registries keep finished tasks for a day, while the feed shows only the
+/// last thirty minutes of them. Neither the expired tasks nor unchanged
+/// retained ones may cost a file open per collection, and new output must
+/// reopen only the task that wrote it.
+#[test]
+fn shells_v1_idle_collection_opens_nothing_and_new_output_reopens_one_task() {
+    use aft_engine::test_bridge::bash_remote::work_counts;
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+    let (dir, ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let registry = ctx.bash_background();
+    let mut retained = Vec::new();
+    for index in 0..400 {
+        let (_, _, task) = captured(dir.path(), b"output\n", false, true);
+        let mut metadata = read_task_at(&task).unwrap();
+        if index % 2 == 1 {
+            metadata.finished_at = Some(now() - RETENTION_MS - 60_000);
+        } else {
+            retained.push(task.paths.clone());
+        }
+        registry
+            .insert_shell_fixture(metadata, task.paths.clone())
+            .unwrap();
+    }
+    // Without a watchdog no task gets an in-memory output revision, so every
+    // retained task here is checked through its own file stamps.
+    assert!(!registry.watchdog_started_for_test());
+    let primed = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 0, 0);
+    assert_eq!(primed.rows.len(), 200);
+    work_counts::reset();
+    let tick = collect_at_store_revision(&executor, Some(&db), false, primed.db, 0, 0);
+    let counts = work_counts::get();
+    println!(
+        "ordinary idle timer collection: {} persistence opens, {} stats",
+        counts.opens, counts.stats
+    );
+    assert!(!tick.rows_refreshed);
+    assert_eq!((counts.opens, counts.stats), (0, 0));
+
+    with_artifact_opens(|count| count.set(0));
+    work_counts::reset();
+    let probe = collect_with_revisions(
+        &executor,
+        Some(&db),
+        SampleRows::ProbeLiveOutput,
+        tick.db,
+        0,
+        0,
+    );
+    let counts = work_counts::get();
+    let artifact_opens = with_artifact_opens(|count| count.get());
+    println!(
+        "throttled idle probe collection: {artifact_opens} artifact opens, {} persistence opens, {} stats",
+        counts.opens, counts.stats
+    );
+    assert!(!probe.rows_refreshed, "an unchanged probe rebuilt the rows");
+    assert_eq!((artifact_opens, counts.opens, counts.stats), (0, 0, 400));
+
+    let (idle, artifact_opens, file_opens, elapsed) = measured(&executor, &db, probe.db);
+    let stats = work_counts::get().stats;
+    println!(
+        "explicit idle row collection, 200 retained + 200 expired live tasks: {:.3} ms, {artifact_opens} artifact opens, {file_opens} persistence opens, {stats} stats",
+        elapsed.as_secs_f64() * 1e3
+    );
+    assert_eq!(stats, 400, "only the retained tasks should be stamped");
+    assert_eq!(
+        (artifact_opens, file_opens),
+        (0, 0),
+        "an idle collection opened task files"
+    );
+    let mut before = idle.rows.clone();
+    before.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+    let changed = &retained[7];
+    append(&changed.stdout, b"more output\n");
+    let (after, artifact_opens, _, _) = measured(&executor, &db, idle.db);
+    assert_eq!(artifact_opens, 2, "a task without new output was sampled");
+    let mut after = after.rows;
+    after.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        if new.task_id == changed.task_id {
+            assert_eq!(new.output_bytes.stdout, old.output_bytes.stdout + 12);
+        } else {
+            assert_eq!(
+                serde_json::to_value(old).unwrap(),
+                serde_json::to_value(new).unwrap()
+            );
+        }
+    }
+}
+
+/// The watchdog stamps the output of the tasks it polls. A collection reuses
+/// such a task's snapshot until the watchdog reports new output, without
+/// checking the task's files itself.
+#[test]
+fn shells_v1_watched_task_is_resampled_only_after_the_watchdog_sees_output() {
+    use aft_engine::test_bridge::bash_remote::{BgTaskRegistryTestExt as _, BgTaskTestExt as _};
+    let (dir, ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let registry = ctx.bash_background();
+    let (_, _, task) = captured(dir.path(), b"first\n", false, false);
+    let mut metadata = read_task_at(&task).unwrap();
+    // Remote fixtures stay running without claiming a local child PID.
+    metadata.remote = Some(serde_json::from_value(json!({"harness":"test","session":"plain-session","job_id":"0b816da2-78cb-4fef-8abc-000000000001","stdout_len":6,"stderr_len":0,"cancel_requested":false})).unwrap());
+    crate::bash_background::persistence::write_task_at(&task, &metadata).unwrap();
+    registry
+        .insert_shell_fixture(metadata, task.paths.clone())
+        .unwrap();
+    // No watchdog thread may race the passes this test runs by hand.
+    assert!(!registry.watchdog_started_for_test());
+    let live = registry.task_for_test(&task.paths.task_id).unwrap();
+    assert!(registry
+        .running_tasks()
+        .iter()
+        .any(|task| Arc::ptr_eq(task, &live)));
+    registry.note_shell_output(&live);
+    let noted = live.shell_output_revision().unwrap();
+    let primed = collect_at_revision(&executor, Some(&db), true, DbFacts::default(), 0);
+    assert_eq!(primed.rows[0].output_bytes.stdout, 6);
+    registry.note_shell_output(&live);
+    assert_eq!(
+        live.shell_output_revision(),
+        Some(noted),
+        "a pass without new output advanced the revision"
+    );
+
+    append(&task.paths.stdout, b"second\n");
+    let (stale, artifact_opens, file_opens, _) = measured(&executor, &db, primed.db);
+    assert_eq!((artifact_opens, file_opens), (0, 0));
+    assert_eq!(stale.rows[0].output_bytes.stdout, 6);
+
+    registry.note_shell_output(&live);
+    assert_eq!(live.shell_output_revision(), Some(noted + 1));
+    let (fresh, artifact_opens, _, _) = measured(&executor, &db, stale.db);
+    assert_eq!(artifact_opens, 2);
+    assert_eq!(fresh.rows[0].output_bytes.stdout, 13);
+}
+
+/// `facts.saved` is reloaded only when the store changes. A DB-only task that
+/// was in the window when its row was loaded and expires afterwards must drop
+/// out without its files being opened on every later collection.
+#[test]
+fn shells_v1_saved_row_expiring_after_priming_opens_nothing() {
+    use aft_engine::test_bridge::bash_remote::work_counts;
+    let (dir, _ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let (_, _, task) = captured(dir.path(), b"output\n", false, true);
+    let metadata = read_task_at(&task).unwrap();
+    crate::db::bash_tasks::upsert_bash_task(
+        &db.lock().unwrap(),
+        &metadata.to_bash_task_row("test", &task.paths).unwrap(),
+    )
+    .unwrap();
+    let primed = collect_at_revision(&executor, Some(&db), true, DbFacts::default(), 0);
+    assert_eq!(primed.rows.len(), 1);
+    // Age the row past the window without the store reporting a change, as
+    // the passing of time does: the loaded copy, and the stored row through
+    // this same connection, whose writes neither `data_version` nor the task
+    // store's write generation sees. Another test's write can still bump that
+    // process-wide generation and force a reload; the stored row is aged too,
+    // so a reload finds nothing to show either.
+    let expired = (now() - RETENTION_MS - 60_000) as i64;
+    // The task's own file ages with it, so only the guard before sampling can
+    // keep this collection from opening the task's files.
+    let mut aged = metadata.clone();
+    aged.finished_at = Some(expired as u64);
+    crate::bash_background::persistence::write_task_at(&task, &aged).unwrap();
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bash_tasks SET completed_at = ?1 WHERE task_id = ?2",
+            rusqlite::params![expired, metadata.task_id],
+        )
+        .unwrap();
+    let mut facts = primed.db;
+    assert_eq!(facts.saved.len(), 1);
+    facts.saved[0].completed_at = Some(expired);
+    for _ in 0..2 {
+        with_artifact_opens(|count| count.set(0));
+        work_counts::reset();
+        let collected = collect_at_revision(&executor, Some(&db), true, facts, 0);
+        assert!(collected.rows.is_empty(), "an expired saved row was shown");
+        assert_eq!(
+            (
+                with_artifact_opens(|count| count.get()),
+                work_counts::get().opens
+            ),
+            (0, 0),
+            "an expired saved row was sampled"
+        );
+        facts = collected.db;
+    }
+}
