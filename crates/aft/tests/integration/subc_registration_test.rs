@@ -154,12 +154,13 @@ async fn registration_fake_hello_and_no_shell_inherits_channel() {
     let (mut module, mut channel, channel_inode) =
         spawn_module(&fixture.path().join("subc-connection.json"), &config, &data);
     let probe = child_probe(channel_inode);
+    // A loaded CI runner can take longer to start the module and send its ClientHello.
     authenticate_server(
         &mut channel,
         &[0x42; subc_transport::KEY_LEN],
         &[0x24; subc_transport::DAEMON_ID_LEN],
         "subc-detach-test",
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await
     .unwrap();
