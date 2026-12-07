@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter};
@@ -12,7 +12,7 @@ use aft_lsp_install::{
     npm_run::NpmInstallOptions,
     relevance::{self, Discovery},
     tables::{Host, InstallSource, ServerSpec},
-    validate::{CacheStatus, CacheValidator, LOCK_TIMEOUT_REASON},
+    validate::{CacheStatus, CacheValidator},
 };
 use chrono::TimeDelta;
 use parking_lot::Mutex;
@@ -20,11 +20,11 @@ use tokio::{sync::mpsc, task::JoinSet};
 
 use super::cancel::Cancel;
 use super::schedule::{ordered, At, Attempts, Outcome, Publication, Server, Settings};
+use super::warnings::Warnings;
 use super::{Clock, Installers, Request};
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
 const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
-static UNSUPPORTED: LazyLock<Mutex<HashSet<Server>>> = LazyLock::new(Mutex::default);
 
 pub(super) async fn run(
     writer: Arc<InstallerStateWriter>,
@@ -109,6 +109,24 @@ struct Root {
     discovery_pending: bool,
     relevant: HashSet<Server>,
     ticket: Option<BindTicket>,
+    warnings: Warnings,
+}
+
+impl Root {
+    fn log_policy_skips(&mut self, path: &Path, settings: &Settings, installers: &Installers) {
+        for spec in ordered().filter(|spec| self.relevant.contains(spec.id)) {
+            let reason = if !settings.auto {
+                Some("lsp.auto_install is off")
+            } else if !settings.enabled(spec) {
+                Some("server is disabled by lsp.disabled")
+            } else if !installers.available(spec) {
+                Some("installer unavailable")
+            } else {
+                None
+            };
+            self.warnings.policy(path, spec.id, reason);
+        }
+    }
 }
 
 struct Pass {
@@ -132,6 +150,13 @@ struct Probe {
 struct Busy {
     next: At,
     deadline: At,
+}
+
+struct Installing {
+    cancel: Cancel,
+    // A single install can serve several roots, including roots that bind
+    // while it runs. Keep the participants so a late failure still has a root.
+    roots: HashSet<PathBuf>,
 }
 
 struct LeaseRetry {
@@ -168,7 +193,7 @@ struct Coordinator {
     lease_retry: Option<LeaseRetry>,
     probes: HashMap<Server, Probe>,
     busy: HashMap<Server, Busy>,
-    installing: HashMap<Server, Cancel>,
+    installing: HashMap<Server, Installing>,
     finishing: HashMap<Server, Finishing>,
     quarantined: HashSet<Server>,
     attempts: Attempts,
@@ -197,13 +222,16 @@ impl Coordinator {
         {
             let mut generation = self.generation.lock();
             for spec in ordered().filter(|spec| !settings.keeps_install(spec, &self.settings)) {
-                if let Some(cancel) = self.installing.get(spec.id) {
-                    cancel.request();
+                if let Some(install) = self.installing.get(spec.id) {
+                    install.cancel.request();
                 }
             }
             *generation += 1;
         }
         self.settings = settings;
+        for (path, root) in &mut self.roots {
+            root.log_policy_skips(path, &self.settings, &self.installers);
+        }
         self.attempts = Attempts::default();
         self.attempted.clear();
         if !self.auto() {
@@ -258,13 +286,13 @@ impl Coordinator {
             // Until the walk returns this root may still need a running job.
             return;
         }
-        for (&server, cancel) in &self.installing {
+        for (&server, install) in &self.installing {
             if !self
                 .roots
                 .values()
                 .any(|root| root.relevant.contains(server))
             {
-                cancel.request();
+                install.cancel.request();
             }
         }
     }
@@ -328,9 +356,18 @@ impl Coordinator {
         root.relevant = discovery.supported.iter().map(|spec| spec.id).collect();
         self.attempted
             .retain(|server| !root.relevant.contains(server));
+        root.warnings.retain(|server| {
+            root.relevant.contains(server)
+                || discovery.unsupported.iter().any(|spec| spec.id == server)
+        });
         for spec in discovery.unsupported {
-            if UNSUPPORTED.lock().insert(spec.id) {
-                log::warn!("[lsp] {}: unsupported installer platform", spec.id);
+            root.warnings
+                .policy(&path, spec.id, Some("unsupported installer platform"));
+        }
+        root.log_policy_skips(&path, &self.settings, &self.installers);
+        for server in &root.relevant {
+            if let Some(install) = self.installing.get_mut(server) {
+                install.roots.insert(path.clone());
             }
         }
         self.cancel_unneeded();
@@ -408,17 +445,18 @@ impl Coordinator {
     fn installed(&mut self, spec: &'static ServerSpec, outcome: Outcome) {
         // The task returns only after releasing its package lock and cleaning
         // up staging. Until then `installing` prevents a replacement from starting.
-        let cancel = self
+        let install = self
             .installing
             .remove(spec.id)
             .expect("one install per server");
-        let outcome =
-            if cancel.requested() && !matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
-                Outcome::Cancelled
-            } else {
-                outcome
-            };
-        outcome.log(spec.id);
+        let outcome = if install.cancel.requested()
+            && !matches!(outcome, Outcome::TerminationUnconfirmed(_))
+        {
+            Outcome::Cancelled
+        } else {
+            outcome
+        };
+        self.log_outcome(spec.id, &install, &outcome);
         if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
             self.quarantined.insert(spec.id);
             self.publication.validated(spec.id, None);
@@ -444,6 +482,20 @@ impl Coordinator {
         }
     }
 
+    fn log_outcome(&mut self, server: Server, install: &Installing, outcome: &Outcome) {
+        for path in &install.roots {
+            if let Some(root) = self
+                .roots
+                .get_mut(path)
+                .filter(|r| r.relevant.contains(server))
+            {
+                root.warnings.outcome(path, server, outcome);
+            } else {
+                Warnings::default().outcome(path, server, outcome);
+            }
+        }
+    }
+
     fn needed(&self, spec: &ServerSpec) -> bool {
         self.settings.enabled(spec)
             && self
@@ -453,11 +505,7 @@ impl Coordinator {
     }
 
     fn due(&self, spec: &ServerSpec, now: At) -> bool {
-        let available = match spec.source {
-            InstallSource::Npm(_) => self.installers.npm.is_some(),
-            InstallSource::Github(_) => self.installers.github.is_some(),
-        };
-        available
+        self.installers.available(spec)
             && self.needed(spec)
             && !self.quarantined.contains(spec.id)
             && !self.attempted.contains(spec.id)
@@ -484,7 +532,11 @@ impl Coordinator {
         self.attempts.invalidate(server);
         self.attempted.insert(server);
         self.publication.validated(server, None);
-        log::warn!("[lsp] {server}: {LOCK_TIMEOUT_REASON}");
+        for (path, root) in &mut self.roots {
+            if root.relevant.contains(server) {
+                root.warnings.lock_timeout(path, server);
+            }
+        }
     }
 
     fn drive(&mut self) {
@@ -641,7 +693,19 @@ impl Coordinator {
         let publication = Arc::clone(&self.publication);
         let cancel = Cancel::default();
         self.finishing.remove(spec.id);
-        self.installing.insert(spec.id, cancel.clone());
+        let roots = self
+            .roots
+            .iter()
+            .filter(|(_, root)| root.relevant.contains(spec.id))
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.installing.insert(
+            spec.id,
+            Installing {
+                cancel: cancel.clone(),
+                roots,
+            },
+        );
         // The installer can withdraw a folder as soon as it starts. Readers
         // must already see which roots scheduled that work.
         self.publish_inflight();
@@ -700,6 +764,7 @@ impl Coordinator {
         for cancel in self
             .installing
             .values()
+            .map(|install| &install.cancel)
             .chain(self.probes.values().map(|probe| &probe.cancel))
         {
             cancel.request();
@@ -714,7 +779,9 @@ impl Coordinator {
                 if matches!(outcome, Outcome::TerminationUnconfirmed(_)) {
                     self.publication.validated(spec.id, None);
                 }
-                outcome.log(spec.id);
+                if let Some(install) = self.installing.remove(spec.id) {
+                    self.log_outcome(spec.id, &install, &outcome);
+                }
             }
         }
     }

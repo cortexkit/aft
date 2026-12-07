@@ -3,6 +3,7 @@
 mod cancel;
 mod coordinator;
 mod schedule;
+mod warnings;
 
 pub(crate) use cancel::unbind_context;
 
@@ -27,6 +28,7 @@ use aft_lsp_install::{
     npm_run::NpmInstaller,
     npm_select::npm_candidates,
     registry::DEFAULT_REGISTRY,
+    tables::{InstallSource, ServerSpec},
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -89,6 +91,13 @@ impl Installers {
 
     fn enabled(&self) -> bool {
         self.npm.is_some() || self.github.is_some()
+    }
+
+    fn available(&self, spec: &ServerSpec) -> bool {
+        match spec.source {
+            InstallSource::Npm(_) => self.npm.is_some(),
+            InstallSource::Github(_) => self.github.is_some(),
+        }
     }
 }
 

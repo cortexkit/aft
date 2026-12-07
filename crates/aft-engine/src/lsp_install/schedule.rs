@@ -202,35 +202,28 @@ impl Attempts {
                 self.settled.insert(server, *at);
                 self.backoff.remove(server);
             }
-            Outcome::Failed(at, _) => {
-                self.invalidate(server);
-                self.backoff
-                    .insert(server, at.unwrap_or_else(|| now + TimeDelta::hours(6)));
-            }
+            Outcome::Failed(at, _) => self.retry(server, *at, now),
+            Outcome::Skipped(_) => self.retry(server, None, now),
             Outcome::Busy | Outcome::Cancelled | Outcome::TerminationUnconfirmed(_) => {
                 self.invalidate(server);
             }
         }
+    }
+
+    fn retry(&mut self, server: Server, at: Option<At>, now: At) {
+        self.invalidate(server);
+        self.backoff
+            .insert(server, at.unwrap_or_else(|| now + TimeDelta::hours(6)));
     }
 }
 
 pub(super) enum Outcome {
     Success(Option<At>),
     Failed(Option<At>, String),
+    Skipped(String),
     TerminationUnconfirmed(&'static str),
     Busy,
     Cancelled,
-}
-
-impl Outcome {
-    pub fn log(&self, server: Server) {
-        match self {
-            Self::Failed(_, reason) => log::warn!("[lsp] {server}: {reason}"),
-            Self::TerminationUnconfirmed(reason) => log::warn!("[lsp] {server}: {reason}"),
-            Self::Busy => log::warn!("[lsp] {server}: install lock contended"),
-            Self::Success(_) | Self::Cancelled => {}
-        }
-    }
 }
 
 impl From<io::Error> for Outcome {
@@ -251,7 +244,7 @@ impl From<NpmOutcome> for Outcome {
             }
             NpmOutcome::Kept { recheck_at } => Self::Success(Some(recheck_at)),
             NpmOutcome::Failed { retry_at, reason } => Self::Failed(retry_at, reason),
-            NpmOutcome::Skipped { reason } => Self::Failed(None, reason),
+            NpmOutcome::Skipped { reason } => Self::Skipped(reason),
             NpmOutcome::TerminationUnconfirmed { reason } => Self::TerminationUnconfirmed(reason),
             NpmOutcome::Busy => Self::Busy,
         }
@@ -267,7 +260,7 @@ impl From<GithubOutcome> for Outcome {
             GithubOutcome::Kept { recheck_at } => Self::Success(Some(recheck_at)),
             GithubOutcome::Backoff { retry_at, reason } => Self::Failed(Some(retry_at), reason),
             GithubOutcome::Failed { retry_at, reason } => Self::Failed(retry_at, reason),
-            GithubOutcome::Skipped { reason } => Self::Failed(None, reason),
+            GithubOutcome::Skipped { reason } => Self::Skipped(reason),
             GithubOutcome::Busy => Self::Busy,
         }
     }

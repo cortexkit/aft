@@ -98,6 +98,70 @@ fn new_app(root: &Path, client: reqwest::Client) -> Arc<crate::context::App> {
 }
 
 #[test]
+fn app_installer_rebind_does_not_repeat_policy_skip_logs() {
+    let (_project, root) = project("main.py");
+    let writer = Arc::new(InstallerStateWriter::new());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (_, lines) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let requests = async {
+                    let mut config = Config {
+                        lsp_auto_install: false,
+                        ..Config::default()
+                    };
+                    for sequence in 1..=4 {
+                        if sequence == 3 {
+                            config.lsp_auto_install = true;
+                            config.lsp_install_disabled.insert("python".into());
+                        }
+                        tx.send(Request::Settings(sequence, Settings::from(&config)))
+                            .unwrap();
+                        let ticket = writer.bind(root.clone()).unwrap();
+                        tx.send(Request::Bind(root.clone(), ticket.clone()))
+                            .unwrap();
+                        let state = writer.handle();
+                        tokio::task::spawn_blocking(move || snapshot(&state, &ticket))
+                            .await
+                            .unwrap();
+                    }
+                    tx.send(Request::Shutdown).unwrap();
+                };
+                tokio::join!(
+                    coordinator::run(
+                        Arc::clone(&writer),
+                        None,
+                        Installers::default(),
+                        PASS_WINDOW,
+                        Arc::new(now),
+                        rx,
+                    ),
+                    requests,
+                );
+            });
+    });
+
+    let python = lines
+        .iter()
+        .filter(|line| line.contains("server=python "))
+        .collect::<Vec<_>>();
+    let prefix = format!(
+        "WARN [lsp] install skipped server=python root={:?}",
+        root.to_string_lossy()
+    );
+    assert_eq!(
+        python,
+        [
+            &format!(r#"{prefix} reason="lsp.auto_install is off""#),
+            &format!(r#"{prefix} reason="server is disabled by lsp.disabled""#),
+        ]
+    );
+}
+
+#[test]
 fn app_installer_two_apps_publish_from_independent_caches_without_a_lease() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();

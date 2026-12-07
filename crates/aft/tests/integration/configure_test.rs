@@ -303,7 +303,7 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
 }
 
 #[test]
-fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
+fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
     use std::{
         ffi::OsStr,
         io::{BufRead, BufReader, Write},
@@ -314,6 +314,7 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
     proxy.set_nonblocking(true).unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
     fs::write(
         project.path().join("main.tex"),
         "\\documentclass{article}\n",
@@ -322,6 +323,8 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
     fs::write(project.path().join(".texlabroot"), "").unwrap();
     let mut aft = AftProcess::spawn_with_env(&[
         ("PATH", OsStr::new("")),
+        ("AFT_STORAGE_DIR", storage.path().as_os_str()),
+        ("RUST_LOG", OsStr::new("warn")),
         ("AFT_TEST_DISABLE_LSP_AUTO_INSTALL", OsStr::new("0")),
         ("HTTP_PROXY", OsStr::new(&proxy_url)),
         ("HTTPS_PROXY", OsStr::new(&proxy_url)),
@@ -330,16 +333,18 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
         ("NO_PROXY", OsStr::new("")),
         ("no_proxy", OsStr::new("")),
     ]);
-    let reply = aft.send(
-        &json!({
-            "id": "configure-texlab",
+    let configure = |id| {
+        json!({
+            "id": id,
             "command": "configure",
             "harness": "opencode",
+            "session_id": "ses_texlab",
             "project_root": project.path(),
             "config": user_config(json!({"lsp": {"servers": {"texlab": {"binary": "texlab"}}}})),
         })
-        .to_string(),
-    );
+        .to_string()
+    };
+    let reply = aft.send(&configure("configure-texlab"));
     assert_eq!(reply["success"], true, "{reply:#}");
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -372,10 +377,50 @@ fn configure_delivers_held_missing_lsp_warning_after_download_fails() {
         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .unwrap();
     drop(connection);
-    let matching = collect_lsp_binary_warnings(&mut aft, "texlab", Duration::from_secs(5));
-    assert_eq!(matching.len(), 1, "{matching:#?}");
-    assert_eq!(matching[0]["server"], "texlab");
+    let mut warnings = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Some(frame) =
+        aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        match frame["type"].as_str() {
+            Some("status_changed") => {}
+            Some("configure_warnings") => {
+                warnings.extend(frame["warnings"].as_array().unwrap().iter().cloned())
+            }
+            _ => panic!("unexpected push after install failure: {frame:#}"),
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert_eq!(warnings[0]["kind"], "lsp_binary_missing", "{warnings:#?}");
+    assert_eq!(warnings[0]["binary"], "texlab");
+    assert_eq!(warnings[0]["server"], "texlab");
+
+    let repeat = aft.send(&configure("configure-texlab-again"));
+    assert_eq!(repeat["success"], true, "{repeat:#}");
+    assert_eq!(repeat["warnings_pending"], false, "{repeat:#}");
+    let log_file = storage
+        .path()
+        .join("logs")
+        .join(format!("aft-{}.log", aft.pid()));
     assert!(aft.shutdown().success());
+    let log = fs::read_to_string(log_file).unwrap();
+    let failures = log
+        .lines()
+        .filter(|line| line.contains(" WARN [lsp] install failed server=texlab "))
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{failures:#?}");
+    let root = aft_base::path_identity::canonicalize_normalized(project.path());
+    assert!(
+        failures[0].contains(&format!("root={:?}", root.to_string_lossy())),
+        "{failures:#?}"
+    );
+    assert!(
+        failures[0].contains(r#"reason="error sending request"#),
+        "{failures:#?}"
+    );
 }
 
 #[test]
