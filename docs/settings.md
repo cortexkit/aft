@@ -220,7 +220,7 @@ Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytes
 
 ## bash.background
 
-Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 8s) regardless of this flag. Applies to sessions that start after the change.
+Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 15s) regardless of this flag. Applies to sessions that start after the change.
 
 ## bash.host_fallback
 
@@ -460,7 +460,7 @@ Offer bash's runon argument, which runs a command line on the remote Linux build
 
 ## remote_exec.default_demand
 
-The runner demand a runon call without specifics runs under (today only "linux"). Never makes a call remote by itself. User-scoped only.
+Choose the remote build runner ("linux", "windows" or "macos") and its options when a `bash` call requests a remote run with an empty `runon` argument. Omitting `runon` does not use this default. User settings only.
 
 ## harnesses
 

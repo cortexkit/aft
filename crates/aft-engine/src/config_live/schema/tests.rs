@@ -73,6 +73,21 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn module_page_documents_every_live_setting() {
+    let page = include_str!("../../../../../docs/module/aft.md");
+    let coverage = subc_config::settings_coverage(&settings_declaration(), page).unwrap();
+    assert_eq!(
+        coverage,
+        subc_config::SettingsCoverage {
+            section_found: true,
+            missing: vec![],
+            unknown: vec![],
+            duplicate: vec![],
+        }
+    );
+}
+
+#[test]
 fn config_settings_editor_keeps_plugin_preferences() {
     let editor = editor_schema();
     for path in PLUGIN_ONLY_KEYS.iter().copied().chain([
