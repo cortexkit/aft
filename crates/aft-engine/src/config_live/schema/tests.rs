@@ -90,22 +90,19 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
             json!(["macos"])
         );
 
-        let overrides = &fields["harnesses"]["patternProperties"][MAP_KEY]["properties"];
-        for fields in [fields, overrides] {
-            let bash = &fields["bash"]["properties"];
-            for (key, platforms) in [
-                ("disclaim_privacy", json!(["macos"])),
-                ("linux_scope", json!(["linux"])),
-                ("linux_scope_max_runtime_secs", json!(["linux"])),
-                ("runon_env", json!(["macos", "linux"])),
-            ] {
-                assert_eq!(bash[key]["x-ck-platforms"], platforms, "bash.{key}");
-            }
-            assert_eq!(
-                fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
-                json!(["macos", "linux"])
-            );
+        let bash = &fields["bash"]["properties"];
+        for (key, platforms) in [
+            ("disclaim_privacy", json!(["macos"])),
+            ("linux_scope", json!(["linux"])),
+            ("linux_scope_max_runtime_secs", json!(["linux"])),
+            ("runon_env", json!(["macos", "linux"])),
+        ] {
+            assert_eq!(bash[key]["x-ck-platforms"], platforms, "bash.{key}");
         }
+        assert_eq!(
+            fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
+            json!(["macos", "linux"])
+        );
     }
 }
 

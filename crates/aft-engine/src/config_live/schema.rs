@@ -181,7 +181,10 @@ fn declare(
     if let Some(title) = titles::title(path) {
         node.insert("title".into(), json!(title));
     }
-    annotate_dependencies(node, path);
+    // Subconscious accepts dependency marks on named settings, not within the harness map.
+    if !harness {
+        annotate_dependencies(node, path);
+    }
     let positional_default = node.remove("default");
     let default = if harness {
         None
