@@ -193,6 +193,7 @@ pub use aft_base::log_ctx;
 pub use aft_base::log_redact;
 pub use aft_index::local_embed;
 pub mod logging;
+mod lsp_install;
 pub mod lsp {
     pub use aft_inspect::lsp::*;
 }

@@ -470,6 +470,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .map(|root| root.display().to_string())
         .unwrap_or_default();
 
+    let installer_read_sequence = aft_base::lsp_install_state::installer_settings_read_sequence();
     let user_read = sources.approved_user.as_ref().map_or_else(
         || read_tier(&sources.user),
         |approved| {
@@ -533,6 +534,8 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
                 crate::root_cache::prepare_cache_root(config);
             });
         }
+        ctx.app()
+            .post_lsp_install_settings(installer_read_sequence, &published);
         return ReloadOutcome::Unchanged;
     }
     let project_changed = project.text != sources.project.text;
@@ -631,9 +634,13 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             live.deferred.retain(|key| *key != "experimental.lsp_ty");
         }
         if !live.should_publish(&published) {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &live.next);
             break (live.applied, live.deferred, dropped, held);
         }
         if let Some(next) = ctx.publish_config_if_current_retaining(&published, live.next) {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &next);
             push_live_setters(ctx, &published, &next);
             break (live.applied, live.deferred, dropped, held);
         }

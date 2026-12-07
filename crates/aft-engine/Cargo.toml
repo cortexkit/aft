@@ -37,6 +37,7 @@ aft-edit = { path = "../aft-edit", version = "0.70.0" }
 aft-github = { path = "../aft-github", version = "0.70.0" }
 aft-index = { path = "../aft-index", version = "0.70.0" }
 aft-inspect = { path = "../aft-inspect", version = "0.70.0" }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.70.0" }
 aft-parse = { path = "../aft-parse", version = "0.70.0" }
 aft-shell = { path = "../aft-shell", version = "0.70.0" }
 aft-store = { path = "../aft-store", version = "0.70.0" }
@@ -145,6 +146,7 @@ rayon = "1"
 # Use rustls-platform-verifier for per-connection OS trust checks instead of
 # enumerating native roots while every reqwest client is built.
 reqwest.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The connector layer reqwest accepts is a tower layer; the URL fetcher wraps
 # connection setup with one to tell a stalled connect from a silent server.
 # Both crates are already in the tree through reqwest.

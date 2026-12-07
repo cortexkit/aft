@@ -2,6 +2,39 @@ use super::*;
 use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle};
 
 impl App {
+    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
+        Self::new_with_installer(provider_factory, InstallCoordinator::from_environment)
+    }
+
+    fn new_with_installer(
+        provider_factory: LanguageProviderFactory,
+        installer: impl FnOnce(Option<&Path>) -> InstallCoordinator,
+    ) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        let test_storage = crate::test_storage::storage_for_context();
+        #[cfg(any(test, feature = "test-support"))]
+        let test_cache = test_storage.as_ref().map(tempfile::TempDir::path);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_cache = None;
+        Self {
+            db: parking_lot::Mutex::new(None),
+            subc_connection_file: parking_lot::RwLock::new(None),
+            route_delivery_sessions: Arc::default(),
+            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
+            active_watchers: AtomicUsize::new(0),
+            active_actor_roots: AtomicUsize::new(0),
+            open_routes: AtomicUsize::new(0),
+            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
+            lsp_capacity: Arc::default(),
+            installer: installer(test_cache),
+            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
+            provider_factory,
+            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            test_storage,
+        }
+    }
+
     pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
         self.lsp_child_registry.clone()
     }
@@ -11,11 +44,16 @@ impl App {
     }
 
     pub fn request_lsp_install(&self, root: PathBuf) -> Option<BindTicket> {
-        // No coordinator runs yet, so the request settles immediately and the published state stays empty.
-        // This releases the warning worker without waiting for cache validation.
-        let ticket = self.installer.bind(root)?;
-        self.installer.settle(&ticket);
-        Some(ticket)
+        self.installer.bind(root)
+    }
+
+    pub fn post_lsp_install_settings(&self, sequence: u64, config: &Config) {
+        self.installer.settings(sequence, config);
+    }
+
+    /// Retire the root's installer requests after its last bound route closes.
+    pub fn unbind_lsp_install(&self, root: PathBuf) {
+        self.installer.unbind(root);
     }
 }
 
@@ -112,6 +150,38 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aft_lsp_install::{cache_paths::CachePaths, digest::DigestCache, validate::NpmMetadata};
+
+    fn seed_npm(cache: &CachePaths, package: &str, executable: &str, version: &str) -> PathBuf {
+        let folder = cache.npm_bin(package);
+        std::fs::create_dir_all(&folder).unwrap();
+        let binary = folder.join(executable);
+        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        NpmMetadata {
+            version: version.into(),
+            installed_at: String::new(),
+            sha256: Some(DigestCache::default().sha256(&binary).unwrap()),
+        }
+        .write(&cache.package(package))
+        .unwrap();
+        folder
+    }
+
+    fn validation_app(cache: &Path) -> Arc<App> {
+        Arc::new(App::new_with_installer(
+            default_language_provider_factory,
+            |_| InstallCoordinator::validation_only(cache.to_owned()),
+        ))
+    }
+
+    fn probe_app(app: &App, root: &Path) -> Arc<aft_base::lsp_install_state::InstallerSnapshot> {
+        let handle = app.installer_state();
+        let ticket = app.request_lsp_install(root.to_owned()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        handle.wait_settled(&ticket, || Instant::now() < deadline);
+        assert!(Instant::now() < deadline, "installer ticket did not settle");
+        handle.snapshot()
+    }
 
     #[test]
     fn app_installer_publication_reaches_existing_manager_without_config_publication() {
@@ -123,16 +193,11 @@ mod tests {
         let marker = "app-install-root.json";
         std::fs::write(root.join(marker), "{}\n").unwrap();
         let binary = "aft-test-app-install-lsp";
-        crate::executable_cache::write_executable(
-            &cache.path().join(binary),
-            b"#!/bin/sh\nexit 0\n",
-        )
-        .unwrap();
-        let app = App::default_shared();
+        let app = validation_app(cache.path());
         let ctx = AppContext::from_app(
             Arc::clone(&app),
             Config {
-                project_root: Some(root),
+                project_root: Some(root.clone()),
                 lsp_servers: vec![crate::config::UserServerDef {
                     id: "app-install-test".into(),
                     binary: binary.into(),
@@ -151,12 +216,67 @@ mod tests {
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
 
-        let mut draft = app.installer.draft();
-        draft.snapshot.folders.push(cache.path().to_path_buf());
-        assert!(app.installer.publish(draft));
+        let folder = seed_npm(
+            &CachePaths::new(cache.path()),
+            "pyright",
+            "pyright-langserver",
+            "1.2.3",
+        );
+        crate::executable_cache::write_executable(&folder.join(binary), b"#!/bin/sh\nexit 0\n")
+            .unwrap();
+        assert_eq!(probe_app(&app, &root).folders, [folder]);
         assert!(ctx
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
         assert!(Arc::ptr_eq(&config, &ctx.config()));
+    }
+
+    #[test]
+    fn app_installer_stale_prepared_bind_cannot_restore_removed_sdk_pin() {
+        use crate::subc_config::PreparedBindConfig;
+
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cache_paths = CachePaths::new(cache.path());
+        let sdk = seed_npm(&cache_paths, "typescript", "tsserver", "7.0.0");
+        let server = seed_npm(
+            &cache_paths,
+            "typescript-language-server",
+            "typescript-language-server",
+            "5.0.0",
+        );
+        let user = cache.path().join("config.json");
+        std::fs::write(&user, r#"{"lsp":{"versions":{"typescript":"7.0.0"}}}"#).unwrap();
+        let prepared = PreparedBindConfig::read(
+            Some(&user),
+            project.path(),
+            &crate::harness::Harness::Opencode,
+        )
+        .unwrap();
+        let app = validation_app(cache.path());
+        let connected = Config {
+            project_root: Some(project.path().to_owned()),
+            harness: Some(crate::harness::Harness::Opencode),
+            ..prepared.resolved().clone()
+        };
+        let mut settings = prepared.sources(&connected);
+        settings.owns_user_watch = false;
+        let ctx = AppContext::from_app(Arc::clone(&app), connected);
+        crate::config_live::stage_configure_sources(settings);
+        crate::config_live::finish_configure(&ctx, true);
+        app.post_lsp_install_settings(prepared.installer_read_sequence(), prepared.resolved());
+        let pinned = probe_app(&app, project.path());
+        assert_eq!(pinned.folders, [sdk, server.clone()]);
+
+        std::fs::write(&user, "{}").unwrap();
+        crate::config_live::reload_config_now(&ctx);
+        let unpinned = probe_app(&app, project.path());
+        assert_eq!(unpinned.folders, [server]);
+        assert!(unpinned.folders_epoch > pinned.folders_epoch);
+
+        app.post_lsp_install_settings(prepared.installer_read_sequence(), prepared.resolved());
+        let after_stale_bind = probe_app(&app, project.path());
+        assert_eq!(after_stale_bind.folders, unpinned.folders);
+        assert_eq!(after_stale_bind.folders_epoch, unpinned.folders_epoch);
     }
 }

@@ -2972,6 +2972,12 @@ fn handle_configure_inner(
         );
     }
     ctx.begin_configure_ack_step("tier_file_reads");
+    let installer_read_sequence = (!recovery).then(|| {
+        bind_config.as_ref().map_or_else(
+            aft_base::lsp_install_state::installer_settings_read_sequence,
+            |prepared| prepared.installer_read_sequence(),
+        )
+    });
     let (tiers, user_config_migration) = if recovery {
         (Vec::new(), None)
     } else if let Some(snapshot) = bind_config.as_ref() {
@@ -3327,6 +3333,11 @@ fn handle_configure_inner(
                     ctx.configure_generation()
                 );
             }
+            let app = ctx.app();
+            if let Some(sequence) = installer_read_sequence {
+                app.post_lsp_install_settings(sequence, &next_config);
+            }
+            app.request_lsp_install(canonical_root.clone());
             ctx.begin_configure_ack_phase("ack_ready");
             log_slow_configure_prefix(ctx, prefix_started_at);
             return Response::success(
@@ -3531,6 +3542,11 @@ fn handle_configure_inner(
             );
         }
 
+        let app = ctx.app();
+        if let Some(sequence) = installer_read_sequence {
+            app.post_lsp_install_settings(sequence, &next_config);
+        }
+        app.request_lsp_install(canonical_cache_root.clone());
         ctx.begin_configure_ack_phase("ack_ready");
         log_slow_configure_prefix(ctx, prefix_started_at);
         return Response::success(
@@ -4014,6 +4030,9 @@ fn handle_configure_inner(
     slog_info!("project root set: {}", root_path.display());
 
     let app = ctx.app();
+    if let Some(sequence) = installer_read_sequence {
+        app.post_lsp_install_settings(sequence, &next_config);
+    }
     let bind_ticket = if root_too_broad {
         None
     } else {

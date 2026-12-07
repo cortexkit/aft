@@ -3,8 +3,16 @@
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Order observations before reading user-level settings, including reads
+/// prepared before a configure request enters the executor.
+pub fn installer_settings_read_sequence() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct InstallerSnapshot {
