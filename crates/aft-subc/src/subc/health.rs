@@ -40,6 +40,7 @@ mod reply_tracking;
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
 mod root_evidence;
+mod standing_roots;
 mod storage_disk;
 pub(super) use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
@@ -47,6 +48,7 @@ use rollup_timing::RollupStepTimer;
 use root_evidence::{
     health_failure_evidence, health_failure_field, health_nondefault, root_findings_evidence,
 };
+use standing_roots::{standing_health_entries, StandingHealthEntry};
 
 /// Why the idle reaper kept an existing, unbound root that is past its idle
 /// TTL. Deleted roots are counted separately in the census's `blockers`.
@@ -12336,98 +12338,6 @@ mod tests {
 
     #[cfg(test)]
     use aft_engine::test_bridge::search_misc::WatcherRescanIntervalTestExt as _;
-}
-
-#[derive(Clone)]
-struct StandingHealthEntry {
-    literal_path: String,
-    root_id: Option<ProjectRootId>,
-    artifact_key: Option<String>,
-    refusal: Option<String>,
-}
-
-/// Read the configuration snapshot already held by an actor and inspect the
-/// standing database without creating or reconciling any durable state. Health
-/// must report a pinned-path refusal without turning the report itself into a
-/// lifecycle owner.
-fn standing_health_entries(
-    actor_entries: &[(ProjectRootId, Arc<crate::context::AppContext>)],
-) -> Vec<StandingHealthEntry> {
-    let mut snapshots = actor_entries
-        .iter()
-        .map(|(root_id, ctx)| (root_id.clone(), ctx.config()))
-        .collect::<Vec<_>>();
-    snapshots.sort_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()));
-    let Some((_, config)) = snapshots
-        .iter()
-        .find(|(_, config)| config.harness.is_some())
-        .or_else(|| snapshots.first())
-    else {
-        return Vec::new();
-    };
-
-    let database_path =
-        crate::storage_path::storage_dir(config.storage_dir.as_deref()).join("aft.db");
-    let database = crate::db::open_readonly(&database_path).ok();
-    let mut entries = std::collections::BTreeMap::new();
-    for root in &config.index.roots {
-        entries.entry(root.path.clone()).or_insert_with(|| {
-            standing_health_entry(root, database.as_ref(), database_path.parent().unwrap())
-        });
-    }
-    entries.into_values().collect()
-}
-
-fn standing_health_entry(
-    root: &crate::config::IndexRootConfig,
-    database: Option<&crate::db::TrackedConnection>,
-    storage: &Path,
-) -> StandingHealthEntry {
-    let recorded = database
-        .and_then(|database| {
-            crate::db::standing_roots::get_standing_root(database, &root.path).ok()
-        })
-        .flatten();
-    match crate::scoped_key::resolve_standing_root_in_storage(&root.path, storage, false) {
-        Ok(resolved) => {
-            let refusal = recorded
-                .as_ref()
-                .and_then(|record| resolved_path_drift_refusal(record, &resolved));
-            let use_recorded_identity = refusal.is_some();
-            let root_path = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .map(|record| record.resolved_target.as_str())
-                    .unwrap_or(&resolved.resolved_target)
-            } else {
-                &resolved.resolved_target
-            };
-            let artifact_key = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .and_then(standing_artifact_key_from_record)
-                    .or_else(|| Some(resolved.artifact_key.clone()))
-            } else {
-                Some(resolved.artifact_key)
-            };
-            StandingHealthEntry {
-                literal_path: root.path.clone(),
-                root_id: ProjectRootId::from_path(Path::new(root_path)).ok(),
-                artifact_key,
-                refusal,
-            }
-        }
-        Err(error) => StandingHealthEntry {
-            literal_path: root.path.clone(),
-            root_id: recorded.as_ref().and_then(|record| {
-                ProjectRootId::from_path(Path::new(&record.resolved_target)).ok()
-            }),
-            artifact_key: recorded
-                .as_ref()
-                .and_then(standing_artifact_key_from_record),
-            refusal: Some(format!("standing root resolution failed: {error}")),
-        },
-    }
 }
 
 fn resolved_path_drift_refusal(

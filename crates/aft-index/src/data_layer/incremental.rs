@@ -45,7 +45,8 @@ use aft_store::graph::TermKind;
 
 use super::callgraph::{
     bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked, resolver_index,
-    BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, Resolutions,
+    BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, OwnedHeapMemo,
+    Resolutions,
 };
 use super::graph_store::StoredSlices;
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
@@ -144,6 +145,7 @@ struct Readers {
     keys_of: HashMap<String, BTreeSet<String>>,
     /// Files whose stored terms of this kind no longer apply.
     replaced: HashSet<String>,
+    owned_heap: OwnedHeapMemo,
 }
 
 impl Readers {
@@ -153,6 +155,7 @@ impl Readers {
             by_key: HashMap::new(),
             keys_of: HashMap::new(),
             replaced: HashSet::new(),
+            owned_heap: OwnedHeapMemo::default(),
         }
     }
 
@@ -168,6 +171,8 @@ impl Readers {
     }
 
     fn remove(&mut self, file: &str) {
+        // `set` also comes through here, including when a file is first seen.
+        self.owned_heap.invalidate();
         self.replaced.insert(file.to_string());
         let Some(keys) = self.keys_of.remove(file) else {
             return;
@@ -1436,12 +1441,23 @@ impl LiveCheckout {
     }
 }
 
-aft_store::heap_bytes_of_fields!(Readers {
-    kind,
-    by_key,
-    keys_of,
-    replaced,
-});
+impl aft_store::heap::HeapBytes for Readers {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let Self {
+            kind,
+            by_key,
+            keys_of,
+            replaced,
+            owned_heap,
+        } = self;
+        owned_heap.measure(|| {
+            kind.heap_bytes(seen)
+                + by_key.heap_bytes(seen)
+                + keys_of.heap_bytes(seen)
+                + replaced.heap_bytes(seen)
+        })
+    }
+}
 aft_store::heap_bytes_of_fields!(ReverseInputs {
     binding,
     resolution,

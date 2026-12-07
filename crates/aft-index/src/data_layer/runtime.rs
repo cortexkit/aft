@@ -3155,6 +3155,12 @@ pub fn with_memory_figure_baseline_for_test<T>(baseline: bool, measure: impl FnO
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 #[doc(hidden)]
+pub fn with_uncached_callgraph_heap_for_test<T>(measure: impl FnOnce() -> T) -> T {
+    super::callgraph::with_uncached_owned_heap(measure)
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
 pub fn memory_profile_layer_for_test() -> Arc<DataLayer> {
     layer()
 }
@@ -4317,6 +4323,53 @@ pub(crate) mod tests {
         assert_eq!(current.measured_age_ms(), 0);
         assert_eq!(current.shared.bytes_status, "estimated");
         assert_eq!(memory_figure_walks_for_test(), walks + 2);
+    }
+
+    #[test]
+    fn memory_figure_memo_matches_uncached_callgraph_bytes_across_edits() {
+        use super::super::{callgraph::with_uncached_owned_heap, surfaces::checkout_estimate};
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let path = fixture.handle.root().join("src/lib.rs");
+        let write_methods = |count| {
+            let mut source = String::from("pub struct Runner;\nimpl Runner {\n");
+            for n in 0..count {
+                source.push_str(&format!("pub fn run_{n}(&self) {{}}\n"));
+            }
+            source.push_str("}\npub fn invoke(r: &Runner) { r.run_0(); }\n");
+            std::fs::write(&path, source).unwrap();
+            fixture.note_paths(std::slice::from_ref(&path));
+            fixture.refresh();
+        };
+        let estimate = || {
+            let mut seen = aft_store::heap::Seen::counting_map_set_entries();
+            let handle = &fixture.handle;
+            let memory = handle.checkout().memory(&mut seen);
+            let meaning = handle.meaning_memory(&mut seen);
+            let figure = checkout_estimate(memory, meaning, seen.contended());
+            assert_eq!(figure.shared.counts["callgraph_engine_started"], 1);
+            assert_eq!(figure.shared.bytes_status, "estimated");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "shared": figure.shared, "callgraph": figure.callgraph,
+                "text": figure.text, "meaning": figure.meaning,
+            }))
+            .unwrap();
+            (bytes, seen.map_set_entries_visited())
+        };
+
+        for count in [1, 25, 2] {
+            write_methods(count);
+            let (expected, uncached_visits) = with_uncached_owned_heap(estimate);
+            assert_eq!(estimate().0, expected, "the first read after a graph edit");
+            let (cached, cached_visits) = estimate();
+            assert_eq!(
+                cached, expected,
+                "an unchanged graph reports the same bytes"
+            );
+            assert!(
+                cached_visits < uncached_visits,
+                "unchanged name maps were rewalked"
+            );
+        }
     }
 
     #[test]

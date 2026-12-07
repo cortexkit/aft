@@ -1138,6 +1138,53 @@ impl<T> aft_store::heap::HeapBytes for MeasuredBindingIndex<T> {
     }
 }
 
+/// Heap bytes of exclusively owned fields, whose totals do not depend on
+/// which shared allocations a walk has already counted. Mutation clears the
+/// memo under exclusive access. Concurrent readers may both measure it, but
+/// neither has to wait for the other.
+#[derive(Debug, Default)]
+pub(super) struct OwnedHeapMemo(std::sync::atomic::AtomicUsize);
+
+impl OwnedHeapMemo {
+    pub(super) fn invalidate(&mut self) {
+        *self.0.get_mut() = 0;
+    }
+
+    pub(super) fn measure(&self, measure: impl FnOnce() -> usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+        if WALK_OWNED_HEAP.with(std::cell::Cell::get) {
+            return measure();
+        }
+        match self.0.load(Relaxed).checked_sub(1) {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = measure();
+                // Zero denotes an unmeasured memo, not an empty allocation.
+                self.0.store(bytes + 1, Relaxed);
+                bytes
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+thread_local! {
+    static WALK_OWNED_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+pub(super) fn with_uncached_owned_heap<T>(walk: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WALK_OWNED_HEAP.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(WALK_OWNED_HEAP.with(|flag| flag.replace(true)));
+    walk()
+}
+
 /// The bound files a [`BindCache`] holds, and what bounds them.
 #[derive(Debug, Default)]
 struct BoundSet {
@@ -2726,6 +2773,7 @@ pub(crate) struct MethodCallInputs {
     /// Method name to the Go files of `own` whose interfaces require it.
     go_required: HashMap<String, BTreeSet<String>>,
     static_types: HashMap<String, BTreeSet<String>>,
+    owned_heap: OwnedHeapMemo,
     /// Every file whose method-call inputs the resolver computed itself, on
     /// its own thread, the first time it read the file.
     computed_while_resolving: FirstReads,
@@ -2829,6 +2877,7 @@ impl MethodCallInputs {
 
     /// Files `path` in memory as declaring `file`'s methods.
     fn file(&mut self, path: &str, file: &SiteFile) {
+        self.owned_heap.invalidate();
         self.own.insert(path.to_string());
         if let Some(facts) = &file.parse.dispatch.static_facts {
             for key in facts.type_keys(&file.parse.language) {
@@ -2900,6 +2949,8 @@ impl MethodCallInputs {
         path: &str,
         resolution: Option<&FileResolution>,
     ) -> (BTreeSet<String>, bool) {
+        // A removal can change the name filings without calling `file`.
+        self.owned_heap.invalidate();
         let new = resolution
             .zip(inputs.parses.get(path))
             .map(|(file, (_, parse))| Arc::new(SiteFile::new(parse, file)));
@@ -3550,26 +3601,41 @@ aft_store::heap_bytes_of_fields!(SiteFile {
     parse,
     ordinary,
 });
+macro_rules! method_call_heap_bytes {
+    ($($census:ident)?) => {
+        impl aft_store::heap::HeapBytes for MethodCallInputs {
+            fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+                let Self {
+                    $($census,)?
+                    files,
+                    stored,
+                    own,
+                    methods,
+                    go_required,
+                    static_types,
+                    owned_heap,
+                    computed_while_resolving,
+                } = self;
+                // File inputs and stored slices can share allocations with
+                // the other resolver indexes. Cache only the name indexes,
+                // which own their strings and containers outright.
+                0 $(+ $census.heap_bytes(seen))?
+                    + files.heap_bytes(seen)
+                    + stored.heap_bytes(seen)
+                    + owned_heap.measure(|| {
+                        own.heap_bytes(seen)
+                            + methods.heap_bytes(seen)
+                            + go_required.heap_bytes(seen)
+                            + static_types.heap_bytes(seen)
+                    })
+                    + computed_while_resolving.heap_bytes(seen)
+            }
+        }
+    };
+}
 #[cfg(feature = "callgraph-shape-census")]
-aft_store::heap_bytes_of_fields!(MethodCallInputs {
-    census,
-    files,
-    stored,
-    own,
-    methods,
-    go_required,
-    static_types,
-    computed_while_resolving,
-});
+method_call_heap_bytes!(census);
 #[cfg(not(feature = "callgraph-shape-census"))]
-aft_store::heap_bytes_of_fields!(MethodCallInputs {
-    files,
-    stored,
-    own,
-    methods,
-    go_required,
-    static_types,
-    computed_while_resolving,
-});
+method_call_heap_bytes!();
 #[cfg(any(test, feature = "test-support"))]
 mod test_access;

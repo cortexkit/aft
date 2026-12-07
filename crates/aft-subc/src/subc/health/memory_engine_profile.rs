@@ -5,6 +5,7 @@ use crate::test_allocations::profile::{cpu_ns, STEPS};
 use aft_engine::test_bridge::display_data::memory_profile::{
     memory_figure_walks_for_test, memory_profile_layer_for_test,
     with_memory_figure_baseline_for_test, with_memory_walk_clock_for_test,
+    with_uncached_callgraph_heap_for_test,
 };
 
 #[test]
@@ -83,8 +84,7 @@ fn profile_health_rollup_with_incremental_graphs() {
     // Force the existing whole-checkout cache to permit a figure walk every
     // thirty seconds, to represent ticks where other checkout state changes.
     // The individual incremental maps need not have changed between ticks.
-    let start = Instant::now();
-    with_memory_figure_baseline_for_test(true, || {
+    let measure = |mode: &str, start: Instant| {
         for (phase, (root_count, engine_count)) in
             [(100, 2), (160, 4), (200, 8)].into_iter().enumerate()
         {
@@ -115,24 +115,35 @@ fn profile_health_rollup_with_incremental_graphs() {
                 }
                 let snapshot = cache.published_snapshot();
                 let timing = &snapshot.memory_census["health_rollup_tick"]["steps"];
-                eprintln!("graph-rollup-sample|{root_count}|{engine_count}|{tick}|total|{wall_ms:.3}|{cpu_ms:.3}");
+                eprintln!("graph-rollup-sample|{mode}|{root_count}|{engine_count}|{tick}|total|{wall_ms:.3}|{cpu_ms:.3}");
                 for (step, (cpu, _, _)) in steps {
                     if let Some(wall) = timing[step]["elapsed_ms"].as_f64() {
-                        eprintln!("graph-rollup-sample|{root_count}|{engine_count}|{tick}|{step}|{wall:.3}|{:.3}", cpu as f64 / 1e6);
+                        eprintln!("graph-rollup-sample|{mode}|{root_count}|{engine_count}|{tick}|{step}|{wall:.3}|{:.3}", cpu as f64 / 1e6);
                     }
                 }
             }
         }
+    };
+    let now = Instant::now();
+    with_memory_figure_baseline_for_test(true, || {
+        with_uncached_callgraph_heap_for_test(|| measure("before", now));
+        measure("after", now + Duration::from_secs(30 * 30));
     });
 }
 
 fn copy_sources(source: &Path, root: &Path) {
+    let source = std::fs::canonicalize(source).unwrap();
     let tracked = crate::git_test_support::git_command()
+        .args(["-c", &format!("safe.directory={}", source.display())])
         .args(["ls-files", "-z"])
-        .current_dir(source)
+        .current_dir(&source)
         .output()
         .unwrap();
-    assert!(tracked.status.success());
+    assert!(
+        tracked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tracked.stderr)
+    );
     for path in tracked
         .stdout
         .split(|&byte| byte == 0)
