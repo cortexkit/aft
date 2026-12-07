@@ -75,8 +75,11 @@ jobs:
           # installer reads this same endpoint anonymously (see
           # https://opencode.ai/install); with auth we get 1000 req/hr.
           major="${CURRENT%%.*}"
-          tag=$(gh api "repos/anomalyco/opencode/releases?per_page=100" \
-            --jq "[.[] | select(.draft | not) | select(.prerelease | not) | .tag_name | select(test(\"^v?${major}\\\\.[0-9]+\\\\.[0-9]+$\"))] | first")
+          # Releases come newest first; read every page so a long run of 2.x
+          # releases can't hide the newest 1.x one.
+          tag=$(gh api --paginate "repos/anomalyco/opencode/releases?per_page=100" \
+            --jq ".[] | select(.draft | not) | select(.prerelease | not) | .tag_name | select(test(\"^v?${major}\\\\.[0-9]+\\\\.[0-9]+$\"))" \
+            | awk 'NR == 1')
           if [ -z "$tag" ] || [ "$tag" = "null" ]; then
             echo "::error::Failed to resolve the latest OpenCode ${major}.x release tag"
             exit 1
