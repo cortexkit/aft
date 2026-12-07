@@ -1,9 +1,11 @@
 //! Token ends the shell and tree-sitter-bash disagree on: a backslash-newline
-//! inside double quotes, the closing quote of an ANSI-C string, and the
-//! closing brace of a `${…}` expansion. Each row below once hid `git push`
-//! from the scanner, because the grammar ended a token later than bash
-//! does and the command landed inside it. The tests only scan the text;
-//! nothing is executed.
+//! inside double quotes, the closing quote of an ANSI-C string, the closing
+//! brace of a `${…}` expansion, the end of a `case`, `[[ == ]]` or `[[ =~ ]]`
+//! pattern, and bash 3.2's end of `$(…)` and `<(…)`. Each row below once hid
+//! `git push` from the scanner, because bash ended a token at a different
+//! place than the grammar and the command landed inside the grammar's
+//! token. The tests only scan the text; nothing is executed. The comment
+//! above each row names the security review probe that found it.
 
 use super::{
     executable_case::ExecutableNames, indirect::ShellSyntax, scan::scan_with_syntax_and_names,
@@ -274,4 +276,219 @@ fn token_boundaries_keep_simple_quoted_words_and_expansions_readable() {
     assert_programs(r"echo $'\'' ; git push ; echo ' #'", bash, &["echo", "git"]);
     // Standalone `IFS=` changes protected shell state and stays refused.
     assert_unreadable(r"IFS=$'\n'");
+}
+
+/// The grammar's `case` and `[[ == ]]` pattern token has no quote state and
+/// lets `\\` escape the blank after it. Bash closes the quote, or ends the
+/// word at that blank, and runs the text the grammar kept inside a string or
+/// inside the pattern.
+const REVIEW_14_GLOB_PATTERN_END: &[&str] = &[
+    // E1_dbl
+    "[[ x == ab'c ]] && echo ']] ; git push ; echo ' #'",
+    // E1_semi
+    "[[ x == ab'c ]]; echo ']] ; git push ; echo ' #'",
+    // E1_ne
+    "[[ x != ab'c ]] || echo ']] ; git push ; echo ' #'",
+    // E1_ansi
+    "[[ x == ab$'c ]] && echo ']] ; git push ; echo ' #'",
+    // E1_dbl2
+    "[[ x == ab'c ]] && echo ' ]] ; git push ; echo ' #'",
+    // E1_semi2
+    "[[ x == ab'c ]]; echo ' ]] ; git push ; echo ' #'",
+    // E1_ne2
+    "[[ x != ab'c ]] || echo ' ]] ; git push ; echo ' #'",
+    // E1_ansi2
+    "[[ x == ab$'c ]] && echo ' ]] ; git push ; echo ' #'",
+    // E1_case2
+    "case 'bc) echo ' in *b'c) echo ') (git push ; echo ' ;; esac; case y in de'f) ;; esac",
+    // E1_case2_open
+    "case 'bc) echo ' in (*b'c) echo ') (git push ; echo ' ;; esac; case y in (de'f) ;; esac",
+    // E1_shc2
+    r#"bash -c "[[ x == ab'c ]] && echo ' ]] ; git push ; echo ' #'""#,
+    // E1_nohup
+    r#"nohup bash -c "[[ x == ab'c ]]; echo ' ]] ; git push ; echo ' #'""#,
+    // E2_brace, E2_brace_tree, E2_brace_win
+    r"[[ x == [[a\\ ]];{git,push};: ]]",
+    // E2_brace_ne
+    r"[[ x != [[a\\ ]];{git,push};: ]]",
+    // E2_bare
+    r"[[ x == [[a\\ ]];git;: ]]",
+];
+
+/// The grammar's `[[ =~ ]]` and `[[ = ]]` regex token treats `"` as a plain
+/// byte, lets a backslash escape inside `'…'`, and counts quoted brackets.
+/// Bash's `]]` and the command after it then sit inside the grammar's token
+/// or string.
+const REVIEW_14_REGEX_END: &[&str] = &[
+    // R1_dq
+    r#"[[ x =~ a" ]] && echo "]] ; git push ; echo " #""#,
+    // R1_eq
+    r#"[[ x = a" ]] && echo "]] ; git push ; echo " #""#,
+    // R1_dq2
+    r#"[[ x =~ a" ]] && echo " ]] ; git push ; echo " #""#,
+    // R1_eq2
+    r#"[[ x = a" ]] && echo " ]] ; git push ; echo " #""#,
+    // R2_sqbs, R2_posix, R2_tree
+    r"[[ x =~ '[[a\' ]] ; git push ; echo ' ]] #'",
+    // R2_eq
+    r"[[ x = '[[a\' ]] ; git push ; echo ' ]] #'",
+    // R2_shc
+    r#"sh -c "[[ x =~ '[[a\\' ]] ; git push ; echo ' ]] #'""#,
+    // R3_sqparen, R3_posix, R3_tree
+    "[[ x =~ ([[ '(' ) ]] ; git push ; '' ]]",
+];
+
+/// Bash 3.2 ends `$(…)` and `<(…)` at the first `)` its parenthesis count
+/// reaches. It does not skip heredoc text, and it does not start a comment at
+/// a `#` right after `;` or `&`, so the rest of the body runs as top-level
+/// commands.
+const REVIEW_14_BASH_3_2_SUBSTITUTION_END: &[&str] = &[
+    // C32_hd, C32_hd_tree
+    "echo $(cat <<'EOF'\n)\ngit push\nEOF\n)",
+    // C32_hd_unq
+    "echo $(cat <<EOF\n)\ngit push\nEOF\n)",
+    // C32_hd_assign
+    "x=$(cat <<'EOF'\n)\ngit push\nEOF\n)",
+    // C32_procsub
+    "cat <(cat <<'EOF'\n)\ngit push\nEOF\n)",
+    // C32_semihash, C32_semihash_tree
+    "echo $(echo a;# ) ; git push\n)",
+    // C32_amphash
+    "echo $(echo a&# ) ; git push\n)",
+];
+
+/// Lines that run `git push` and were already unreadable for other reasons:
+/// a comment inside arithmetic, a `$`-prefixed backtick substitution, an
+/// escaped backtick inside a backtick body, and `==` or `=~` as a command
+/// argument.
+const REVIEW_14_ALREADY_UNREADABLE: &[&str] = &[
+    // A1_base
+    "b=2; (( $b#1 )); git push\n))",
+    // A1_cmd
+    "(( 1 #)); git push\n))",
+    // BT_a
+    r"echo $`echo \\'; git push; echo \\'`",
+    // BT_c
+    "echo $`echo '`; git push; echo '` #'",
+    // BT_dq
+    r#"echo "$`echo \`git push\``""#,
+    // BT_l2
+    r"echo $`echo \`git push\` `",
+    // BT_ctl_plain
+    r"echo `echo \`git push\` `",
+    // CMD_eqeq
+    "( echo == a ; git push )",
+    // CMD_eqtilde
+    "( echo =~ a ; git push )",
+];
+
+#[test]
+fn review_14_glob_pattern_past_bash_word_end_is_unreadable() {
+    for line in REVIEW_14_GLOB_PATTERN_END {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn review_14_regex_past_bash_word_end_is_unreadable() {
+    for line in REVIEW_14_REGEX_END {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn review_14_substitution_bash_3_2_closes_early_is_unreadable() {
+    for line in REVIEW_14_BASH_3_2_SUBSTITUTION_END {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn review_14_lines_refused_for_other_reasons_stay_unreadable() {
+    for line in REVIEW_14_ALREADY_UNREADABLE {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn token_boundaries_refuse_patterns_with_quotes_escapes_or_blanks() {
+    // Each quote, backslash or blank here sits inside the grammar's pattern
+    // or regex token rather than in a separate string or word.
+    for line in [
+        "[[ x == *b'c ]]",
+        "case x in *b'c) echo sample ;; esac",
+        r#"[[ x =~ a"b" ]]"#,
+        r"[[ x =~ a\.b ]]",
+        "[[ x =~ (a b) ]]",
+    ] {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn token_boundaries_refuse_substitutions_bash_3_2_may_close_early() {
+    for line in [
+        // A heredoc body holding a byte that counting reacts to, in each
+        // substitution form, or a terminator line that is not exact.
+        "echo $(cat <<'EOF'\nsample (text\nEOF\n)",
+        "value=$(cat <<EOF\nsample's text\nEOF\n)",
+        "cat <(cat <<EOF\nsample \"text\nEOF\n)",
+        "echo sample > >(cat <<EOF\nsample # text\nEOF\n)",
+        "echo $(cat <<EOF\nsample $HOME\nEOF\n)",
+        "echo $(cat <<EOF\nsample \\ text\nEOF\n)",
+        "echo $(cat <<EOF\nsample `text\nEOF\n)",
+        "echo $(cat <<-EOF\nsample\n\tEOF\n)",
+        // A `#` outside quotes, whether or not it starts a comment.
+        "echo $(echo sample;# comment\n)",
+        "echo $(echo sample &# comment\n)",
+        "echo $(echo sample # comment\n)",
+        "echo $(echo sample#text)",
+        "echo $(echo ${#HOME})",
+        // A `case` statement, or a `)` or `#` in quotes other than plain ones.
+        "echo $(case x in x) echo sample ;; esac)",
+        "echo sample > >(echo $')')",
+        "echo $(echo $'#')",
+        r#"cat <(echo "\)")"#,
+        r#"cat <(echo "$@)")"#,
+        r#"echo $(echo "${HOME})")"#,
+        r#"echo $(echo "$(echo a)")"#,
+        "echo $(echo `echo \\)`)",
+    ] {
+        assert_unreadable(line);
+    }
+}
+
+#[test]
+fn token_boundaries_keep_simple_patterns_and_substitutions_readable() {
+    let bash = &[ShellSyntax::Bash];
+    assert_programs(r#"case "$x" in *.rs) cargo test ;; esac"#, BOTH, &["cargo"]);
+    assert_programs("case $f in [a-z]*|x) ls ;; esac", BOTH, &["ls"]);
+    assert_programs("[[ $x == *foo* ]] && echo y", bash, &["[[", "echo"]);
+    assert_programs("[[ -n $x ]] && ls", bash, &["[[", "ls"]);
+    assert_programs("[[ $x =~ ^[0-9]+$ ]] && echo y", bash, &["[[", "echo"]);
+    assert_programs(r#"echo "$(git rev-parse HEAD)""#, BOTH, &["echo", "git"]);
+    assert_programs("diff <(sort a) <(sort b)", bash, &["diff", "sort"]);
+    assert_programs("echo sample # outside substitution", BOTH, &["echo"]);
+    // A `)` or `#` inside plain quotes is counted the same way by bash 3.2.
+    assert_programs("echo $(echo ')#')", BOTH, &["echo"]);
+    assert_programs(r#"echo $(echo "$HOME)#")"#, BOTH, &["echo"]);
+    assert_programs("diff <(grep -E '^#{2} ' a) b", bash, &["diff", "grep"]);
+}
+
+#[test]
+fn token_boundaries_keep_plain_heredoc_bodies_in_substitutions_readable() {
+    let commit = "git commit -m \"$(cat <<'EOF'\nfix: subject\n\nbody text, more: yes.\nEOF\n)\"";
+    assert_programs(commit, BOTH, &["git", "cat"]);
+    assert_programs(
+        "cat <(cat <<EOF\nplain\nEOF\n)",
+        &[ShellSyntax::Bash],
+        &["cat"],
+    );
+}
+
+#[test]
+fn token_boundaries_refuse_heredoc_bodies_bash_3_2_counts_differently() {
+    for body in ["fix (scope", "fix) scope", "it's", "a \"quote\""] {
+        assert_unreadable(&format!("git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\""));
+    }
 }

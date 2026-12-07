@@ -209,15 +209,26 @@ pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
 /// some token ends by rules bash does not share; when the two disagree,
 /// bash runs commands that sit inside one grammar token. Each check rescans
 /// the token's bytes in `source` (the tree may come from a repaired copy)
-/// with bash's rule, or refuses a shape that rule is not short enough to
-/// model: a double-quoted string holding a line continuation, an ANSI-C
-/// string bash closes before the grammar does, a `${…}` or backtick body
-/// that is not plain, and a line continuation inside or right after any
-/// other leaf token.
+/// with bash's rule, or accepts only a subset for which the rule is known
+/// to agree, including when the shell might be bash 3.2.
 fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
     let bytes = source.as_bytes();
+    // A parent is visited before its children, so these hold the end of the
+    // outermost substitution and of the plain double-quoted string being
+    // walked.
+    let mut substitution_end = 0;
+    let mut plain_quote_end = 0;
     preorder(tree.root_node()).into_iter().all(|node| {
         let text = &bytes[node.byte_range()];
+        let inside_substitution = node.start_byte() < substitution_end;
+        if inside_substitution {
+            let in_plain_quotes = node.start_byte() < plain_quote_end;
+            if node.kind() == "string" && plain_double_quoted(node, text) {
+                plain_quote_end = node.end_byte();
+            } else if !counted_like_bash_3_2(node, text, in_plain_quotes) {
+                return false;
+            }
+        }
         match node.kind() {
             // Bash joins lines even inside double quotes, before it reads
             // an expansion. A leaf-only check would miss joins between parts.
@@ -227,11 +238,22 @@ fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
             "command_substitution" if node.child(0).is_some_and(|open| open.kind() == "`") => {
                 backtick_ends_at_close(text)
             }
+            "command_substitution" | "process_substitution" => {
+                if !inside_substitution {
+                    substitution_end = node.end_byte();
+                }
+                true
+            }
+            "extglob_pattern" | "regex" => {
+                // Inside `${…}` the expansion's own rule above applies.
+                node.parent()
+                    .is_some_and(|parent| parent.kind() == "expansion")
+                    || plain_pattern_ends_at_boundary(node, source)
+            }
             // Single-quoted strings and comments do not join lines. Heredoc
             // text has its own continuation check when matching its end.
             "raw_string" | "comment" | "heredoc_body" | "heredoc_content" => true,
-            // Coverage checks gaps between tokens, not inside opaque leaves
-            // (such as regexes), nor a pair starting at a leaf's last byte.
+            // Coverage does not check inside leaves or across their ends.
             _ if node.child_count() == 0 => {
                 !has_line_continuation(text)
                     && !(text.ends_with(b"\\") && bytes.get(node.end_byte()) == Some(&b'\n'))
@@ -239,6 +261,72 @@ fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
             _ => true,
         }
     })
+}
+
+/// Whether a node inside a `$(…)`, `<(…)` or `>(…)` leaves the end of that
+/// substitution where the grammar puts it for bash 3.2 too. Bash 3.2, the
+/// default bash on macOS, finds that end by counting parentheses outside
+/// quotes instead of parsing the body, and the launch shell's version is
+/// unknown. Its counting reads a `case` pattern's `)` as the close and
+/// starts comments at different hashes than the grammar. It reads plain
+/// single quotes and plain double quotes as the grammar does, so a `)` or `#`
+/// is accepted only inside those; any other quoting around one is refused.
+/// A plain double-quoted string never reaches this check; its parts arrive
+/// with `in_plain_quotes` set. Heredoc bodies are checked where heredocs
+/// are matched with the shell.
+fn counted_like_bash_3_2(node: Node<'_>, text: &[u8], in_plain_quotes: bool) -> bool {
+    let counted = |text: &[u8]| !text.iter().any(|byte| matches!(byte, b')' | b'#'));
+    match node.kind() {
+        "case_statement" => false,
+        "raw_string" => true,
+        "string" | "translated_string" | "ansi_c_string" => counted(text),
+        "command_substitution" if text.starts_with(b"`") => counted(text),
+        _ if node.child_count() == 0 => in_plain_quotes || !text.contains(&b'#'),
+        _ => true,
+    }
+}
+
+/// A `"…"` with no backslash and no expansion other than `$name`.
+fn plain_double_quoted(node: Node<'_>, text: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let plain = !text.contains(&b'\\')
+        && node
+            .named_children(&mut cursor)
+            .all(|part| match part.kind() {
+                "string_content" => true,
+                "simple_expansion" => {
+                    part.named_child_count() == 1
+                        && part
+                            .named_child(0)
+                            .is_some_and(|name| name.kind() == "variable_name")
+                }
+                _ => false,
+            });
+    plain
+}
+
+/// Whether a `case` or `[[ ]]` pattern token is one bash reads as exactly
+/// the same word. The grammar reads these tokens without quote state and
+/// counts brackets and parentheses, so accept only text with no quote,
+/// backslash, blank, comment start, grouping or operator byte. Bash then ends
+/// the word only at the blank or `)`/`|` after the token. A `]]` that bash
+/// could take as the end of a test would need a blank before it, so the
+/// remaining brackets cannot move it. Require that delimiter next, which
+/// also refuses a token the grammar ended early at a loose bracket.
+fn plain_pattern_ends_at_boundary(node: Node<'_>, source: &str) -> bool {
+    let plain = !source[node.byte_range()].chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '\\' | '`' | '#' | '(' | ')' | '{' | '}' | ';' | '&' | '|' | '<' | '>'
+            )
+    });
+    plain
+        && match source.as_bytes().get(node.end_byte()) {
+            Some(b' ' | b'\t' | b'\n') => true,
+            Some(b')' | b'|') => node.parent().is_some_and(|node| node.kind() == "case_item"),
+            _ => false,
+        }
 }
 
 fn has_line_continuation(text: &[u8]) -> bool {
@@ -512,7 +600,25 @@ fn heredocs_match_shell(source: &str, tree: &Tree) -> bool {
             && end_end == shell.end_line_end
             && end_start >= shell.end_line_start
             && end_start <= shell.end_word_start
+            && (!heredoc.in_substitution || invisible_to_counting(source, shell))
     })
+}
+
+/// Bash 3.2 finds the end of a `$(…)`, `<(…)` or `>(…)` by counting
+/// parentheses, and reads a heredoc body inside it as code while counting.
+/// The substitution ends where the grammar ends it only when the body holds
+/// nothing that counting reacts to: no parenthesis, quote, backtick, `#`,
+/// backslash or `$`. The terminator line must also be exactly the delimiter.
+fn invisible_to_counting(source: &str, shell: &ShellHeredoc) -> bool {
+    !source[shell.body_start..shell.end_line_start]
+        .bytes()
+        .any(|byte| {
+            matches!(
+                byte,
+                b'(' | b')' | b'\'' | b'"' | b'`' | b'#' | b'\\' | b'$'
+            )
+        })
+        && source[shell.end_line_start..shell.end_line_end] == shell.delimiter
 }
 
 /// Bytes the grammar's end check skips at the start of a line.
