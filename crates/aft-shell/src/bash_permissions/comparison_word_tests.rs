@@ -107,8 +107,9 @@ fn bare_comparison_words_keep_every_command_visible() {
         ("echo a == b ==", &["echo a == b =="], None),
         ("echo =~ ==", &["echo =~ =="], None),
         ("echo a =~ b", &["echo a =~ b"], None),
-        // The grammar reads `b` before `)` as a `regex` token.
-        ("echo \"$(echo == b)\"", &["echo == b"], None),
+        // `==` inside the string is followed by another word, so only the
+        // last `==` is rewritten.
+        ("echo \"a == b\" ==", &["echo \"a == b\" =="], None),
         ("echo ==\necho done", &["echo ==", "echo done"], None),
         // The grammar alone would take the next line's first word as the
         // operand and hide that command.
@@ -145,6 +146,9 @@ fn shapes_where_bash_splits_the_line_differently_stay_unreadable() {
         "echo == \\\nrm",
         // A `regex` operand runs past blanks and `;` to the closing bracket.
         "{ echo == x; rm -rf build; }",
+        // The checked parse refuses the `regex` token the grammar reads
+        // before `)`.
+        "echo \"$(echo == b)\"",
         "echo \"$(echo == b; rm -rf build)\"",
         "echo \"$(echo == b c)\"",
         // Bash reads `2>&1` as a redirect, the grammar as operand and redirect.
@@ -155,8 +159,6 @@ fn shapes_where_bash_splits_the_line_differently_stay_unreadable() {
         "[[ a == ]]",
         "(( a == ))",
         "[ a == ]",
-        // A rewrite inside a string refuses the whole line.
-        "echo \"a == b\" ==",
     ] {
         let asks = asks(command);
         if !unreadable(&asks) {
