@@ -443,6 +443,24 @@ async fn retries_after_an_abandoned_partial_download() {
     cache.assert_clean();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_a_symlink_at_the_archive_path() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let archive = cache.archive();
+    let sentinel = cache._root.path().join("sentinel");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&sentinel, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&sentinel, &archive).unwrap();
+
+    let attempt = start(&fixture, &cache, Some("v1"));
+    serve_tar(&mut fixture, Vec::new()).await;
+    failed(finish(attempt).await, "File exists");
+    assert_eq!(fs::read_link(&archive).unwrap(), sentinel);
+    assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+}
+
 #[tokio::test]
 async fn extraction_refuses_traversal_outside_hardlinks_and_all_symlinks() {
     let mut fixture = Fixture::new().await;

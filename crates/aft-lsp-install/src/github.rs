@@ -210,6 +210,11 @@ impl GithubInstaller {
             }
             check_cancel(cancelled)?;
             fs::create_dir_all(path.parent().expect("archive has a package directory"))?;
+            // The repo lock excludes live writers, so an archive left by a
+            // crash can be removed. Leave symlinks for create_new to reject.
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                remove_if_present(&path)?;
+            }
             let handle = OpenOptions::new()
                 .write(true)
                 .create_new(true)

@@ -282,7 +282,7 @@ function runSubagentHarness(): Promise<SubagentRun> {
       events: [],
       exitCode: null,
       killedAsHung: false,
-      npmPid: null,
+      stderr: "",
     };
     let stdoutBuf = "";
     child.stdout.on("data", (chunk) => {
