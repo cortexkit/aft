@@ -1,0 +1,21 @@
+{
+  "slice_class": "ranking",
+  "kind": "paging",
+  "targeted_mechanism": "none",
+  "fixtures": [
+    "real-query-paged-108"
+  ],
+  "unreachable_split_rows": [
+    {
+      "episode_id": "followup-census:910001",
+      "predicate": "split_rank1_required",
+      "reason": "Neither the split nor the prose-only query ranks commands/ast_search.rs in the top ten in the frozen reference. The pattern ast_grep_search does not occur in the pinned answer file."
+    },
+    {
+      "episode_id": "followup-census:910002",
+      "predicate": "split_rank1_required",
+      "reason": "Both the split and the prose-only query rank bash_background/registry.rs tenth in the frozen reference. The pattern subagent_type does not occur in the pinned answer file."
+    }
+  ],
+  "note": "Train of #1511; strictest member class, from #1511."
+}
