@@ -138,12 +138,9 @@ fn launch_shell_syntax() -> Option<ShellSyntax> {
     }
 }
 
-/// The grammar of the shell that runs a bash tool command on Windows, where
-/// the command runs in the first of `candidates` that starts. That is often
-/// PowerShell or cmd, whose grammar is not Bash: PowerShell runs
-/// `iex 'git push'` as `git push`. Only Git Bash's `bash` and `sh` (and
-/// `dash`) get the Bash rules; ksh and zsh read some words differently, so
-/// they get none.
+/// The grammar of the preferred Windows shell. The command can only launch
+/// in that shell. PowerShell and cmd don't use Bash grammar, and ksh and zsh
+/// read some words differently, so only bash, sh and dash get these rules.
 #[cfg(any(windows, test))]
 pub(super) fn windows_launch_syntax(
     candidates: &[crate::windows_shell::WindowsShell],

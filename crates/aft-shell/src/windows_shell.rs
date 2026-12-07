@@ -335,15 +335,21 @@ fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
     )
 }
 
-/// The shells a bash tool request for `shell` tries on Windows, in order. The
-/// command runs in the first one that starts. The spawn and the permission
-/// scan both take the list from here, so the scan reads the command in the
-/// grammar of the shell that runs it.
+/// The shell plan shared by the Windows permission scan and both launchers.
+/// Keep only the preferred shell: permission checked in one grammar cannot
+/// authorize launch in another if the preferred executable is missing.
 pub(crate) fn bash_tool_candidates(shell: crate::bash_background::BashShell) -> Vec<WindowsShell> {
+    bash_tool_candidates_with(shell, shell_candidates)
+}
+
+pub(crate) fn bash_tool_candidates_with(
+    shell: crate::bash_background::BashShell,
+    resolve: impl FnOnce() -> Vec<WindowsShell>,
+) -> Vec<WindowsShell> {
     if shell.is_powershell() {
         vec![WindowsShell::Pwsh]
     } else {
-        shell_candidates()
+        resolve().into_iter().next().into_iter().collect()
     }
 }
 
@@ -357,10 +363,9 @@ pub(crate) fn bash_tool_candidates(shell: crate::bash_background::BashShell) -> 
 ///   4. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
 ///   5. `cmd.exe`.
 ///
-/// Used by the foreground bash spawn site to retry with the next candidate
-/// if the first one fails to spawn at runtime. Cached after the first
-/// resolve.
-pub(crate) fn shell_candidates() -> Vec<WindowsShell> {
+/// Cached after the first resolution so scanning and launching see the same
+/// preference, even if an executable disappears in between.
+fn shell_candidates() -> Vec<WindowsShell> {
     static CACHED: OnceLock<Vec<WindowsShell>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
@@ -432,8 +437,7 @@ where
     // 5. cmd.exe is always added as the floor, regardless of PATH probe
     //    result. It lives in a Windows search-path location that PATH
     //    inheritance issues, ASR rules, and sandboxing generally cannot
-    //    remove. Without this floor, foreground bash retry would have
-    //    nowhere to fall back to when other shells fail to spawn at runtime.
+    // remove. This gives the resolver a default when it finds no other shell.
     candidates.push(WindowsShell::Cmd);
 
     let only_cmd = candidates.len() == 1;

@@ -471,6 +471,49 @@ fn review_ten_windows_git_bash_commands_get_the_bash_scan() {
     }
 }
 
+#[test]
+fn windows_launch_does_not_replace_the_scanned_shell_when_it_is_missing() {
+    use crate::bash_background::BashShell;
+    use crate::windows_shell::{self, CandidateFailure, PipedAttemptError, PtyAttemptError};
+
+    let selected = git_bash("bash.exe");
+    let plan = windows_shell::bash_tool_candidates_with(BashShell::Bash, || {
+        vec![selected.clone(), WindowsShell::Pwsh, WindowsShell::Cmd]
+    });
+    assert!(windows_launch_syntax(&plan) == Some(ShellSyntax::Bash));
+
+    let mut piped_attempts = Vec::new();
+    let piped = windows_shell::spawn_piped_candidates(&plan, |shell, _| {
+        piped_attempts.push(shell.clone());
+        if shell == &selected {
+            Err(PipedAttemptError::Spawn(
+                std::io::ErrorKind::NotFound.into(),
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    let mut pty_attempts = Vec::new();
+    let pty = windows_shell::spawn_pty_candidates(&plan, |shell| {
+        pty_attempts.push(shell.clone());
+        if shell == &selected {
+            Err(PtyAttemptError::Spawn("NotFound".into()))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(piped_attempts, [selected.clone()]);
+    assert_eq!(pty_attempts, [selected]);
+    assert!(matches!(
+        piped,
+        Err(CandidateFailure::Exhausted { last: Some((0, _)) })
+    ));
+    assert!(matches!(
+        pty,
+        Err(CandidateFailure::Exhausted { last: Some((0, _)) })
+    ));
+}
+
 /// Git Bash on Windows read its standard input as a script through every one
 /// of these spellings of its own root's `dev` folder (live check on Git for
 /// Windows 2.56, MSYS root `C:/Program Files/Git/`).

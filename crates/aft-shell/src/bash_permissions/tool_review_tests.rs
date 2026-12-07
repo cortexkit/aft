@@ -360,11 +360,6 @@ fn tool_option_tables_preserve_words_in_known_value_and_operand_slots() {
             "cargo nextest run -E \"$FILTER\"",
             "tar -xzf \"$ARCHIVE\" -C fixture",
             "rg pattern -- $FILE",
-            r#"sed "s/needle/$((2+3))/g" file"#,
-            r#"sed "s/needle/replacement/$((2+3))" file"#,
-            r#"sed "s/needle/$REPLACEMENT/g" file"#,
-            r#"sed -- "${LINE}p" file"#,
-            r#"sed "s2needle2$((2+3))2g" file"#,
             "sed -n -- 1,20p $FILE",
             "sed -i 's/needle/replacement/' crates/file",
         ],
@@ -381,6 +376,50 @@ fn tool_option_tables_preserve_words_in_known_value_and_operand_slots() {
             "sed '--expression'=\"$SCRIPT\" file",
             r#"sed "s/needle/$REPLACEMENT/e" file"#,
             "sed -i 's/needle/replacement/' 'e marker'",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn sed_scripts_require_literal_text() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            r#"sed "s/needle/$REPLACEMENT/g" file"#,
+            r#"sed -e "s/needle/$REPLACEMENT/g" file"#,
+            r#"sed --expression "s/needle/$REPLACEMENT/g" file"#,
+            r#"sed --expression="s/needle/$REPLACEMENT/g" file"#,
+            r#"sed "s/needle/$((2+3))/g" file"#,
+            r#"sed "s/needle/replacement/$((2+3))" file"#,
+            r#"sed -- "${LINE}p" file"#,
+            r#"sed "s2needle2$((2+3))2g" file"#,
+            "sed -f fixture.sed file",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn sed_literal_scripts_stay_readable() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "sed -n '1,20p' file",
+            "sed -i 's/foo/bar/g' file.txt",
+            r#"sed "s/foo/bar/" file"#,
+            r#"sed "s/needle/\$REPLACEMENT/g" file"#,
+            r#"sed -e 's/needle/$REPLACEMENT/g' file"#,
+            "sed -i 's/foo/bar/g' 's/old/new/'",
+        ],
+        false,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "sed -i 's/foo/bar/g' 'e marker'",
+            "sed -i 's/foo/bar/g' 's/old/new/w fixture-output'",
+            r#"sed -i 's/foo/bar/g' "file$SUFFIX""#,
         ],
         true,
     );

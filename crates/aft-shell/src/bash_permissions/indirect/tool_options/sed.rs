@@ -1,5 +1,5 @@
 use super::super::{scalar, Known, Word, Words};
-use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
+use crate::bash_parse::decode_literal_prefix;
 
 pub(super) fn check(args: Words<'_>) -> Known<()> {
     check_args(args, false)?;
@@ -12,6 +12,7 @@ fn check_args(mut args: Words<'_>, bsd: bool) -> Known<()> {
     let mut flags = true;
     let mut explicit_script = false;
     let mut positional_script = None;
+    let mut consumed_bsd_suffix = false;
     while let Some((arg, rest)) = args.split_first() {
         args = rest;
         if !flags && (explicit_script || positional_script.is_some()) {
@@ -69,6 +70,7 @@ fn check_args(mut args: Words<'_>, bsd: bool) -> Known<()> {
                         if bsd && attached.is_none() {
                             scalar(args, 0)?;
                             args = &args[1..];
+                            consumed_bsd_suffix = true;
                         }
                         break;
                     }
@@ -93,6 +95,13 @@ fn check_args(mut args: Words<'_>, bsd: bool) -> Known<()> {
         }
     }
     if let Some(arg) = positional_script.filter(|_| !explicit_script) {
+        // A bare -i can shift a GNU input file into BSD's script slot. BSD sed
+        // compiles the entire script before reading input, and an initial `f`
+        // is not a BSD sed command. Only the already-checked GNU reading can
+        // run in this case. Don't infer a compile error from an expansion.
+        if consumed_bsd_suffix && arg.as_deref().is_some_and(|text| text.starts_with('f')) {
+            return Ok(());
+        }
         script_word(arg)?;
     }
     Ok(())
@@ -109,54 +118,9 @@ fn script_value(args: &mut Words<'_>, attached: Option<&str>) -> Known<()> {
 }
 
 fn script_word(arg: &Word) -> Known<()> {
-    arg.is_scalar().then_some(()).ok_or(())?;
-    if let Some(script_text) = arg.as_deref() {
-        return script(script_text);
-    }
-    // Check the visible script without treating expansions as literal sed
-    // syntax. An opaque fragment by itself cannot identify a sed command.
-    const OPAQUE: char = '\u{fdd0}';
-    let command = format!("sed {}", arg.raw);
-    let tree = super::super::super::heredoc::parse_checked(&command).ok_or(())?;
-    let arg = tree
-        .root_node()
-        .named_child(0)
-        .and_then(|node| node.child_by_field_name("argument"))
-        .ok_or(())?;
-    if arg.start_byte() != 4 || arg.end_byte() != command.len() || command.contains(OPAQUE) {
-        return Err(());
-    }
-    let mut template = String::new();
-    let mut end = arg.start_byte();
-    mark_expansions(arg, &command, &mut end, &mut template, OPAQUE);
-    template.push_str(&command[end..arg.end_byte()]);
-    let text = decode_literal_word(&template).ok_or(())?;
-    script(&text.replace(OPAQUE, "\0"))
-}
-
-fn mark_expansions(
-    node: tree_sitter::Node<'_>,
-    source: &str,
-    end: &mut usize,
-    template: &mut String,
-    marker: char,
-) {
-    if matches!(
-        node.kind(),
-        "simple_expansion"
-            | "expansion"
-            | "arithmetic_expansion"
-            | "command_substitution"
-            | "process_substitution"
-    ) {
-        template.push_str(&source[*end..node.start_byte()]);
-        template.push(marker);
-        *end = node.end_byte();
-    } else {
-        for child in node.named_children(&mut node.walk()) {
-            mark_expansions(child, source, end, template, marker);
-        }
-    }
+    // Shell quoting keeps a script in one argument, but an expansion can still
+    // introduce sed delimiters, flags, or commands within that argument.
+    script(arg.as_deref().ok_or(())?)
 }
 
 fn script(source: &str) -> Known<()> {
@@ -261,21 +225,21 @@ impl Script<'_> {
     }
 
     fn digits(&mut self) {
-        self.skip(|ch| ch == 0 || ch.is_ascii_digit());
+        self.skip(|ch| ch.is_ascii_digit());
     }
 
     fn substitute_flags(&mut self) {
         self.skip(|ch| {
             matches!(
                 ch,
-                b'g' | b'p' | b'I' | b'i' | b'M' | b'm' | b'0'..=b'9' | b' ' | b'\t' | 0
+                b'g' | b'p' | b'I' | b'i' | b'M' | b'm' | b'0'..=b'9' | b' ' | b'\t'
             )
         });
     }
 
     fn address(&mut self) -> Known<()> {
         match self.peek() {
-            Some(b'0'..=b'9' | 0) => {
+            Some(b'0'..=b'9') => {
                 self.digits();
                 if self.eat(b'~') {
                     self.digits();
