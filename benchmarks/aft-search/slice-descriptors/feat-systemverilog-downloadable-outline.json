@@ -1,0 +1,19 @@
+{
+  "slice_class": "ranking",
+  "kind": "paging",
+  "targeted_mechanism": "none",
+  "fixtures": ["real-query-paged-108"],
+  "unreachable_split_rows": [
+    {
+      "episode_id": "followup-census:910001",
+      "predicate": "split_rank1_required",
+      "reason": "Neither the split nor the prose-only query ranks commands/ast_search.rs in the top ten in the frozen reference. The pattern ast_grep_search does not occur in the pinned answer file."
+    },
+    {
+      "episode_id": "followup-census:910002",
+      "predicate": "split_rank1_required",
+      "reason": "Both the split and the prose-only query rank bash_background/registry.rs tenth in the frozen reference. The pattern subagent_type does not occur in the pinned answer file."
+    }
+  ],
+  "note": "SystemVerilog outline and zoom use a downloadable grammar; HDL files are excluded from meaning search. The change touches ranking-fenced paths. Paging with no targeted mechanism selects strict equality without claiming a paging change. The offline Linux replay of d02b8bcba36f (job 01a24266-0140-7672-ade9-2143eee8cbda) matched all 108 frozen real-query rows and all family, fixture-group, shape, and mechanism aggregates exactly. Evaluation accepted the two absolute split waivers and exited 1 only for the frozen reference's unchanged, unwaived split_paired_harm on followup-census:910003 (MRR delta -0.107143)."
+}

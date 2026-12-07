@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_zoom, is_github_read_target};
 use crate::commands::symbol_render::{
-    build_container_outline, might_have_container_members, qualified_symbol_name,
+    build_container_outline, might_have_container_members, qualified_symbol_name_with_separator,
     render_container_member_menu, should_return_member_menu, symbol_kind_string,
 };
 use crate::context::AppContext;
@@ -306,7 +306,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    let source = crate::bounded_io::read_to_string(&path).map_err(|error| {
+    crate::parser::downloaded::check_file_size(&path).map_err(|error| {
+        crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
+    })?;
+    let read = if crate::grammar::manifest_for_path(&path).is_some() {
+        crate::parser::read_source(&path)
+    } else {
+        crate::bounded_io::read_to_string(&path)
+    };
+    let source = read.map_err(|error| {
         Response::error(
             &req.id,
             "file_not_found",
@@ -1644,7 +1652,11 @@ fn zoom_one_symbol_inner(
             .map(|candidate| PathBuf::from(&candidate.file)),
     );
     if matches.len() > 1 {
-        let suggestions = ambiguous_symbol_selectors(&matches);
+        let separator = match crate::data_layer::grammar::downloaded_language(path) {
+            Some("systemverilog") => "::",
+            _ => ".",
+        };
+        let suggestions = ambiguous_symbol_selectors(&matches, separator);
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
@@ -1731,7 +1743,12 @@ fn zoom_one_symbol_inner(
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
             "{}. {} Pick one of the listed member names and {} it for its body.",
-            render_container_member_menu(target, container_outline.as_ref().unwrap(), zoom_enabled,),
+            render_container_member_menu(
+                target,
+                container_outline.as_ref().unwrap(),
+                zoom_enabled,
+                resolved_lang
+            ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
             if zoom_enabled { "zoom" } else { "read" },
         );
@@ -2040,10 +2057,10 @@ fn render_ambiguous_symbol_menu(
     lines.join("\n")
 }
 
-fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
+fn ambiguous_symbol_selectors(matches: &[SymbolMatch], separator: &str) -> Vec<String> {
     let qualified_names = matches
         .iter()
-        .map(|candidate| qualified_symbol_name(&candidate.symbol))
+        .map(|candidate| qualified_symbol_name_with_separator(&candidate.symbol, separator))
         .collect::<Vec<_>>();
     let mut counts = HashMap::new();
     for name in &qualified_names {
@@ -2168,11 +2185,15 @@ fn resolve_zoom_symbol(
     let (name, anchor_line) = split_zoom_line_anchor(query);
     let matches = if is_heading {
         resolve_heading_symbols(provider, path, name)?
-    } else if crate::data_layer::grammar::downloaded_language(path).is_some() {
+    } else if let Some(language) = crate::data_layer::grammar::downloaded_language(path) {
         crate::parser::list_symbols_shared(provider, path, true)?
             .iter()
             .filter(|symbol| {
                 symbol.name == name
+                    || (language == "systemverilog"
+                        && symbol.scope_chain.iter().try_fold(name, |rest, scope| {
+                            rest.strip_prefix(scope.as_str())?.strip_prefix("::")
+                        }) == Some(symbol.name.as_str()))
                     || symbol.parent.as_ref().is_some_and(|parent| {
                         format!("{parent}.{}", symbol.name) == name
                             || format!("{parent}:{}", symbol.name) == name

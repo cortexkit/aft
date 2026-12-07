@@ -824,7 +824,8 @@ pub fn is_entry_point(name: &str, kind: &SymbolKind, exported: bool, lang: LangI
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => false,
+        | LangId::Nix
+        | LangId::SystemVerilog => false,
     }
 }
 
