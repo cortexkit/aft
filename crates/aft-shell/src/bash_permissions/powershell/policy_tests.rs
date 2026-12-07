@@ -161,6 +161,153 @@ fn powershell_dynamic_execution_is_unreadable_at_the_policy_boundary() {
     }
 }
 
+fn assert_unreadable(sources: &[&str]) {
+    let root = tempfile::tempdir().unwrap();
+    let mut readable = Vec::new();
+    for &source in sources {
+        for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+            let actual = asks(source, root.path(), shell);
+            if !matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]) {
+                readable.push(source);
+                break;
+            }
+        }
+    }
+    assert!(
+        readable.is_empty(),
+        "expected an unreadable ask: {readable:?}"
+    );
+}
+
+#[test]
+fn powershell_foreach_object_only_reads_literal_script_blocks() {
+    assert_unreadable(&[
+        "'fixture' | % ToUpper",
+        "'fixture' | foreach 'ToUpper'",
+        "'fixture' | ForEach-Object -MemberName Length",
+        "'fixture' | ForEach-Object -Mem Length",
+        "'fixture' | ForEach-Object -MemberName:Length",
+        "'fixture' | ForEach-Object -ArgumentList 1 -MemberName Substring",
+        "'fixture' | ForEach-Object -Process $block",
+        "'fixture' | % { Write-Output fixture } ToUpper",
+        "'fixture' | % @{ Process = { Write-Output fixture } }",
+    ]);
+
+    let root = tempfile::tempdir().unwrap();
+    for source in [
+        "1 | % { Write-Output fixture }",
+        "1 | foreach -Process { Write-Output fixture }",
+        "1 | ForEach-Object -B {} -Pr { Write-Output fixture } -E {}",
+        "1 | % -Parallel { Write-Output fixture }",
+    ] {
+        let actual = asks(source, root.path(), WindowsShell::Pwsh);
+        assert!(
+            actual.iter().all(|ask| !ask.unreadable),
+            "{source}: {actual:?}"
+        );
+        assert!(
+            actual
+                .iter()
+                .any(|ask| ask.patterns.iter().any(|p| p == "Write-Output fixture")),
+            "{source}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn powershell_provider_writes_and_command_definitions_are_unreadable() {
+    assert_unreadable(&[
+        "$Function:Read-Fixture = { 'fixture' }",
+        "${function:Read-Fixture} = { 'fixture' }",
+        "$alias:Read-Fixture = 'Write-Output'",
+        "${Alias:Read-Fixture} = 'Write-Output'",
+        "$variable:fixture = 'fixture'",
+        "[string]$variable:fixture += 'fixture'",
+        "$local:fixture,${variable:other} = 1,2",
+        "Write-Output \"$( $variable:fixture = 1 )\"",
+        "Set-Item -Path function:Read-Fixture -Value { 'fixture' }",
+        "New-Item -Path alias:Read-Fixture -Value Write-Output",
+        "function Read-Fixture { 'fixture' }; Read-Fixture",
+        "filter Format-Fixture { 'fixture' }; Format-Fixture",
+    ]);
+}
+
+#[test]
+fn powershell_only_recognizes_allowlisted_environment_assignments() {
+    assert_unreadable(&[
+        "$env:PATH = $env:PATH",
+        "${eNv:PaTh} = ''",
+        "$env:GIT_EXTERNAL_DIFF = ''",
+        "$env:NODE_OPTIONS = ''",
+        "$env:custom_fixture_name = ''",
+        "$env:custom_fixture_name ??= ''",
+        "[Environment]::SetEnvironmentVariable('TEST_FIXTURE', 'fixture')",
+        "Set-Item env:TEST_FIXTURE fixture",
+    ]);
+
+    let root = tempfile::tempdir().unwrap();
+    for source in [
+        "$env:NO_COLOR = '1'; Write-Output fixture",
+        "${eNv:No_cOloR} += '1'; Write-Output fixture",
+        "$fixture = $env:PATH; Write-Output fixture",
+        "Write-Output '$env:PATH = example'",
+    ] {
+        let actual = asks(source, root.path(), WindowsShell::Pwsh);
+        assert!(
+            actual.iter().all(|ask| !ask.unreadable),
+            "{source}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn powershell_location_changes_never_guess_relative_write_targets() {
+    assert_unreadable(&[
+        "cd..; Set-Content fixture.txt y",
+        r"cd\; Set-Content fixture.txt y",
+        "D:; Set-Content fixture.txt y",
+        "cd..; Write-Output fixture > fixture.txt",
+        "Set-Location child; Set-Content fixture.txt y",
+        "cd child; Set-Content fixture.txt y",
+        "sl child; Set-Content fixture.txt y",
+        "chdir child; Set-Content fixture.txt y",
+        "Push-Location child; Set-Content fixture.txt y",
+        "pushd child; Set-Content fixture.txt y",
+        "[Environment]::CurrentDirectory = '.'; Set-Content fixture.txt y",
+    ]);
+}
+
+#[test]
+fn powershell_association_launchers_are_unreadable() {
+    assert_unreadable(&[
+        "Invoke-Item ./fixture.txt",
+        "ii ./fixture.txt",
+        r"Microsoft.PowerShell.Management\Invoke-Item ./fixture.txt",
+        "Start-Process ./fixture.txt",
+    ]);
+}
+
+#[test]
+fn powershell_module_and_assembly_loads_are_unreadable() {
+    assert_unreadable(&[
+        "Import-Module ./fixture.psm1",
+        "ipmo Fixture",
+        r"Microsoft.PowerShell.Core\Import-Module Fixture",
+        "using module ./fixture.psm1; Write-Output fixture",
+        "Using AsSeMbLy ./fixture.dll; Write-Output fixture",
+        "using <# comment #> module ./fixture.psm1; Write-Output fixture",
+        "Add-Type -Path ./fixture.dll",
+    ]);
+
+    let root = tempfile::tempdir().unwrap();
+    let source = "using namespace System; Write-Output fixture";
+    let actual = asks(source, root.path(), WindowsShell::Pwsh);
+    assert!(
+        matches!(actual.as_slice(), [ask] if !ask.unreadable),
+        "{source}: {actual:?}"
+    );
+}
+
 #[test]
 fn powershell_redirects_and_cmdlet_operands_keep_write_targets() {
     let root = tempfile::tempdir().unwrap();
