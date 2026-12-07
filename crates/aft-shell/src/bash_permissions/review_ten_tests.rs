@@ -154,7 +154,7 @@ fn review_ten_dash_argument_before_a_redirect_stays_readable() {
         .map(|node| &line[node.byte_range()])
         .collect();
     assert_eq!(arguments, ["-"]);
-    // A program named `--` is named by the resource.
+    // `--` is the program here, and the permission pattern names it.
     let asks = asks_with("-- - <<EOF\nx\nEOF", ExecutableNames::EXACT, false);
     assert!(
         asks.iter().any(|ask| ask.unreadable)
