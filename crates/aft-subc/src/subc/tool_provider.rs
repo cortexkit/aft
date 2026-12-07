@@ -1528,21 +1528,21 @@ fn render_catalog_answer(
             ),
         }
     }
-    // Narrow discovery by the final names without changing the session's hashline mode.
-    let mut narrowed = false;
-    if request.params.contains_key("tools") {
-        let selected = select_tools(&request.params, &answer.tools)?;
-        let selected = if request.params.contains_key("direct") {
+    let direct = request.params.contains_key("direct");
+    let select = |tools: &mut Vec<CatalogTool>| -> Result<bool, ErrorBody> {
+        let selected = select_tools(&request.params, tools)?;
+        let selected = if direct {
             select_direct(&request.params, &selected)?
         } else {
             selected
         };
-        narrowed = selected.len() != answer.tools.len();
-        answer.tools = selected.into_iter().cloned().collect();
-        // Tool selection powers capability discovery; keep preset-only replies free of guides.
-        let guides = catalog_guides::for_tools(&answer.tools);
-        answer = answer.with_capability_guides(guides);
-    }
+        let narrowed = selected.len() != tools.len();
+        *tools = selected.into_iter().cloned().collect();
+        Ok(narrowed)
+    };
+    // Direct calls receive descriptions for their own tool set. The legacy
+    // tools selector filters the already-rendered entries without changing them.
+    let mut narrowed = direct && select(&mut answer.tools)?;
     let hashline_tags = if hashline_enabled {
         let serves = |plugin_name: &str| {
             answer
@@ -1564,6 +1564,13 @@ fn render_catalog_answer(
         None
     };
     render_tool_references(&mut answer.tools);
+    if request.params.contains_key("tools") {
+        if !direct {
+            narrowed = select(&mut answer.tools)?;
+        }
+        let guides = catalog_guides::for_tools(&answer.tools);
+        answer = answer.with_capability_guides(guides);
+    }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
     });
@@ -6478,6 +6485,7 @@ mod tests {
         let kept = ["bash", "aft_search", "aft_zoom"];
         let mut selected = request.clone();
         selected["params"]["tools"] = json!(kept);
+        selected["params"]["direct"] = json!(kept);
         let narrowed = catalog(selected, &[], false).unwrap();
 
         let disabled: Vec<_> = names(&head)
@@ -6589,7 +6597,7 @@ mod tests {
     }
 
     #[test]
-    fn singleton_catalog_descriptions_name_only_the_selected_tool() {
+    fn singleton_direct_catalog_descriptions_name_only_the_selected_tool() {
         let mut unresolved = Vec::new();
         let standard = HeadSettings::UNCONFIGURED;
         for (variant, request, head) in [
@@ -6641,6 +6649,7 @@ mod tests {
                 for name in names(&full) {
                     let mut request = request.clone();
                     request["params"]["tools"] = json!([name]);
+                    request["params"]["direct"] = json!([name]);
                     let selected = render(request);
                     assert_eq!(names(&selected), [name.as_str()]);
                     let before = &tool(&full, &name)["description"];
@@ -6663,12 +6672,13 @@ mod tests {
     }
 
     #[test]
-    fn paired_catalog_descriptions_keep_the_other_tool_under_its_served_name() {
+    fn paired_direct_catalog_descriptions_keep_the_other_tool_under_its_served_name() {
         for (mut request, outline, zoom) in [
             (preset_request("worker"), "outline", "zoom"),
             (model_request("head", "gpt-5.5"), "aft_outline", "aft_zoom"),
         ] {
             request["params"]["tools"] = json!([outline, zoom]);
+            request["params"]["direct"] = json!([outline, zoom]);
             let paired = catalog(request.clone(), &[], true).unwrap();
             let text = description(&paired, outline);
             assert!(
@@ -6678,7 +6688,6 @@ mod tests {
             assert_eq!(unresolved_references(&paired), Vec::<String>::new());
 
             request["params"]["tools"] = json!([outline, zoom, "grep"]);
-            request["params"]["direct"] = json!([outline, zoom]);
             assert_eq!(catalog(request, &[], true).unwrap(), paired);
         }
     }
@@ -7233,6 +7242,35 @@ mod tests {
     }
 
     #[test]
+    fn catalog_tools_keeps_rendered_entries_in_provider_order() {
+        let mut request = model_request("head", "gpt-5.5");
+        let full = catalog(request.clone(), &[], true).unwrap();
+        let expected: Vec<_> = full["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| matches!(tool["name"].as_str(), Some("bash" | "bash_write")))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let reversed: Vec<_> = expected.iter().rev().map(|tool| &tool["name"]).collect();
+        request["params"]["tools"] = json!(reversed);
+        let selected = catalog(request, &[], true).unwrap();
+        assert_eq!(selected["tools"], json!(expected));
+    }
+
+    #[test]
+    fn catalog_direct_renders_references_for_only_the_direct_tools() {
+        let mut request = model_request("head", "gpt-5.5");
+        request["params"]["tools"] = json!(["bash", "aft_search", "aft_zoom"]);
+        request["params"]["direct"] = json!(["bash", "aft_search"]);
+        let reply = catalog(request, &[], true).unwrap();
+        let text = description(&reply, "bash");
+        assert!(text.contains("use aft_search"), "{text}");
+        assert!(!text.contains("aft_zoom"), "{text}");
+        assert!(unresolved_references(&reply).is_empty());
+    }
+
+    #[test]
     fn catalog_direct_matches_published_vectors() {
         let vectors: Value =
             serde_json::from_str(cortexkit_role_tool_provider::vectors::CATALOG_DIRECT_JSON)
@@ -7329,6 +7367,7 @@ mod tests {
 
         let mut only_search = model_request("head", "gpt-5.5");
         only_search["params"]["tools"] = json!(["aft_search"]);
+        only_search["params"]["direct"] = json!(["aft_search"]);
         assert_eq!(direct, catalog(only_search, &[], true).unwrap());
         request["digest_only"] = json!(true);
         assert_eq!(
@@ -7638,7 +7677,7 @@ mod tests {
     }
 
     #[test]
-    fn narrowed_hashline_edit_keeps_its_schema_and_names_only_served_tag_sources() {
+    fn direct_hashline_edit_keeps_its_schema_and_names_only_served_tag_sources() {
         let head = HeadSettings {
             hashline: true,
             ..HeadSettings::UNCONFIGURED
@@ -7660,6 +7699,7 @@ mod tests {
         };
         let full = render(body.clone()).answer;
         body["params"]["tools"] = json!(["edit"]);
+        body["params"]["direct"] = json!(["edit"]);
         let only_edit = render(body.clone());
         assert!(only_edit.registration.unwrap().effective());
         assert_eq!(
@@ -7671,6 +7711,7 @@ mod tests {
         assert!(unresolved_references(&only_edit.answer).is_empty());
 
         body["params"]["tools"] = json!(["edit", "read"]);
+        body["params"]["direct"] = json!(["edit", "read"]);
         let paired = render(body.clone()).answer;
         let text = description(&paired, "edit");
         assert!(text.contains("Only `read` mint hashline tags."), "{text}");
@@ -7678,7 +7719,6 @@ mod tests {
         assert!(unresolved_references(&paired).is_empty());
 
         body["params"]["tools"] = json!(["edit", "read", "bash", "grep"]);
-        body["params"]["direct"] = json!(["edit", "read"]);
         assert_eq!(render(body).answer, paired);
     }
 

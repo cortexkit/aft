@@ -2,9 +2,9 @@
   "registry_artifacts": [
     {
       "name": "cortexkit-role-tool-provider",
-      "version": "0.15.26",
+      "version": "0.15.27",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "1e2f593311f20249ce535a96a56b7f6d3446be211b1846d6e891992af01d37c8",
+      "checksum": "aa76535bdec99051f904e890f2cb567e78e0660ca575ceb2d5c2b5929b922aa6",
       "dependency_kind": "normal"
     },
     {
@@ -16,9 +16,9 @@
     },
     {
       "name": "cortexkit-role-tool-provider-conformance",
-      "version": "0.15.30",
+      "version": "0.15.31",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "96b2e5d96200a8c42bf7d8dd19981c8b9a7bc17e9ff48d28a4d80d276e2a6104",
+      "checksum": "e447f1a0996d6afbd2f26aa128deec4b1a7240a6042b4d70d1f8279df0158285",
       "dependency_kind": "dev"
     },
     {
