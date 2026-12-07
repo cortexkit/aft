@@ -1006,16 +1006,22 @@ fn check_edit_detail_admission_while_writer_busy<T>(
         std::thread::scope(|scope| {
             let held = contended_lock.lock();
             scope.spawn(move || {
+                if release_early {
+                    // The lock is released after a short probe. A long wait keeps the
+                    // check from depending on this thread being rescheduled within
+                    // the 50 ms production window on a loaded runner.
+                    ADMISSION_WAIT_FOR_TEST.with(|wait| wait.set(Some(Duration::from_secs(30))));
+                }
                 let began = Instant::now();
                 started_tx.send(()).unwrap();
                 let admitted = enqueue_batch(writer, identity, snapshots);
                 done_tx.send((admitted, began.elapsed())).unwrap();
             });
-            let started = started_rx.recv_timeout(Duration::from_secs(2));
+            let started = started_rx.recv_timeout(Duration::from_secs(30));
             let probe = if release_early {
                 Duration::from_millis(5)
             } else {
-                Duration::from_secs(2)
+                Duration::from_secs(30)
             };
             let first = done_rx.recv_timeout(probe);
             drop(held);
@@ -1023,7 +1029,7 @@ fn check_edit_detail_admission_while_writer_busy<T>(
             if release_early {
                 assert_eq!(first, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
                 done_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("admission after release")
             } else {
                 first.expect("admission returned while the lock was still held")

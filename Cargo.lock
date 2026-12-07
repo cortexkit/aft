@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aft-base"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-secret-rules",
  "aft-store",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "idna",
  "serde",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "aft-base",
  "aft-db",

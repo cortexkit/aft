@@ -39,6 +39,23 @@ const ADMISSION_WAIT: Duration = Duration::from_millis(50);
 static SENDER: OnceLock<Writer> = OnceLock::new();
 
 #[cfg(test)]
+thread_local! {
+    /// Replaces the admission wait on the current thread only. A test that
+    /// releases a contended lock "soon" uses a long wait, so it doesn't depend
+    /// on being scheduled within the 50 ms production window.
+    static ADMISSION_WAIT_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn admission_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = ADMISSION_WAIT_FOR_TEST.with(std::cell::Cell::get) {
+        return wait;
+    }
+    ADMISSION_WAIT
+}
+
+#[cfg(test)]
 static EMPTY_OUTBOX_SCANNED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
@@ -661,8 +678,9 @@ fn enqueue_batch(
     };
     // Both admission locks share one deadline. Snapshot the limits and drop
     // that guard before trying the outbox; no holder needs both locks at once.
-    let deadline = Instant::now() + ADMISSION_WAIT;
-    let limits = match writer.limits.try_lock_for(ADMISSION_WAIT) {
+    let wait = admission_wait();
+    let deadline = Instant::now() + wait;
+    let limits = match writer.limits.try_lock_for(wait) {
         Some(guard) => guard.clone(),
         None => return lock_failed(EnqueueLimitsLock, has_detail),
     };
