@@ -125,6 +125,18 @@ fn review_five_job_and_history_wrappers_are_unreadable() {
 
 #[test]
 fn review_five_code_file_operands_use_the_known_directory() {
+    // Code files resolve only against an absolute working folder, and
+    // `/workspace/project` has no drive, so it is not absolute on Windows.
+    let cwd = Path::new(if cfg!(windows) {
+        r"C:\workspace\project"
+    } else {
+        "/workspace/project"
+    });
+    let unreadable = |line: &str| {
+        scan_with_syntax(line, cwd, cwd, None, ShellSyntax::Bash)
+            .iter()
+            .any(|ask| ask.unreadable)
+    };
     for line in [
         "bash ../../dev/null",
         "source ../../dev/null",

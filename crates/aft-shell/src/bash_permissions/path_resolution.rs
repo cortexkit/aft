@@ -52,13 +52,21 @@ pub(super) fn resolve(path: &Path, reject_streams: bool) -> Option<PathBuf> {
 }
 
 fn is_stream(path: &Path) -> bool {
-    if path.starts_with("/dev") || path.starts_with("/proc") {
+    // The first folder below the root. On Windows the shell is an MSYS or
+    // Cygwin Bash, which serves `/dev` and `/proc` itself, and a path such as
+    // `/dev/stdin` reaches this check joined onto the working folder's drive
+    // (`C:\dev\stdin`), so the drive prefix is skipped.
+    let Some(first) = path.components().find_map(|component| match component {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    }) else {
+        return false;
+    };
+    if first == "dev" || first == "proc" {
         return true;
     }
-    // macOS may look up the same directory with differently cased letters.
-    cfg!(target_os = "macos")
-        && path.components().nth(1).is_some_and(|component| {
-            let name = component.as_os_str();
-            name.eq_ignore_ascii_case("dev") || name.eq_ignore_ascii_case("proc")
-        })
+    // macOS and Windows may look up the same directory with differently
+    // cased letters.
+    cfg!(any(target_os = "macos", windows))
+        && (first.eq_ignore_ascii_case("dev") || first.eq_ignore_ascii_case("proc"))
 }
