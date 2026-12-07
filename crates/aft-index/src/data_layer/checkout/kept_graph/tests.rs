@@ -148,6 +148,64 @@ fn kept_graph_near_restore_resolves_only_the_difference_and_matches_cold() {
     assert_eq!(fixture.graph(&checkout), fixture.graph(&cold));
 }
 
+#[cfg(unix)]
+#[test]
+fn kept_graph_switchback_resolves_retargeted_symlink() {
+    use std::os::unix::fs::symlink;
+
+    fn call_target(checkout: &Checkout) -> String {
+        let view = checkout.view().unwrap();
+        let slice = view.graph.slice("via.ts").unwrap();
+        let target = slice
+            .edges()
+            .find(|edge| edge.target_symbol() == "run")
+            .unwrap();
+        target.target_file().to_owned()
+    }
+
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    write(root, "old/lib.ts", "export function run() { return 1; }\n");
+    write(root, "new/lib.ts", "export function run() { return 2; }\n");
+    write(
+        root,
+        "via.ts",
+        "import { run } from './linked/lib'; run();\n",
+    );
+    let link = root.join("linked");
+    symlink("old", &link).unwrap();
+
+    fixture.a();
+    let checkout = fixture.bind();
+    checkout.build().unwrap();
+    assert_eq!(call_target(&checkout), "old/lib.ts");
+    fixture.b();
+    checkout.build().unwrap();
+    assert!(fixture.kept_dir(&checkout).join(GRAPH).is_file());
+    drop(checkout);
+
+    fixture.a();
+    fs::remove_file(&link).unwrap();
+    symlink("new", &link).unwrap();
+    let checkout = fixture.bind();
+    let result = checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(!result.cold_build);
+
+    let store = tempfile::tempdir().unwrap();
+    let cold = Checkout::bind(
+        Arc::new(DataLayer::new(8 << 20, 2)),
+        store.path(),
+        family(),
+        root,
+    )
+    .unwrap();
+    cold.build().unwrap();
+    assert_eq!(call_target(&cold), "new/lib.ts");
+    assert_eq!(call_target(&checkout), call_target(&cold));
+    assert_eq!(fixture.graph(&checkout), fixture.graph(&cold));
+    assert_eq!(result.changed_paths, 1);
+}
+
 #[test]
 fn kept_graph_exact_restore_preserves_a_gap_without_reextracting_it() {
     let fixture = Fixture::new();

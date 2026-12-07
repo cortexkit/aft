@@ -670,6 +670,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn step_refresh_reports_a_kept_graph_switchback() {
+        struct StepOnly;
+        impl crate::data_layer::dead_code_snapshot::EntryPoints for StepOnly {
+            fn resolve(&self, _: &Path, _: &[PathBuf]) -> BTreeSet<PathBuf> {
+                panic!("a step should not resolve dead-code entry points");
+            }
+        }
+        impl ExactnessDeadCode for StepOnly {
+            fn findings(&self, _: &CheckoutView, _: &Path) -> Result<Value, String> {
+                panic!("a step should not compute dead-code findings");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let store = dir.path().join("store");
+        let changes = dir.path().join("changes.json");
+        std::fs::create_dir(&root).unwrap();
+        save(&changes, &json!(["main.ts"])).unwrap();
+        let step = |mode: &str, name: &str| {
+            run(
+                vec![
+                    mode.into(),
+                    root.to_str().unwrap().into(),
+                    store.to_str().unwrap().into(),
+                    dir.path().join(name).to_str().unwrap().into(),
+                    "1".into(),
+                    (8 << 20).to_string(),
+                    "1".into(),
+                    "-".into(),
+                    changes.to_str().unwrap().into(),
+                ],
+                &StepOnly,
+            )
+            .unwrap();
+        };
+        let source = root.join("main.ts");
+        let a = "export function alpha() {}\nalpha();\n";
+        std::fs::write(&source, a).unwrap();
+        step("step-cold", "a");
+        std::fs::write(&source, "export function beta() {}\nbeta();\n").unwrap();
+        step("step-cold", "b");
+        std::fs::write(&source, a).unwrap();
+        step("step-refresh", "back");
+
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("back/step.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            result["refresh"],
+            json!({"cold_build": false, "changed_paths": 0, "resolved": 0, "sites_resolved": 0})
+        );
+    }
+
+    #[test]
     fn positive_path_expectation_respects_test_endpoints() {
         for (file, to_file, required_without_tests) in [
             ("src/start.ts", "src/end.ts", true),
