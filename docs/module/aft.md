@@ -1097,6 +1097,16 @@ Name the environment variable that holds the API key for the embedding provider.
 - **Allowed values:** A non-empty environment variable name.
 - **When it applies:** After an AFT module restart.
 
+### `/semantic/api_key`
+
+Name the CortexKit vault credential that holds the API key for the embedding provider, as a `{vault:<credential id>}` reference.
+
+- **Default:** Not set.
+- **Allowed values:** A vault reference such as `{vault:apikey:voyage}`.
+- **When it applies:** After an AFT module restart.
+
+AFT reads the key from the vault when it starts and every five minutes after, so the key never sits in a settings file. Standalone plugins have no vault; they use the environment variable setting.
+
 ### `/semantic/timeout_ms`
 
 Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches. Applies to sessions that start after the change.
@@ -1192,6 +1202,16 @@ Name the environment variable that holds the API key for the remote reranking se
 - **Default:** Not set.
 - **Allowed values:** A non-empty environment variable name.
 - **When it applies:** Live for subsequent operations.
+
+### `/search/rerank/api_key`
+
+Name the CortexKit vault credential that holds the API key for the remote reranking server, as a `{vault:<credential id>}` reference.
+
+- **Default:** Not set.
+- **Allowed values:** A vault reference such as `{vault:apikey:voyage}`.
+- **When it applies:** Live for subsequent operations.
+
+AFT reads the key from the vault when it starts and every five minutes after, so the key never sits in a settings file. Standalone plugins have no vault; they use the environment variable setting.
 
 ### `/search/rerank/top_n`
 
@@ -1800,6 +1820,16 @@ Name the environment variable that holds the API key for the remote reranking se
 - **Default:** No override; the base setting applies.
 - **Allowed values:** A non-empty environment variable name.
 - **When it applies:** Live for subsequent operations.
+
+### `/harnesses/search/rerank/api_key`
+
+Name the CortexKit vault credential that holds the API key for the remote reranking server, as a `{vault:<credential id>}` reference.
+
+- **Default:** No override; the base setting applies.
+- **Allowed values:** A vault reference such as `{vault:apikey:voyage}`.
+- **When it applies:** Live for subsequent operations.
+
+AFT reads the key from the vault when it starts and every five minutes after, so the key never sits in a settings file. Standalone plugins have no vault; they use the environment variable setting.
 
 ### `/harnesses/search/rerank/top_n`
 
