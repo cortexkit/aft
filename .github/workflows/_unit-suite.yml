@@ -2482,7 +2482,9 @@ jobs:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A change low in the crate stack misses the compiler cache, and the arm64
+    # runner then spends about 16 minutes building aft before the tests start.
+    timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
       SCCACHE_GHA_ENABLED: "true"
