@@ -52,8 +52,33 @@ fn windows_bash_prefers_git_bash_for_posix_pipe() {
         .find(|frame| frame["id"] == "win-pipe")
         .expect("expected response for win-pipe");
     assert_eq!(response["success"], true, "{response}");
-    assert_eq!(response["exit_code"], 0, "{response}");
-    let output = response["output"].as_str().unwrap_or_default();
+    let output = if response["exit_code"].is_null() {
+        let task_id = response["task_id"].as_str().expect("running task id");
+        // A cold Git Bash start can outlast the foreground reply window.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = aft.send(
+                &json!({"id":"win-pipe-status","command":"bash_status","params":{"task_id":task_id}})
+                    .to_string(),
+            );
+            assert_eq!(status["success"], true, "{status}");
+            if status["status"] != "running" {
+                assert_eq!(status["exit_code"], 0, "{status}");
+                break status["output_preview"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Git Bash did not finish: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        assert_eq!(response["exit_code"], 0, "{response}");
+        response["output"].as_str().unwrap_or_default().to_owned()
+    };
     assert!(
         output.lines().any(|line| line == "hello"),
         "expected a pipe output line of 'hello', got: {output}"

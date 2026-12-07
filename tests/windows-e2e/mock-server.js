@@ -170,22 +170,16 @@ async function main() {
     // tries to read from stdin, it would block forever waiting for input
     // that never arrives — the bridge timed out at 65s.
     //
-    // This scenario explicitly invokes Read-Host. With a buggy bash
-    // (no stdin=null, no -NonInteractive) on Windows, Read-Host blocks
-    // forever waiting for the user to type something. With the fix
-    // (stdin=null + -NonInteractive), PowerShell errors out fast with
-    // "Read-Host: Cannot prompt user (NonInteractive mode)" — bash
-    // returns within seconds, no bridge timeout.
+    // Bash's read must get EOF from detached stdin rather than waiting on
+    // the bridge pipe or consuming protocol bytes.
     //
     // Marker file proves whether the bash returned at all. If the marker
     // is written, the fix worked. If the marker is missing AND the plugin
     // log shows a bridge timeout, the bug reproduces.
     //
-    // Requested timeout = 10s (we expect failure-to-prompt to return in
-    // under a second; 10s is generous and stays well below the hang
-    // threshold a user would hit). Bridge transport budget = 30s, so a
-    // bug-induced hang would surface as a bridge timeout at ~30s, not
-    // a bash-itself timeout.
+    // The bash call has a 10s deadline, shorter than the bridge's 30s
+    // transport budget. Reaching the second marker verifies that the read
+    // completed rather than being interrupted by the bash deadline.
     // -------------------------------------------------------------------
 
     mock.onTurn(0, /interactive-prompt-test/, {
@@ -194,20 +188,14 @@ async function main() {
                 name: "bash",
                 arguments: JSON.stringify({
                     command:
-                        '$marker = Join-Path $env:TEMP "interactive-marker.txt"; ' +
-                        '"BEFORE-PROMPT" | Set-Content $marker; ' +
-                        // Read-Host is interactive; with -NonInteractive it errors,
-                        // without it (the bug) it blocks forever on stdin.
-                        // We swallow the error so the script returns gracefully
-                        // either way — what we want to measure is whether bash
-                        // RETURNS at all, not its exit code.
-                        "try { $answer = Read-Host 'Type something' } catch { $answer = '<no-prompt>' }; " +
-                        '"AFTER-PROMPT" | Add-Content $marker; ' +
-                        '"answer=$answer" | Add-Content $marker; ' +
-                        'Write-Output "interactive-prompt-test done"',
+                        'marker="$(cygpath -u "$TEMP")/interactive-marker.txt"; ' +
+                        'printf "BEFORE-PROMPT\\n" > "$marker"; ' +
+                        'if IFS= read -r answer; then printf "UNEXPECTED-INPUT\\n"; ' +
+                        'else printf "STDIN-EOF\\n"; fi >> "$marker"; ' +
+                        'echo "interactive-prompt-test done"',
                     timeout: 10000, // 10s — well under any reasonable hang threshold
                     description:
-                        "issue #26 root cause: Read-Host on stdin-detached PowerShell",
+                        "Check that bash reads EOF from detached stdin",
                 }),
             },
         ],

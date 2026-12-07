@@ -1190,14 +1190,10 @@ WarnCheck "aimock received >=2 requests for S2 (initial + tool result)" {
 #
 # This scenario reproduces the actual root cause behind issue #26: AFT bash
 # inheriting stdin from the bridge protocol pipe, which would block forever
-# when a child process tries to read from stdin (Read-Host, credential
-# prompts, etc.).
+# when a command tries to read input.
 #
-# With the fix in crates/aft/src/commands/bash.rs (stdin=null + PowerShell
-# -NonInteractive), Read-Host errors immediately and bash returns within
-# ~1 second. Without the fix, bash would block forever, the bridge would
-# hit its 30s transport timeout, and we'd see "timed out after Nms" in
-# the plugin log.
+# Git Bash should see EOF on detached stdin. An inherited bridge pipe would
+# make read block or consume protocol bytes instead.
 # ---------------------------------------------------------------------------
 
 Write-Host ""
@@ -1223,52 +1219,14 @@ Check "interactive-prompt session completed" {
     $ExitCode -eq 0 -or $ExitCode -eq 124 -or $ExitCode -eq -1
 }
 
-# DEFINITIVE issue #26 fix verification:
-#
-# What we expect with the fix in place:
-#   1. PowerShell Read-Host hangs on stdin (Windows PS 5.1 quirk: even
-#      with stdin=null + -NonInteractive, Read-Host blocks for some reason
-#      we don't fully understand — possibly a polling loop on the NUL
-#      device).
-#   2. AFT bash's per-call timeout (10s requested in this scenario) fires,
-#      AFT terminates the child PowerShell process, and returns a normal
-#      response to opencode with timed_out=true.
-#   3. The bridge's transport timeout (max(30s, 10s+5s)=30s) is NEVER
-#      hit — because bash returned before then. No "Bridge timed out"
-#      error in the plugin log, opencode keeps going, conversation ends.
-#
-# What we'd see WITHOUT the fix:
-#   1. PowerShell Read-Host inherits the bridge's stdin (the NDJSON
-#      protocol pipe).
-#   2. It either reads protocol bytes or blocks for input that never comes.
-#   3. AFT bash's per-call timeout would still fire eventually, but in
-#      between, the child PowerShell could read protocol bytes and
-#      desync the bridge — triggering "Bridge timed out" for an
-#      unrelated request OR "stdin not writable" when the bridge
-#      tries to send the next request to a corrupted pipe.
-#
-# The single most important assertion: NO bridge transport timeout.
-# That's what closes the loop on issue #26.
 Check "no bridge timeout (issue #26 fix)" {
     -not (LogContains $PluginLog 'timed out after \d+ms|stdin not writable|Bridge timed out')
 }
-Check "interactive bash returned (marker written)" {
-    Test-Path $InteractiveMarker
+Check "interactive bash read EOF from detached stdin" {
+    (Test-Path $InteractiveMarker) -and ((Get-Content $InteractiveMarker) -contains 'STDIN-EOF')
 }
-# Total round-trip should be well under the bridge's 30s transport budget.
-# Without the fix this would be 30s+ (bridge timeout). With the fix,
-# bash's own 10s timeout fires and the whole session completes in ~15s
-# including opencode/aimock overhead.
 Check "interactive bash returned promptly (<25s total)" {
     $S2bDuration.TotalSeconds -lt 25
-}
-# bash should report it timed out — that's the correct behavior when an
-# interactive script hangs. The CRITICAL distinction is that this is
-# bash-tool-level timeout, not bridge-transport-level timeout. bash-tool
-# timeout returns cleanly to opencode; bridge timeout would kill the
-# session.
-WarnCheck "bash reported timed_out (expected for interactive hang)" {
-    LogContains $Result2b "timed out|timeout"
 }
 
 # ---------------------------------------------------------------------------

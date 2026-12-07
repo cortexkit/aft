@@ -147,9 +147,6 @@ fn stamp(owner: &str, epoch: u64) -> subc_protocol::scope::ScopeStamp {
     )
 }
 fn sleep_command(seconds: u64) -> String {
-    #[cfg(windows)]
-    return format!("Start-Sleep -Seconds {seconds}");
-    #[cfg(not(windows))]
     format!("sleep {seconds}")
 }
 
@@ -706,9 +703,6 @@ fn gated_shell(root: &Path, key: Option<&str>) -> Value {
         .display()
         .to_string()
         .replace('\\', "/");
-    #[cfg(windows)]
-    let command = crate::test_helpers::test_gate::powershell_gate(&release, 50);
-    #[cfg(not(windows))]
     let command = crate::test_helpers::test_gate::gate(
         &format!("'{}'", release.replace('\'', "'\\''")),
         "sleep 0.05",
@@ -1361,15 +1355,13 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
         daemon.assert_windows_strict_refusal(1, call).await;
         return;
     }
-    #[cfg(windows)]
-    let signal = format!(
-        "Set-Content -LiteralPath '{}' -Value ready",
-        marker.display().to_string().replace('\'', "''")
-    );
-    #[cfg(not(windows))]
     let signal = format!(
         "printf ready > '{}'",
-        marker.display().to_string().replace('\'', "'\\''")
+        marker
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', "'\\''")
     );
     call["arguments"]["command"] = json!(format!(
         "{signal}; {}",
