@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+# CI builds are one-shot, so incremental compilation only adds disk writes.
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   linux:
     name: Sandbox acceptance (Linux bubblewrap)
