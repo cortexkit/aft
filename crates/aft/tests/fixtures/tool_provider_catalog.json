@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e374d4103be4059b7c4eabdf57d9a3040dbaa462c44998f4150fe4fd6171bf3f",
-      "catalog_digest": "e374d4103be4059b7c4eabdf57d9a3040dbaa462c44998f4150fe4fd6171bf3f",
+      "generation": "7280f96b547ff1b2d83d1583520dfa22f02054241fd849e8bbf4b35dc6e02e5a",
+      "catalog_digest": "7280f96b547ff1b2d83d1583520dfa22f02054241fd849e8bbf4b35dc6e02e5a",
       "tools": [
         {
           "remote": true,
@@ -60,7 +60,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -1152,8 +1152,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ca73652c292d7b7e0c6adca6dd239dc2014acc315c72965cc7279954bf33ca1a",
-      "catalog_digest": "ca73652c292d7b7e0c6adca6dd239dc2014acc315c72965cc7279954bf33ca1a",
+      "generation": "46561c621b57fa49bb6359bac033353fcbe3b9eea4bf9edca043dd4460aa7a4a",
+      "catalog_digest": "46561c621b57fa49bb6359bac033353fcbe3b9eea4bf9edca043dd4460aa7a4a",
       "tools": [
         {
           "remote": true,
@@ -1196,7 +1196,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -3343,8 +3343,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "aa35f8b51300e08d8bdfbbb817ddf191fc99cbe4d6bd461f5c9ebdfe7b3a317b",
-      "catalog_digest": "aa35f8b51300e08d8bdfbbb817ddf191fc99cbe4d6bd461f5c9ebdfe7b3a317b",
+      "generation": "130c6b94b6d4a74bff884e574db1046d9e227a08dad1eff7a5ef5f318036c609",
+      "catalog_digest": "130c6b94b6d4a74bff884e574db1046d9e227a08dad1eff7a5ef5f318036c609",
       "tools": [
         {
           "remote": true,
@@ -3387,7 +3387,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -4432,8 +4432,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ce0f5c3020459b24a9635005a8407aeed9a683ea23f9dac2900917b76125357c",
-      "catalog_digest": "ce0f5c3020459b24a9635005a8407aeed9a683ea23f9dac2900917b76125357c",
+      "generation": "6717a55ae78075e0eefc6074c2e1fe300497b327f502c287ff5689c114f285be",
+      "catalog_digest": "6717a55ae78075e0eefc6074c2e1fe300497b327f502c287ff5689c114f285be",
       "tools": [
         {
           "remote": true,
@@ -4476,7 +4476,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -5519,8 +5519,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "39e80af10ea992faf7ca33149b4cf5ae8a555fb11d9e9cdd735630b2105d9b15",
-      "catalog_digest": "39e80af10ea992faf7ca33149b4cf5ae8a555fb11d9e9cdd735630b2105d9b15",
+      "generation": "07295b805ff98f4f4b7f7243e06e991e57c08e410fa9058e842fe19dfcc3b51c",
+      "catalog_digest": "07295b805ff98f4f4b7f7243e06e991e57c08e410fa9058e842fe19dfcc3b51c",
       "tools": [
         {
           "remote": true,
@@ -5563,7 +5563,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -6548,8 +6548,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7ec7e8f142a2e7dc31b62907d3fe02e5251fc0b2468f4fb93ec271ea0c4f9831",
-      "catalog_digest": "7ec7e8f142a2e7dc31b62907d3fe02e5251fc0b2468f4fb93ec271ea0c4f9831",
+      "generation": "92e8c2ba21a5e35502140b8c3de99ec5e151c1383597f88560c5d2b90c92ed9b",
+      "catalog_digest": "92e8c2ba21a5e35502140b8c3de99ec5e151c1383597f88560c5d2b90c92ed9b",
       "tools": [
         {
           "remote": true,
@@ -6592,7 +6592,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -7574,8 +7574,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e533d694cc509d170c1e1d45a6e02cfbc3a4a323efc42d46976d85e51fa78956",
-      "catalog_digest": "e533d694cc509d170c1e1d45a6e02cfbc3a4a323efc42d46976d85e51fa78956",
+      "generation": "369a5ebdd580ecb67a38a3016ae4969189d1b0d6e08b0c9a709087c1c4a1af0d",
+      "catalog_digest": "369a5ebdd580ecb67a38a3016ae4969189d1b0d6e08b0c9a709087c1c4a1af0d",
       "tools": [
         {
           "remote": true,
@@ -7618,7 +7618,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -8595,8 +8595,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c223ed7337ac12a1e6529e6e2759a7f3b5edc44d20811fa44b539b60644b6ffe",
-      "catalog_digest": "c223ed7337ac12a1e6529e6e2759a7f3b5edc44d20811fa44b539b60644b6ffe",
+      "generation": "95c6eedc579bbaffb3b7bb132925c7cebf46483eb9643be989f9f425d5b00794",
+      "catalog_digest": "95c6eedc579bbaffb3b7bb132925c7cebf46483eb9643be989f9f425d5b00794",
       "tools": [
         {
           "remote": true,
@@ -8639,7 +8639,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -9610,8 +9610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "848d15e088bd5c23c2bb589a22d5f695dd431eea7a03390ff2bc4b061132887a",
-      "catalog_digest": "848d15e088bd5c23c2bb589a22d5f695dd431eea7a03390ff2bc4b061132887a",
+      "generation": "41b97814885d24f6b85e8a96dc1191e0371c627410fe9f2840970cbca569558e",
+      "catalog_digest": "41b97814885d24f6b85e8a96dc1191e0371c627410fe9f2840970cbca569558e",
       "tools": [
         {
           "remote": true,
@@ -9654,7 +9654,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -10821,8 +10821,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e68060b60a696ad01b4516c770e95c3130a19030418d0f46e1c4fbe1d179286c",
-      "catalog_digest": "e68060b60a696ad01b4516c770e95c3130a19030418d0f46e1c4fbe1d179286c",
+      "generation": "7a03d3738b9863495fc3dea023e3d987c71c7102a3bef069df619153f811ea0c",
+      "catalog_digest": "7a03d3738b9863495fc3dea023e3d987c71c7102a3bef069df619153f811ea0c",
       "tools": [
         {
           "remote": true,
@@ -10865,7 +10865,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -13162,8 +13162,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "60bd13fca0a29f340cb834e8a1844a3e450ce5883501126daa3eddb6cae626f8",
-      "catalog_digest": "60bd13fca0a29f340cb834e8a1844a3e450ce5883501126daa3eddb6cae626f8",
+      "generation": "e95cedc774067fe4c4d582c81ab877bc06db9f80d184447c218f8df3fadf60cb",
+      "catalog_digest": "e95cedc774067fe4c4d582c81ab877bc06db9f80d184447c218f8df3fadf60cb",
       "tools": [
         {
           "remote": true,
@@ -13206,7 +13206,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -14326,8 +14326,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8198463bce3434518963ad174d779b676a4213773eb7f2882cfd22136fcd3eca",
-      "catalog_digest": "8198463bce3434518963ad174d779b676a4213773eb7f2882cfd22136fcd3eca",
+      "generation": "b1083f61d081b575f9ad27e757143f34fe7a91104cb669964ed3b74143df6b34",
+      "catalog_digest": "b1083f61d081b575f9ad27e757143f34fe7a91104cb669964ed3b74143df6b34",
       "tools": [
         {
           "remote": true,
@@ -14370,7 +14370,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -15488,8 +15488,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3aaf98c01d6ee10eef88e19137befb3fa9feeb633b28daba704505f8a1e66c26",
-      "catalog_digest": "3aaf98c01d6ee10eef88e19137befb3fa9feeb633b28daba704505f8a1e66c26",
+      "generation": "a58b9e7919bc29bb4f4ef57a06ee79a4ed583bc2d34ff22e658711d7d18ec37b",
+      "catalog_digest": "a58b9e7919bc29bb4f4ef57a06ee79a4ed583bc2d34ff22e658711d7d18ec37b",
       "tools": [
         {
           "remote": true,
@@ -15532,7 +15532,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -16592,8 +16592,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f10a69b8af50e7ff481b991ef926929cc0cc9f9c09dca00afff4eaa4d9bb89c1",
-      "catalog_digest": "f10a69b8af50e7ff481b991ef926929cc0cc9f9c09dca00afff4eaa4d9bb89c1",
+      "generation": "78cd48e4c941b4ccaf524993f979067f87ff57135d29e2eff5ef4bf02b8644d1",
+      "catalog_digest": "78cd48e4c941b4ccaf524993f979067f87ff57135d29e2eff5ef4bf02b8644d1",
       "tools": [
         {
           "remote": true,
@@ -16636,7 +16636,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -17693,8 +17693,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9106d0d62cf9ace8a635908cf09ecad7edc97836f26d776097e820e9a43c4080",
-      "catalog_digest": "9106d0d62cf9ace8a635908cf09ecad7edc97836f26d776097e820e9a43c4080",
+      "generation": "ca62b263b67d4947ad7ed00ec8dfc2ac872754f06daf7d73315e555899f29da3",
+      "catalog_digest": "ca62b263b67d4947ad7ed00ec8dfc2ac872754f06daf7d73315e555899f29da3",
       "tools": [
         {
           "remote": true,
@@ -17737,7 +17737,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {
@@ -18789,8 +18789,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7b630b2e39d98fcda22c39511cfd0f60c103daf7184c3ec750e19533de74da8f",
-      "catalog_digest": "7b630b2e39d98fcda22c39511cfd0f60c103daf7184c3ec750e19533de74da8f",
+      "generation": "9d76c807a24295ebf6acc0999ca6fa426d70c3633365f3721d40391e1f32a763",
+      "catalog_digest": "9d76c807a24295ebf6acc0999ca6fa426d70c3633365f3721d40391e1f32a763",
       "tools": [
         {
           "remote": true,
@@ -18833,7 +18833,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "wait": {

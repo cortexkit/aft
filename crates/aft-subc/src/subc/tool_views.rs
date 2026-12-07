@@ -95,6 +95,17 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
     for entry in shipped.values_mut() {
         current::move_to_current_catalog(entry);
     }
+    for pin in [
+        BASH_REMOTE_REQUIRED_DESCRIPTION_PIN,
+        BASH_LOCAL_REQUIRED_DESCRIPTION_PIN,
+    ] {
+        if let Some(entry) = shipped.get_mut(pin) {
+            // New argument help changes the served view without changing its pin or template.
+            let mut manifest = entry.history.last().expect("current bash view").clone();
+            manifest.template_revision += 1;
+            entry.history.push(manifest);
+        }
+    }
     // The new name uses the same file records and templates. Keep the old
     // view entry for OpenCode 1 and transcripts pinned before the rename.
     let patch_view = shipped
@@ -476,8 +487,8 @@ mod tests {
                 crate::subc::rich_ui::records::files_schema()
             };
             let revision_step = match pin.as_str() {
-                BASH_REMOTE_REQUIRED_DESCRIPTION_PIN => 3,
-                BASH_LOCAL_REQUIRED_DESCRIPTION_PIN => 2,
+                BASH_REMOTE_REQUIRED_DESCRIPTION_PIN => 4,
+                BASH_LOCAL_REQUIRED_DESCRIPTION_PIN => 3,
                 _ => 1,
             };
             if has_bash_tail(pin) {
@@ -503,6 +514,16 @@ mod tests {
                 json!({"name":entry.tool.name,"input_schema":entry.tool.input_schema,"semantics":entry.tool.semantics})
             );
             let mut history = entry.history.as_slice();
+            if matches!(
+                pin.as_str(),
+                BASH_REMOTE_REQUIRED_DESCRIPTION_PIN | BASH_LOCAL_REQUIRED_DESCRIPTION_PIN
+            ) {
+                history = &history[..history.len() - 1];
+                let previous = history.last().unwrap();
+                assert_eq!(previous.template_revision + 1, view.template_revision);
+                assert_eq!(previous.record_schema, view.record_schema);
+                assert_eq!(previous.template, view.template);
+            }
             let revised_page = match entry.tool.name.as_str() {
                 "write" => Some(include_str!("tool_views/write-rev8.page.ui")),
                 "apply_patch" => Some(include_str!("tool_views/patch-rev8.page.ui")),
