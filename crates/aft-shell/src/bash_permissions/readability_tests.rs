@@ -250,7 +250,6 @@ fn unmodeled_brace_expansions_are_opaque_in_arguments() {
         r#"printf '%s' '{}' {literal} 'quoted{one,two}' "{1..3}""#,
         r"printf '%s' item\{one,two\} item{one\,two}",
         r#"printf '%s' item{"one,two"} item{1".."3}"#,
-        r#"printf '%s' "${VALUE:-{one,two}}""#,
     ]);
 }
 

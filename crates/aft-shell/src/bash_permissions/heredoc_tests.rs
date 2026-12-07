@@ -421,7 +421,6 @@ fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
     for command in [
         "cat <<EOF\n$(git stash show)\nEOF\n",
         "cat <<EOF\nx: $(git stash show)\nEOF\n",
-        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
         "cat <<EOF\n$(\ngit stash show\n)\nEOF\n",
         "cat <<EOF\n\"$(git stash show)\"\nEOF\n",
     ] {
@@ -702,7 +701,7 @@ fn unquoted_body_with_plain_parameter_forms_can_be_masked() {
         "$a[0] ${a}[0]",
         "$0 $1 $2 $3 $4 $5 $6 $7 $8 $9 $10 ${0} ${12}",
         "$# $? $$ $! $@ $* $-",
-        "${#} ${?} ${$} ${!} ${@} ${*} ${-}",
+        "${#} ${?} ${!} ${@} ${*} ${-}",
     ] {
         let heredoc = format!("cat <<E\nEffect {body}\nE");
         let command = format!("{heredoc}\ngit stash show");
@@ -861,14 +860,11 @@ fn expansion_hiding_a_substitution_fails_closed() {
 }
 
 #[test]
-fn expansions_without_hidden_substitutions_are_unaffected() {
+fn simple_expansions_keep_their_programs_readable() {
     for command in [
         "echo ${x:-default}; git stash show",
         "echo \"${x}\"; git stash show",
         "cat <<E\n${HOME}\nE\ngit stash show",
-        "echo ${x:-$(git stash show)}",
-        "echo \"${x:-$(git stash show)}\"",
-        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
     ] {
         assert!(
             reaches(command, "git stash show"),
@@ -876,6 +872,24 @@ fn expansions_without_hidden_substitutions_are_unaffected() {
             patterns(command)
         );
     }
+}
+
+#[test]
+fn nested_dollars_in_braced_expansions_are_unreadable() {
+    // The boundary check refuses an inner dollar sign even when the grammar
+    // parsed the substitution after it.
+    for command in [
+        "echo ${x:-$(printf fallback)}",
+        "echo \"${x:-$(printf fallback)}\"",
+        "cat <<EOF\n${x:-$(printf fallback)}\nEOF\n",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    assert_unreadable_body("${$}");
 }
 
 /// `levels` nested subshells around `inner`. With a one-word command name in
@@ -978,8 +992,6 @@ fn depth_far_past_cap_never_overflows_the_stack() {
     });
 }
 
-/// A checked parse distinguishes arithmetic from command substitutions.
-/// The permission allowlist separately checks what the arithmetic evaluates.
 const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
     "echo \"${arr[$((i+1))]}\"; git stash show",
     "echo \"${@:$((OPTIND))}\"; git stash show",
@@ -990,13 +1002,10 @@ const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
 ];
 
 #[test]
-fn arithmetic_inside_an_expansion_needs_no_substitution_node() {
+fn arithmetic_inside_a_braced_expansion_cannot_pass_the_boundary_check() {
     for command in ARITHMETIC_IN_EXPANSIONS {
-        assert!(super::parse_checked(command).is_some(), "{command:?}");
-        assert!(
-            asks(command).iter().any(|ask| ask.unreadable),
-            "{command:?}"
-        );
+        assert!(super::parse_checked(command).is_none(), "{command:?}");
+        assert!(fails_closed(command), "{command:?}");
     }
 }
 
@@ -1029,14 +1038,14 @@ fn substitution_nested_in_expansion_arithmetic_is_never_hidden() {
 }
 
 #[test]
-fn escaped_backtick_inside_an_expansion_is_a_literal_character() {
+fn escaped_backticks_inside_an_expansion_fail_the_plain_boundary_check() {
     for command in [
         "echo \"${x//\\`/}\"; git stash show",
         "echo ${x//\\`/}; git stash show",
         "echo \"${x//\\\\\\`/}\"; git stash show",
     ] {
         assert!(
-            reaches(command, "git stash show"),
+            fails_closed(command),
             "{command:?}: {:?}",
             patterns(command)
         );

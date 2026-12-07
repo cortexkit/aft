@@ -668,18 +668,17 @@ fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
 }
 
 /// The permission scanner and worker load guard share the same bash grammar
-/// and definition of a successful parse, but choose their own failure policy.
-/// A parse succeeds only when every heredoc ends where the shell ends it; see
-/// [`super::heredoc`]. The returned tree may come from a same-length copy of
-/// `command`, so read node text from `command`, never from the tree.
+/// and checked token boundaries, but choose their own failure policy. See
+/// [`super::heredoc`] for the additional checks on the grammar's parse.
+/// A tree may come from a same-length copy of `command`, so read node text
+/// from `command`, never from the tree.
 pub(super) fn parse_tree(command: &str) -> Option<Tree> {
     super::heredoc::parse_checked(command)
 }
 
-/// [`parse_tree`] for best-effort guards (the runon directory and write
-/// checks, the synthetic load refusal). When the heredoc check refuses the
-/// input they fall back to the grammar's own parse, so they keep refusing
-/// what they refused before the check existed instead of skipping the
+/// [`parse_tree`] for best-effort guards: runon directory and write checks,
+/// and detection of explicit CPU load. When the checked parse refuses input,
+/// these guards still inspect the grammar's parse instead of skipping the
 /// command. Never use it for permission decisions.
 pub(super) fn parse_tree_best_effort(command: &str) -> Option<Tree> {
     parse_tree(command).or_else(|| super::heredoc::parse_unchecked(command))

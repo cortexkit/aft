@@ -44,6 +44,8 @@ mod review_six_tests;
 #[cfg(test)]
 mod review_ten_tests;
 #[cfg(test)]
+mod token_boundaries_tests;
+#[cfg(test)]
 mod tool_review_tests;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};

@@ -110,21 +110,28 @@ fn dropped_gaps(source: &str, tree: &Tree) -> Vec<Range<usize>> {
 /// words, so the bytes on either side join: `gi\<newline>t` is the word
 /// `git`, and `a\<newline>#` is the word `a#`, not a comment. The grammar
 /// ends a word at the backslash instead. A continuation is therefore a word
-/// break only when a blank (or the start or end of the source) already sits
-/// right before its backslash or right after its newline; any other
-/// continuation makes the parse unusable.
+/// break only when a blank in the gap (or the start or end of the source)
+/// already sits beside it. Whitespace inside a token may be quoted or
+/// escaped; it does not separate words. Consecutive continuations disappear
+/// together, so their newlines are not separators either.
 fn blank(source: &[u8], gap: Range<usize>) -> bool {
-    let separates = |at: Option<&u8>| matches!(at, None | Some(b' ' | b'\t' | b'\n'));
     let mut at = gap.start;
     while at < gap.end {
         at += match source[at] {
             b' ' | b'\t' | b'\n' => 1,
             b'\\' if at + 1 < gap.end && source[at + 1] == b'\n' => {
-                let before = at.checked_sub(1).map(|prev| &source[prev]);
-                if !separates(before) && !separates(source.get(at + 2)) {
+                let mut end = at + 2;
+                while source[end..gap.end].starts_with(b"\\\n") {
+                    end += 2;
+                }
+                let before =
+                    at == 0 || (at > gap.start && matches!(source[at - 1], b' ' | b'\t' | b'\n'));
+                let after = end == source.len()
+                    || (end < gap.end && matches!(source[end], b' ' | b'\t' | b'\n'));
+                if !before && !after {
                     return false;
                 }
-                2
+                end - at
             }
             _ => return false,
         };
