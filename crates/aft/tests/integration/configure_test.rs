@@ -303,6 +303,69 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
 }
 
 #[test]
+fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_binary() {
+    use crate::test_helpers::lsp_cache::record_npm_install;
+
+    for (success, rebind) in [(false, false), (true, false), (false, true)] {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("main.py"), "print(1)\n").unwrap();
+        fs::write(project.path().join("pyproject.toml"), "").unwrap();
+        let path = empty_path();
+        let mut aft = AftProcess::spawn_with_env(&[("PATH", path.as_os_str())]);
+        let pkg = aft.cache_dir().join("lsp-packages/pyright");
+        fs::create_dir_all(&pkg).unwrap();
+        let peer = fs::File::create(pkg.join(".aft-installing.guard")).unwrap();
+        peer.lock().unwrap();
+
+        for _ in 0..=u8::from(rebind) {
+            let reply = aft.configure(project.path());
+            assert_eq!(reply["success"], true, "{reply:#}");
+            let frame = aft.wait_for_configure_warnings_frame();
+            assert!(
+                warning_with_kind(&frame, "lsp_binary_missing", "binary", "pyright-langserver")
+                    .is_none(),
+                "{frame:#}"
+            );
+        }
+
+        if success {
+            let binary = pkg.join("node_modules/.bin").join(format!(
+                "pyright-langserver{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::copy(crate::test_helpers::fake_lsp::fake_server_binary(), &binary).unwrap();
+            record_npm_install(&pkg, &binary, "1.1.400");
+        }
+        drop(peer);
+
+        let mut matching = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Some(frame) =
+            aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if let Some(warning) =
+                warning_with_kind(&frame, "lsp_binary_missing", "binary", "pyright-langserver")
+            {
+                matching.push(warning.clone());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        assert_eq!(
+            matching.len(),
+            usize::from(!success),
+            "success={success}, rebind={rebind}: {matching:#?}"
+        );
+        if let Some(warning) = matching.first() {
+            assert_eq!(warning["server"], "pyright-langserver");
+        }
+        assert!(aft.shutdown().success());
+    }
+}
+
+#[test]
 fn configure_warns_for_missing_formatter_and_checker_tools() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.ts"), "const x = 1;\n").unwrap();
