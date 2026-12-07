@@ -289,31 +289,26 @@ describe("doctor lsp", () => {
     ],
     ["ty", "ty", "workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH"],
     ["tinymist", "tinymist", "project node_modules/.bin, AFT's managed cache, or PATH"],
-  ])(
-    "reports the search locations in order for missing %s binaries",
-    (kind: string, binaryName: string, locations: string) => {
-      const output = renderLspInspection("./file", {
-        success: true,
-        matching_servers: [
-          {
-            id: kind,
-            name: kind,
-            kind,
-            extensions: [],
-            root_markers: [],
-            binary_name: binaryName,
-            binary_path: null,
-            binary_source: "not_found",
-            workspace_root: "/repo",
-            spawn_status: "binary_not_installed",
-            args: [],
-          },
-        ],
-      });
+  ])("reports the search locations in order for missing %s binaries", (kind: string, binaryName: string, locations: string) => {
+    const output = renderLspInspection("./file", {
+      success: true,
+      matching_servers: [
+        {
+          id: kind,
+          name: kind,
+          kind,
+          extensions: [],
+          root_markers: [],
+          binary_name: binaryName,
+          binary_path: null,
+          binary_source: "not_found",
+          workspace_root: "/repo",
+          spawn_status: "binary_not_installed",
+          args: [],
+        },
+      ],
+    });
 
-      expect(output.split("\n")).toContain(
-        `    Binary: ${binaryName} (NOT FOUND in ${locations})`,
-      );
-    },
-  );
+    expect(output.split("\n")).toContain(`    Binary: ${binaryName} (NOT FOUND in ${locations})`);
+  });
 });
