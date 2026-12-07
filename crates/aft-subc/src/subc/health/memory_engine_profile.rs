@@ -16,7 +16,7 @@ fn profile_health_rollup_with_incremental_graphs() {
         std::env::var_os("AFT_ROLLUP_CORPUS")
             .expect("set AFT_ROLLUP_CORPUS to the ripgrep checkout"),
     );
-    let (executor, app, _dirs) = super::rollup_stage_profile::task_history_fixture(200, false);
+    let (executor, app, dirs) = super::rollup_stage_profile::task_history_fixture(200, false);
     let mut actors = executor.actor_entries();
     actors.sort_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()));
     memory_profile_layer_for_test().set_engine_budget(8 << 30);
@@ -32,18 +32,37 @@ fn profile_health_rollup_with_incremental_graphs() {
         (162, &ripgrep),
         (163, &ripgrep),
     ] {
-        let (root, ctx) = &actors[index];
+        let (root, _) = &actors[index];
         eprintln!(
             "initializing retained call graph: root={index} corpus={}",
             corpus.display()
         );
-        copy_sources(corpus, root.as_path());
+        if corpus == &aft {
+            // These crates contain the resolver and its callers. Keep the
+            // debug fixture off the repository-wide cold-build path.
+            copy_sources_matching(corpus, root.as_path(), |path| {
+                path.starts_with("crates/aft-index") || path.starts_with("crates/aft-tools")
+            });
+        } else {
+            copy_sources(corpus, root.as_path());
+        }
+        let mut config = crate::config::Config {
+            project_root: Some(root.as_path().to_path_buf()),
+            storage_dir: Some(dirs.path().join("storage")),
+            ..Default::default()
+        };
+        config.indexes.semantic = false;
+        let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), config));
+        // Build before registering the actor, so the fixture does not rely on
+        // the route scheduler to make the graph ready.
         ctx.set_canonical_cache_root(root.as_path().to_path_buf());
         let checkout = ctx.data_checkout().expect("bind checkout");
-        assert!(matches!(
-            checkout.fresh_view(Duration::from_secs(300)),
-            aft_engine::data_layer::runtime::Fresh::Ready(_)
-        ));
+        use aft_engine::data_layer::runtime::Fresh;
+        match checkout.fresh_view(Duration::from_secs(300)) {
+            Fresh::Ready(_) => {}
+            Fresh::Building => panic!("initial call graph did not finish: root={index}"),
+            Fresh::Failed(error) => panic!("initial call graph failed: root={index} {error:?}"),
+        }
         let seeds: Vec<_> = checkout
             .checkout()
             .view()
@@ -79,6 +98,9 @@ fn profile_health_rollup_with_incremental_graphs() {
             .engine_memory_parts()
             .expect("retained engine");
         eprintln!("retained call graph: root={index} heap_parts={parts:?}");
+        executor.remove_actor(root);
+        assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+        actors[index].1 = ctx;
     }
 
     // Force the existing whole-checkout cache to permit a figure walk every
@@ -132,6 +154,10 @@ fn profile_health_rollup_with_incremental_graphs() {
 }
 
 fn copy_sources(source: &Path, root: &Path) {
+    copy_sources_matching(source, root, |_| true);
+}
+
+fn copy_sources_matching(source: &Path, root: &Path, include: impl Fn(&Path) -> bool) {
     let source = std::fs::canonicalize(source).unwrap();
     let tracked = crate::git_test_support::git_command()
         .args(["-c", &format!("safe.directory={}", source.display())])
@@ -151,7 +177,7 @@ fn copy_sources(source: &Path, root: &Path) {
     {
         let relative = Path::new(std::str::from_utf8(path).unwrap());
         let original = source.join(relative);
-        if !original.is_file() {
+        if !include(relative) || !original.is_file() {
             continue;
         }
         let destination = root.join(relative);
