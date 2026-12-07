@@ -74,6 +74,45 @@ fn no_hidden_expansions(text: &str) -> bool {
     true
 }
 
+/// tree-sitter-bash reads `==` and `=~` among a simple command's arguments
+/// (`echo a == b`, `test a == a`) as an operator node followed by an operand.
+/// Outside `[[ ]]`, `(( ))` and test conditions, which have their own nodes,
+/// bash passes either spelling as a plain literal word. The grammar's reading
+/// matches bash only when the operator is a whole word with blanks on both
+/// sides and its operand is on the same line: across a newline or a comment
+/// the grammar would take the next command's first word as the operand.
+/// The operand must also be a word bash reads the same way. A `regex` token
+/// can run past blanks and `;` up to a closing bracket, so only a plain
+/// literal one is accepted. A digit word glued to `<` or `>` is a descriptor
+/// for bash, which the grammar reads as an operand instead.
+fn bare_comparison_word(operator: Node<'_>, source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let blanks = |gap: &[u8]| !gap.is_empty() && gap.iter().all(|b| matches!(b, b' ' | b'\t'));
+    let (Some(before), Some(operand)) = (
+        operator.prev_sibling(),
+        operator.next_sibling().filter(Node::is_named),
+    ) else {
+        return false;
+    };
+    // The gaps are measured from the neighbouring nodes, so an escaped blank
+    // inside the previous word does not count as a separator.
+    matches!(&source[operator.byte_range()], "==" | "=~")
+        && before.end_byte() < operator.start_byte()
+        && blanks(&bytes[before.end_byte()..operator.start_byte()])
+        && blanks(&bytes[operator.end_byte()..operand.start_byte()])
+        && (operand.kind() != "regex" || plain_literal(&source[operand.byte_range()]))
+        && !matches!(bytes.get(operand.end_byte()), Some(b'<' | b'>'))
+}
+
+/// Text bash reads as one literal word: no blank, operator, quote, escape,
+/// expansion, glob or tilde character.
+fn plain_literal(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:,@%+=-".contains(&b))
+}
+
 #[derive(Default)]
 struct BraceExpansion {
     groups: Vec<bool>,
@@ -183,6 +222,9 @@ impl Checker<'_> {
             "expansion" => self.parameter_expansion(node, local),
             "command_substitution" | "process_substitution" => self.statement(node, local),
             "arithmetic_expansion" => self.arithmetic(node, local),
+            "==" | "=~" if !node.is_named() => {
+                bare_comparison_word(node, self.source).then_some(())
+            }
             _ => None,
         }
     }

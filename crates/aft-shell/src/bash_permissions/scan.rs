@@ -678,9 +678,12 @@ fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
 /// and checked token boundaries, but choose their own failure policy. See
 /// [`super::heredoc`] for the additional checks on the grammar's parse.
 /// A tree may come from a same-length copy of `command`, so read node text
-/// from `command`, never from the tree.
+/// from `command`, never from the tree. A line with a bare `==` or `=~` word
+/// ending a command is read from such a copy when the copy's checks pass (see
+/// [`super::comparison_word`]), because the grammar misreads that word even
+/// in some lines it parses without an error.
 pub(super) fn parse_tree(command: &str) -> Option<Tree> {
-    super::heredoc::parse_checked(command)
+    super::comparison_word::repair(command).or_else(|| super::heredoc::parse_checked(command))
 }
 
 /// [`parse_tree`] for best-effort guards: runon directory and write checks,
@@ -1737,6 +1740,8 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
 
         // Keep expansion operands even when their values are unknown. Dropping
         // `$DEST` would turn `cd $DEST` into bare `cd` and invent HOME as its cwd.
+        // A bare `==` or `=~` argument and the `regex` token after it are
+        // literal words to bash (see `readability`), so they stay in argv too.
         if is_dynamic_node(child)
             || matches!(
                 child.kind(),
@@ -1747,6 +1752,9 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
                     | "raw_string"
                     | "concatenation"
                     | "number"
+                    | "regex"
+                    | "=="
+                    | "=~"
             )
         {
             out.push(Part {
