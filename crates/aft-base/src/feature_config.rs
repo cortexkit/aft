@@ -1784,7 +1784,7 @@ mod tests {
             json!(["aft_callgraph", "aft_delete", "aft_move"])
         );
         let (minimal, _) = translate(json!({"tool_surface": "minimal"}));
-        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 20);
+        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 19);
     }
 
     #[test]
