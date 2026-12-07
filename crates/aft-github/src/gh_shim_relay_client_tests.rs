@@ -2137,44 +2137,42 @@ fn outcome_unknown_is_never_resent_and_exits_87() {
     assert_eq!(nonces(&harness).len(), 1);
 }
 
+struct RefusalRelay {
+    now: std::cell::Cell<Instant>,
+    attempts: std::cell::RefCell<Vec<(Instant, Duration, Value)>>,
+    sleeps: std::cell::RefCell<Vec<Duration>>,
+    reply: Value,
+    recover: bool,
+}
+
+impl ExchangeIo for RefusalRelay {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+    async fn sleep(&self, delay: Duration) {
+        self.sleeps.borrow_mut().push(delay);
+        self.now.set(self.now() + delay);
+    }
+    async fn request(&self, bytes: Vec<u8>, options: CallOptions) -> Result<Vec<u8>, CallError> {
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if body["op"] == BINDINGS_READ_OPERATION {
+            return Ok(serde_json::to_vec(&bindings_ok()).unwrap());
+        }
+        self.attempts
+            .borrow_mut()
+            .push((self.now(), options.timeout, body));
+        self.now.set(self.now() + Duration::from_millis(100));
+        let reply = if self.recover && self.attempts.borrow().len() == 2 {
+            plexus_completed()
+        } else {
+            self.reply.clone()
+        };
+        Ok(serde_json::to_vec(&reply).unwrap())
+    }
+}
+
 #[test]
 fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_deadline() {
-    struct ReadRelay {
-        now: std::cell::Cell<Instant>,
-        attempts: std::cell::RefCell<Vec<(Instant, Duration, Value)>>,
-        sleeps: std::cell::RefCell<Vec<Duration>>,
-        reply: Value,
-        recover: bool,
-    }
-    impl ExchangeIo for ReadRelay {
-        fn now(&self) -> Instant {
-            self.now.get()
-        }
-        async fn sleep(&self, delay: Duration) {
-            self.sleeps.borrow_mut().push(delay);
-            self.now.set(self.now() + delay);
-        }
-        async fn request(
-            &self,
-            bytes: Vec<u8>,
-            options: CallOptions,
-        ) -> Result<Vec<u8>, CallError> {
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            if body["op"] == BINDINGS_READ_OPERATION {
-                return Ok(serde_json::to_vec(&bindings_ok()).unwrap());
-            }
-            self.attempts
-                .borrow_mut()
-                .push((self.now(), options.timeout, body));
-            self.now.set(self.now() + Duration::from_millis(100));
-            let reply = if self.recover && self.attempts.borrow().len() == 2 {
-                plexus_completed()
-            } else {
-                self.reply.clone()
-            };
-            Ok(serde_json::to_vec(&reply).unwrap())
-        }
-    }
     let mut cases = Vec::new();
     for reason in ["transport_unknown", "lease_expired"] {
         for (recover, budget_ms, attempts) in [(false, 2000, 2), (true, 2000, 2), (false, 700, 1)] {
@@ -2222,7 +2220,7 @@ fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_
             reply["data"]["result"] = json!({"status": "outcome_unknown"});
         }
         let started = Instant::now();
-        let io = ReadRelay {
+        let io = RefusalRelay {
             now: std::cell::Cell::new(started),
             attempts: Default::default(),
             sleeps: Default::default(),
@@ -2284,6 +2282,81 @@ fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_
             assert_eq!(sent, &body, "{code}: changed request or nonce");
         }
         assert!(io.now() <= timing.deadline());
+    }
+}
+
+#[test]
+fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_deadline() {
+    let code = "connector_home_not_held";
+    let refusal_text = concat!(
+        "Plexus refused the bot write: connector_home_not_held. ",
+        "This machine does not hold permission to send GitHub requests. ",
+        "Nothing reached GitHub. An operator must fix the setup, grants, or policy."
+    );
+    let cases: [(bool, bool, &[u64]); 3] = [
+        (false, true, &[]),
+        (true, true, &[5]),
+        (true, false, &[5, 10, 10]),
+    ];
+    for (retry_safe, recover, sleep_secs) in cases {
+        let mut reply = plexus_refused(code);
+        reply["data"]["result"]["transmission"] = json!("not_sent");
+        reply["data"]["result"]["retry_same_nonce"] = json!(retry_safe);
+        let started = Instant::now();
+        let io = RefusalRelay {
+            now: std::cell::Cell::new(started),
+            attempts: Default::default(),
+            sleeps: Default::default(),
+            reply,
+            recover,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(temp.path().join("state"));
+        let binding = AgentBinding {
+            repo: "cortexkit/aft".into(),
+            agent_id: "alfonso-aft".into(),
+        };
+        let stage = Mutex::new(ProbeStage::Request);
+        let timing = Exchange {
+            io: &io,
+            ticket: "test-ticket",
+            stage: &stage,
+            started,
+            budget: Duration::from_secs(26),
+        };
+        let body = json!({"op": BOT_REQUEST_OPERATION, "params": {"request_nonce": "connector-home-nonce"}});
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(exchange(
+                &timing,
+                &paths,
+                &binding,
+                &v12_manifest(),
+                &body,
+                TRANSIENT_RETRY_DELAYS,
+            ));
+        match outcome {
+            RouteOutcome::Result(_) if retry_safe && recover => {}
+            RouteOutcome::RelayRefusal { code: actual, text } if !retry_safe || !recover => {
+                assert_eq!(actual, code);
+                assert_eq!(text, refusal_text);
+            }
+            other => panic!("retry_safe={retry_safe}, recover={recover}: unexpected {other:?}"),
+        }
+        let attempts = io.attempts.borrow();
+        assert_eq!(attempts.len(), sleep_secs.len() + 1);
+        let expected_sleeps: Vec<_> = sleep_secs
+            .iter()
+            .copied()
+            .map(Duration::from_secs)
+            .collect();
+        assert_eq!(*io.sleeps.borrow(), expected_sleeps);
+        for (at, timeout, sent) in attempts.iter() {
+            assert_eq!(*at + *timeout, timing.deadline(), "reset deadline");
+            assert_eq!(sent, &body, "changed request or nonce");
+        }
+        assert!(io.now() < timing.deadline());
     }
 }
 
