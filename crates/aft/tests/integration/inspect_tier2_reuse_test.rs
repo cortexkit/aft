@@ -126,8 +126,8 @@ impl DeadCodeGraph {
 
 /// Binds a fresh index-store checkout of `project_root` in its own storage
 /// folder, so its call graph is built from the files on disk now, and waits
-/// until that graph is published. One `inspect` request then hands the
-/// checkout to the context's inspect manager, as every `inspect` does.
+/// until that graph is published. Bind it without running inspect so the
+/// fixture cannot prepopulate the per-file facts measured by the test.
 fn dead_code_graph(project_root: &Path) -> DeadCodeGraph {
     crate::helpers::disable_in_process_file_watcher();
     let storage = tempfile::tempdir().expect("storage dir");
@@ -172,18 +172,9 @@ fn dead_code_graph(project_root: &Path) -> DeadCodeGraph {
             }
         }
     }
-    // The reply itself is not this helper's concern: without a language
-    // server its diagnostics never complete. Before it looks at diagnostics,
-    // the request hands the root's index-store checkout to the context's
-    // inspect manager, which then reads dead code from its call graph.
-    let _ = aft::commands::inspect::handle_inspect_warm_for_test(
-        &request(serde_json::json!({
-            "id": "bind-dead-code",
-            "command": "inspect",
-            "sections": ["dead_code"],
-        })),
-        &ctx,
-    );
+    let checkout = ctx.data_checkout().expect("bound checkout");
+    ctx.inspect_manager()
+        .bind_data_checkout(project_root, &checkout);
     DeadCodeGraph {
         ctx,
         _storage: storage,
