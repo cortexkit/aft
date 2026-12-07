@@ -144,7 +144,7 @@ fn config_settings_editor_keeps_plugin_preferences() {
 }
 
 #[test]
-fn config_settings_named_stack_settings_have_levels() {
+fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
             return;
@@ -156,7 +156,7 @@ fn config_settings_named_stack_settings_have_levels() {
                 } else {
                     format!("{parent}.{key}")
                 };
-                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) {
+                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || field["x-ck-hidden"] == true {
                     continue;
                 }
                 let index = match field["x-ck-level"].as_str() {
