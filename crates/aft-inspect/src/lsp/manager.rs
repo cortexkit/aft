@@ -99,6 +99,7 @@ mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 mod capacity;
+pub(super) use capacity::ServerCapacitySlot;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -1305,11 +1306,7 @@ pub struct ServerCapacity {
     slots: Vec<Weak<ServerCapacitySlot>>,
     managers: Vec<std::sync::Weak<parking_lot::Mutex<LspManager>>>,
     worker_reap: Weak<()>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct ServerCapacitySlot {
-    retiring: AtomicBool,
+    last_warning: HashMap<ServerKey, Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2078,6 +2075,7 @@ impl LspManager {
             return FileServerStart::Failed(cached);
         }
         let slot = match self.make_server_capacity(
+            key,
             config.lsp_max_servers,
             config
                 .lsp_user_max_servers
