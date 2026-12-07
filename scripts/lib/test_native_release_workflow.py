@@ -34,7 +34,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 
 
@@ -555,7 +555,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
-            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
+            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-lsp-install", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
             for crate in crates:
                 manifest = fixture / "crates" / crate / "Cargo.toml"
                 manifest.parent.mkdir(parents=True)
@@ -580,6 +580,9 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 f"crates/aft-shell/Cargo.toml:\n  version: {current} → {version}",
                 f"crates/aft-shell/Cargo.toml:\n  aft-github dep version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-shell dep version: {current} → {version}",
+                f"crates/aft-lsp-install/Cargo.toml:\n  version: {current} → {version}",
+                f"crates/aft-lsp-install/Cargo.toml:\n  aft-base dep version: {current} → {version}",
+                f"crates/aft-engine/Cargo.toml:\n  aft-lsp-install dep version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-base dep version: {current} → {version}",
                 f"crates/aft-tools/Cargo.toml:\n  version: {current} → {version}",
@@ -779,7 +782,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "must require aft-engine =" + re.escape(REHEARSAL_VERSION)):
                     exec(script, {})
                 write_rehearsal_crate(upper)
-                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc"):
+                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
                     archive = next(file for file in files if file.name.startswith(name + "-"))
                     for size in (10 * 1024 * 1024, 10 * 1024 * 1024 + 1):
                         with self.subTest(package=name, size=size):

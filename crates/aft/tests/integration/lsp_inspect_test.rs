@@ -15,6 +15,97 @@ fn fake_server_path() -> PathBuf {
     crate::test_helpers::fake_lsp::fake_server_binary()
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn lsp_inspect_waits_for_initial_managed_cache_validation() {
+    use crate::test_helpers::lsp_cache::record_npm_install;
+    use std::{
+        ffi::OsStr,
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    for release_validation in [true, false] {
+        let project = tempdir().unwrap();
+        let file = project.path().join("main.py");
+        fs::write(&file, "print(1)\n").unwrap();
+        fs::write(project.path().join("pyproject.toml"), "").unwrap();
+        let barrier = tempdir().unwrap();
+        let signal = barrier.path().join("validating");
+        let release = barrier.path().join("release");
+        let mut aft = AftProcess::spawn_with_env(&[
+            ("PATH", OsStr::new("")),
+            (
+                "AFT_TEST_LSP_CACHE_VALIDATION_DELAY_MS",
+                OsStr::new("90000"),
+            ),
+            ("AFT_TEST_LSP_CACHE_VALIDATION_SIGNAL", signal.as_os_str()),
+            ("AFT_TEST_LSP_CACHE_VALIDATION_RELEASE", release.as_os_str()),
+        ]);
+        let _release_on_drop = super::helpers::ReleaseOnDrop::new(&release);
+        let pkg = aft.cache_dir().join("lsp-packages/pyright");
+        let binary = pkg.join("node_modules/.bin").join(format!(
+            "pyright-langserver{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::copy(fake_server_path(), &binary).unwrap();
+        record_npm_install(&pkg, &binary, "1.1.400");
+
+        let configure = aft.configure(project.path());
+        assert_eq!(configure["success"], true, "{configure:#}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !signal.exists() {
+            assert!(Instant::now() < deadline, "cache validation did not pause");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let request = json!({"id": "inspect-cache", "command": "lsp_inspect", "file": file});
+        let response = if release_validation {
+            aft.send_silent(&request.to_string());
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while let Some(frame) =
+                aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                assert_ne!(
+                    frame["id"], "inspect-cache",
+                    "inspection returned before validation: {frame:#}"
+                );
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            fs::write(&release, "release").unwrap();
+            loop {
+                let frame = aft.read_next();
+                if frame["id"] == "inspect-cache" {
+                    break frame;
+                }
+            }
+        } else {
+            aft.send_with_timeout(&request.to_string(), Duration::from_secs(20))
+        };
+        assert_eq!(response["success"], true, "{response:#}");
+        let timed_out = response["diagnostics_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap["reason"] == "cache_validation_timeout");
+        assert_eq!(timed_out, !release_validation, "{response:#}");
+        assert_eq!(
+            response["matching_servers"][0]["binary_source"],
+            if release_validation {
+                "managed_install"
+            } else {
+                "not_found"
+            },
+            "{response:#}"
+        );
+        fs::write(&release, "release").unwrap();
+        assert!(aft.shutdown().success());
+    }
+}
+
 #[test]
 fn lsp_inspect_reports_no_matching_servers() {
     let dir = tempdir().unwrap();
@@ -114,14 +205,16 @@ fn lsp_inspect_reports_custom_server_ok_with_diagnostics() {
     // The fake LSP has no CLI probe; closed stdin makes its protocol loop exit.
     warm_executable(&installed_fake_server, &[]);
 
-    let mut aft = AftProcess::spawn_with_env(&[("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1"))]);
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", fake_bin_dir.as_os_str()),
+        ("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1")),
+    ]);
     let configure = aft.send(
         &json!({
             "id": "cfg-custom-lsp",
             "command": "configure",
             "harness": "opencode",
             "project_root": root,
-            "lsp_paths_extra": [fake_bin_dir],
             "config": user_config(serde_json::json!({
                 "lsp": {
                     "servers": {
@@ -155,7 +248,7 @@ fn lsp_inspect_reports_custom_server_ok_with_diagnostics() {
     let servers = resp["matching_servers"].as_array().unwrap();
     assert_eq!(servers.len(), 1, "response: {resp:?}");
     assert_eq!(servers[0]["id"], "fake");
-    assert_eq!(servers[0]["binary_source"], "lsp_paths_extra");
+    assert_eq!(servers[0]["binary_source"], "path");
     assert_eq!(servers[0]["spawn_status"], "ok");
     assert_eq!(resp["diagnostics_count"], 1);
     assert_eq!(resp["diagnostics"][0]["message"], "test pull diagnostic");

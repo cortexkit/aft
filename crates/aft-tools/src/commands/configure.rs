@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aft_base::lsp_install_state::{BindTicket, InstallerSnapshot, InstallerStateHandle};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +20,7 @@ use crate::lsp::registry::{
     resolve_lsp_binary, resolve_server_binary, servers_for_file_in_pass, BiomeSelectionMemo,
     ServerDef, ServerKind,
 };
-use crate::parser::{detect_language, LangId};
+use crate::parser::LangId;
 use crate::protocol::{RawRequest, Response};
 pub(crate) use crate::runtime_drain::configure::ConfigureMaintenanceState;
 use crate::runtime_drain::configure::{
@@ -1030,11 +1031,6 @@ fn validate_storage_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn has_parent_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::ParentDir))
-}
-
 fn detect_worktree_bridge(ctx: &AppContext, project_root: &Path) -> (bool, Option<PathBuf>) {
     if let Some(result) = ctx.cached_worktree_bridge(project_root) {
         return result;
@@ -1104,17 +1100,6 @@ fn semantic_fingerprint_config_changed(
         || previous.subc_connection_file != next.subc_connection_file
 }
 
-fn should_clear_failed_spawns(
-    previous: &Config,
-    next: &Config,
-    equivalent_warm_config: bool,
-) -> bool {
-    !equivalent_warm_config
-        || previous.lsp_paths_extra != next.lsp_paths_extra
-        || previous.lsp_auto_install_binaries != next.lsp_auto_install_binaries
-        || previous.lsp_inflight_installs != next.lsp_inflight_installs
-}
-
 fn configs_equal_including_runtime_only_fields(previous: &Config, next: &Config) -> bool {
     if previous.disabled_lsp != next.disabled_lsp {
         return false;
@@ -1135,33 +1120,13 @@ fn configs_equal_including_runtime_only_fields(previous: &Config, next: &Config)
         && previous.diagnostics_on_edit == next.diagnostics_on_edit
         && previous.lsp_user_max_servers == next.lsp_user_max_servers
         && previous.lsp_user_worker_rust_analyzers == next.lsp_user_worker_rust_analyzers
+        && previous.lsp_auto_install == next.lsp_auto_install
+        && previous.lsp_grace_days == next.lsp_grace_days
+        && previous.lsp_versions == next.lsp_versions
+        && previous.lsp_install_disabled == next.lsp_install_disabled
         && previous.semantic.subc_connection_file == next.semantic.subc_connection_file
         && previous.semantic.route_project_root == next.semantic.route_project_root
         && previous.semantic.route_harness == next.semantic.route_harness
-}
-
-/// The plugin owns these three process-state fields: binary search directories,
-/// auto-installable binary names, and installs currently in flight. None changes
-/// project artifacts, watcher inputs, or the active server registry.
-fn only_lsp_process_state_changed(previous: &Config, next: &Config) -> bool {
-    let changed = previous.lsp_paths_extra != next.lsp_paths_extra
-        || previous.lsp_auto_install_binaries != next.lsp_auto_install_binaries
-        || previous.lsp_inflight_installs != next.lsp_inflight_installs;
-    if !changed {
-        return false;
-    }
-
-    let mut without_lsp_process_state = next.clone();
-    without_lsp_process_state
-        .lsp_paths_extra
-        .clone_from(&previous.lsp_paths_extra);
-    without_lsp_process_state
-        .lsp_auto_install_binaries
-        .clone_from(&previous.lsp_auto_install_binaries);
-    without_lsp_process_state
-        .lsp_inflight_installs
-        .clone_from(&previous.lsp_inflight_installs);
-    configs_equal_including_runtime_only_fields(previous, &without_lsp_process_state)
 }
 
 /// An equivalent bind may skip topology probes only while the topology memo and
@@ -1187,91 +1152,6 @@ fn fast_path_admissible(ctx: &AppContext, canonical_root: &Path, config: &Config
         return false;
     }
     !config.indexes.callgraph
-}
-
-/// Parse the `lsp_paths_extra` config param: an array of absolute directory
-/// paths the plugin wants AFT to search when resolving LSP binaries (used
-/// for the auto-install cache, e.g.
-/// `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`).
-///
-/// Rejects non-array values, non-string entries, empty strings, relative paths,
-/// parent traversal, and existing paths that do not resolve to directories.
-/// Non-existent paths are accepted silently — the resolver tolerates them and
-/// falls through to the next candidate.
-fn parse_lsp_paths_extra(value: &Value) -> Result<Vec<PathBuf>, String> {
-    let array = value
-        .as_array()
-        .ok_or_else(|| "configure: lsp_paths_extra must be an array of strings".to_string())?;
-
-    let mut paths = Vec::with_capacity(array.len());
-    for (index, entry) in array.iter().enumerate() {
-        let raw = entry
-            .as_str()
-            .ok_or_else(|| format!("configure: lsp_paths_extra[{index}] must be a string"))?;
-        if raw.is_empty() {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must not be empty"
-            ));
-        }
-        let path = PathBuf::from(raw);
-        if !path.is_absolute() {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must be an absolute path: {raw}"
-            ));
-        }
-        if has_parent_component(&path) {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must not contain '..' traversal: {raw}"
-            ));
-        }
-
-        match std::fs::canonicalize(&path) {
-            Ok(canonical) => {
-                if has_parent_component(&canonical) {
-                    return Err(format!(
-                        "configure: lsp_paths_extra[{index}] resolved path must not contain '..' traversal: {}",
-                        canonical.display()
-                    ));
-                }
-                if !canonical.is_dir() {
-                    return Err(format!(
-                        "configure: lsp_paths_extra[{index}] must resolve to a directory: {}",
-                        canonical.display()
-                    ));
-                }
-                paths.push(canonical);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                paths.push(path);
-            }
-            Err(error) => {
-                return Err(format!(
-                    "configure: lsp_paths_extra[{index}] could not be resolved: {error}"
-                ));
-            }
-        }
-    }
-    Ok(paths)
-}
-
-fn parse_string_set(
-    value: &Value,
-    field: &str,
-) -> Result<std::collections::HashSet<String>, String> {
-    let Some(entries) = value.as_array() else {
-        return Err(format!("configure: {field} must be an array of strings"));
-    };
-
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            entry
-                .as_str()
-                .map(|value| value.to_string())
-                .ok_or_else(|| format!("configure: {field}[{index}] must be a string"))
-        })
-        .collect()
 }
 
 fn is_custom_server(kind: &ServerKind) -> bool {
@@ -1804,23 +1684,44 @@ impl LspWarningCandidates {
         }
     }
 
-    fn warnings(&self, config: &Config) -> Vec<Value> {
+    #[cfg(test)]
+    fn warnings(&self, root: &Path, config: &Config, installer: &InstallerSnapshot) -> Vec<Value> {
+        self.warnings_matching(config, installer, false, |binary| {
+            !installer_warnings::is_inflight(installer, root, binary)
+        })
+    }
+
+    fn warnings_matching(
+        &self,
+        config: &Config,
+        installer: &InstallerSnapshot,
+        held: bool,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<Value> {
         let mut warnings = Vec::new();
         let mut seen_explicit_servers = HashSet::new();
         let mut warned_binaries = HashSet::new();
         let project_root = config.project_root.as_deref();
+        let missing_from_any_workspace = |workspaces: &HashMap<LspWarningWorkspace, ServerDef>| {
+            workspaces.iter().any(|(workspace, server)| {
+                resolve_server_binary(server, workspace.as_deref(), config, &installer.folders)
+                    .is_none()
+            })
+        };
 
         for ((_, binary), workspaces) in &self.builtins {
-            if !config.lsp_auto_install_binaries.contains(binary)
-                || config.lsp_inflight_installs.contains(binary)
-                || warned_binaries.contains(binary)
-            {
+            // Turning auto-install off ends the wait, but doesn't erase a
+            // warning we already held. Disabling the server does erase it.
+            let eligible = if held {
+                !installer.disabled_install_binaries.contains(binary)
+            } else {
+                installer.auto_install_binaries.contains(binary)
+            };
+            if !eligible || !include(binary) || warned_binaries.contains(binary) {
                 continue;
             }
 
-            if workspaces.iter().any(|(workspace, server)| {
-                resolve_server_binary(server, workspace.as_deref(), config).is_none()
-            }) {
+            if missing_from_any_workspace(workspaces) {
                 warned_binaries.insert(binary.clone());
                 warnings.push(json!({
                     "kind": "lsp_binary_missing",
@@ -1841,22 +1742,22 @@ impl LspWarningCandidates {
 
             let identity = (server.id.clone(), server.binary.clone());
             if server.disabled
-                || self.builtins.contains_key(&identity)
+                || !include(&server.binary)
                 || !seen_explicit_servers.insert(identity.clone())
+                || warned_binaries.contains(&server.binary)
             {
                 continue;
             }
 
-            if config.lsp_inflight_installs.contains(&server.binary) {
-                continue;
-            }
-
-            let resolves = if let Some((selected, workspace)) = self.custom.get(&identity) {
-                resolve_server_binary(selected, workspace.as_deref(), config).is_some()
+            let missing = if let Some(workspaces) = self.builtins.get(&identity) {
+                missing_from_any_workspace(workspaces)
+            } else if let Some((selected, workspace)) = self.custom.get(&identity) {
+                resolve_server_binary(selected, workspace.as_deref(), config, &installer.folders)
+                    .is_none()
             } else {
-                resolve_lsp_binary(&server.binary, project_root, &config.lsp_paths_extra).is_some()
+                resolve_lsp_binary(&server.binary, project_root, &installer.folders).is_none()
             };
-            if !resolves && warned_binaries.insert(server.binary.clone()) {
+            if missing && warned_binaries.insert(server.binary.clone()) {
                 warnings.push(json!({
                     "kind": "lsp_binary_missing",
                     "server": server.id,
@@ -1877,7 +1778,11 @@ fn detect_missing_lsp_binaries(files: &[PathBuf], config: &Config) -> Vec<Value>
     for file in files {
         lsp.observe(file, config);
     }
-    lsp.warnings(config)
+    lsp.warnings(
+        config.project_root.as_deref().unwrap(),
+        config,
+        &InstallerSnapshot::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1959,6 +1864,8 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
     let mut calls = Vec::new();
     ConfigureWarningWork {
         root: root.clone(),
+        installer_root: root.clone(),
+        installer: settled_warning_installer(&root),
         config: Arc::new(Config {
             project_root: Some(root.clone()),
             ..Default::default()
@@ -2017,6 +1924,8 @@ fn configure_warnings_cpu_measurement() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let work = ConfigureWarningWork {
         root: root.clone(),
+        installer_root: root.clone(),
+        installer: settled_warning_installer(&root),
         config: Arc::new(Config {
             project_root: Some(root),
             ..Default::default()
@@ -2060,6 +1969,8 @@ enum WarningBoundary {
 
 struct ConfigureWarningWork {
     root: PathBuf,
+    installer_root: PathBuf,
+    installer: (InstallerStateHandle, BindTicket),
     config: Arc<Config>,
     generation_flag: Arc<AtomicU64>,
     generation: u64,
@@ -2067,56 +1978,17 @@ struct ConfigureWarningWork {
     session_id: Option<String>,
 }
 
+#[path = "configure/installer_warnings.rs"]
+mod installer_warnings;
+
 impl ConfigureWarningWork {
-    // Per-call observers let tests supersede a worker at real work boundaries;
-    // production supplies a no-op observer rather than a process-wide delay.
-    fn run(self, mut boundary: impl FnMut(WarningBoundary)) {
-        let current = || self.generation_flag.load(Ordering::SeqCst) == self.generation;
-        boundary(WarningBoundary::Discovery);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::Walking);
-        signal_configure_deferred_walk_start_for_test();
-        let mut languages = HashSet::new();
-        let mut lsp = LspWarningCandidates::default();
-        self.visit_source_paths(
-            |path| {
-                if let Some(language) = detect_language(path) {
-                    languages.insert(language);
-                }
-                lsp.observe(path, &self.config);
-            },
-            #[cfg(test)]
-            &mut boundary,
-        );
-        boundary(WarningBoundary::Tools);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::ParsingTools);
-        let mut warnings = detect_missing_tools_for_languages(&languages, &self.config)
-            .into_iter()
-            .map(|warning| json!(warning))
-            .collect::<Vec<_>>();
-        boundary(WarningBoundary::Lsp);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::ResolvingLsp);
-        warnings.extend(lsp.warnings(&self.config));
-        boundary(WarningBoundary::Publication);
-        // The consumer still filters the check/send race; obsolete discovery
-        // must not knowingly queue a frame.
-        if !current() {
-            return;
-        }
-        let frame = crate::protocol::ConfigureWarningsFrame::new_with_session_id(
-            self.session_id,
-            self.root.display().to_string(),
-            warnings,
-        );
-        let _ = self.tx.send((self.generation, frame));
+    fn is_current(&self) -> bool {
+        self.generation_flag.load(Ordering::SeqCst) == self.generation
+    }
+
+    #[cfg(test)]
+    fn run(self, boundary: impl FnMut(WarningBoundary)) {
+        let _ = self.run_with_follow_up(boundary);
     }
 
     /// The root's source files, which the warnings need by path only (their
@@ -2172,6 +2044,143 @@ impl ConfigureWarningWork {
 }
 
 #[cfg(test)]
+fn settled_warning_installer(root: &Path) -> (InstallerStateHandle, BindTicket) {
+    let writer = aft_base::lsp_install_state::InstallerStateWriter::new();
+    let ticket = writer.bind(root.to_path_buf()).unwrap();
+    writer.settle(&ticket);
+    (writer.handle(), ticket)
+}
+
+#[cfg(test)]
+#[test]
+fn configure_warnings_only_suppress_installs_for_the_requested_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let binary = "aft-test-unavailable-bash-server";
+    let mut def = crate::lsp::registry::builtin_servers()
+        .into_iter()
+        .find(|def| def.kind == ServerKind::Bash)
+        .unwrap();
+    def.binary = binary.into();
+    let mut lsp = LspWarningCandidates::default();
+    lsp.builtins.insert(
+        ("bash".into(), binary.into()),
+        HashMap::from([(Some(root.to_path_buf()), def)]),
+    );
+    let mut config = Config {
+        project_root: Some(root.to_path_buf()),
+        ..Config::default()
+    };
+    let installer = InstallerStateHandle::fixed(InstallerSnapshot {
+        auto_install_binaries: HashSet::from([binary.into()]),
+        inflight_by_root: HashMap::from([(root.join("other"), HashSet::from([binary.into()]))]),
+        ..InstallerSnapshot::default()
+    });
+    assert_eq!(lsp.warnings(root, &config, &installer.snapshot()).len(), 1);
+    assert!(lsp
+        .warnings(&root.join("other"), &config, &installer.snapshot())
+        .is_empty());
+
+    let empty = InstallerSnapshot::default();
+    assert!(lsp.warnings(root, &config, &empty).is_empty());
+    config.lsp_servers.push(crate::config::UserServerDef {
+        id: "bash".into(),
+        binary: binary.into(),
+        extensions: vec!["sh".into()],
+        args: Vec::new(),
+        root_markers: Vec::new(),
+        env: Default::default(),
+        initialization_options: None,
+        disabled: false,
+    });
+    let warnings = lsp.warnings(root, &config, &empty);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "an explicit built-in override still warns"
+    );
+    assert_eq!(warnings[0]["server"], "bash");
+}
+
+#[cfg(test)]
+#[test]
+fn configure_warnings_use_the_snapshot_between_settlement_and_the_lsp_boundary() {
+    use aft_base::lsp_install_state::InstallerStateWriter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let binary = "aft-test-warning-lsp";
+    let writer = InstallerStateWriter::new();
+    let mut draft = writer.draft();
+    draft
+        .snapshot
+        .inflight_by_root
+        .insert(root.clone(), HashSet::from([binary.into()]));
+    assert!(writer.publish(draft));
+    let ticket = writer.bind(root.clone()).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tools_tx, tools_rx) = crossbeam_channel::bounded(1);
+    let (lsp_tx, lsp_rx) = crossbeam_channel::bounded(1);
+    let work = ConfigureWarningWork {
+        root: root.clone(),
+        installer_root: root.clone(),
+        installer: (writer.handle(), ticket.clone()),
+        config: Arc::new(Config {
+            project_root: Some(root.clone()),
+            lsp_servers: vec![crate::config::UserServerDef {
+                id: "warning-server".into(),
+                binary: binary.into(),
+                extensions: vec!["warningtest".into()],
+                args: Vec::new(),
+                root_markers: Vec::new(),
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            }],
+            ..Config::default()
+        }),
+        generation_flag: Arc::new(AtomicU64::new(1)),
+        generation: 1,
+        tx,
+        session_id: None,
+    };
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            work.run(|at| match at {
+                WarningBoundary::ParsingTools => tools_tx.send(()).unwrap(),
+                WarningBoundary::Lsp => {
+                    let mut draft = writer.draft();
+                    draft
+                        .snapshot
+                        .inflight_by_root
+                        .insert(root.clone(), HashSet::from([binary.into()]));
+                    assert!(writer.publish(draft));
+                    lsp_tx.send(()).unwrap();
+                }
+                _ => {}
+            });
+        });
+        let tools = tools_rx.recv_timeout(Duration::from_secs(2));
+        let before_settlement = lsp_rx.recv_timeout(Duration::from_millis(100));
+        let mut draft = writer.draft();
+        draft.snapshot.inflight_by_root.clear();
+        assert!(writer.publish(draft));
+        writer.settle(&ticket);
+        worker.join().unwrap();
+        assert!(tools.is_ok());
+        assert_eq!(
+            before_settlement,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        );
+    });
+    let frame = rx.try_recv().unwrap().1;
+    assert!(frame
+        .warnings
+        .iter()
+        .any(|warning| { warning["kind"] == "lsp_binary_missing" && warning["binary"] == binary }));
+}
+
+#[cfg(test)]
 fn assert_warning_superseded_at(phase: WarningBoundary) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("one.rs"), "fn fixture() {}\n").unwrap();
@@ -2180,6 +2189,8 @@ fn assert_warning_superseded_at(phase: WarningBoundary) {
     let mut observed = Vec::new();
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: flag.clone(),
         generation: 1,
@@ -2243,6 +2254,8 @@ fn audit01_warning_current_generation_publishes() {
     let (tx, rx) = crossbeam_channel::unbounded();
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: Arc::new(AtomicU64::new(2)),
         generation: 2,
@@ -2264,6 +2277,8 @@ fn configure_warning_walk_does_not_buffer_source_paths() {
     let mut retained = None;
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: Arc::new(AtomicU64::new(1)),
         generation: 1,
@@ -2310,6 +2325,8 @@ fn configure_warnings_list_files_from_the_published_index_store_without_walking(
         let before = entries();
         ConfigureWarningWork {
             root: root.clone(),
+            installer_root: root.clone(),
+            installer: settled_warning_installer(&root),
             config: Arc::clone(&config),
             generation_flag: Arc::new(AtomicU64::new(1)),
             generation: 1,
@@ -2933,6 +2950,12 @@ fn handle_configure_inner(
         );
     }
     ctx.begin_configure_ack_step("tier_file_reads");
+    let installer_read_sequence = (!recovery).then(|| {
+        bind_config.as_ref().map_or_else(
+            aft_base::lsp_install_state::installer_settings_read_sequence,
+            |prepared| prepared.installer_read_sequence(),
+        )
+    });
     let (tiers, user_config_migration) = if recovery {
         (Vec::new(), None)
     } else if let Some(snapshot) = bind_config.as_ref() {
@@ -3079,25 +3102,6 @@ fn handle_configure_inner(
     };
     if let Some(v) = params.get("bash_permissions").and_then(|v| v.as_bool()) {
         next_config.bash_permissions = v;
-    }
-    if let Some(v) = params.get("lsp_paths_extra") {
-        next_config.lsp_paths_extra = match parse_lsp_paths_extra(v) {
-            Ok(paths) => paths,
-            Err(error) => return Response::error(&req.id, "invalid_request", error),
-        };
-    }
-    if let Some(v) = params.get("lsp_auto_install_binaries") {
-        next_config.lsp_auto_install_binaries =
-            match parse_string_set(v, "lsp_auto_install_binaries") {
-                Ok(binaries) => binaries,
-                Err(error) => return Response::error(&req.id, "invalid_request", error),
-            };
-    }
-    if let Some(v) = params.get("lsp_inflight_installs") {
-        next_config.lsp_inflight_installs = match parse_string_set(v, "lsp_inflight_installs") {
-            Ok(binaries) => binaries,
-            Err(error) => return Response::error(&req.id, "invalid_request", error),
-        };
     }
     if let Some(v) = params
         .get("search_index_max_file_size")
@@ -3310,48 +3314,14 @@ fn handle_configure_inner(
                     ctx.configure_generation()
                 );
             }
+            let app = ctx.app();
+            app.cancel_lsp_install_warning_route(canonical_root, &log_ctx::current_session());
+            if let Some(sequence) = installer_read_sequence {
+                app.post_lsp_install_settings(sequence, &next_config);
+            }
+            app.request_lsp_install(canonical_root.clone());
             ctx.begin_configure_ack_phase("ack_ready");
             log_slow_configure_prefix(ctx, prefix_started_at);
-            return Response::success(
-                &req.id,
-                json!({
-                    "project_root": root_path.display().to_string(),
-                    "warnings": configure_warnings,
-                    "warnings_pending": false,
-                    "config_dropped_keys": config_dropped_keys
-                        .iter()
-                        .map(|d| json!({ "key": d.key, "tier": d.tier, "reason": d.reason }))
-                        .collect::<Vec<_>>(),
-                }),
-            );
-        }
-        if session_already_bound && only_lsp_process_state_changed(&previous_config, &next_config) {
-            // Publishes a new config, so readers must not overlap it.
-            if let Some(deferred) = defer_to_exclusive_configure(&req.id) {
-                return deferred;
-            }
-            if let Some(token) = crate::executor::current_job_cancellation() {
-                if !token.try_seal_committed() {
-                    return Response::error(
-                        &req.id,
-                        "request_cancelled",
-                        "configure cancelled: the requesting route was torn down or its bind deadline expired",
-                    );
-                }
-            }
-            let path_count = next_config.lsp_paths_extra.len();
-            {
-                let mut lsp = ctx.lsp();
-                lsp.set_search_paths(next_config.lsp_paths_extra.clone());
-                lsp.clear_failed_spawns();
-            }
-            ctx.set_config(next_config.clone());
-            ctx.begin_configure_ack_phase("ack_ready");
-            log_slow_configure_prefix(ctx, prefix_started_at);
-            slog_info!(
-                "configure: lsp paths updated in place ({} dirs), no reconfigure",
-                path_count
-            );
             return Response::success(
                 &req.id,
                 json!({
@@ -3554,6 +3524,12 @@ fn handle_configure_inner(
             );
         }
 
+        let app = ctx.app();
+        app.cancel_lsp_install_warning_route(&canonical_cache_root, &log_ctx::current_session());
+        if let Some(sequence) = installer_read_sequence {
+            app.post_lsp_install_settings(sequence, &next_config);
+        }
+        app.request_lsp_install(canonical_cache_root.clone());
         ctx.begin_configure_ack_phase("ack_ready");
         log_slow_configure_prefix(ctx, prefix_started_at);
         return Response::success(
@@ -3747,9 +3723,6 @@ fn handle_configure_inner(
     if semantic_fingerprint_config_changed(&previous_config.semantic, &next_config.semantic) {
         ctx.advance_semantic_fingerprint_generation();
     }
-    ctx.begin_configure_ack_step("lsp_search_paths");
-    ctx.lsp()
-        .set_search_paths(next_config.lsp_paths_extra.clone());
     ctx.begin_configure_ack_step("config_publish");
     ctx.set_config(next_config.clone());
     wait_on_configure_commit_gate_for_test(&canonical_cache_root);
@@ -4010,8 +3983,6 @@ fn handle_configure_inner(
     if sync_bash_compress_flag {
         ctx.sync_bash_compress_flag();
     }
-    let clear_failed_spawns =
-        should_clear_failed_spawns(&previous_config, &next_config, equivalent_warm_config);
     let storage_root = crate::storage_path::storage_dir(next_config.storage_dir.as_deref());
     ctx.begin_configure_ack_phase("maintenance_enqueue");
     let enqueue_result = ctx.enqueue_configure_maintenance(ConfigureMaintenanceJob {
@@ -4029,7 +4000,7 @@ fn handle_configure_inner(
         refresh_project_runtime,
         sync_bash_compress_flag,
         reset_filter_registry: !equivalent_warm_config,
-        clear_failed_spawns,
+        clear_failed_spawns: !equivalent_warm_config,
         supersede_search_artifact_persistence: !equivalent_warm_config,
         supersede_semantic_artifact_persistence: !equivalent_warm_config && !semantic_build_adopted,
     });
@@ -4041,21 +4012,34 @@ fn handle_configure_inner(
     }
     slog_info!("project root set: {}", root_path.display());
 
-    let config_snapshot = ctx.config().clone();
+    let app = ctx.app();
+    let session_id_for_bg = log_ctx::current_session();
+    let warning_route =
+        app.lsp_install_warning_route(canonical_cache_root.clone(), session_id_for_bg.clone());
+    if let Some(sequence) = installer_read_sequence {
+        app.post_lsp_install_settings(sequence, &next_config);
+    }
+    let bind_ticket = if root_too_broad {
+        None
+    } else {
+        app.request_lsp_install(canonical_cache_root.clone())
+    };
 
     // Defer the full source-file walk + language detection +
     // formatter/checker/LSP missing-binary detection to a background thread.
     // On a normal project this finishes in <1 s and pushes a
     // `ConfigureWarningsFrame` for the plugin to surface; on a huge directory
     // it may take seconds-to-minutes, but configure itself returns now.
-    let warnings_pending =
-        !reconciling_indexes && !root_too_broad && ctx.progress_sender_handle().is_some();
-    if warnings_pending {
+    let warning_ticket =
+        bind_ticket.filter(|_| !reconciling_indexes && ctx.progress_sender_handle().is_some());
+    let warnings_pending = warning_ticket.is_some();
+    if let Some(ticket) = warning_ticket {
         let warning_tx = ctx.configure_warnings_sender();
-        let session_id_for_bg = log_ctx::current_session();
         let work = ConfigureWarningWork {
             root: root_path.clone(),
-            config: config_snapshot.clone(),
+            installer_root: canonical_cache_root,
+            installer: (app.installer_state(), ticket),
+            config: ctx.config().clone(),
             generation_flag: ctx.configure_generation_flag(),
             generation: configure_generation,
             tx: warning_tx,
@@ -4064,7 +4048,9 @@ fn handle_configure_inner(
         let run_deferred_walk = move || {
             log_ctx::with_session(session_id_for_bg, || {
                 delay_configure_deferred_walk_for_test();
-                work.run(|_| {});
+                if let Some(held) = work.run_with_follow_up(|_| {}) {
+                    app.observe_lsp_install(held.deliver(warning_route));
+                }
             });
         };
         if run_configure_deferred_walk_synchronously_for_test() {
@@ -5125,6 +5111,194 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    pub(super) async fn stall_github_requests() -> (tokio::net::TcpListener, reqwest::Client) {
+        aft_base::platform_tls::install_default_provider();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        (proxy, client)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configure_warnings_do_not_wait_for_pending_installer_generation() {
+        use super::{ConfigureWarningWork, WarningBoundary};
+        use aft_engine::context::App;
+        use aft_engine::executor::{ExecutorConfig, Lane};
+        use std::fs::{self, File};
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::AsyncReadExt;
+
+        let (proxy, client) = stall_github_requests().await;
+        let cache = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let maintenance_root = tempfile::tempdir().unwrap();
+        let root_a = aft_engine::path_identity::canonicalize_normalized(a.path());
+        let root_b = aft_engine::path_identity::canonicalize_normalized(b.path());
+        for root in [&root_a, &root_b] {
+            fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+            fs::write(root.join(".texlabroot"), "").unwrap();
+        }
+        fs::write(root_b.join("main.py"), "print(1)\n").unwrap();
+        fs::write(root_b.join("pyproject.toml"), "").unwrap();
+        let pyright_pkg = cache.path().join("lsp-packages/pyright");
+        fs::create_dir_all(&pyright_pkg).unwrap();
+        let peer = File::create(pyright_pkg.join(".aft-installing.guard")).unwrap();
+        peer.lock().unwrap();
+
+        let app = Arc::new(
+            App::new_with_lsp_installer_for_test(aft_engine::LspInstallerInputs {
+                client,
+                registry: "https://npm-fixture.invalid".parse().unwrap(),
+                npm_candidates: Vec::new(),
+                cache_root: cache.path().to_owned(),
+                github_token: None,
+                lease_window: Duration::from_secs(60),
+                clock: Arc::new(|| std::time::SystemTime::now().into()),
+            })
+            .unwrap(),
+        );
+        let mut settings = Config::default();
+        settings
+            .lsp_versions
+            .insert("latex-lsp/texlab".into(), "v1".into());
+        app.post_lsp_install_settings(1, &settings);
+        app.request_lsp_install(root_a.clone()).unwrap();
+        // Hold the HTTPS tunnel open without replying. No traffic leaves the fixture.
+        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut connect = [0; 31];
+        tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(connect.starts_with(b"CONNECT api.github.com:443 "));
+        assert!(app.installer_state().snapshot().inflight_by_root[&root_a].contains("texlab"));
+
+        settings.project_root = Some(root_b.clone());
+        settings
+            .lsp_versions
+            .insert("pyright".into(), "1.1.1".into());
+        // Request both missing binaries explicitly so the warning assertion
+        // does not depend on which file types the source inventory includes.
+        settings.lsp_servers = [("texlab", "texlab"), ("python", "pyright-langserver")]
+            .into_iter()
+            .map(|(id, binary)| crate::config::UserServerDef {
+                id: id.into(),
+                binary: binary.into(),
+                extensions: Vec::new(),
+                args: Vec::new(),
+                root_markers: Vec::new(),
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            })
+            .collect();
+        app.post_lsp_install_settings(2, &settings);
+        let settings = Arc::new(settings);
+        let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), (*settings).clone()));
+        let maintenance = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
+        ctx.mark_subc_bound();
+        maintenance.mark_subc_bound();
+        let executor = crate::context::Executor::with_config(ExecutorConfig {
+            pool_size: 2,
+            read_cap: 1,
+            actor_cap: 1,
+            heavy_permits: 1,
+            drr_quantum: 1,
+        });
+        let root_id = aft_engine::path_identity::ProjectRootId::from_path(&root_b).unwrap();
+        let maintenance_id =
+            aft_engine::path_identity::ProjectRootId::from_path(maintenance_root.path()).unwrap();
+        assert!(executor.register_actor(root_id.clone(), ctx));
+        assert!(executor.register_actor(maintenance_id.clone(), maintenance));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let state = app.installer_state();
+        let start = Instant::now();
+        let bind = executor.submit_async(
+            root_id,
+            Lane::Mutating,
+            "fixture-bind".into(),
+            Box::new({
+                let app = Arc::clone(&app);
+                let root = root_b.clone();
+                move |_| {
+                    let ticket = app.request_lsp_install(root.clone()).unwrap();
+                    let work = ConfigureWarningWork {
+                        root: root.clone(),
+                        installer_root: root,
+                        installer: (app.installer_state(), ticket),
+                        config: settings,
+                        generation_flag: Arc::new(AtomicU64::new(1)),
+                        generation: 1,
+                        tx,
+                        session_id: Some("fixture-session".into()),
+                    };
+                    std::thread::spawn(move || {
+                        work.run(|boundary| {
+                            if boundary == WarningBoundary::Discovery {
+                                started_tx.send(()).unwrap();
+                            }
+                        })
+                    });
+                    Response::success("fixture-bind", json!({}))
+                }
+            }),
+        );
+        let finished = executor.submit_maintenance_async(
+            maintenance_id,
+            Lane::MaintenanceCommit,
+            "fixture-maintenance".into(),
+            Box::new(|_| Response::success("fixture-maintenance", json!({}))),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), bind)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), finished)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        let remaining = || Duration::from_secs(5).saturating_sub(start.elapsed());
+        started_rx.recv_timeout(remaining()).unwrap();
+        let (_, frame) = rx.recv_timeout(remaining()).unwrap();
+        assert_eq!(frame.frame_type, "configure_warnings");
+        let inflight = &state.snapshot().inflight_by_root[&root_b];
+        assert!(
+            inflight.contains("pyright-langserver") && inflight.contains("texlab"),
+            "unexpected flight for the new bind: {inflight:?}"
+        );
+        let missing = |binary: &str| {
+            frame
+                .warnings
+                .iter()
+                .any(|w| w["kind"] == "lsp_binary_missing" && w["binary"] == binary)
+        };
+        assert!(
+            !missing("texlab"),
+            "an unrelated settings edit should not settle the Texlab flight: {:?}",
+            frame.warnings
+        );
+        assert!(
+            !missing("pyright-langserver"),
+            "this bind validated a relevant busy cache"
+        );
+        drop(stalled);
+    }
 
     #[test]
     fn watcher_spawn_failure_leaves_runtime_uninstalled() {
@@ -5180,8 +5354,7 @@ mod tests {
 
     use super::{
         external_ignore_watch_paths, handle_configure, install_project_watcher_with,
-        only_lsp_process_state_changed, parse_lsp_paths_extra, project_root_is_too_broad,
-        should_clear_failed_spawns, slow_configure_prefix_line, validate_storage_dir,
+        project_root_is_too_broad, slow_configure_prefix_line, validate_storage_dir,
         ConfigureMaintenanceStage, WATCHER_GENERATION,
     };
     use crate::cache_freshness::{self, VerifyArtifact, WarmVerifyPlan};
@@ -9200,16 +9373,6 @@ mod tests {
         std::os::windows::fs::symlink_dir(src, dst).unwrap();
     }
 
-    #[cfg(unix)]
-    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::unix::fs::symlink(src, dst).unwrap();
-    }
-
-    #[cfg(windows)]
-    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::windows::fs::symlink_file(src, dst).unwrap();
-    }
-
     #[test]
     fn validate_storage_dir_requires_absolute_paths() {
         assert!(validate_storage_dir("relative/cache").is_err());
@@ -9243,76 +9406,6 @@ mod tests {
         path.push("..");
         path.push("cache");
         assert!(validate_storage_dir(path.to_str().unwrap()).is_ok());
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_existing_directory_after_canonicalize() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("cache").join("node_modules").join(".bin");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let paths = parse_lsp_paths_extra(&json!([dir])).unwrap();
-
-        assert_eq!(paths, vec![std::fs::canonicalize(&dir).unwrap()]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_nonexistent_directory_for_later_install() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("pending").join("node_modules").join(".bin");
-
-        let paths = parse_lsp_paths_extra(&json!([missing])).unwrap();
-
-        assert_eq!(paths, vec![missing]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_existing_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("not-a-dir");
-        std::fs::write(&file, "not a directory").unwrap();
-
-        let error = parse_lsp_paths_extra(&json!([file])).unwrap_err();
-
-        assert!(error.contains("must resolve to a directory"));
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_parent_traversal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let traversing = tmp.path().join("project").join("..").join("outside");
-
-        let error = parse_lsp_paths_extra(&json!([traversing])).unwrap_err();
-
-        assert!(error.contains("must not contain '..' traversal"));
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_symlink_to_directory_as_target() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target-dir");
-        let link = tmp.path().join("linked-dir");
-        std::fs::create_dir_all(&target).unwrap();
-        create_dir_symlink(&target, &link);
-
-        let paths = parse_lsp_paths_extra(&json!([link])).unwrap();
-
-        assert_eq!(paths, vec![std::fs::canonicalize(&target).unwrap()]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_symlink_to_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target-file");
-        let link = tmp.path().join("linked-file");
-        std::fs::write(&target, "not a directory").unwrap();
-        create_file_symlink(&target, &link);
-
-        let error = parse_lsp_paths_extra(&json!([link])).unwrap_err();
-
-        assert!(error.contains("must resolve to a directory"));
     }
 
     #[test]
@@ -9844,107 +9937,24 @@ mod tests {
     }
 
     #[test]
-    fn lsp_paths_extra_change_clears_failed_spawns_for_retry() {
-        let previous = Config::default();
-        let mut next = previous.clone();
-        next.lsp_paths_extra.push(PathBuf::from("/cache/lsp/.bin"));
-
-        assert!(should_clear_failed_spawns(&previous, &next, true));
-        assert!(!should_clear_failed_spawns(&previous, &previous, true));
-    }
-
-    #[test]
-    fn only_plugin_lsp_process_state_is_fast_path_eligible() {
+    fn configure_equivalence_includes_user_installer_settings() {
         let previous = Config::default();
         for mutate in [
-            |config: &mut Config| config.lsp_paths_extra.push(PathBuf::from("/cache/lsp")),
+            |config: &mut Config| config.lsp_auto_install = false,
+            |config: &mut Config| config.lsp_grace_days += 1,
             |config: &mut Config| {
-                config
-                    .lsp_auto_install_binaries
-                    .insert("test-lsp".to_string());
+                config.lsp_versions.insert("pyright".into(), "1.2.3".into());
             },
             |config: &mut Config| {
-                config.lsp_inflight_installs.insert("test-lsp".to_string());
+                config.lsp_install_disabled.insert("pyright".into());
             },
         ] {
             let mut next = previous.clone();
             mutate(&mut next);
-            assert!(only_lsp_process_state_changed(&previous, &next));
+            assert!(!super::configs_equal_including_runtime_only_fields(
+                &previous, &next
+            ));
         }
-
-        let mut semantic = previous.clone();
-        semantic.semantic.max_files += 1;
-        semantic.lsp_paths_extra.push(PathBuf::from("/cache/lsp"));
-        assert!(!only_lsp_process_state_changed(&previous, &semantic));
-
-        let mut sandbox = previous.clone();
-        sandbox.sandbox.profile.head = crate::config::SandboxMode::Strict;
-        sandbox.lsp_paths_extra.push(PathBuf::from("/cache/lsp"));
-        assert!(!only_lsp_process_state_changed(&previous, &sandbox));
-
-        let mut previous_with_disabled = previous;
-        previous_with_disabled.disabled_lsp = ["pyright", "typescript"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let mut paths_with_disabled = previous_with_disabled.clone();
-        paths_with_disabled
-            .lsp_paths_extra
-            .push(PathBuf::from("/cache/lsp"));
-        assert!(only_lsp_process_state_changed(
-            &previous_with_disabled,
-            &paths_with_disabled
-        ));
-    }
-
-    #[test]
-    fn lsp_paths_only_reconfigure_makes_new_binary_lazy_start_discoverable() {
-        let _env_guard = configure_env_lock();
-        let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let root = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let lsp_bin = tempfile::tempdir().unwrap();
-        let binary_name = "aft-test-configure-pushed-lsp";
-        let source = root.path().join("sample.pushedpath");
-        std::fs::write(&source, "test\n").unwrap();
-        std::fs::write(root.path().join("custom-root.json"), "{}\n").unwrap();
-        init_git_fixture(root.path());
-        let ctx = test_context();
-        let base_params = json!({
-            "project_root": root.path(),
-            "harness": "opencode",
-            "storage_dir": storage.path(),
-            "config": [user_tier(json!({
-                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-                "lsp": {"servers": {"pushed-path": {
-                    "extensions": ["pushedpath"],
-                    "binary": binary_name,
-                    "args": [],
-                    "root_markers": ["custom-root.json"],
-                    "disabled": false
-                }}}
-            }))]
-        });
-        let initial = configure_request_with_session(base_params.clone(), "session-a");
-        assert!(handle_configure_for_test(&initial, &ctx).success);
-        super::drain_deferred_configure_maintenance(&ctx);
-        assert!(!ctx
-            .lsp()
-            .navigation_requires_deferred_execution(&source, ctx.config().as_ref()));
-
-        let binary = lsp_bin.path().join(binary_name);
-        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
-        let generation = ctx.configure_generation();
-        let mut lsp_params = base_params;
-        lsp_params["lsp_paths_extra"] = json!([lsp_bin.path()]);
-        let update = configure_request_with_session(lsp_params, "session-a");
-        assert!(handle_configure_for_test(&update, &ctx).success);
-
-        assert_eq!(ctx.configure_generation(), generation);
-        assert!(ctx
-            .lsp()
-            .navigation_requires_deferred_execution(&source, ctx.config().as_ref()));
     }
 
     #[test]
