@@ -129,3 +129,69 @@ pub(super) fn reclaim(family: &Family, layout: &Layout, states: &BTreeSet<(Check
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkout::{PathKind, PathRecord};
+    use crate::family::Publication;
+    use crate::ids::FamilyId;
+
+    #[test]
+    fn inspect_facts_follow_the_checkout_reclamation_horizon_and_tolerate_damage() {
+        let temp = tempfile::tempdir().unwrap();
+        let family =
+            Family::open(temp.path(), FamilyId::from_digest(Digest128::of(b"family"))).unwrap();
+        let checkout = CheckoutId::from_digest(Digest128::of(b"a"));
+        let content = ContentKey::of(b"source bytes");
+        let variant = Digest128::of(b"facts version and parser mode");
+        let facts = family.inspect_facts();
+        let payload = b"source facts";
+        facts.put(content, variant, payload).unwrap();
+        assert_eq!(
+            facts.get(content, variant).as_deref(),
+            Some(payload.as_slice())
+        );
+        fs::write(facts.path(content, variant), b"corrupt inspect fact").unwrap();
+        assert_eq!(facts.get(content, variant), None);
+        facts.put(content, variant, payload).unwrap();
+
+        let state = CheckoutState::new(
+            Vec::new(),
+            Digest128::of(b""),
+            vec![PathRecord {
+                path: b"src/file.ts".to_vec(),
+                content,
+                kind: PathKind::Text,
+                mode: 0,
+                link: Vec::new(),
+                stat: Default::default(),
+                language: "typescript".into(),
+            }],
+        )
+        .unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        let state_ref = writer.write_checkout_state(checkout, &state).unwrap();
+        writer
+            .publish(&Publication {
+                states: vec![state_ref],
+                ..Default::default()
+            })
+            .unwrap();
+        let reader = family.snapshot().unwrap();
+        writer
+            .publish(&Publication {
+                retire_checkouts: vec![checkout],
+                ..Default::default()
+            })
+            .unwrap();
+        writer.reclaim().unwrap();
+        assert_eq!(
+            facts.get(content, variant).as_deref(),
+            Some(payload.as_slice())
+        );
+        drop(reader);
+        writer.reclaim().unwrap();
+        assert_eq!(facts.get(content, variant), None);
+    }
+}

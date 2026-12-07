@@ -330,7 +330,7 @@ impl InspectManager {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn tier2_run_with_reuse_job(
+    pub(in crate::inspect::manager) fn tier2_run_with_reuse_job(
         &self,
         job: &InspectJob,
         cache: &InspectCache,

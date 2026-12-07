@@ -310,7 +310,7 @@ fn scan_file(job: &InspectJob, path: &Path) -> Result<Option<FileScan>, String> 
     let freshness = if parsed_hash == freshness.content_hash {
         freshness
     } else {
-        FileFreshness {
+        crate::cache_freshness::FileFreshness {
             mtime: std::time::UNIX_EPOCH,
             size: source.len() as u64,
             content_hash: parsed_hash,

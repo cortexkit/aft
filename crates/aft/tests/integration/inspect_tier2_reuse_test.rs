@@ -892,7 +892,7 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
         b_checkout.checkout().family_dir()
     );
     let cold_mgr = InspectManager::new();
-    let cold_checkout = bind(&cold_mgr, &b, &root.join("cold-storage"));
+    let _cold_checkout = bind(&cold_mgr, &b, &root.join("cold-storage"));
     for category in categories {
         let (reused, _) =
             run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
@@ -905,6 +905,9 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
             run_reuse_category(&cold_mgr, snapshot(&b, &root.join("cold-before")), category);
         assert_eq!(cold.scanned_files.len(), 2, "cold B {category}");
         assert_eq!(reused.aggregate, cold.aggregate, "sibling B {category}");
+        if category == InspectCategory::UnusedExports {
+            assert!(reused.aggregate.to_string().contains("calculate"));
+        }
     }
 
     let edited = write_file(
@@ -912,7 +915,9 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
         "src/first.ts",
         "export function newer() { return 'edited'; }\n",
     );
-    cold_checkout.note_paths(std::slice::from_ref(&edited));
+    b_checkout.note_paths(std::slice::from_ref(&edited));
+    let edited_cold_mgr = InspectManager::new();
+    let _edited_cold_checkout = bind(&edited_cold_mgr, &b, &root.join("cold-edited-storage"));
     for category in categories {
         let (reused, _) =
             run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
@@ -921,8 +926,11 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
             [edited.clone()],
             "edited sibling B {category}"
         );
-        let (cold, _) =
-            run_reuse_category(&cold_mgr, snapshot(&b, &root.join("cold-after")), category);
+        let (cold, _) = run_reuse_category(
+            &edited_cold_mgr,
+            snapshot(&b, &root.join("cold-after")),
+            category,
+        );
         assert_eq!(
             reused.aggregate, cold.aggregate,
             "edited sibling B {category}"
@@ -931,7 +939,23 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
             !reused.aggregate.to_string().contains("calculate"),
             "stale finding for {category}"
         );
+        if category == InspectCategory::UnusedExports {
+            assert!(reused.aggregate.to_string().contains("newer"));
+        }
     }
+
+    let old_name = b.join("src/second.ts");
+    let new_name = b.join("src/renamed.ts");
+    fs::rename(&old_name, &new_name).unwrap();
+    b_checkout.note_paths(&[old_name, new_name]);
+    let (renamed, _) = run_reuse_category(
+        &b_mgr,
+        snapshot(&b, &root.join("inspect-b")),
+        InspectCategory::UnusedExports,
+    );
+    assert!(renamed.scanned_files.is_empty());
+    assert!(renamed.aggregate.to_string().contains("src/renamed.ts"));
+    assert!(!renamed.aggregate.to_string().contains("src/second.ts"));
 }
 
 #[test]

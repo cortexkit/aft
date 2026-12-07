@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::{expected_facts_version, TIER2_CONTRIBUTION_CACHE_VERSION};
-use crate::inspect::job::{FileContribution, InspectCategory, InspectJob};
-use crate::inspect::scanners::source_text;
+use crate::inspect::job::{
+    dead_code_skipped_language, FileContribution, InspectCategory, InspectJob,
+};
+use crate::inspect::scanners::{complexity, source_text};
 use crate::parser::{detect_language, LangId};
 
 // Bump when the family payload or its rebinding rules change independently
@@ -36,7 +38,12 @@ pub(super) fn reuse(
 }
 
 fn load(store: &InspectFacts, job: &InspectJob, file: &Path) -> Option<FileContribution> {
-    if !std::fs::symlink_metadata(file).ok()?.is_file() {
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    let limit = match job.category {
+        InspectCategory::Duplicates | InspectCategory::Complexity => source_text::MAX_SOURCE_BYTES,
+        _ => source_text::MAX_GRAPH_SOURCE_BYTES,
+    };
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
     let relative = relative_file(job, file)?;
@@ -179,7 +186,12 @@ fn variant(job: &InspectJob, file: &Path) -> Option<Digest128> {
         lang,
         Some(LangId::JavaScript | LangId::TypeScript | LangId::Tsx)
     );
+    let dead_code_skip = (job.category == InspectCategory::DeadCode && !js)
+        .then(|| dead_code_skipped_language(file))
+        .flatten();
     if (job.category == InspectCategory::Cycles && !js)
+        || (job.category == InspectCategory::DeadCode && !js && dead_code_skip.is_none())
+        || (job.category == InspectCategory::Complexity && !complexity::analyzable(file))
         || (graph && js && source_text::graph_source_excluded(&job.project_root, file))
     {
         return None;
@@ -190,7 +202,7 @@ fn variant(job: &InspectJob, file: &Path) -> Option<Digest128> {
     // rollup, not to the facts. Parser mode and path classification are the
     // only non-content inputs to the portable payloads.
     let inputs = format!(
-        "{FAMILY_FACTS_VERSION}:{TIER2_CONTRIBUTION_CACHE_VERSION}:{}:{}:{lang:?}:{parse_mode:?}:{generated}:{:?}",
+        "{FAMILY_FACTS_VERSION}:{TIER2_CONTRIBUTION_CACHE_VERSION}:{}:{}:{lang:?}:{dead_code_skip:?}:{parse_mode:?}:{generated}:{:?}",
         job.category, expected_facts_version(job.category), file.extension(),
     );
     Some(Digest128::of(inputs.as_bytes()))
