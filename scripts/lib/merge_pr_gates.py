@@ -1,0 +1,267 @@
+"""Read merge policy from GitHub and check the pinned PR against it."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import quote
+
+
+DEFAULTS = {
+    "base": "main",
+    "review_bots": ["greptile-apps"],
+    "review_wait_seconds": 1200,
+    "review_absent_grace_seconds": 180,
+    "settle_minutes": 5,
+    "findings_check": "",
+    "required_workflows": ["Tests"],
+    "refuse_closing_keywords": True,
+    "ci_gate": "head",
+    "check_branch_prefix": "train/check-pr-",
+    "merge_method": "merge",
+}
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
+OID = re.compile(r"[a-f0-9]{40}")
+HTTP_404 = re.compile(r"\bHTTP\s+404\b|\b404\s+Not Found\b")
+CLOSING_KEYWORD = re.compile(
+    r"\b(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolv(?:e|es|ed))(?:\s*:\s*|\s+)"
+    r"(?:https?://github\.com/[\w.-]+/[\w.-]+/issues/|(?:[\w.-]+/[\w.-]+)?#)\d+\b",
+    re.IGNORECASE,
+)
+
+
+def gh(*args):
+    result = subprocess.run([os.environ["OPERATOR_GH"], *args], text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"GitHub request failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def api(endpoint, *args):
+    return json.loads(gh("api", endpoint, *args))
+
+
+def pages(endpoint):
+    data = api(endpoint, "--paginate", "--slurp")
+    if not isinstance(data, list) or not data or any(not isinstance(page, list) for page in data):
+        raise ValueError("malformed paginated GitHub response")
+    return [item for page in data for item in page]
+
+
+def single_line(value):
+    return isinstance(value, str) and value == value.strip() and not any(ord(c) < 32 for c in value)
+
+
+def validate_config(data):
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object in .github/merge-pr.json")
+    if data.keys() - DEFAULTS.keys():
+        raise ValueError(f"unknown .github/merge-pr.json field(s): {', '.join(sorted(data.keys() - DEFAULTS.keys()))}")
+    config = {**DEFAULTS, **data}
+    for key in ("review_wait_seconds", "review_absent_grace_seconds", "settle_minutes"):
+        if type(config[key]) is not int or not 0 <= config[key] <= 2147483647:
+            raise ValueError(f"{key} must be a nonnegative integer (at most 2147483647)")
+    for key in ("base", "check_branch_prefix"):
+        name = config[key]
+        ref = f"refs/heads/{name}" + ("1" if key == "check_branch_prefix" else "")
+        if (not single_line(name) or not name or name.startswith("-")
+                or subprocess.run(["git", "check-ref-format", ref]).returncode):
+            raise ValueError(f"{key} must name a valid branch or branch prefix")
+    for key in ("review_bots", "required_workflows"):
+        values = config[key]
+        if (not isinstance(values, list) or key == "required_workflows" and not values
+                or any(not single_line(v) or not v for v in values) or len(set(values)) != len(values)):
+            raise ValueError(f"{key} must list distinct nonempty names")
+    if any(not LOGIN.fullmatch(bot) for bot in config["review_bots"]):
+        raise ValueError("review_bots must contain GitHub logins")
+    if not single_line(config["findings_check"]):
+        raise ValueError("findings_check must be a check name or the empty string")
+    if type(config["refuse_closing_keywords"]) is not bool:
+        raise ValueError("refuse_closing_keywords must be a boolean")
+    if config["ci_gate"] not in ("head", "merged-tree"):
+        raise ValueError("ci_gate must be 'head' or 'merged-tree'")
+    if config["merge_method"] not in ("merge", "squash"):
+        raise ValueError("merge_method must be 'merge' or 'squash'")
+    if config["ci_gate"] == "merged-tree" and config["merge_method"] == "squash":
+        raise ValueError("merged-tree CI cannot be combined with merge_method 'squash'")
+    return config
+
+
+def print_config(repo):
+    # The repository sets its default branch. The PR author can select a target,
+    # so using the PR's target to look up policy would let them pick the rules.
+    default_branch = api(f"repos/{repo}")["default_branch"]
+    if not isinstance(default_branch, str) or not default_branch:
+        raise ValueError(f"could not identify the default branch of {repo}")
+    try:
+        raw = gh("api", f"repos/{repo}/contents/.github/merge-pr.json", "--method", "GET",
+                 "-f", f"ref=refs/heads/{default_branch}", "-H", "Accept: application/vnd.github.raw+json")
+    except ValueError as error:
+        if not HTTP_404.search(str(error)):
+            raise
+        raw = "{}"
+    config = validate_config(json.loads(raw))
+    for key, value in config.items():
+        if key == "review_bots":
+            value = " ".join(value)
+        elif isinstance(value, (list, bool)):
+            value = json.dumps(value, ensure_ascii=True)
+        print(value)
+
+
+def pull(repo, pr, head):
+    result = api(f"repos/{repo}/pulls/{pr}")
+    if result["head"]["sha"] != head:
+        raise ValueError(f"PR head changed since {head} was pinned for admission; not overridable")
+    return result
+
+
+def check_github_changes(repo, pr, head, ack):
+    info = pull(repo, pr, head)
+    count = info["changed_files"]
+    if type(count) is not int or not 0 <= count <= 3000:
+        raise ValueError(f"could not verify all changed files for PR #{pr}")
+    files = pages(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+    if len(files) != count or len({file["filename"] for file in files}) != count:
+        raise ValueError(f"incomplete changed-file listing for PR #{pr}")
+    # A move out of .github is as significant as a move into it: both can
+    # remove or alter the controls that are supposed to govern the merge.
+    if not any(path.startswith(".github/") for file in files
+               for path in (file["filename"], file.get("previous_filename", ""))):
+        return
+    source = info["head"]["repo"]
+    login = info["user"]["login"]
+    if source and source["full_name"].casefold() == repo.casefold():
+        if not LOGIN.fullmatch(login):
+            raise ValueError(f"could not identify the author of PR #{pr}")
+        try:
+            permission = api(f"repos/{repo}/collaborators/{quote(login, safe='')}/permission")["permission"]
+        except ValueError as error:
+            if not HTTP_404.search(str(error)):
+                raise
+            permission = "none"
+        if permission in ("write", "maintain", "admin"):
+            return
+    if not re.fullmatch(r"\s*[^:\s][^:\n]*:\s*\S[^\n]*", ack):
+        raise ValueError(f'outside PR #{pr} changes .github/; use --ack-github-changes "<name>: reason" after review')
+    print(f"merge-pr: ACK - .github/ changes on outside PR #{pr} reviewed by {ack}")
+
+
+def check_message(value, where):
+    if not isinstance(value, str):
+        raise ValueError(f"could not verify {where} for closing keywords")
+    match = CLOSING_KEYWORD.search(value)
+    if match:
+        raise ValueError(f"closing keyword in {where}: {match.group()!r}")
+
+
+def check_pr_messages(repo, pr, head, ci_gate, merge_method):
+    info = pull(repo, pr, head)
+    title = info["title"]
+    body = info["body"] if info["body"] is not None else ""
+    check_message(title, f"PR #{pr} title")
+    check_message(body, f"PR #{pr} description")
+    if ci_gate == "head":
+        # GitHub can derive the merge/squash message from the title, description
+        # or commits. Check the combined form as well as each source on its own.
+        check_message(f"{title}\n\n{body}", f"PR #{pr} merge message")
+        label = info["head"].get("label")
+        if label and merge_method == "merge":
+            # A regular merge can prefix its message with the source branch.
+            # Check that prefix together with the text GitHub can place after it.
+            source = label.replace(":", "/", 1)
+            subject = f"Merge pull request #{pr} from {source}"
+            for text in (title, body):
+                check_message(f"{subject}\n\n{text}", f"PR #{pr} merge message")
+    commits = pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")
+    if (len(commits) != info["commits"] or not commits or commits[-1]["sha"] != head
+            or len({commit["sha"] for commit in commits}) != len(commits)):
+        raise ValueError(f"could not verify all commit messages for PR #{pr}")
+    for commit in commits:
+        check_message(commit["commit"]["message"], f"commit {commit['sha']} on PR #{pr}")
+
+
+def findings_check(repo, pr, head, name, already_reran, timeout, poll):
+    endpoint = f"repos/{repo}/commits/{head}/check-runs?per_page=100"
+    matches = [check for page in api(endpoint, "--paginate", "--slurp") for check in page["check_runs"]
+               if check["name"] == name and check["head_sha"] == head
+               and check["app"]["slug"] == "github-actions"]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous '{name}' check on PR #{pr} at {head}")
+    if not matches:
+        return 0
+    check = matches[0]
+    if check["status"] != "completed":
+        return 8  # Pending, not a result the admission gates can rely on.
+    if check["conclusion"] in ("success", "neutral", "skipped"):
+        return 0
+    if already_reran == "1":
+        raise ValueError(f"'{name}' check on PR #{pr} is still red after the rerun")
+
+    # Match the check suite, not a workflow with a similar name. A single head
+    # can be shared by multiple PRs, and a pull_request_target run can have a
+    # base SHA even though its check is reported on the PR head.
+    suite = check["check_suite"]["id"]
+    if type(suite) is not int or suite <= 0:
+        raise ValueError(f"could not identify the check suite for '{name}' on PR #{pr}")
+    runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",
+                                "--paginate", "--slurp") for run in page["workflow_runs"]
+            if run["check_suite_id"] == suite]
+    if len(runs) != 1:
+        ids = ", ".join(str(run["id"]) for run in runs) or "none"
+        raise ValueError(f"could not identify one '{name}' run in check suite {suite} (run IDs: {ids})")
+    run = runs[0]
+    run_id = run["id"]
+    if (type(run_id) is not int or run_id <= 0 or run["event"] not in ("pull_request", "pull_request_target")
+            or not any(link.get("number") == int(pr)
+                       and (link.get("head") or {}).get("sha") == head
+                       for link in run.get("pull_requests") or [])):
+        raise ValueError(f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
+    pull(repo, pr, head)
+    run_url = f"repos/{repo}/actions/runs/{run_id}"
+    attempt = run["run_attempt"]
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError(f"could not identify the attempt of '{name}' run {run_id}")
+    # Resolving a thread does not schedule another Actions run. Request one
+    # attempt and wait for that attempt, not the old completed red result.
+    gh("api", f"{run_url}/rerun", "--method", "POST")
+    print(f"merge-pr: reran '{name}' run {run_id} for PR #{pr}; waiting", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        pull(repo, pr, head)
+        current = api(run_url)
+        if current["id"] != run_id or current["check_suite_id"] != suite:
+            raise ValueError(f"could not verify rerun of '{name}' run {run_id}")
+        if current["run_attempt"] > attempt and current["status"] == "completed":
+            if current["conclusion"] != "success":
+                raise ValueError(f"'{name}' run {run_id} rerun concluded {current['conclusion']!r}")
+            return 10  # Ask the shell to start admission over, including the thread read.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"timed out waiting for '{name}' run {run_id} on PR #{pr}")
+        time.sleep(min(float(poll), remaining))
+
+
+def main(args):
+    command, *params = args
+    try:
+        if command == "config":
+            print_config(*params)
+        elif command == "github-changes":
+            check_github_changes(*params)
+        elif command == "closing-keywords":
+            check_pr_messages(*params)
+        elif command == "findings":
+            return findings_check(*params)
+        else:
+            raise ValueError(f"unknown merge gate: {command}")
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        print(f"merge-pr: REFUSED - {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
