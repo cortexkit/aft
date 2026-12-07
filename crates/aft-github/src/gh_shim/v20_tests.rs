@@ -1,4 +1,4 @@
-use super::*;
+use super::{wire_tests::READ_DISPATCH_FAILURE_CASES, *};
 
 fn args(raw: &[&str]) -> Vec<OsString> {
     raw.iter().map(OsString::from).collect()
@@ -975,14 +975,16 @@ struct ActionsLogRetry {
     elapsed: Duration,
 }
 
-fn actions_log_retry_replies() -> [(&'static [u8], &'static str); 3] {
-    // Keep the legacy nested and missing-transmission replies exercised while
-    // deployed Plexus versions still use them. The bulk vectors cover current replies.
-    [
-        (br#"{"error":{"code":"read_dispatch_failed","outcome":{"transmission":"unknown","code":null,"message":"connection dropped"}}}"#, "read_dispatch_failed: connection dropped"),
-        (br#"{"error":{"code":"read_dispatch_failed","transmission":"unknown","outcome":{"transmission":"unknown","code":null,"message":"connection dropped"}}}"#, "read_dispatch_failed: connection dropped"),
-        (br#"{"error":{"code":"read_response_invalid","message":"invalid response body"}}"#, "read_response_invalid: invalid response body"),
-    ]
+fn actions_log_retry_replies() -> impl Iterator<Item = (&'static [u8], &'static str)> {
+    READ_DISPATCH_FAILURE_CASES
+        .iter()
+        .filter(|&&(_, _, status, _)| status == 1)
+        .map(|&(_, bytes, _, message)| (bytes, message))
+        .chain([(
+            br#"{"error":{"code":"read_response_invalid","message":"invalid response body"}}"#
+                .as_slice(),
+            "read_response_invalid: invalid response body",
+        )])
 }
 
 fn actions_log_retry_case(
@@ -1049,6 +1051,21 @@ fn actions_log_retry_case(
     );
     trace.elapsed = clock.get().duration_since(started);
     trace
+}
+
+#[test]
+fn actions_log_final_read_dispatch_failures_do_not_retry() {
+    for &(case, bytes, status, message) in READ_DISPATCH_FAILURE_CASES {
+        if status != REFUSAL_EXIT_STATUS {
+            continue;
+        }
+        let trace = actions_log_retry_case(&[bytes; 3], Duration::from_secs(1), Duration::ZERO);
+        assert_eq!(trace.attempts.len(), 1, "{case}");
+        assert!(trace.sleeps.is_empty(), "{case}");
+        let error = trace.result.unwrap_err();
+        assert_eq!(error.status(), status, "{case}");
+        assert_eq!(error.message("bot"), message, "{case}");
+    }
 }
 
 #[test]

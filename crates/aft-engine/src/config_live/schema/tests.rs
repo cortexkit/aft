@@ -405,22 +405,25 @@ fn config_settings_preserves_existing_descriptions_word_for_word() {
 
 #[test]
 fn config_settings_subconscious_defaults_match_ungated_resolution() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let context = ValidationContext::default();
     let effective = schema.review_tuple(&[], &context).unwrap().effective;
     assert!(effective.get("memory").is_none());
     assert!(effective.pointer("/shell/env_provider").is_none());
     assert!(effective.pointer("/semantic/model").is_none());
+    assert_eq!(effective["semantic"]["backend"], "synapse");
+    assert_eq!(effective["search"]["rerank"]["backend"], "synapse");
     assert!(effective.get("harnesses").is_none());
     assert_eq!(
         effective["storage"]["cache_dir"],
         json!({"kind": "default"})
     );
     let tier = user_fixture(effective);
-    let resolved = crate::config_resolve::resolve_config(&[tier]);
+    let resolved = resolve_config_for_mode(&[tier], None, ConfigMode::Subc(None));
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
-    assert_eq!(resolved.config.semantic.model, "all-MiniLM-L6-v2");
-    let empty = crate::config_resolve::resolve_config(&[]);
+    assert!(resolved.config.semantic.model.is_empty());
+    let empty = resolve_config_for_mode(&[], None, ConfigMode::Subc(None));
     assert_eq!(json!(resolved.config), json!(empty.config));
 }
 
@@ -614,6 +617,7 @@ fn config_settings_accepts_mac_user_shape_with_env_only_bash_override() {
 
 #[test]
 fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let provider = &schema.normalized()["properties"]["shell"]["properties"]["env_provider"];
     assert_eq!(provider["type"], "object");
@@ -630,8 +634,9 @@ fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
         .unwrap()
         .effective;
     assert!(effective.pointer("/shell/env_provider").is_none());
-    let reviewed = crate::config_resolve::resolve_config(&[user_fixture(effective)]);
-    let ungated = crate::config_resolve::resolve_config(&[user_fixture(blank)]);
+    let reviewed =
+        resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
+    let ungated = resolve_config_for_mode(&[user_fixture(blank)], None, ConfigMode::Subc(None));
     assert!(reviewed.errors.is_empty());
     assert!(ungated.errors.is_empty());
     assert!(reviewed.config.shell.env_provider.is_none());

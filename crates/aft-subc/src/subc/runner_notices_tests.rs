@@ -80,7 +80,6 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
         format!(concat!(
             "FormatContext {{ agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
             "callgraph_include_unresolved: false, zoom_target_label: None, ast_dry_run: false, ",
-            "import_op: None, import_remove_name: None, import_file_arg: None, import_module_arg: None, ",
             "move_file_arg: None, move_dest_arg: None, safety_op: None, safety_file_arg: None, ",
             "safety_name_arg: None, bash_output_mode: None, worker_session: false, bash_watch_available: None, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",

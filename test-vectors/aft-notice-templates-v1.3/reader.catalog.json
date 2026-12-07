@@ -1,6 +1,6 @@
 {
-  "generation": "66ad643d196317d1ede5e01d383452248f6a51c9e41e96a78728a345710922b5",
-  "catalog_digest": "66ad643d196317d1ede5e01d383452248f6a51c9e41e96a78728a345710922b5",
+  "generation": "ca4ba19e7c531390319f2c74949bd26e4c573bc5a8dabfe7f1dc86eb57e8c2be",
+  "catalog_digest": "ca4ba19e7c531390319f2c74949bd26e4c573bc5a8dabfe7f1dc86eb57e8c2be",
   "tools": [
     {
       "read_only": true,
@@ -115,7 +115,7 @@
       ],
       "result_format": "tool-result/v1",
       "capabilities": [
-        "code.search/v1"
+        "code.files/v1"
       ],
       "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {

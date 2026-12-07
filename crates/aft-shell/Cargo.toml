@@ -42,7 +42,7 @@ cortexkit-worktree-include = "=0.1.0"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
-cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-tool-provider = "=0.15.27"
 crossbeam-channel = "0.5"
 filetime = { version = "0.2.29", optional = true }
 getrandom = "0.3"
@@ -100,7 +100,7 @@ futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.70.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.70.0", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.70.0", features = ["test-support"] }
-cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"
