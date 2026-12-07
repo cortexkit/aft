@@ -140,3 +140,42 @@ impl SemanticEmbeddingModel {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synapse_embed::pause_test_support::{
+        START, models_list_default_sample, with_fake_synapse_catalog,
+    };
+
+    #[test]
+    fn synapse_default_model_resolves_auto_query_instruction() {
+        for (sample, name, expected) in [
+            (
+                "both-tasks-marked",
+                "qwen3-embedding-0.6b-metal",
+                Some(crate::config::QWEN3_EMBEDDING_MODEL_CARD_RETRIEVAL_TASK),
+            ),
+            ("one-pair-installed", "gte-modernbert-base-metal", None),
+        ] {
+            let instruction = |configured_name: &str| {
+                with_fake_synapse_catalog(
+                    models_list_default_sample(sample),
+                    Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                    START,
+                    |_| unreachable!("discovery does not embed"),
+                    |mut config, _| {
+                        config.model = configured_name.into();
+                        config.query_instruction = "auto".into();
+                        let model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+                        assert_eq!(model.model, configured_name);
+                        model.query_instruction
+                    },
+                )
+            };
+            let explicit = instruction(name);
+            assert_eq!(explicit.as_deref(), expected, "explicit {name}");
+            assert_eq!(instruction(""), explicit, "default {name}");
+        }
+    }
+}
