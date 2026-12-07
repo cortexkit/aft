@@ -5134,6 +5134,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use tokio::io::AsyncReadExt;
 
+        aft_base::platform_tls::install_default_provider();
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = reqwest::Client::builder()
             .proxy(

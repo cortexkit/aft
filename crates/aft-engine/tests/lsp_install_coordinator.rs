@@ -367,6 +367,7 @@ mod unix {
         let (_project, root) = project("main.py");
         let folder = seed_npm(&paths, NPM, NPM_BIN, "1.0.0");
         let binary = "aft-test-managed-pyright";
+        fs::write(root.join("pyproject.toml"), "").unwrap();
         crate::executable_cache::write_executable(&folder.join(binary), b"#!/bin/sh\nexit 0\n")
             .unwrap();
         let coordinator =
@@ -403,7 +404,7 @@ mod unix {
                 binary: binary.into(),
                 extensions: vec!["py".into()],
                 args: Vec::new(),
-                root_markers: Vec::new(),
+                root_markers: vec!["pyproject.toml".into()],
                 env: Default::default(),
                 initialization_options: None,
                 disabled: false,
