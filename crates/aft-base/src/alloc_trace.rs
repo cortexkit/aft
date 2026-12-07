@@ -39,6 +39,10 @@ mod capture;
 mod report;
 mod ring;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod refresh_probe;
+
 pub use report::{drain_now, set_line_sink, start_logger};
 
 /// A single allocation at least this large is recorded with its backtrace.

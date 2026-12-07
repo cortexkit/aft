@@ -11,6 +11,11 @@ use super::{RerankBackend, RerankDoc, RerankError, RerankFingerprint};
 use crate::config::SemanticBackendConfig;
 use crate::synapse_embed::{SynapseEmbeddingError, SynapseRerankTransport};
 
+// Synapse budgets 8,192 gte-modernbert tokens per call, including three
+// special tokens per query/candidate pair.
+const MAX_CALL_TOKENS: usize = 8_192;
+const PAIR_SPECIAL_TOKENS: usize = 3;
+
 pub struct SynapseReranker {
     model: String,
     required_fingerprint: String,
@@ -160,6 +165,78 @@ fn transport_error(error: SynapseEmbeddingError) -> RerankError {
     }
 }
 
+fn estimated_tokens(bytes: usize) -> usize {
+    // Code runs about 2.5–3 bytes per token with Synapse's gte-modernbert
+    // tokenizer. Use the denser end (2.5) and round up.
+    (bytes * 2).div_ceil(5)
+}
+
+fn fits_token_budget(lengths: impl IntoIterator<Item = usize>, budget: usize) -> bool {
+    lengths
+        .into_iter()
+        .try_fold(budget, |left, bytes| {
+            left.checked_sub(estimated_tokens(bytes))
+        })
+        .is_some()
+}
+
+fn fit_candidates<'a>(query: &str, docs: &[RerankDoc<'a>]) -> Result<Vec<&'a str>, RerankError> {
+    let over_budget = || {
+        RerankError::Refused(format!(
+            "Synapse rerank query and candidate headers exceed {MAX_CALL_TOKENS} estimated tokens"
+        ))
+    };
+    let pair_overhead = estimated_tokens(query.len()) + PAIR_SPECIAL_TOKENS;
+    let candidate_budget = MAX_CALL_TOKENS
+        .checked_sub(pair_overhead.saturating_mul(docs.len()))
+        .ok_or_else(over_budget)?;
+    let texts = || docs.iter().map(|doc| doc.text);
+    if fits_token_budget(texts().map(str::len), candidate_budget) {
+        return Ok(texts().collect());
+    }
+
+    // Candidate text starts with path:line and name. The second newline
+    // introduces the body; text with no second newline is all header.
+    let header_ends = texts()
+        .map(|text| {
+            text.match_indices('\n')
+                .nth(1)
+                .map_or(text.len(), |(end, _)| end)
+        })
+        .collect::<Vec<_>>();
+    if !fits_token_budget(header_ends.iter().copied(), candidate_budget) {
+        // Refuse rather than send only a prefix and rank it against candidates
+        // that received no score.
+        return Err(over_budget());
+    }
+
+    let limited_lengths = |body_bytes: usize| {
+        texts()
+            .zip(&header_ends)
+            .map(move |(text, &header)| header + body_bytes.min(text.len() - header))
+    };
+    // Find the largest common body allowance that fits. Zero fits (headers
+    // only); the longest body does not (every candidate would be unchanged).
+    let mut low = 0;
+    let mut high = texts()
+        .zip(&header_ends)
+        .map(|(text, &header)| text.len() - header)
+        .max()
+        .unwrap_or(0);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits_token_budget(limited_lengths(mid), candidate_budget) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(texts()
+        .zip(limited_lengths(low))
+        .map(|(text, end)| &text[..text.floor_char_boundary(end)])
+        .collect())
+}
+
 fn score_via(
     model: &str,
     pin: &str,
@@ -184,8 +261,9 @@ fn score_via(
     if deadline_ms == 0 {
         return Err(RerankError::Timeout);
     }
+    let candidates = fit_candidates(query, docs)?;
     let response = call(
-        json!({"model":model, "query":query, "candidates":docs.iter().map(|doc| doc.text).collect::<Vec<_>>(), "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms}),
+        json!({"model":model, "query":query, "candidates":candidates, "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms}),
     )?;
     parse_response(&response, pin, docs.len())
 }
@@ -566,6 +644,114 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(scores, vec![-2.0, 3.0]);
     }
+
+    fn assert_wire_token_budget(query: &str, candidates: &[Value]) {
+        let tokens = |text: &str| (text.len() as f64 / 2.5).ceil() as usize;
+        let total: usize = candidates
+            .iter()
+            .map(|candidate| tokens(query) + tokens(candidate.as_str().unwrap()) + 3)
+            .sum();
+        assert!(total <= 8192, "wire request costs {total} estimated tokens");
+    }
+
+    #[test]
+    fn synapse_trims_twenty_candidates_at_utf8_boundaries() {
+        let query = "where is this helper";
+        let headers: Vec<_> = (0..20)
+            .map(|index| format!("src/mod{index:02}.rs:12\nload_value"))
+            .collect();
+        // The byte allowance ends one byte into the first é with these lengths.
+        let body_prefix = format!("\n{}// x", "let n=0;\n".repeat(107));
+        let texts: Vec<_> = headers
+            .iter()
+            .map(|header| format!("{header}{body_prefix}{}", "é".repeat(16)))
+            .collect();
+        let docs: Vec<_> = texts.iter().map(|text| RerankDoc { text }).collect();
+
+        let scores = score_via(
+            "reranker",
+            "fp",
+            100,
+            query,
+            &docs,
+            Instant::now() + Duration::from_secs(1),
+            |params| {
+                let candidates = params["candidates"].as_array().unwrap();
+                assert_eq!(candidates.len(), 20);
+                assert_wire_token_budget(query, candidates);
+                for (candidate, header) in candidates.iter().zip(headers) {
+                    assert_eq!(candidate, &format!("{header}{body_prefix}"));
+                }
+                Ok(json!({"fingerprint":"fp","scores":vec![2.0; 20]}))
+            },
+        )
+        .unwrap();
+        assert_eq!(scores, vec![2.0; 20]);
+    }
+
+    #[test]
+    fn synapse_sends_a_short_call_unchanged() {
+        let text = "src/lib.rs:3\nparse\nlet π = 3;";
+        score_via(
+            "reranker",
+            "fp",
+            100,
+            "where do we parse",
+            &[RerankDoc { text }],
+            Instant::now() + Duration::from_secs(1),
+            |params| {
+                assert_eq!(params["candidates"], json!([text]));
+                Ok(json!({"fingerprint":"fp","scores":[2.0]}))
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn synapse_budgets_the_long_query_once_per_candidate() {
+        let query = "why? ".repeat(200);
+        let text = "f.rs:1\nf\nlet i = 0;";
+        let docs: Vec<_> = (0..20).map(|_| RerankDoc { text }).collect();
+        score_via(
+            "reranker",
+            "fp",
+            100,
+            &query,
+            &docs,
+            Instant::now() + Duration::from_secs(1),
+            |params| {
+                assert_eq!(params["query"], query);
+                let candidates = params["candidates"].as_array().unwrap();
+                assert_eq!(candidates.len(), 20);
+                assert_wire_token_budget(&query, candidates);
+                assert!(candidates
+                    .iter()
+                    .all(|candidate| candidate == "f.rs:1\nf\nlet i "));
+                Ok(json!({"fingerprint":"fp","scores":vec![2.0; 20]}))
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn synapse_refuses_locally_when_the_query_and_headers_cannot_fit() {
+        let query = "why? ".repeat(202);
+        let docs: Vec<_> = (0..20).map(|_| RerankDoc { text: "f.rs:1\nf" }).collect();
+        let error = score_via(
+            "reranker",
+            "fp",
+            100,
+            &query,
+            &docs,
+            Instant::now() + Duration::from_secs(1),
+            |_| panic!("must not route when the query and headers do not fit"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, RerankError::Refused(message) if message.contains("query and candidate headers"))
+        );
+    }
+
     #[test]
     fn synapse_rejects_bulk_and_expired_requests_without_routing() {
         let docs: Vec<_> = (0..21).map(|_| RerankDoc { text: "a" }).collect();

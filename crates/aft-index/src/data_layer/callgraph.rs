@@ -802,6 +802,15 @@ impl Resolutions {
         slot.value.get_mut()?.as_mut().map(Arc::make_mut)
     }
 
+    /// Installs a method-call site result that has gone through the fragment
+    /// encoder. Later work can read it without retaining a decoded copy.
+    pub(super) fn set_encoded_sites(&mut self, path: &str, resolution: EncodedResolution) {
+        let slot = self.map.get_mut(path).expect("the encoder read this slot");
+        slot.source = ResolutionSource::Encoded(Arc::new(resolution));
+        slot.value.take();
+        self.changed.remove(path);
+    }
+
     /// Encodes every entry inserted or changed since the last call, reading
     /// each file's parse key from `record_key`, so that
     /// [`Self::release_decoded`] can let it go. Runs on the current rayon
@@ -2230,6 +2239,11 @@ pub(crate) fn resolve_checkout_into(
                         Ok((path, file))
                     })
                     .collect::<Result<Vec<_>, ManifestJoinError>>()?;
+                #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+                super::checkout::refresh_cost_measure::slice_measure::sink(|| {
+                    sink(&*inputs, files)
+                })?;
+                #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
                 sink(&*inputs, files)?;
             }
             inputs.parses.release_decoded();
@@ -2938,17 +2952,61 @@ impl MethodCallInputs {
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
     ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, ManifestJoinError> {
-        self.resolve_sites_checked(inputs, resolved, paths, None)
-            .map_err(UpdateError::unguarded)
+        self.resolve_sites_into(inputs, resolved, paths, None, &|_, _, sites, keys| {
+            Ok((sites, keys))
+        })
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|(path, (sites, keys))| (path, sites, keys))
+                .collect()
+        })
+        .map_err(UpdateError::unguarded)
     }
 
-    pub(super) fn resolve_sites_checked(
+    pub(super) fn resolve_sites_encoded(
+        &mut self,
+        inputs: &CheckoutInputs,
+        resolved: &Resolutions,
+        paths: &[&String],
+        guard: Option<&RefreshMemory>,
+    ) -> Result<Vec<(String, (EncodedResolution, BTreeSet<String>))>, UpdateError> {
+        self.resolve_sites_into(
+            inputs,
+            resolved,
+            paths,
+            guard,
+            &|path, key, sites, dependencies| {
+                let file = resolved.read(path).ok_or_else(|| {
+                    ManifestJoinError::Parse(format!(
+                        "stored resolution of {path} could not be read"
+                    ))
+                })?;
+                let bytes =
+                    super::fragment::encode_with_sites(&file, &sites, &dependencies, guard)?;
+                Ok((
+                    EncodedResolution {
+                        record_key: key.as_str().into(),
+                        bytes: bytes.into_boxed_slice(),
+                    },
+                    dependencies,
+                ))
+            },
+        )
+    }
+
+    /// Hands each resolved file to its consumer before resolving the next.
+    /// The refresh consumer keeps the fragment encoding, not the site's
+    /// decoded answers. A worker can then free an answer when its memo evicts it.
+    fn resolve_sites_into<T: Send>(
         &mut self,
         inputs: &CheckoutInputs,
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
         guard: Option<&RefreshMemory>,
-    ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, UpdateError> {
+        finish: &(dyn Fn(&str, &BlobKey, Vec<SiteResolution>, BTreeSet<String>) -> Result<T, UpdateError>
+              + Sync),
+    ) -> Result<Vec<(String, T)>, UpdateError> {
         // Most updates reach no method-call site; the source below lists
         // every parsed file, so skip it then.
         if paths.is_empty() {
@@ -2959,12 +3017,18 @@ impl MethodCallInputs {
         let results = if paths.len() <= SMALL_SITE_RUN {
             source.load_declarers(paths, guard)?;
             let resolver = Resolver::over(&source).with_csharp_projects(&projects);
-            resolve_chunk(inputs, &source, &resolver, paths, guard)
+            resolve_chunk(
+                &source,
+                &resolver,
+                paths,
+                guard,
+                DISPATCH_MEMO_BYTES,
+                finish,
+            )
         } else {
-            let chunk = paths
-                .len()
-                .div_ceil(rayon::current_num_threads() * 4)
-                .max(1);
+            let threads = rayon::current_num_threads();
+            let memo_bytes = DISPATCH_MEMO_BYTES / threads;
+            let chunk = paths.len().div_ceil(threads * 4).max(1);
             let carry = crate::alloc_trace::carry();
             paths
                 .par_chunks(chunk)
@@ -2973,7 +3037,7 @@ impl MethodCallInputs {
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
                     let resolver = Resolver::over(&source).with_csharp_projects(&projects);
-                    resolve_chunk(inputs, &source, &resolver, chunk, guard)
+                    resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
@@ -3066,6 +3130,10 @@ impl<'s> SiteSource<'s> {
     /// keeping either decoded: the inputs keep only what pass 4 reads, and
     /// a site calling a common method name reads every file declaring it.
     fn compute(&self, path: &str) -> Option<Arc<SiteFile>> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _owner = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Declarers,
+        );
         let computed = || {
             let (_, parse) = self.inputs.parses.read(path)?;
             let resolution = self.resolved.read_once(path)?;
@@ -3217,14 +3285,30 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 }
 
-fn resolve_chunk(
-    inputs: &CheckoutInputs,
+// The Spring 48-file refresh hit its 1 GiB guard with about 314 MiB of
+// dispatch answer allocations and 144 MiB of declarer inputs. Limit the
+// memo to 128 MiB across active workers, leaving the rest for declarers,
+// the current files' answers (which can outlive an eviction), and encoding.
+const DISPATCH_MEMO_BYTES: usize = 128 << 20;
+
+fn resolve_chunk<T>(
     source: &SiteSource<'_>,
     resolver: &Resolver<'_>,
     paths: &[&String],
     guard: Option<&RefreshMemory>,
-) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, UpdateError> {
-    let memoized = MemoizedResolver::new(resolver);
+    memo_bytes: usize,
+    finish: &dyn Fn(
+        &str,
+        &BlobKey,
+        Vec<SiteResolution>,
+        BTreeSet<String>,
+    ) -> Result<T, UpdateError>,
+) -> Result<Vec<(String, T)>, UpdateError> {
+    let memoized = MemoizedResolver::bounded(resolver, memo_bytes);
+    #[cfg(all(test, target_os = "linux"))]
+    let _owner = crate::alloc_trace::refresh_probe::owner(
+        crate::alloc_trace::refresh_probe::Owner::SiteResults,
+    );
     resolver.take_dependencies();
     #[cfg(feature = "callgraph-shape-census")]
     let mut census = super::shape_census::Census::default();
@@ -3232,9 +3316,10 @@ fn resolve_chunk(
         .iter()
         .map(|path| {
             guard.file()?;
-            let (_, parse) = inputs
+            let (key, parse) = source
+                .inputs
                 .parses
-                .get(path)
+                .read(path)
                 .ok_or_else(|| ManifestJoinError::Parse(format!("missing parse for {path}")))?;
             let calls = &source
                 .site(path)
@@ -3271,9 +3356,16 @@ fn resolve_chunk(
             // reads without recording.
             let mut dependencies = resolver.take_dependencies();
             dependencies.insert(dependency::file(path));
-            Ok(((*path).clone(), sites, dependencies))
+            Ok(((*path).clone(), finish(path, &key, sites, dependencies)?))
         })
         .collect();
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        let _memo = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Memo,
+        );
+        drop(memoized);
+    }
     #[cfg(feature = "callgraph-shape-census")]
     source
         .calls

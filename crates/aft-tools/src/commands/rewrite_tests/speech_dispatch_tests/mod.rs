@@ -310,7 +310,7 @@ impl RelayTransport for FakePlex {
 struct Fixture {
     _runtime: aft_engine::test_bridge::bash_remote::gh_shim_speech::service::RuntimeGuard,
     _dir: tempfile::TempDir,
-    _env: Vec<Env>,
+    _env: Env,
     ctx: Arc<crate::context::AppContext>,
     service: Arc<Service>,
     plex: FakePlex,
@@ -372,12 +372,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
-        let old_storage = std::env::var_os("AFT_STORAGE_DIR");
-        unsafe { std::env::remove_var("AFT_STORAGE_DIR") };
-        let env = vec![
-            Env("AFT_STORAGE_DIR", old_storage),
-            Env::set("AFT_GH_SHIM_STATE_DIR", state_dir.as_os_str()),
-        ];
+        let env = Env::set("AFT_GH_SHIM_STATE_DIR", state_dir.as_os_str());
         let mut manifest = SpeechManifest::new();
         if let Some(repo) = &options.repository {
             manifest.insert_binding(repo.clone(), options.agent.clone().unwrap());

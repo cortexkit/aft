@@ -39,6 +39,7 @@ impl App {
             stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
             provider_factory,
             memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
+            project_folder_readers: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_storage,
         }
@@ -117,16 +118,6 @@ impl AppContext {
             config,
             deadline,
         )
-    }
-
-    #[doc(hidden)]
-    pub fn current_lsp_observations(
-        &self,
-        mut snapshots: Vec<crate::alert_state::AcceptedDiagnosticSnapshot>,
-    ) -> Vec<crate::alert_state::AcceptedDiagnosticSnapshot> {
-        self.lsp()
-            .retain_current_watched_observations(&mut snapshots);
-        snapshots
     }
 
     /// Saved Rust checks that still match the inputs as they are now. The

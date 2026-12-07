@@ -913,10 +913,9 @@ pub struct DrainedLspEvents {
     pub processed: usize,
     pub diagnostics_changed: bool,
     /// Complete snapshots accepted from document-version-verified publishes
-    /// emitted by already-live, quiescent producers. Runtime consumers must
-    /// retain each producer's snapshot until they construct an
-    /// `AcceptedObservation` that records those producer-specific results;
-    /// flattening the snapshots would erase producer ownership.
+    /// emitted by already-live, quiescent producers. Each snapshot keeps its
+    /// producer's identity until consumers finish reading it; flattening the
+    /// snapshots would erase producer ownership.
     pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
     pub has_more: bool,
 }
@@ -11475,10 +11474,10 @@ mod rust_initialization_options_tests {
             "CARGO_BUILD_BUILD_DIR".into(),
             "{workspace-root}/shared/{workspace-path-hash}".into(),
         );
-        assert_eq!(
-            rust_cargo_target_directory(root, &def.env).unwrap(),
-            root.join("base")
-        );
+        // The first `cargo metadata` on a cold runner can outlast its 2 s limit;
+        // this test checks the directory choice, so let a warm call answer.
+        let target_dir = (0..3).find_map(|_| rust_cargo_target_directory(root, &def.env).ok());
+        assert_eq!(target_dir, Some(root.join("base")));
         for (target, expected) in [
             (
                 serde_json::json!(true),

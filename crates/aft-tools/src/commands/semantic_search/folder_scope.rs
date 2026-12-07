@@ -3,7 +3,11 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::GenerationToken;
+use super::{
+    stale_cli_snapshot_partial_response, standing_snapshot_metadata, ExternalBorrowMetadata,
+    GenerationToken, STALE_CLI_SNAPSHOT_WARNING,
+};
+use crate::commands::data_search::ExternalSearch;
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::file_kind::{is_checksum_manifest, is_test_file, is_test_support_file};
 use crate::git_root_resolution::{self, GitRootResolutionError, SearchPath};
@@ -11,6 +15,13 @@ use crate::grep_executor::{self, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{GrepPathExclusion, GrepScanOrder, PathFilters};
+
+pub(super) fn can_read_external_member(req: &RawRequest, ctx: &AppContext, path: &Path) -> bool {
+    crate::bounded_io::with_private_read_diagnostics(|| {
+        ctx.validate_index_member(&req.id, req.session(), path, WorkerSearchTool::AftSearch)
+            .is_ok()
+    })
+}
 
 pub(super) fn begin(
     req: &RawRequest,
@@ -21,6 +32,59 @@ pub(super) fn begin(
         .as_str()
         .map(str::trim)
         .filter(|path| !path.is_empty());
+    let mut held_root = None;
+    if let Some(raw) = requested_path {
+        let requested = project_root.join(git_root_resolution::expand_tilde(raw));
+        if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
+            let canonical = crate::policy_path::policy_path(&requested);
+            let local = crate::policy_path::policy_path(project_root);
+            if canonical.starts_with(&root)
+                && (canonical.starts_with(local)
+                    || ctx.request_outside_roots(&req.id)
+                        != crate::access_policy::OutsideRoots::Deny)
+            {
+                for path in [&requested, &root, &canonical] {
+                    if let Err(response) = ctx.validate_search_path(
+                        &req.id,
+                        req.session(),
+                        path,
+                        WorkerSearchTool::AftSearch,
+                    ) {
+                        return ControlFlow::Break(response);
+                    }
+                }
+                held_root = Some(root.clone());
+                let indexed = ExternalSearch::from_held(ctx, &reader, &root).filter(|(_, view)| {
+                    crate::commands::data_callgraph::folder_readable(
+                        req,
+                        ctx,
+                        &reader,
+                        view.clone(),
+                        WorkerSearchTool::AftSearch,
+                    )
+                });
+                if let Some((external, checked_view)) = indexed {
+                    let scope = if canonical == root {
+                        None
+                    } else if crate::bounded_io::metadata(&canonical)
+                        .is_ok_and(|meta| meta.is_file())
+                    {
+                        Some(Scope::File(canonical.clone().into()))
+                    } else {
+                        Some(Scope::Folder(canonical.clone().into()))
+                    };
+                    let _restore = enter(scope, true);
+                    let mut request = req.clone();
+                    request.params["path"] = serde_json::json!(canonical);
+                    let response = external_data_layer_search(&request, ctx, &root, &external);
+                    // A newer text generation can contain members we did not check.
+                    if external.same_text_view(&checked_view) {
+                        return ControlFlow::Break(response);
+                    }
+                }
+            }
+        }
+    }
     let (external_root, scope) = match requested_path
         .map(|raw| resolve(req, ctx, project_root, raw))
         .transpose()
@@ -42,7 +106,24 @@ pub(super) fn begin(
     if let Some(root) = external_root.as_deref() {
         // The external search re-resolves the file relative to its own root.
         // Pass an absolute path because the caller's relative path used a different root.
-        if let Some(external) = crate::commands::data_search::ExternalSearch::of(ctx, root) {
+        // A held checkout that did not pass the read check must not get
+        // another chance through the published-only lookup of that folder.
+        let published = (!held_root
+            .as_ref()
+            .is_some_and(|held| root.starts_with(held) || held.starts_with(root)))
+        .then(|| ExternalSearch::of(ctx, root))
+        .flatten();
+        if let Some((external, checked_view)) = published.and_then(|external| {
+            let view = external.view_for_read_check()?;
+            crate::commands::data_callgraph::folder_readable(
+                req,
+                ctx,
+                external.reader_context(),
+                view.clone(),
+                WorkerSearchTool::AftSearch,
+            )
+            .then_some((external, view))
+        }) {
             let mut scoped;
             let request = if let Some(Scope::File(file)) = &scope {
                 scoped = req.clone();
@@ -51,9 +132,11 @@ pub(super) fn begin(
             } else {
                 req
             };
-            return ControlFlow::Break(super::external_data_layer_search(
-                request, ctx, root, &external,
-            ));
+            let response = external_data_layer_search(request, ctx, root, &external);
+            // A newer text generation can contain members we did not check.
+            if external.same_text_view(&checked_view) {
+                return ControlFlow::Break(response);
+            }
         }
         if matches!(scope, Some(Scope::File(_))) {
             return ControlFlow::Break(Response::error(
@@ -64,6 +147,40 @@ pub(super) fn begin(
         }
     }
     ControlFlow::Continue((external_root, restore))
+}
+
+fn external_data_layer_search(
+    req: &RawRequest,
+    ctx: &AppContext,
+    root: &Path,
+    external: &ExternalSearch,
+) -> Response {
+    let (mut response, drift) = external.search_checked(req, ctx);
+    if !response.success {
+        return response;
+    }
+    let mut metadata = if ctx.daemonless_query_mode() {
+        standing_snapshot_metadata(root, Some(&ctx.storage_dir()))
+    } else {
+        ExternalBorrowMetadata::default()
+    };
+    metadata.record_drift(drift, false);
+    let stale = metadata.stale_cli_snapshot();
+    if let Some(body) = response.data.as_object_mut() {
+        body.insert(
+            "external_root".into(),
+            serde_json::json!(root.display().to_string()),
+        );
+        if stale {
+            let warnings = body
+                .entry("warnings")
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(warnings) = warnings.as_array_mut() {
+                warnings.push(serde_json::json!(STALE_CLI_SNAPSHOT_WARNING));
+            }
+        }
+    }
+    stale_cli_snapshot_partial_response(response, stale)
 }
 
 fn resolve(

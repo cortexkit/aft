@@ -55,9 +55,6 @@ use notify::RecommendedWatcher;
 use serde::Serialize;
 
 use crate::access_policy::linked_worktree;
-use crate::alert_state::{
-    AcceptedObservationBatch, AcceptedObservationResult, AlertDeltaState, ObservationError,
-};
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
@@ -1757,6 +1754,7 @@ pub enum WorkerSearchTool {
 enum ReadPathPurpose {
     File,
     Search(WorkerSearchTool),
+    IndexMember(WorkerSearchTool),
     Revision,
 }
 
@@ -2058,6 +2056,7 @@ pub struct App {
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
+    project_folder_readers: parking_lot::RwLock<external_checkouts::ProjectFolderReaders>,
     #[cfg(any(test, feature = "test-support"))]
     test_storage: Option<tempfile::TempDir>,
 }
@@ -2488,6 +2487,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
     /// legacy stores; only with `AFT_DATA_LAYER=1` (see
@@ -2510,7 +2510,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    data_external: external_checkouts::ExternalSearchCache,
     side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
@@ -2688,9 +2688,6 @@ pub struct AppContext {
     /// The omission-preserving source of truth. Legacy projections never enter
     /// this cache, so a cache hit cannot recreate an absent category as zero.
     status_bar_cached: RwLock<StatusBarCache>,
-    /// Authoritative diagnostics observations are retained per session and
-    /// producer. Only explicit observation sources may mutate this state.
-    alert_state: parking_lot::Mutex<AlertDeltaState>,
     repeat_breaker: crate::repeat_state::RepeatBreaker,
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
@@ -3044,6 +3041,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
@@ -3146,7 +3144,6 @@ impl AppContext {
             fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
-            alert_state: parking_lot::Mutex::new(AlertDeltaState::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
             compression_aggregates,
             bash_background,
@@ -3602,16 +3599,6 @@ impl AppContext {
         counts: &StatusBarCountValues,
     ) -> bool {
         self.status_bar_last_emitted.should_emit(session_id, counts)
-    }
-
-    /// Record an atomic batch of complete per-producer diagnostics observations.
-    /// Callers must construct the batch from a source that proved the document
-    /// version; passive count reads have no access to this mutation boundary.
-    pub fn accept_alert_observation_batch(
-        &self,
-        batch: &AcceptedObservationBatch,
-    ) -> Result<Vec<AcceptedObservationResult>, ObservationError> {
-        self.alert_state.lock().accept_batch(batch)
     }
 
     /// Invalidate the status-bar tsconfig-membership cache. Called from the
@@ -6851,31 +6838,6 @@ impl AppContext {
         Arc::clone(&self.inspect_manager)
     }
 
-    /// Standing ownership exempts a root from idle artifact eviction only. It
-    /// does not bypass strict verification, budgets, breaker checks, or leases.
-    pub fn set_standing_artifact_exempt(&self, exempt: bool) {
-        self.standing_artifact_exempt
-            .store(exempt, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub fn set_worker_only_routes(&self, worker_only: bool) {
-        self.worker_only_routes
-            .store(worker_only, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub(crate) fn background_callgraph_refresh_allowed(&self) -> bool {
-        !self.worker_only_routes.load(Ordering::Acquire)
-            || self.standing_artifact_exempt.load(Ordering::Acquire)
-    }
-
-    fn sync_background_callgraph_refresh(&self) {
-        if let Some(checkout) = self.data_checkout.lock().as_ref() {
-            checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
-        }
-    }
-
     pub fn cold_build_limiter(&self) -> Arc<crate::cold_build_limiter::ColdBuildLimiter> {
         Arc::clone(
             &self
@@ -7834,20 +7796,6 @@ impl AppContext {
     /// regression tests. A runtime remains counted until its thread exits.
     pub fn watcher_registry_count(&self) -> usize {
         self.app.watcher_count()
-    }
-
-    pub fn watcher_runtime_active(&self) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        // A finished thread is a dead runtime even while its handle is still
-        // installed (the backend can fail while drains are suppressed for an
-        // unbound root, leaving the queued error undrained). Treating it as
-        // active would block watcher restoration on rebind.
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live && self.watcher_rx.lock().is_some()
     }
 
     /// Return whether artifact eviction would discard work that still needs a
@@ -9542,7 +9490,7 @@ impl AppContext {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
         let search_tool = match purpose {
-            ReadPathPurpose::Search(tool) => Some(tool),
+            ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
         };
         if let Some(response) = self.worker_root_search_refusal(req_id, original, search_tool) {
@@ -9716,8 +9664,7 @@ impl AppContext {
             }
             AccessDecision::Ask => {
                 if !allow_approval {
-                    let root = self.config().project_root.clone().unwrap_or_default();
-                    return Err(path_error_response(req_id, original, &root));
+                    return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
                 let operation = if preserve_final {
                     AccessOperation::Write

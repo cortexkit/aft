@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
-use crate::alert_state::{AcceptedDiagnosticSnapshot, AcceptedObservationBatch};
+use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
@@ -1638,37 +1638,6 @@ fn refresh_status_bar_counts(ctx: &AppContext, outcomes: &BTreeMap<InspectCatego
     ctx.update_status_bar_todos(todos);
 }
 
-/// A blocking `aft_inspect` may update alert state only from accepted snapshots
-/// whose document versions were verified. Other inspect operations compute
-/// payloads or fleet values and must not update alert state.
-fn record_blocking_inspect_observations(
-    ctx: &AppContext,
-    req: &RawRequest,
-    snapshot: &InspectSnapshot,
-    accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-) {
-    if accepted_snapshots.is_empty() {
-        return;
-    }
-
-    let batch = match AcceptedObservationBatch::from_diagnostic_snapshots(
-        req.session(),
-        &snapshot.project_root,
-        ctx.current_lsp_observations(accepted_snapshots),
-    ) {
-        Ok(batch) => batch,
-        Err(error) => {
-            crate::slog_warn!(
-                "[inspect:diagnostics] omitted duplicate producer observation batch: {error}"
-            );
-            return;
-        }
-    };
-    if let Err(error) = ctx.accept_alert_observation_batch(&batch) {
-        crate::slog_warn!("[inspect:diagnostics] failed to accept observation batch: {error}");
-    }
-}
-
 /// `reports_diagnostics` is false only for a scoped inspect that did not
 /// select diagnostics; every other inspect first waits for the background
 /// applicability walk (see `wait_for_project_applicability_walk`).
@@ -1940,10 +1909,10 @@ fn run_blocking_inspect_body(
         }
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    // A blocking inspection is an explicit diagnostics observation source. Keep
-    // accepted producer snapshots intact until the inspect response is built;
-    // flattened category payloads cannot recover producer ownership.
-    let (accepted_snapshots, indexing_gaps) = match wait_outcome {
+    // The quiescence wait drains accepted producer snapshots as a side effect.
+    // The diagnostics themselves stay in the language-server store, which the
+    // response below reads when it builds the diagnostics payload.
+    let (_, indexing_gaps) = match wait_outcome {
         Ok((snapshots, blocked, gaps)) => {
             if blocked {
                 phase_log.note_blocking_wait();
@@ -1976,7 +1945,6 @@ fn run_blocking_inspect_body(
             phase.complete();
         }
     }
-    let inspect_snapshot = build_snapshot(ctx).ok();
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -2032,9 +2000,6 @@ fn run_blocking_inspect_body(
             )
         }
         Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
-    }
-    if let Some(inspect_snapshot) = inspect_snapshot.as_ref().filter(|_| diagnostics_requested) {
-        record_blocking_inspect_observations(ctx, req, inspect_snapshot, accepted_snapshots);
     }
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -3402,7 +3367,9 @@ fn build_inspect_payload_with_offset(
             category_summary["total_analyzed_lines"] = serde_json::json!(0);
             category_summary["duplicated_percent"] = serde_json::json!(0.0);
         }
-        if category_is_incomplete(payload) {
+        if category_is_incomplete(payload)
+            || (*category == InspectCategory::Metrics && payload["symbols_complete"] == false)
+        {
             category_summary["complete"] = Value::Bool(false);
             let category_gaps = incomplete_category_gaps(*category, payload);
             category_summary["gaps"] = Value::Array(category_gaps.clone());
@@ -3450,7 +3417,11 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if sections.includes(*category) {
-            let detail = details_for(*category, payload, top_k, offset);
+            let detail = if *category == InspectCategory::Metrics {
+                summary[category.as_str()].clone()
+            } else {
+                details_for(payload, top_k, offset)
+            };
             let total_count = payload
                 .get("items")
                 .or_else(|| payload.get("groups"))
@@ -4704,11 +4675,7 @@ fn summary_for(category: InspectCategory, payload: &Value) -> Value {
 fn computed_summary_for(category: InspectCategory, payload: &Value) -> Value {
     let mut summary = match category {
         InspectCategory::Diagnostics => diagnostics_summary_for(payload),
-        InspectCategory::Metrics => serde_json::json!({
-            "files": payload.get("files").or_else(|| payload.pointer("/totals/file_count")).and_then(Value::as_u64).unwrap_or(0),
-            "symbols": payload.get("symbols").or_else(|| payload.pointer("/totals/symbol_count")).and_then(Value::as_u64).unwrap_or(0),
-            "loc": payload.get("loc").or_else(|| payload.pointer("/totals/loc")).and_then(Value::as_u64).unwrap_or(0),
-        }),
+        InspectCategory::Metrics => reply::metrics_summary_for(payload),
         InspectCategory::Todos => serde_json::json!({
             "count": count_from_payload(Some(payload)),
             "by_kind": payload.get("by_kind").or_else(|| payload.get("by_marker")).cloned().unwrap_or_else(|| serde_json::json!({})),
@@ -4972,10 +4939,7 @@ fn uncovered_files_details_for<'a>(
     (listed, total)
 }
 
-fn details_for(category: InspectCategory, payload: &Value, top_k: usize, offset: usize) -> Value {
-    if category == InspectCategory::Metrics {
-        return computed_summary_for(category, payload);
-    }
+fn details_for(payload: &Value, top_k: usize, offset: usize) -> Value {
     let items = payload
         .get("items")
         .or_else(|| payload.get("groups"))
@@ -6940,6 +6904,44 @@ mod fresh_payload_tests {
             serde_json::json!("2"),
         ] {
             assert!(parse_offset(&serde_json::json!({"offset": invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn inspect_metrics_symbol_gap_is_incomplete_in_summary_and_details() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Metrics,
+            serde_json::json!({
+                "files": 1, "symbols": 0, "loc": 2,
+                "symbols_complete": false, "symbols_counted_files": 0,
+                "skipped_files": [{"file": "src/app.ts", "reason": "analysis did not finish"}],
+                "skipped_files_count": 1,
+            }),
+        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
+
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "PARTIAL — metrics incomplete: 1 file skipped (analysis did not finish)"
+            ),
+            "{text}"
+        );
+        for shape in ["summary", "details"] {
+            let metrics = &payload[shape]["metrics"];
+            assert_eq!(metrics["loc"], 2);
+            assert_eq!(metrics["complete"], false);
+            assert_eq!(metrics["symbols_complete"], false);
+            assert_eq!(metrics["symbols_counted_files"], 0);
+            assert_eq!(metrics["skipped_files"][0]["file"], "src/app.ts");
+            assert_eq!(metrics["gaps"][0]["kind"], "analysis_incomplete");
         }
     }
 
