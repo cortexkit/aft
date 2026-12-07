@@ -169,6 +169,7 @@ _Coming soon._
 | Ruby | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | PHP | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | Lua / Perl | ✓ | ✓ | ✓ | ✓ | ✓ | |
+| SystemVerilog / Verilog | ✓* | | | | | |
 | Zig | ✓ | ✓ | ✓ | ✓ | | |
 | Bash | ✓ | ✓ | | ✓ | | |
 | HTML / Markdown (incl. Quarto / R-Markdown) | ✓ | ✓ | | | | |
@@ -183,7 +184,9 @@ _Coming soon._
 | Objective-C (`.m`, `.mm`) | ✓ | ✓ | ✓ | ✓ | | |
 | Vue | ✓ | ✓ | ✓ | ✓ | ✓ | |
 
-Every listed language works with `aft_outline`, `aft_zoom`, and `read`/`edit`/`write`, and trigram-indexed `grep`/`glob` covers every text file regardless of language. **AST** is structural `ast_grep_search`/`ast_grep_replace`. **Semantic** is `aft_search` embedding coverage. **Refactor** is symbol move plus function extract and inline; *partial* means extract and inline only, without cross-file move.
+\* SystemVerilog outline and zoom need the `wasm-grammars` build feature. AFT downloads the grammar on first use. `.v` and `.vh` count only when parsing finds a design unit with no top-level error. See [Downloadable grammars](docs/grammars.md).
+
+Plain `read`/`edit`/`write` and trigram-indexed `grep`/`glob` work with text regardless of language. **AST** is structural `ast_grep_search`/`ast_grep_replace`. **Semantic** is `aft_search` embedding coverage. **Refactor** is symbol move plus function extract and inline; *partial* means extract and inline only, without cross-file move.
 
 Objective-C `.h` headers continue to use the C grammar in v1, so Objective-C interfaces declared only in headers may outline imperfectly compared with `.m`/`.mm` implementation files.
 

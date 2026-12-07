@@ -1285,6 +1285,7 @@ fn is_supported_language(lang: LangId) -> bool {
             | LangId::Groovy
             | LangId::ObjC
             | LangId::Nix
+            | LangId::SystemVerilog
     )
 }
 fn language_name(lang: LangId) -> &'static str {
@@ -1317,6 +1318,7 @@ fn language_name(lang: LangId) -> &'static str {
         LangId::Php => "php",
         LangId::Lua => "lua",
         LangId::Luau => "luau",
+        LangId::SystemVerilog => "systemverilog",
         LangId::Perl => "perl",
         LangId::Pascal => "pascal",
         LangId::R => "r",
