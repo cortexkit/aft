@@ -216,6 +216,31 @@ fn unknown_option_at_each_command_level_is_refused_before_startup() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn bwrap_inner_reaches_sandbox_launcher() {
+    use aft_tools::cli::sandbox_launch::SANDBOX_UNAVAILABLE_EXIT_CODE;
+
+    let invocation = run(&[
+        "sandbox-launch",
+        "--bwrap-inner",
+        "--profile-fd",
+        "9",
+        "--",
+        "true",
+    ]);
+    let stderr = String::from_utf8_lossy(&invocation.output.stderr);
+    assert_eq!(
+        invocation.output.status.code(),
+        Some(SANDBOX_UNAVAILABLE_EXIT_CODE),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--bwrap-inner needs its setup descriptor"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn unknown_commands_point_at_help_without_startup_files() {
     for (parent, name) in [
