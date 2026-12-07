@@ -47,6 +47,10 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         // lane that wait would queue every other call on the root.
         "bash_write" => Some(Lane::PureRead),
 
+        // The task registry orders kills and persists their outcomes. Waiting
+        // for the process to stop must not reserve the project writer lane.
+        "bash_kill" => Some(Lane::PureRead),
+
         "status"
         | "inspect"
         | "lsp_diagnostics"
@@ -68,7 +72,6 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_notify"
         | "bash_unnotify"
         | "bash_promote"
-        | "bash_kill"
         | "db_set_state"
         | "db_set_host_state"
         | "undo"
