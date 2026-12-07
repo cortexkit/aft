@@ -1252,9 +1252,13 @@ fn drop_absent_clauses(sentence: &str, served: &[String]) -> Option<String> {
 
 /// `text` with each reference to a served tool spelled as it is served.
 fn rename_served_tools(text: &str, served: &[String]) -> String {
+    render_tool_reference_names(text, tool_references(text, served))
+}
+
+fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    for reference in tool_references(text, served) {
+    for reference in references {
         if let Some(name) = reference.served {
             let before = &text[copied..reference.start];
             // "an aft_safety checkpoint" becomes "a safety checkpoint".
@@ -1568,7 +1572,7 @@ fn render_catalog_answer(
         if !direct {
             narrowed = select(&mut answer.tools)?;
         }
-        let guides = catalog_guides::for_tools(&answer.tools);
+        let guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
         answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {

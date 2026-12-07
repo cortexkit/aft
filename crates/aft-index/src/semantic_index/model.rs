@@ -106,11 +106,21 @@ impl SemanticEmbeddingModel {
                     .map_err(|error| error.to_string())?,
             ))),
         };
+        let mut query_instruction = config.resolved_query_instruction().map(str::to_string);
         let (max_batch_size, synapse_default_pin) = match &engine {
             SemanticEmbeddingEngine::Synapse(client) => {
                 let client = client
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if config.model.is_empty() && config.query_instruction == "auto" {
+                    // Resolve the instruction from the discovered model without turning
+                    // default selection into an explicit model request.
+                    let discovered = SemanticBackendConfig {
+                        model: client.metadata().model.clone(),
+                        ..config.clone()
+                    };
+                    query_instruction = discovered.resolved_query_instruction().map(str::to_string);
+                }
                 (
                     client.metadata().recommended_rows,
                     config.model.is_empty().then(|| client.identity().clone()),
@@ -134,7 +144,7 @@ impl SemanticEmbeddingModel {
             query_embedding_cache,
             query_flights: Arc::default(),
             local_query_last_ok_log: Arc::default(),
-            query_instruction: config.resolved_query_instruction().map(str::to_string),
+            query_instruction,
             query_instruction_logged: false,
             query_instruction_root: config.route_project_root.clone(),
         })
@@ -145,7 +155,7 @@ impl SemanticEmbeddingModel {
 mod tests {
     use super::*;
     use crate::synapse_embed::pause_test_support::{
-        START, models_list_default_sample, with_fake_synapse_catalog,
+        models_list_default_sample, with_fake_synapse_catalog, START,
     };
 
     #[test]
