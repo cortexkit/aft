@@ -356,6 +356,26 @@ async fn runon_capture_warns_if_foreground_command_starts_and_finishes_during_co
     );
 }
 
+// Tests run in parallel in one process. Had these fixtures shared the default
+// storage root, a test that restarts and replays session "session" would load
+// a concurrent test's in-flight task and later save its stale copy over that
+// task's completed record, dropping fields such as `copy_warning`.
+#[test]
+fn runon_capture_fixtures_do_not_share_task_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let storage = crate::bash_background::task_storage_dir(&remote_test_context(dir.path()));
+    assert_ne!(
+        storage,
+        crate::bash_background::task_storage_dir(&remote_test_context(other.path()))
+    );
+    // A restarted context for the same project must find the same tasks.
+    assert_eq!(
+        storage,
+        crate::bash_background::task_storage_dir(&restarted_context(dir.path()))
+    );
+}
+
 #[tokio::test]
 async fn runon_capture_warns_with_one_name_and_counts_other_overlapping_tasks() {
     use crate::bash_background::TaskSlot::Foreground;

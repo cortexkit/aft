@@ -187,15 +187,22 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
         };
         let relaxed = relaxed_profile(true);
         let head = relaxed_profile(false);
+        if cfg!(target_os = "linux") {
+            assert_eq!(relaxed.mode, SandboxMode::Standard);
+            assert!(relaxed.worker_jail);
+            assert_eq!(
+                relaxed.worker_gh_fence,
+                Some(crate::sandbox_profile::WorkerGhFence::Unenforced)
+            );
+        }
         assert!(head.data_policy.read_allow.contains(&worktrees));
-        assert_eq!(
-            relaxed.data_policy.read_allow.contains(&worktrees),
-            !cfg!(target_os = "macos"),
-            "only macOS worker profiles narrow the pool read exception"
+        assert!(
+            !relaxed.data_policy.read_allow.contains(&worktrees),
+            "workers get exact grants rather than the pool read exception"
         );
         assert!(!strict.data_policy.read_allow.contains(&worktrees));
         assert!(head.data_policy.read_files.is_empty());
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(relaxed.data_policy.read_files.contains(&cargo_config));
             assert!(relaxed.data_policy.read_allow.contains(&target));
             assert!(relaxed.data_policy.write_allow.contains(&target));
