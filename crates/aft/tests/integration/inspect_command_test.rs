@@ -414,29 +414,9 @@ fn inspect_command_tier1_reuses_file_memo_for_unchanged_files() {
     write_file(&root, "src/lib.ts", "export function lib() { return 2; }\n");
     let ctx = configured_context(&root);
 
-    // A cold metrics pass on a loaded runner can stop before it counts every
-    // file's symbols and reports that honestly as incomplete. Repeat it until
-    // the pass completes, so the warm pass below is compared with a complete
-    // first answer.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let first = loop {
-        let first = inspect(
-            &ctx,
-            json!({
-                "id": "inspect-tier1-cold",
-                "command": "inspect",
-            }),
-        );
-        assert_eq!(first["success"], true, "inspect failed: {first:#}");
-        if first["summary"]["metrics"]["symbols_complete"] == true {
-            break first;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "cold metrics never completed: {first:#}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let cold = json!({"id": "inspect-tier1-cold", "command": "inspect"});
+    let first = crate::helpers::inspect_until_metrics_complete(|| inspect(&ctx, cold.clone()));
+    assert_eq!(first["success"], true, "inspect failed: {first:#}");
 
     aft::inspect::scanners::metrics::reset_file_read_count_for_debug(&root);
 
