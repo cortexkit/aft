@@ -198,6 +198,7 @@ mod tests {
     fn app_installer_publication_reaches_existing_manager_without_config_publication() {
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
+        let unrelated_cache = tempfile::tempdir().unwrap();
         let root = crate::path_identity::canonicalize_normalized(project.path());
         let source = root.join("sample.appinstall");
         std::fs::write(&source, "sample\n").unwrap();
@@ -205,6 +206,7 @@ mod tests {
         std::fs::write(root.join(marker), "{}\n").unwrap();
         let binary = "aft-test-app-install-lsp";
         let app = validation_app(cache.path());
+        let independent = validation_app(unrelated_cache.path());
         let ctx = AppContext::from_app(
             Arc::clone(&app),
             Config {
@@ -227,18 +229,26 @@ mod tests {
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
 
-        let folder = seed_npm(
-            &CachePaths::new(cache.path()),
-            "pyright",
-            "pyright-langserver",
-            "1.2.3",
-        );
+        let paths = CachePaths::new(cache.path());
+        let folder = seed_npm(&paths, "pyright", "pyright-langserver", "1.2.3");
         crate::executable_cache::write_executable(&folder.join(binary), b"#!/bin/sh\nexit 0\n")
             .unwrap();
-        assert_eq!(probe_app(&app, &root).folders, [folder]);
+        let first = probe_app(&app, &root);
+        assert_eq!(first.folders, [folder.clone()]);
+        assert!(probe_app(&independent, &root).folders.is_empty());
         assert!(ctx
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
+
+        let executable = folder.join("pyright-langserver");
+        std::fs::write(&executable, b"#!/bin/sh\nexit 1\n").unwrap();
+        let mut metadata = NpmMetadata::read(&paths.package("pyright")).unwrap();
+        metadata.sha256 = Some(DigestCache::default().sha256(&executable).unwrap());
+        metadata.write(&paths.package("pyright")).unwrap();
+        let replaced = probe_app(&app, &root);
+        assert_eq!(replaced.folders, first.folders);
+        assert_eq!(replaced.folders_epoch, first.folders_epoch + 1);
+        assert_eq!(probe_app(&independent, &root).folders_epoch, 0);
         assert!(Arc::ptr_eq(&config, &ctx.config()));
     }
 

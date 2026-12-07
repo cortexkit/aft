@@ -127,10 +127,11 @@ impl InstallCoordinator {
     }
 
     pub(crate) fn from_environment(test_storage: Option<&Path>) -> Self {
-        let explicit = std::env::var_os("AFT_CACHE_DIR").filter(|root| !root.is_empty());
-        let root = explicit
-            .map(PathBuf::from)
-            .or_else(|| test_storage.map(|storage| storage.join("lsp-cache")))
+        // Isolated Apps use their own cache unless a fixture supplies one
+        // explicitly. Spawned children are not isolated here and still honor
+        // the AFT_CACHE_DIR passed in their environment.
+        let root = test_storage
+            .map(|storage| storage.join("lsp-cache"))
             .or_else(cache_paths::cache_root);
         let installers = if test_storage.is_some() || installs_disabled() || root.is_none() {
             Installers::default

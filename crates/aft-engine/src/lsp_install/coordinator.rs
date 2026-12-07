@@ -448,7 +448,7 @@ impl Coordinator {
                     }
                 }
             }
-        } else {
+        } else if !self.roots.values().any(|root| root.discovery_pending) {
             self.lease_retry = None;
             if self.installing.is_empty() && self.finishing.is_empty() {
                 self.pass = None;
