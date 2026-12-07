@@ -484,21 +484,32 @@ where
     Some(candidate)
 }
 
-/// Look for git-bash next to `git` on PATH. Mirrors OpenCode's `gitbash()`:
-/// resolves `git`, then checks `<git_dir>/../../bin/bash.exe`. Returns
-/// `None` if git isn't on PATH, the expected bash.exe doesn't exist, or
-/// the file is empty.
+/// Find Git for Windows' bundled Bash relative to `git` on PATH. Do not
+/// search PATH for `bash.exe`, which could resolve to the WSL launcher.
 fn locate_git_bash<W>(which_for: &W) -> Option<PathBuf>
 where
     W: Fn(&str) -> Option<PathBuf>,
 {
     let git = which_for("git.exe").or_else(|| which_for("git"))?;
-    // git.exe typically lives at <install>/cmd/git.exe; bash.exe lives at
-    // <install>/bin/bash.exe. The two `parent()` calls walk up from
-    // `cmd/git.exe` to `<install>`, then we descend into `bin/bash.exe`.
-    let candidate = git.parent()?.parent()?.join("bin").join("bash.exe");
+    let git_dir = git.parent()?;
+    let parent = git_dir.parent()?;
+    // Outside Git Bash, PATH typically reaches <install>/cmd/git.exe.
+    // Inside Git Bash, PATH can reach <install>/mingw64/bin/git.exe first.
+    let install = if git_dir
+        .file_name()?
+        .eq_ignore_ascii_case(std::ffi::OsStr::new("bin"))
+        && parent.file_name()?.to_str().is_some_and(|name| {
+            ["mingw64", "ucrt64", "clang64", "mingw32", "usr"]
+                .iter()
+                .any(|layout| name.eq_ignore_ascii_case(layout))
+        }) {
+        parent.parent()?
+    } else {
+        parent
+    };
+    let candidate = install.join("bin").join("bash.exe");
     let metadata = std::fs::metadata(&candidate).ok()?;
-    if metadata.len() == 0 {
+    if !metadata.is_file() || metadata.len() == 0 {
         return None;
     }
     Some(candidate)
@@ -1756,6 +1767,42 @@ mod tests {
             candidates,
             vec![WindowsShell::Posix(bash), WindowsShell::Cmd]
         );
+    }
+
+    #[test]
+    fn git_bash_auto_detect_from_nested_git_for_windows_runtime_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, bash) = fake_git_for_windows(tmp.path());
+        for layout in ["mingw64", "ucrt64", "clang64", "mingw32", "usr"] {
+            let git_dir = tmp.path().join(layout).join("bin");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            let git = git_dir.join("git.exe");
+            std::fs::write(&git, b"git").unwrap();
+            let candidates =
+                shell_candidates_with(|name| (name == "git.exe").then(|| git.clone()), || None);
+            assert_eq!(
+                candidates,
+                vec![WindowsShell::Posix(bash.clone()), WindowsShell::Cmd],
+                "{layout}/bin/git.exe"
+            );
+        }
+    }
+
+    #[test]
+    fn git_bash_auto_detect_does_not_use_bash_exe_on_path_without_bundled_bash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (git, bash) = fake_git_for_windows(tmp.path());
+        std::fs::remove_file(bash).unwrap();
+        let candidates = shell_candidates_with(
+            |name| match name {
+                "git.exe" => Some(git.clone()),
+                "bash.exe" | "bash" => Some(PathBuf::from(r"C:\Windows\System32\bash.exe")),
+                "pwsh.exe" => Some(tmp.path().join(name)),
+                _ => None,
+            },
+            || None,
+        );
+        assert_eq!(candidates, vec![WindowsShell::Pwsh, WindowsShell::Cmd]);
     }
 
     // ---------------------------------------------------------------
