@@ -313,7 +313,7 @@ mod bash_background {
             crate::bash_background::HardKill::from_timeout_ms(Some(12_000)),
             ctx,
             false,
-            true,
+            req.params["background"] == true,
             false,
             false,
             24,
@@ -349,6 +349,10 @@ mod bash_background {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_config(Config::default())
+        }
+
+        fn with_config(config: Config) -> Self {
             crate::subc::lower_hooks::register();
             let (dir, root) = test_support::test_root("awaited-work-shell");
             let ctx = Arc::new(AppContext::from_app(
@@ -356,7 +360,7 @@ mod bash_background {
                 Config {
                     project_root: Some(root.as_path().into()),
                     storage_dir: Some(dir.path().join("storage")),
-                    ..Default::default()
+                    ..config
                 },
             ));
             let executor = Arc::new(Executor::new());
@@ -378,24 +382,74 @@ mod bash_background {
             service: Option<Arc<Service>>,
             worker: bool,
         ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
+            self.start_with_args(
+                service,
+                worker,
+                json!({"description":"Check\t output\n","background":true,"block_to_completion":true}),
+            )
+        }
+
+        fn start_with_args(
+            &self,
+            service: Option<Arc<Service>>,
+            worker: bool,
+            mut args: Value,
+        ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
             let (tx, rx) = mpsc::channel(2);
             let (touch, _) = mpsc::channel(2);
             let scope = call_scope(worker);
             let command = format!(
-                "while [ ! -f '{}' ]; do sleep 0.02; done; printf 'awaited-finish-tail\\n'",
+                "while [ ! -f '{}' ]; do sleep 0.02; done;\nprintf 'awaited-finish-tail\\n'",
                 self.dir.path().join("release").display()
             );
+            args["command"] = json!(command);
             TEST_SERVICE.with(|slot| {
                 let previous = slot.replace(service);
-                bash::submit_deferred_bash(false, &self.executor, &tx, &touch, &Arc::new(DispatchPathMetrics::new()),
-                    spawn, self.root.clone(), self.root.as_path().into(), "shell-session".into(), "shell-request".into(),
-                    RouteChannel { channel: 1, epoch: 1 }, 1, Flags::new(false, Priority::Interactive, false), PROTOCOL_VERSION,
-                    json!({"command":command,"description":"Check\t output\n","background":true,"block_to_completion":true}), Default::default(),
-                    bash::BashWaitCancel { keepalive: None, speech_seed: None, run_scope: None, scope: Some(scope), late_results: false,
-                        ledger_carrier: None, connection: PersistentCancelSignal::new(), route: PersistentCancelSignal::new(), drain: drain::ModuleDrainWindow::default() },
-                    BindTrust::FirstParty, crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
-                    None, None, None, None, None, worker, worker, false, true,
-                    crate::subc::remote_policy::RemoteSource::None, Instant::now());
+                bash::submit_deferred_bash(
+                    false,
+                    &self.executor,
+                    &tx,
+                    &touch,
+                    &Arc::new(DispatchPathMetrics::new()),
+                    spawn,
+                    self.root.clone(),
+                    self.root.as_path().into(),
+                    "shell-session".into(),
+                    "shell-request".into(),
+                    RouteChannel {
+                        channel: 1,
+                        epoch: 1,
+                    },
+                    1,
+                    Flags::new(false, Priority::Interactive, false),
+                    PROTOCOL_VERSION,
+                    args,
+                    Default::default(),
+                    bash::BashWaitCancel {
+                        keepalive: None,
+                        speech_seed: None,
+                        run_scope: None,
+                        scope: Some(scope),
+                        late_results: false,
+                        ledger_carrier: None,
+                        connection: PersistentCancelSignal::new(),
+                        route: PersistentCancelSignal::new(),
+                        drain: drain::ModuleDrainWindow::default(),
+                    },
+                    BindTrust::FirstParty,
+                    crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    worker,
+                    worker,
+                    false,
+                    true,
+                    crate::subc::remote_policy::RemoteSource::None,
+                    Instant::now(),
+                );
                 slot.replace(previous);
             });
             rx
@@ -466,6 +520,97 @@ mod bash_background {
             legacy_rx.try_recv().is_err(),
             "AFT sent a separate completion notice"
         );
+    }
+
+    fn promotion_fixture() -> Fixture {
+        let mut config = Config {
+            foreground_wait_window_ms: 500,
+            ..Default::default()
+        };
+        config.bash.worker_wait_max_ms = 900;
+        Fixture::with_config(config)
+    }
+
+    async fn worker_promotion(wait: bool, answer: Answer) {
+        let f = promotion_fixture();
+        let (service, fake, mut calls) = fake(answer, Vec::new());
+        let mut rx = f.start_with_args(Some(service.clone()), true, json!({"wait":wait}));
+        let (Request::Open(open), Some(scope)) = call(&mut calls).await else {
+            panic!("missing scoped open at promotion");
+        };
+        assert_eq!(scope.scope.scope_epoch, Some(71));
+        assert_eq!(scope.identity.session, "shell-session");
+        assert_eq!(
+            open.label,
+            format!(
+                "while [ ! -f '{}' ]; do sleep 0.02; done;",
+                f.dir.path().join("release").display()
+            )
+        );
+        assert!(rx.try_recv().is_err(), "promotion reply overtook open");
+        fake.allow_open.notify_one();
+        let promotion = reply(&mut rx).await;
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], open.key);
+        assert_eq!(response.data["status"], "running");
+        assert_eq!(
+            response.data["output"]
+                .as_str()
+                .unwrap()
+                .contains("worker wait limit"),
+            wait
+        );
+        f.release();
+        if matches!(answer, Answer::Open) {
+            let (Request::Finish(finish), None) = call(&mut calls).await else {
+                panic!("missing finish for promoted command");
+            };
+            assert_eq!(finish.key, open.key);
+            assert_eq!(finish.outcome, Outcome::Done);
+        } else {
+            assert!(tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if f.ctx
+                        .bash_background()
+                        .observed_status(&open.key, "shell-session", 0)
+                        .is_some_and(|task| task.info.status.is_terminal())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok());
+            assert!(!f.ctx.bash_background().knows_awaited_work(&open.key));
+        }
+        no_more(&mut calls).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_opens_at_foreground_window() {
+        worker_promotion(false, Answer::Open).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_opens_at_worker_wait_limit() {
+        worker_promotion(true, Answer::Open).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_open_refusal_falls_back() {
+        worker_promotion(false, Answer::Refuse).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_head_promotion_does_not_open_awaited_work() {
+        let f = promotion_fixture();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let mut rx = f.start_with_args(Some(service.clone()), false, json!({}));
+        let promotion = reply(&mut rx).await;
+        assert_eq!(promotion.response_for_test().data["status"], "running");
+        f.release();
+        no_more(&mut calls).await;
     }
 
     async fn fallback(answer: Option<Answer>, worker: bool) {
