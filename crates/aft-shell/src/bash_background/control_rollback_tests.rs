@@ -15,6 +15,7 @@ struct Fixture {
     project: PathBuf,
     storage: PathBuf,
     private_temp: PathBuf,
+    extra_write_roots: Vec<PathBuf>,
     registry: BgTaskRegistry,
 }
 
@@ -32,6 +33,7 @@ impl Fixture {
             project,
             storage,
             private_temp,
+            extra_write_roots: Vec::new(),
             registry: BgTaskRegistry::default(),
         }
     }
@@ -46,8 +48,11 @@ impl Fixture {
         // The test launcher executes the production wrapper without applying
         // read-only mounts, so the command can make changes for AFT to undo.
         fs::write(self.project.join("sandbox-launch"), b"while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -- ]; then shift; exec \"$@\"; fi\n  shift\ndone\nexit 78\n").unwrap();
+        let roots = std::iter::once(self.project.clone())
+            .chain(self.extra_write_roots.iter().cloned())
+            .collect();
         let mut profile = SandboxProfile::build(
-            vec![self.project.clone()],
+            roots,
             vec![],
             vec![],
             vec![],
@@ -100,6 +105,7 @@ impl Fixture {
         Capture::start(
             [self.project.as_path()],
             &self.project,
+            Some(&self.project),
             Some(tempfile::tempfile_in(&self.private_temp).unwrap()),
         )
     }
@@ -229,7 +235,14 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     let after = Scanner::run(&root, &before);
     fs::write(f.project.join(".mcp.json"), "later").unwrap();
     let mut result = Changes::default();
-    result.undo(&root, before, after, capture.archive.as_ref());
+    result.undo(
+        &root,
+        before,
+        after,
+        capture.archive.as_ref(),
+        Some(&f.project),
+        Some(&root),
+    );
     assert_eq!(
         result.note(&f.project).unwrap(),
         format!("{UNRESTORED_LINE} .mcp.json.")
@@ -422,25 +435,87 @@ fn task_paths(f: &Fixture, id: &str) -> super::super::persistence::TaskPaths {
 }
 
 #[test]
-fn project_control_rollback_tracks_nested_links_into_another_writable_root() {
+fn project_control_rollback_restores_only_the_authenticated_checkout_after_restart() {
+    use crate::sandbox_spawn::{with_authenticated_principal, PrincipalTrust};
+    let mut f = Fixture::new();
+    f.registry.leave_tasks_unwatched_for_test();
+    let checkout = f._temp.path().join("worker-checkout");
+    fs::create_dir(&checkout).unwrap();
+    f.extra_write_roots.push(checkout.clone());
+    fs::write(checkout.join(".mcp.json"), "worker baseline").unwrap();
+    fs::write(f.project.join(".mcp.json"), "head baseline").unwrap();
+    let principal = AuthenticatedPrincipal::RouteBind {
+        trust: PrincipalTrust::FirstParty,
+        route_channel: 1,
+        route_epoch: 1,
+        project_root: checkout.clone(),
+        harness: "opencode".into(),
+        session_id: SESSION.into(),
+        principal_id: None,
+    };
+    let id = with_authenticated_principal(principal, || {
+        f.start(
+        "printf changed > .mcp.json; printf changed > ../worker-checkout/.mcp.json; touch ready; exec sleep 60",
+        SandboxMode::Strict,
+        true,
+        Duration::from_secs(30),
+    )
+    });
+    until(|| f.project.join("ready").is_file().then_some(()));
+    drop(std::mem::take(&mut f.registry));
+    f.registry
+        .replay_live_task_for_test(&f.storage, SESSION, &id);
+    let snapshot = f
+        .registry
+        .kill_relaxed(&id, &f.project, &f.storage)
+        .unwrap();
+    assert_eq!(
+        snapshot.output_preview.trim(),
+        format!(
+            "{UNDO_LINE} .mcp.json.\n{UNRESTORED_LINE} {}.",
+            f.project.join(".mcp.json").display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join(".mcp.json")).unwrap(),
+        "worker baseline"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "changed"
+    );
+}
+
+#[test]
+fn project_control_rollback_reports_external_target_but_restores_local_controls() {
     let f = Fixture::new();
     let sibling = f._temp.path().join("sibling");
     fs::create_dir_all(sibling.join("settings")).unwrap();
     std::os::unix::fs::symlink(sibling.join("settings"), f.project.join(".vscode")).unwrap();
     std::os::unix::fs::symlink("../target.json", sibling.join("settings/tasks.json")).unwrap();
     fs::write(sibling.join("target.json"), "original").unwrap();
+    fs::write(f.project.join(".mcp.json"), "baseline").unwrap();
     let capture = Capture::start(
         [f.project.as_path(), sibling.as_path()],
         &f.project,
+        Some(&f.project),
         Some(tempfile::tempfile_in(&f.private_temp).unwrap()),
     );
     fs::write(sibling.join("target.json"), "changed").unwrap();
+    fs::write(f.project.join(".mcp.json"), "changed").unwrap();
     assert_eq!(
         capture.finish(true).unwrap(),
-        format!("{UNDO_LINE} {}.", sibling.join("target.json").display())
+        format!(
+            "{UNDO_LINE} .mcp.json.\n{UNRESTORED_LINE} {}.",
+            sibling.join("target.json").display()
+        )
     );
     assert_eq!(
         fs::read_to_string(sibling.join("target.json")).unwrap(),
-        "original"
+        "changed"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "baseline"
     );
 }

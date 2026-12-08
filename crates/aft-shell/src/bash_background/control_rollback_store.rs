@@ -1,6 +1,6 @@
 use super::*;
 use crate::bash_background::persistence::{resolve_task_layout, TaskLayout, TaskPaths};
-use std::ffi::OsString;
+use std::{ffi::OsString, sync::Arc};
 
 pub(super) const ARCHIVE: &str = "control-rollback.bytes";
 pub(super) const MANIFEST: &str = "control-rollback.json";
@@ -10,6 +10,8 @@ pub(in crate::bash_background) struct DurableCapture {
     // Keep roots separately in task metadata so loss of both capture files
     // still produces a warning for every affected root.
     roots: Vec<OsString>,
+    #[serde(default)]
+    checkout: Option<OsString>,
     manifest_hash: Option<[u8; 32]>,
 }
 
@@ -42,6 +44,10 @@ impl DurableCapture {
                 .iter()
                 .map(|root| root.path.as_os_str().to_owned())
                 .collect(),
+            checkout: capture
+                .checkout
+                .as_deref()
+                .map(|path| path.as_os_str().to_owned()),
             manifest_hash: Self::write_manifest(capture, dir).ok(),
         }
     }
@@ -104,6 +110,7 @@ impl DurableCapture {
             roots,
             archive,
             project: project.to_owned(),
+            checkout: self.checkout.as_ref().map(PathBuf::from),
         }
     }
 
@@ -186,13 +193,15 @@ fn identity(dir: &PinnedDir) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-fn open_store(paths: &TaskPaths) -> io::Result<PinnedDir> {
+fn open_store(paths: &TaskPaths) -> io::Result<Arc<PinnedDir>> {
     if paths.layout != TaskLayout::Directory {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(resolve_task_layout(&paths.session_dir, &paths.task_id)?
-        .dirs
-        .control)
+    let task = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
+    if task.paths.layout != TaskLayout::Directory {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(task.dirs.control)
 }
 
 fn open_private(dir: &PinnedDir, name: &str) -> io::Result<File> {

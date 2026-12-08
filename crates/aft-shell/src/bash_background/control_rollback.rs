@@ -1,5 +1,6 @@
-//! Restore checkout controls after a local Linux worker command. The before/after
-//! comparison cannot attribute writes by another process while the worker runs.
+//! Restore project controls inside a Linux worker's own checkout. A before/after
+//! comparison cannot tell who changed a path, so report differences outside
+//! that checkout without reverting them.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +15,7 @@ use std::{
 use super::persistence::PersistedTask;
 use crate::access_policy::project_controls::{self, MAX_CONTROL_DEPTH, MAX_CONTROL_ENTRIES};
 use crate::pinned_dir::{os_cstring, random_temp_name, PinnedDir};
-use crate::sandbox_spawn::SpawnPlan;
+use crate::sandbox_spawn::{current_authenticated_principal, AuthenticatedPrincipal, SpawnPlan};
 
 const COPY_LIMIT: usize = 256 * 1024;
 // Do not hash an unbounded input: a protected entry can be a huge sparse file.
@@ -47,6 +48,7 @@ pub(super) struct Capture {
     roots: Vec<Root>,
     archive: Option<File>,
     project: PathBuf,
+    checkout: Option<PathBuf>,
 }
 
 struct Root {
@@ -110,12 +112,29 @@ impl Capture {
         if !profile.worker_jail || !project_controls::enabled(profile.mode) {
             return None;
         }
+        // A routed worker may run a command from a different cwd, and the
+        // daemon's configured project may be a different checkout altogether.
+        let checkout = match current_authenticated_principal() {
+            AuthenticatedPrincipal::RouteBind { project_root, .. } => {
+                project_root.canonicalize().ok()
+            }
+            AuthenticatedPrincipal::FirstParty => metadata
+                .project_root
+                .as_deref()
+                .and_then(|root| root.canonicalize().ok()),
+        }
+        .filter(|root| root.parent().is_some());
         // The child's own scratch is not a checkout.
         let roots = profile
             .write_allow_roots()
             .into_iter()
             .filter(|root| *root != profile.temp_dir);
-        let capture = Self::start(roots, project, store::new_archive(control_dir).ok());
+        let capture = Self::start(
+            roots,
+            project,
+            checkout.as_deref(),
+            store::new_archive(control_dir).ok(),
+        );
         metadata.control_rollback = Some(DurableCapture::save(&capture, control_dir));
         Some(PendingCapture::Live(capture))
     }
@@ -123,13 +142,14 @@ impl Capture {
     fn start<'a>(
         roots: impl IntoIterator<Item = &'a Path>,
         project: &Path,
+        checkout: Option<&Path>,
         archive: Option<File>,
     ) -> Self {
         let mut scans = roots
             .into_iter()
             .map(|path| {
                 let before = open_root(path).map(|dir| {
-                    let mut scanner = Scanner::new(archive.as_ref());
+                    let mut scanner = Scanner::new(archive.as_ref().zip(checkout));
                     scanner.scan_listed(&dir, None);
                     (dir, scanner)
                 });
@@ -148,11 +168,24 @@ impl Capture {
             roots,
             archive,
             project: project.to_owned(),
+            checkout: checkout.map(Path::to_owned),
         }
     }
 
     pub(super) fn finish(self, stopped: bool) -> Option<String> {
         let mut result = Changes::default();
+        let checkout = self.checkout.as_deref().and_then(|checkout| {
+            self.roots
+                .iter()
+                .find_map(|root| {
+                    let (dir, _) = root.before.as_ref().ok()?;
+                    (root.path == checkout).then_some(dir)
+                })
+                .and_then(|dir| {
+                    let reopened = open_root(checkout).ok()?;
+                    dir.same_identity(&reopened).ok()?.then_some(reopened)
+                })
+        });
         for root in self.roots {
             let Ok((dir, before)) = root.before else {
                 result.unrestored.insert(root.path);
@@ -167,9 +200,16 @@ impl Capture {
                 result.unrestored.insert(root.path);
                 continue;
             }
-            result.undo(&dir, before, after, self.archive.as_ref());
+            result.undo(
+                &dir,
+                before,
+                after,
+                self.archive.as_ref(),
+                self.checkout.as_deref(),
+                checkout.as_ref(),
+            );
         }
-        result.note(&self.project)
+        result.note(self.checkout.as_deref().unwrap_or(&self.project))
     }
 }
 
@@ -219,13 +259,13 @@ fn fd_path(parent: &PinnedDir, name: &OsStr) -> PathBuf {
 struct Scanner<'file> {
     entries_left: usize,
     hash_left: u64,
-    archive: Option<&'file File>,
+    archive: Option<(&'file File, &'file Path)>,
     links: Vec<PathBuf>,
     scan: Scan,
 }
 
 impl<'file> Scanner<'file> {
-    fn new(archive: Option<&'file File>) -> Self {
+    fn new(archive: Option<(&'file File, &'file Path)>) -> Self {
         Self {
             entries_left: MAX_CONTROL_ENTRIES,
             hash_left: HASH_BUDGET,
@@ -370,9 +410,12 @@ impl<'file> Scanner<'file> {
         } else if meta.is_dir() {
             State::Dir
         } else if meta.is_file() {
-            let want_copy = self.archive.is_some() && meta.len() <= COPY_LIMIT as u64;
+            let archive = self
+                .archive
+                .filter(|(_, checkout)| parent.path().starts_with(checkout));
+            let want_copy = archive.is_some() && meta.len() <= COPY_LIMIT as u64;
             let (hash, bytes) = hash_file(parent, name, stamp, &mut self.hash_left, want_copy)?;
-            if let (Some(archive), Some(bytes)) = (self.archive.as_mut(), bytes) {
+            if let (Some((mut archive, _)), Some(bytes)) = (archive, bytes) {
                 use std::io::Seek;
                 let offset = archive.stream_position()?;
                 if archive.write_all(&bytes).is_ok() {
@@ -509,7 +552,15 @@ struct Changes {
 }
 
 impl Changes {
-    fn undo(&mut self, root: &PinnedDir, before: Scan, after: Scan, archive: Option<&File>) {
+    fn undo(
+        &mut self,
+        root: &PinnedDir,
+        before: Scan,
+        after: Scan,
+        archive: Option<&File>,
+        checkout: Option<&Path>,
+        checkout_dir: Option<&PinnedDir>,
+    ) {
         let unverified = before
             .unverified
             .union(&after.unverified)
@@ -522,11 +573,30 @@ impl Changes {
                 .any(|entry| path.starts_with(entry) || entry.starts_with(path))
         };
         let mut budget = HASH_BUDGET;
+        let mut restore = |path: &Path, before: Option<&Entry>, after: Option<&Entry>| {
+            let absolute = root.path().join(path);
+            let scope = checkout.and_then(|checkout| {
+                let relative = absolute
+                    .strip_prefix(checkout)
+                    .ok()
+                    .filter(|relative| !relative.as_os_str().is_empty())?;
+                // A scan rooted above the checkout must not recreate
+                // missing parents above it while restoring a local path.
+                if root.path().starts_with(checkout) {
+                    Some((root, path))
+                } else {
+                    checkout_dir.map(|dir| (dir, relative))
+                }
+            });
+            let result = scope
+                .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+                .and_then(|(dir, path)| undo_entry(dir, path, before, after, archive, &mut budget));
+            self.record(root, path, result);
+        };
         // An empty directory can only be removed after its added children.
         for (path, entry) in after.entries.iter().rev() {
             if !before.entries.contains_key(path) && !unknown(path) {
-                let result = undo_entry(root, path, None, Some(entry), archive, &mut budget);
-                self.record(root, path, result);
+                restore(path, None, Some(entry));
             }
         }
         // Restore deleted directories before the files they contained.
@@ -537,8 +607,7 @@ impl Changes {
                     other.state == entry.state && other.stamp.mode == entry.stamp.mode
                 })
             {
-                let result = undo_entry(root, path, Some(entry), current, archive, &mut budget);
-                self.record(root, path, result);
+                restore(path, Some(entry), current);
             }
         }
     }
