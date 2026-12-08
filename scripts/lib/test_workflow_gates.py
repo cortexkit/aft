@@ -388,49 +388,26 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
                 self.assertEqual(job["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
 
 
-class ReleaseNarliWindowTests(unittest.TestCase):
+class ReleaseWindowsRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
         self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
 
-    def test_gate_uses_run_attempt_start_and_window_boundaries(self) -> None:
-        gate = self.jobs["narli-window"]
-        self.assertEqual(gate["runs-on"], "ubuntu-latest")
-        self.assertEqual(gate["permissions"]["actions"], "read")
-        self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
-        script = next(step["run"] for step in gate["steps"] if step.get("id") == "window")
-        fake_gh = '''gh() {
-  printf '%s\\n' "$*" > "$GH_CALL"
-  printf '%s\\n' "$STARTED_AT"
-}
-'''
-        cases = [
-            ("schedule", "2026-01-01T01:59:59Z", "false"),
-            ("schedule", "2026-01-01T02:00:00Z", "true"),
-            ("schedule", "2026-01-01T05:59:59Z", "true"),
-            ("schedule", "2026-01-01T06:00:00Z", "false"),
-            ("schedule", "2026-01-01T19:34:00Z", "false"),
-            ("workflow_dispatch", "2026-01-01T19:34:00Z", "true"),
-            ("push", "2026-01-01T19:34:00Z", "true"),
-        ]
-        summary = "Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)\n"
-        for event, timestamp, expected in cases:
-            with self.subTest(event=event, timestamp=timestamp), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                output, step_summary, call = (root / name for name in ("output", "summary", "call"))
-                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp,
-                           GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
-                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(step_summary), GH_CALL=str(call))
-                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_gh + script], env=env, check=True)
-                self.assertEqual(output.read_text(), f"allowed={expected}\n")
-                self.assertEqual(step_summary.read_text() if step_summary.exists() else "",
-                                 summary if expected == "false" else "")
-                if event == "schedule":
-                    self.assertEqual(call.read_text(), "api repos/owner/repo/actions/runs/123/attempts/2 --jq .run_started_at\n")
-                else:
-                    self.assertFalse(call.exists())
+    def test_narli_rehearsal_window_is_gone(self) -> None:
+        # Windows release builds stay on GitHub-hosted runners, so the narli
+        # rehearsal-window gate and every edge on it are gone.
+        self.assertNotIn("narli-window", self.jobs)
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                needs = job.get("needs", [])
+                if isinstance(needs, str):
+                    needs = [needs]
+                self.assertNotIn("narli-window", needs)
+                self.assertNotIn("narli-window", job.get("if", ""))
+                for step in job.get("steps", []):
+                    self.assertNotIn("needs.narli-window", step.get("run", ""))
 
-    def test_hosted_windows_jobs_ignore_narli_window_but_gate_artifact_consumers(self) -> None:
+    def test_hosted_windows_jobs_run_without_gating_but_gate_artifact_consumers(self) -> None:
         narli = {name for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
         self.assertFalse(narli)
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
@@ -442,8 +419,6 @@ class ReleaseNarliWindowTests(unittest.TestCase):
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
         self.assertNotIn("always()", rehearsal["if"])
-        for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
-            self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
 
     def test_hosted_windows_jobs_do_not_acquire_or_release_machine_holds(self) -> None:
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
