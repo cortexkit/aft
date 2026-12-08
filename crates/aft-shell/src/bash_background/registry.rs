@@ -25365,6 +25365,7 @@ mod tests {
             assert_stripped_environment_with_path_check, request_environment,
             with_configured_daemon_environment,
         };
+        use base64::Engine as _;
         use std::collections::BTreeSet;
 
         with_configured_daemon_environment(
@@ -25403,24 +25404,25 @@ mod tests {
                 // Read the native environment after Git Bash converts PATH back
                 // to Windows form. cmd.exe's SET is not a reliable witness for
                 // an inherited PATH longer than cmd.exe's 8191-character limit.
-                let probe = concat!(
-                    "powershell.exe -NoProfile -NonInteractive -Command \"",
+                // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
+                let script = concat!(
                     "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
                     "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
                     "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
-                    "[Console]::WriteLine((ConvertTo-Json -Compress ",
-                    "-InputObject ([Environment]::GetEnvironmentVariables())))\"",
+                    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
+                    "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
                 );
-                let mut environment = request_environment();
-                environment.insert(
-                    "MSYS2_ARG_CONV_EXCL".into(),
-                    "[Console]::OutputEncoding".into(),
+                // EncodedCommand preserves the script across Git Bash argument conversion.
+                let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let probe = format!(
+                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+                    base64::engine::general_purpose::STANDARD.encode(utf16le),
                 );
                 let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
-                    probe,
-                    environment,
+                    &probe,
+                    request_environment(),
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
                 let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
@@ -25434,11 +25436,17 @@ mod tests {
                 let stdout = registry
                     .read_artifact(&task_id, "session", TaskArtifact::Stdout)
                     .unwrap();
-                let environment = serde_json::from_slice::<HashMap<String, String>>(&stdout)
-                    .unwrap()
-                    .into_iter()
-                    .map(|(key, value)| (key.to_ascii_uppercase(), value))
-                    .collect();
+                // NUL separates exact key and value fields, including multiline values.
+                let stdout = String::from_utf8(stdout).unwrap();
+                let mut fields = stdout
+                    .strip_suffix('\0')
+                    .expect("unterminated environment dump")
+                    .split('\0');
+                let mut environment = HashMap::new();
+                while let Some(key) = fields.next() {
+                    let value = fields.next().expect("environment key without a value");
+                    environment.insert(key.to_ascii_uppercase(), value.to_owned());
+                }
                 assert_stripped_environment_with_path_check(environment, true, |path, expected| {
                     // Shells may add their own bins. MSYS can also drop empty
                     // list fields and normalize the spelling of directory paths.
