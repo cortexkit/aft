@@ -1,8 +1,15 @@
 {
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
   "fixtures": [
     "harness-goldens"
   ],
-  "kind": "harness",
-  "slice_class": "non_ranking",
-  "targeted_mechanism": "none"
+  "slices": [
+    "pin/inspect-worker-first-call",
+    "pin/lsp-capacity-warn",
+    "pin/stall-diagnostics",
+    "pin/windows-open-retry"
+  ],
+  "note": "The batch touches ranking-fenced files only for Windows read-open retries (a retry around opening a file being atomically replaced), slow-call log fields and inspect fact reuse. File contents read, candidates and scores are unchanged, and the Linux benchmark never takes the Windows retry path, so its ranked results can't change."
 }
