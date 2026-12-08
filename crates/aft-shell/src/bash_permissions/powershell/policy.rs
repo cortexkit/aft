@@ -1,6 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
-use super::{aliases, paths, scan, Command};
+use super::{aliases, paths, scan_with_effects, Command};
 use crate::bash_permissions::{
     arity,
     scan::{parse_failed_ask, push_ask, push_external_path, resolve_existing},
@@ -13,12 +13,17 @@ pub(in crate::bash_permissions) fn permission_asks(
     cwd: &Path,
     legacy: bool,
 ) -> Vec<PermissionAsk> {
-    let Some(commands) = scan(source).ok().and_then(|commands| {
-        commands
-            .into_iter()
-            .map(super::ScannedCommand::into_text)
-            .collect::<Option<Vec<_>>>()
-    }) else {
+    let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
+        return vec![parse_failed_ask(true)];
+    };
+    if has_unreadable_effects {
+        return vec![parse_failed_ask(true)];
+    }
+    let Some(commands) = commands
+        .into_iter()
+        .map(super::ScannedCommand::into_text)
+        .collect::<Option<Vec<_>>>()
+    else {
         return vec![parse_failed_ask(true)];
     };
     if commands.is_empty() {
@@ -72,6 +77,9 @@ pub(in crate::bash_permissions) fn permission_asks(
 }
 
 fn basename(head: &str) -> &str {
+    if head.eq_ignore_ascii_case("cd\\") {
+        return head;
+    }
     head.rsplit(['/', '\\']).next().unwrap_or(head)
 }
 
@@ -142,33 +150,44 @@ fn shell_name(name: &str) -> bool {
 fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
     let args = &command.raw_words[1..];
     match program(canonical).as_str() {
-        "invoke-expression" | "add-type" | "invoke-history" => true,
+        "invoke-expression" | "add-type" | "invoke-history" | "invoke-item" | "import-module" => {
+            true
+        }
         "set-alias" | "new-alias" | "import-alias" | "new-psdrive" | "remove-psdrive" => {
             !args.is_empty()
         }
         "pwsh" | "powershell" => !literal_child_shell(&command.words[1..], args),
         "invoke-command" | "start-job" | "start-threadjob" => !literal_job(args),
-        "start-process" => {
-            if args.is_empty() {
-                return false;
-            }
-            // Treat a dynamically chosen executable the same as a dynamically
-            // chosen invocation target. Only inspect the simplest binding forms.
-            let target = if args[0].eq_ignore_ascii_case("-FilePath") {
-                1
-            } else {
-                0
-            };
-            let Some(raw_target) = args.get(target) else {
-                return true;
-            };
-            let name = &command.words[target + 1];
-            !is_static_word(raw_target)
-                || raw_target.starts_with('-')
-                || (shell_name(name) && args.len() > target + 1)
-        }
+        "foreach-object" => !literal_foreach(args),
+        // The target or the selected verb can dispatch through a file association.
+        "start-process" => true,
         _ => shell_name(canonical),
     }
+}
+
+fn literal_foreach(args: &[String]) -> bool {
+    // A name passed to -MemberName (or supplied positionally) can call a
+    // method on each input object. Accept only blocks whose bodies we scan.
+    if args.is_empty() {
+        return false;
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if !is_block(arg) {
+            let Some(flag) = arg.strip_prefix('-').filter(|flag| !flag.is_empty()) else {
+                return false;
+            };
+            let flag = flag.to_ascii_lowercase();
+            if !["begin", "process", "end", "remainingscripts", "parallel"]
+                .iter()
+                .any(|name| name.starts_with(&flag))
+                || !args.next().is_some_and(|block| is_block(block))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn literal_child_shell(words: &[String], raw: &[String]) -> bool {

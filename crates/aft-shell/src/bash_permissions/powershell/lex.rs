@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::LazyLock};
 
 use regex::Regex;
 
-use super::{scan_list, spend, Block, Opaque, ScannedCommand};
+use super::{scan_list, spend, Block, Opaque, ScanContext, ScannedCommand};
 
 // JavaScript's source positions, length bound and work budget count UTF-16 code units.
 pub(super) struct Source<'a> {
@@ -419,7 +419,7 @@ pub(super) fn here_string(
     input: &Source<'_>,
     start: usize,
     depth: usize,
-    budget: &mut usize,
+    context: &mut ScanContext,
     skipped: &HashSet<usize>,
 ) -> Result<(Vec<u16>, Vec<ScannedCommand>, usize), Opaque> {
     let quote = input.at(start + 1);
@@ -436,7 +436,7 @@ pub(super) fn here_string(
     let mut line_start = true;
     let mut at = body;
     while at < input.len() {
-        spend(budget)?;
+        spend(&mut context.budget)?;
         let index = at;
         at += 1;
         if skipped.contains(&index) {
@@ -467,12 +467,13 @@ pub(super) fn here_string(
                 continue;
             }
             if c == '$' && next == '(' {
-                let (skipped, raw_end) = sub_expression(input, index + 2, true, budget, skipped)?;
+                let (skipped, raw_end) =
+                    sub_expression(input, index + 2, true, &mut context.budget, skipped)?;
                 let mut result = scan_list(
                     input,
                     index + 2,
                     depth + 1,
-                    budget,
+                    context,
                     Some(')'),
                     Block::List,
                     &skipped,

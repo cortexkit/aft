@@ -2,6 +2,7 @@
 // Copyright (c) 2025 opencode. MIT License; see ../../../THIRD-PARTY-NOTICES.txt.
 
 mod aliases;
+mod effects;
 mod lex;
 mod paths;
 pub(super) mod policy;
@@ -77,24 +78,32 @@ impl ScannedCommand {
     }
 }
 
-pub(super) fn scan(text: &str) -> Result<Vec<ScannedCommand>, Opaque> {
+#[cfg(test)]
+fn scan(text: &str) -> Result<Vec<ScannedCommand>, Opaque> {
+    scan_with_effects(text).map(|(commands, _)| commands)
+}
+
+fn scan_with_effects(text: &str) -> Result<(Vec<ScannedCommand>, bool), Opaque> {
     if text.encode_utf16().count() > MAX_INPUT_LENGTH
         || text.chars().any(|c| matches!(c, '\0' | '\u{85}' | '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}' | '\u{feff}'))
     {
         return Err(Opaque::InvalidStructure);
     }
     let input = Source::new(text);
-    let mut budget = MAX_INPUT_LENGTH * MAX_DEPTH;
-    Ok(scan_list(
+    let mut context = ScanContext {
+        budget: MAX_INPUT_LENGTH * MAX_DEPTH,
+        unreadable_effects: false,
+    };
+    let result = scan_list(
         &input,
         0,
         0,
-        &mut budget,
+        &mut context,
         None,
         Block::List,
         &HashSet::new(),
-    )?
-    .commands)
+    )?;
+    Ok((result.commands, context.unreadable_effects))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +138,12 @@ enum Indexable {
 struct List {
     commands: Vec<ScannedCommand>,
     end: usize,
+}
+
+struct ScanContext {
+    budget: usize,
+    // Effects from expressions and directives do not appear in the command list.
+    unreadable_effects: bool,
 }
 
 struct State {
@@ -259,9 +274,17 @@ impl State {
         input: &Source<'_>,
         end: usize,
         required: bool,
+        context: &mut ScanContext,
     ) -> Result<(), Opaque> {
         self.finish_word(input, end)?;
         let plain = !self.expression && self.clause == Clause::None;
+        if self.expression && !context.unreadable_effects {
+            context.unreadable_effects = self
+                .raw_words
+                .iter()
+                .any(|raw| raw.contains("++") || raw.contains("--"))
+                && effects::unreadable_write(&self.raw_words);
+        }
         if !self.words.is_empty() && (plain || self.has_file_redirect) {
             self.commands.push(Command {
                 resource: input
@@ -317,7 +340,7 @@ fn scan_list(
     input: &Source<'_>,
     start: usize,
     depth: usize,
-    budget: &mut usize,
+    context: &mut ScanContext,
     close: Option<char>,
     block: Block,
     skipped: &HashSet<usize>,
@@ -332,7 +355,7 @@ fn scan_list(
     while index < input.len() {
         let at = index;
         index += 1;
-        spend(budget)?;
+        spend(&mut context.budget)?;
         if skipped.contains(&at) {
             continue;
         }
@@ -379,12 +402,12 @@ fn scan_list(
                 s.word.extend(input.units(at, index));
             } else if q == '"' && c == '$' && next == '(' {
                 let (skipped, raw_end) =
-                    lex::sub_expression(input, at + 2, false, budget, skipped)?;
+                    lex::sub_expression(input, at + 2, false, &mut context.budget, skipped)?;
                 let mut result = scan_list(
                     input,
                     at + 2,
                     depth + 1,
-                    budget,
+                    context,
                     Some(')'),
                     Block::List,
                     &skipped,
@@ -464,13 +487,19 @@ fn scan_list(
                 || s.indexable == Indexable::Member
                 || (in_expression && !(close == Some(']') && lex::type_word(&s.word))))
         {
+            if input.starts_ignore_ascii_case(at, "#requires")
+                && lex::keyword_boundary(input.at(at + "#requires".len()))
+            {
+                // A requires directive can import modules before commands run.
+                context.unreadable_effects = true;
+            }
             if !matches!(s.clause, Clause::None | Clause::Member)
                 || s.previous_word_end() == Some(b',' as u16)
                 || s.after_member_operator()
             {
                 s.finish_word(input, at)?;
             } else if !s.words.is_empty() || s.started || s.invocation {
-                s.finish_command(input, at, false)?;
+                s.finish_command(input, at, false, context)?;
             }
             s.statement_head = !s.dangling;
             index = match input.find_newline(at) {
@@ -567,6 +596,12 @@ fn scan_list(
                         )
                 };
                 if reserved {
+                    context.unreadable_effects |= match keyword {
+                        // Definitions can replace the command that a later name resolves to.
+                        "function" | "filter" | "workflow" => true,
+                        "using" => !effects::using_namespace(input, end),
+                        _ => false,
+                    };
                     s.expression = matches!(keyword, "class" | "enum" | "break" | "continue");
                     s.clause = match keyword {
                         "using" | "break" | "continue" => Clause::Member,
@@ -603,6 +638,7 @@ fn scan_list(
             if assign {
                 s.finish_word(input, at)?;
             }
+            context.unreadable_effects |= effects::unreadable_write(&s.raw_words);
             s.words.clear();
             s.raw_words.clear();
             s.word_ends.clear();
@@ -622,7 +658,8 @@ fn scan_list(
                 s.finish_word(input, at)?;
             }
             s.word_start = at;
-            let (literal, mut commands, end) = lex::here_string(input, at, depth, budget, skipped)?;
+            let (literal, mut commands, end) =
+                lex::here_string(input, at, depth, context, skipped)?;
             if s.words.is_empty() && !s.invocation {
                 s.expression = true;
             }
@@ -719,7 +756,7 @@ fn scan_list(
                 input,
                 opener + 1,
                 depth + 1,
-                budget,
+                context,
                 Some(block_close),
                 nested_block,
                 skipped,
@@ -774,7 +811,7 @@ fn scan_list(
                     Clause::None
                 };
                 s.clause = Clause::Member;
-                s.finish_command(input, index, false)?;
+                s.finish_command(input, index, false, context)?;
                 s.after = completed;
             }
             continue;
@@ -830,7 +867,7 @@ fn scan_list(
                     continue;
                 }
             }
-            s.finish_command(input, at, s.dangling || !(newline || c == ';'))?;
+            s.finish_command(input, at, s.dangling || !(newline || c == ';'), context)?;
             s.dangling = !newline && (c == '|' || (c == '&' && doubled));
             s.statement_head = !s.dangling;
             continue;
@@ -900,7 +937,7 @@ fn scan_list(
     if quote.is_some() {
         return Err(Opaque::UnterminatedQuote);
     }
-    s.finish_command(input, index, false)?;
+    s.finish_command(input, index, false, context)?;
     if s.redirect_target || s.invalid || s.dangling {
         return Err(Opaque::InvalidStructure);
     }

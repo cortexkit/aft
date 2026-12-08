@@ -217,15 +217,17 @@ fn powershell_foreach_object_only_reads_literal_script_blocks() {
 #[test]
 fn powershell_provider_writes_and_command_definitions_are_unreadable() {
     assert_unreadable(&[
-        "$Function:Read-Fixture = { 'fixture' }",
+        "$Function:ReadFixture = { 'fixture' }",
         "${function:Read-Fixture} = { 'fixture' }",
-        "$alias:Read-Fixture = 'Write-Output'",
+        "$alias:ReadFixture = 'Write-Output'",
         "${Alias:Read-Fixture} = 'Write-Output'",
         "$variable:fixture = 'fixture'",
         "[string]$variable:fixture += 'fixture'",
         "$local:fixture,${variable:other} = 1,2",
         "Write-Output \"$( $variable:fixture = 1 )\"",
         "Set-Item -Path function:Read-Fixture -Value { 'fixture' }",
+        "Set-Item alias:Read-Fixture Write-Output",
+        "New-Item -Path function:Read-Fixture -Value { 'fixture' }",
         "New-Item -Path alias:Read-Fixture -Value Write-Output",
         "function Read-Fixture { 'fixture' }; Read-Fixture",
         "filter Format-Fixture { 'fixture' }; Format-Fixture",
@@ -237,10 +239,14 @@ fn powershell_only_recognizes_allowlisted_environment_assignments() {
     assert_unreadable(&[
         "$env:PATH = $env:PATH",
         "${eNv:PaTh} = ''",
+        "$env:PATHEXT = $env:PATHEXT",
         "$env:GIT_EXTERNAL_DIFF = ''",
         "$env:NODE_OPTIONS = ''",
         "$env:custom_fixture_name = ''",
         "$env:custom_fixture_name ??= ''",
+        "$env:custom_fixture_name++",
+        "++${env:custom_fixture_name}",
+        "Write-Output @\"\n$( $env:custom_fixture_name = '' )\n\"@",
         "[Environment]::SetEnvironmentVariable('TEST_FIXTURE', 'fixture')",
         "Set-Item env:TEST_FIXTURE fixture",
     ]);
@@ -249,6 +255,7 @@ fn powershell_only_recognizes_allowlisted_environment_assignments() {
     for source in [
         "$env:NO_COLOR = '1'; Write-Output fixture",
         "${eNv:No_cOloR} += '1'; Write-Output fixture",
+        "$env:FORCE_COLOR = '1'; Write-Output fixture",
         "$fixture = $env:PATH; Write-Output fixture",
         "Write-Output '$env:PATH = example'",
     ] {
@@ -284,6 +291,7 @@ fn powershell_association_launchers_are_unreadable() {
         "ii ./fixture.txt",
         r"Microsoft.PowerShell.Management\Invoke-Item ./fixture.txt",
         "Start-Process ./fixture.txt",
+        "Start-Process ./fixture.exe -Verb Open",
     ]);
 }
 
@@ -296,6 +304,7 @@ fn powershell_module_and_assembly_loads_are_unreadable() {
         "using module ./fixture.psm1; Write-Output fixture",
         "Using AsSeMbLy ./fixture.dll; Write-Output fixture",
         "using <# comment #> module ./fixture.psm1; Write-Output fixture",
+        "#Requires -Modules Fixture\nWrite-Output fixture",
         "Add-Type -Path ./fixture.dll",
     ]);
 

@@ -30,6 +30,9 @@ fn shape(head: &str) -> Option<Shape> {
 
 pub(super) fn changes_directory(head: &str) -> bool {
     matches!(shape(head), Some(Shape::Location | Shape::PopLocation))
+        || head.eq_ignore_ascii_case("cd..")
+        || head.eq_ignore_ascii_case("cd\\")
+        || matches!(head.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
 }
 
 pub(super) fn targets(
