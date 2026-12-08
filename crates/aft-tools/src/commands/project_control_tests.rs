@@ -10,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, AppContext) {
     let root = base.join("project");
     let storage = base.join("storage");
     fs::create_dir(&root).unwrap();
-    let ctx = AppContext::new(
+    let ctx = crate::test_context(
         Box::new(TreeSitterProvider::new()),
         Config {
             project_root: Some(root.clone()),
