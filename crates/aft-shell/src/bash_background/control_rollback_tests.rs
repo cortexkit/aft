@@ -226,7 +226,7 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     let mut capture = f.capture();
     let (root, before) = capture.roots.pop().unwrap().before.unwrap();
     fs::write(f.project.join(".mcp.json"), "worker").unwrap();
-    let after = Scanner::run(&root, &before.targets, &mut None);
+    let after = Scanner::run(&root, &before.targets);
     fs::write(f.project.join(".mcp.json"), "later").unwrap();
     let mut result = Changes::default();
     result.undo(&root, before, after, capture.archive.as_ref());
@@ -250,5 +250,29 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     assert_eq!(
         fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
         "no validated baseline"
+    );
+}
+
+#[test]
+fn project_control_rollback_tracks_nested_links_into_another_writable_root() {
+    let f = Fixture::new();
+    let sibling = f._temp.path().join("sibling");
+    fs::create_dir_all(sibling.join("settings")).unwrap();
+    std::os::unix::fs::symlink(sibling.join("settings"), f.project.join(".vscode")).unwrap();
+    std::os::unix::fs::symlink("../target.json", sibling.join("settings/tasks.json")).unwrap();
+    fs::write(sibling.join("target.json"), "original").unwrap();
+    let capture = Capture::start(
+        [f.project.as_path(), sibling.as_path()],
+        &f.project,
+        &PinnedDir::open(&f.private_temp).unwrap(),
+    );
+    fs::write(sibling.join("target.json"), "changed").unwrap();
+    assert_eq!(
+        capture.finish(true).unwrap(),
+        format!("{UNDO_LINE} {}.", sibling.join("target.json").display())
+    );
+    assert_eq!(
+        fs::read_to_string(sibling.join("target.json")).unwrap(),
+        "original"
     );
 }

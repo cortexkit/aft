@@ -102,18 +102,23 @@ impl Capture {
             Ok(file)
         })()
         .ok();
-        let mut archive_writer = archive.as_ref();
-        let roots = roots
+        let mut scans = roots
             .into_iter()
             .map(|path| {
                 let before = open_root(path).map(|dir| {
-                    let scan = Scanner::run(&dir, &BTreeSet::new(), &mut archive_writer);
-                    (dir, scan)
+                    let mut scanner = Scanner::new(archive.as_ref());
+                    scanner.scan_listed(&dir);
+                    (dir, scanner)
                 });
-                Root {
-                    path: path.to_owned(),
-                    before,
-                }
+                (path, before)
+            })
+            .collect::<Vec<_>>();
+        scan_baseline_link_targets(&mut scans);
+        let roots = scans
+            .into_iter()
+            .map(|(path, scan)| Root {
+                path: path.to_owned(),
+                before: scan.map(|(dir, scanner)| (dir, scanner.scan)),
             })
             .collect();
         Self {
@@ -134,7 +139,7 @@ impl Capture {
                 result.unrestored.insert(root.path);
                 continue;
             }
-            let after = Scanner::run(&dir, &before.targets, &mut None);
+            let after = Scanner::run(&dir, &before.targets);
             if after.capped {
                 result.unrestored.insert(root.path);
                 continue;
@@ -188,45 +193,48 @@ fn fd_path(parent: &PinnedDir, name: &OsStr) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name)
 }
 
-struct Scanner<'a, 'file> {
+struct Scanner<'file> {
     entries_left: usize,
     hash_left: u64,
-    archive: &'a mut Option<&'file File>,
+    archive: Option<&'file File>,
+    links: Vec<PathBuf>,
     scan: Scan,
 }
 
-impl<'a, 'file> Scanner<'a, 'file> {
-    fn run(
-        root: &PinnedDir,
-        extra: &BTreeSet<PathBuf>,
-        archive: &'a mut Option<&'file File>,
-    ) -> Scan {
-        let mut scanner = Self {
+impl<'file> Scanner<'file> {
+    fn new(archive: Option<&'file File>) -> Self {
+        Self {
             entries_left: MAX_CONTROL_ENTRIES,
             hash_left: HASH_BUDGET,
             archive,
+            links: Vec::new(),
             scan: Scan::default(),
-        };
+        }
+    }
+
+    fn run(root: &PinnedDir, extra: &BTreeSet<PathBuf>) -> Scan {
+        let mut scanner = Self::new(None);
+        scanner.scan_listed(root);
+        for path in extra {
+            if scanner.scan.capped {
+                break;
+            }
+            scanner.scan_path(root, path);
+        }
+        scanner.scan
+    }
+
+    fn scan_listed(&mut self, root: &PinnedDir) {
         for path in project_controls::listed_paths(root.path()) {
-            scanner.scan_path(
+            self.scan_path(
                 root,
                 path.strip_prefix(root.path())
                     .expect("listed path under root"),
             );
-            if scanner.scan.capped {
-                return scanner.scan;
+            if self.scan.capped {
+                break;
             }
         }
-        for path in extra {
-            scanner.scan_path(root, path);
-            if scanner.scan.capped {
-                return scanner.scan;
-            }
-        }
-        if scanner.archive.is_some() {
-            scanner.scan_link_targets(root);
-        }
-        scanner.scan
     }
 
     fn scan_path(&mut self, root: &PinnedDir, path: &Path) {
@@ -271,6 +279,9 @@ impl<'a, 'file> Scanner<'a, 'file> {
             }
         };
         let walk = entry.state == State::Dir;
+        if matches!(entry.state, State::Link(_)) && path != Path::new(project_controls::GIT_ENTRY) {
+            self.links.push(path.to_owned());
+        }
         self.scan.entries.insert(path.to_owned(), entry);
         if walk && self.visit_dir(parent, name, path, depth).is_err() {
             self.scan.unverified.insert(path.to_owned());
@@ -293,34 +304,6 @@ impl<'a, 'file> Scanner<'a, 'file> {
             }
         }
         Ok(())
-    }
-
-    fn scan_link_targets(&mut self, root: &PinnedDir) {
-        let links = self
-            .scan
-            .entries
-            .iter()
-            .filter_map(|(path, entry)| {
-                matches!(entry.state, State::Link(_)).then_some(path.clone())
-            })
-            .collect::<Vec<_>>();
-        for link in links {
-            if let Ok(target) = aft_base::policy_path::try_policy_path(&root.path().join(&link)) {
-                if let Ok(relative) = target.strip_prefix(root.path()) {
-                    // A link to an ancestor must not turn this into a scan of
-                    // the checkout. The shell's own link checks still apply.
-                    if !link.starts_with(relative) {
-                        self.scan.targets.insert(relative.to_owned());
-                        self.scan_path(root, relative);
-                        if self.scan.capped {
-                            return;
-                        }
-                        continue;
-                    }
-                }
-            }
-            self.scan.unverified.insert(link);
-        }
     }
 
     fn read_entry(&mut self, parent: &PinnedDir, name: &OsStr) -> io::Result<Option<Entry>> {
@@ -349,6 +332,50 @@ impl<'a, 'file> Scanner<'a, 'file> {
             return Err(io::ErrorKind::Unsupported.into());
         };
         Ok(Some(Entry { state, stamp, copy }))
+    }
+}
+
+fn scan_baseline_link_targets(scans: &mut [(&Path, io::Result<(PinnedDir, Scanner<'_>)>)]) {
+    // Targets may live in a different writable checkout. Only links present
+    // in the baseline can add targets; the post-command scan cannot widen it.
+    while let Some((origin, link)) =
+        scans
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, (_, result))| {
+                let (_, scanner) = result.as_mut().ok()?;
+                if scanner.scan.capped {
+                    return None;
+                }
+                scanner.links.pop().map(|link| (index, link))
+            })
+    {
+        let absolute = scans[origin].0.join(&link);
+        let target = aft_base::policy_path::try_policy_path(&absolute).ok();
+        let destination = target.as_ref().and_then(|target| {
+            if absolute.starts_with(target) {
+                return None;
+            }
+            scans
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (root, result))| {
+                    let relative = target.strip_prefix(root).ok()?;
+                    if relative.file_name().is_none() || result.is_err() {
+                        return None;
+                    }
+                    Some((index, root.components().count(), relative))
+                })
+                .max_by_key(|(_, depth, _)| *depth)
+        });
+        if let Some((index, _, relative)) = destination {
+            let (dir, scanner) = scans[index].1.as_mut().expect("resolved writable root");
+            if !scanner.scan.capped && scanner.scan.targets.insert(relative.to_owned()) {
+                scanner.scan_path(dir, relative);
+            }
+        } else if let Ok((_, scanner)) = &mut scans[origin].1 {
+            scanner.scan.unverified.insert(link);
+        }
     }
 }
 
@@ -480,11 +507,21 @@ fn undo_entry(
     if !current_root(root) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let (parent, name) = path
+    let (relative_parent, name) = path
         .parent()
         .zip(path.file_name())
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = open_below(root, parent, before.is_some() && after.is_none())?;
+    let parent = open_below(root, relative_parent, before.is_some() && after.is_none())?;
+    let check = |budget: &mut u64| {
+        // A pinned parent alone is not enough: another writer could move it
+        // out of the checkout while AFT prepares the replacement.
+        if !current_root(root)
+            || !parent.same_identity(&open_below(root, relative_parent, false)?)?
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        check_after(&parent, name, after, budget)
+    };
     let restored_bytes = match before {
         Some(Entry {
             state: State::File(hash),
@@ -523,7 +560,7 @@ fn undo_entry(
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
         let result = (|| {
-            check_after(&parent, name, after, budget)?;
+            check(budget)?;
             if after_dir {
                 remove_dir(&parent, name)?;
             }
@@ -538,7 +575,7 @@ fn undo_entry(
         }
         return result;
     }
-    check_after(&parent, name, after, budget)?;
+    check(budget)?;
     if before_dir && after_dir {
         let dir = parent.open_dir_at(name)?;
         return set_mode(&dir, before.unwrap().stamp.mode);

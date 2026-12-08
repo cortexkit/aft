@@ -226,7 +226,12 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
     let policy = project.join(".cortexkit/aft.jsonc");
     std::fs::create_dir(policy.parent().unwrap()).unwrap();
     std::fs::write(&policy, "{}\n").unwrap();
-    let paths = [common.join(".git/config"), worktree_config, exclude, policy];
+    let paths = [
+        common.join(".git/config"),
+        worktree_config,
+        exclude,
+        policy.clone(),
+    ];
     let contents = paths.each_ref().map(|path| std::fs::read(path).unwrap());
     let mut script = paths
         .iter()
