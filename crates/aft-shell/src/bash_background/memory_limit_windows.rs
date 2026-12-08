@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetCurrentProcess, OpenProcess, WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
 };
 
 // WinNT.h message code; windows-sys exposes the job APIs but not this macro.
@@ -28,14 +30,27 @@ pub(in crate::bash_background) struct Job {
     handle: OwnedHandle,
     port: Option<OwnedHandle>,
     limit: Option<usize>,
+    kill_during_setup: bool,
     #[cfg(test)]
     trace: Option<test_trace::Writer>,
 }
 
 impl Job {
     pub fn prepare(mib: Option<u64>, task_id: &str) -> Result<Option<Arc<Self>>, String> {
+        Self::prepare_with(mib, task_id, false)
+    }
+
+    pub fn prepare_suspended(mib: Option<u64>, task_id: &str) -> Result<Option<Arc<Self>>, String> {
+        Self::prepare_with(mib, task_id, true)
+    }
+
+    fn prepare_with(
+        mib: Option<u64>,
+        task_id: &str,
+        kill_during_setup: bool,
+    ) -> Result<Option<Arc<Self>>, String> {
         let mib = mib.filter(|&mib| mib != 0);
-        match Self::new(mib, task_id) {
+        match Self::new(mib, task_id, kill_during_setup) {
             Ok(job) => Ok(Some(Arc::new(job))),
             Err(error) if mib.is_some() => Err(refuse_job(task_id, &error)),
             Err(error) => {
@@ -49,7 +64,7 @@ impl Job {
         format!("Local\\AFT-shell-{task_id}")
     }
 
-    pub fn new(mib: Option<u64>, task_id: &str) -> Result<Self, String> {
+    fn new(mib: Option<u64>, task_id: &str, kill_during_setup: bool) -> Result<Self, String> {
         let name = Self::name(task_id);
         #[cfg(test)]
         let trace = test_trace::Writer::current(&name);
@@ -66,10 +81,16 @@ impl Job {
                 handle,
                 port: None,
                 limit,
+                kill_during_setup,
                 #[cfg(test)]
                 trace,
             };
-            let Some(limit) = limit else { return Ok(job) };
+            if kill_during_setup || limit.is_some() {
+                job.set_limits(kill_during_setup)?;
+            }
+            if limit.is_none() {
+                return Ok(job);
+            }
             let port = owned(CreateIoCompletionPort(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null_mut(),
@@ -77,22 +98,6 @@ impl Job {
                 1,
             ))
             .map_err(|error| format!("CreateIoCompletionPort: {error}"))?;
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            // Closing AFT's handle must not terminate detached tasks.
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
-            limits.JobMemoryLimit = limit;
-            if SetInformationJobObject(
-                job.raw(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ) == 0
-            {
-                return Err(format!(
-                    "set job memory limit: {}",
-                    io::Error::last_os_error()
-                ));
-            }
             let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
                 CompletionKey: 1_usize as *mut _,
                 CompletionPort: port.as_raw_handle(),
@@ -123,6 +128,7 @@ impl Job {
             handle,
             port: None,
             limit,
+            kill_during_setup: false,
             #[cfg(test)]
             trace: None,
         })
@@ -130,6 +136,46 @@ impl Job {
 
     fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
+    }
+
+    fn set_limits(&self, kill_on_close: bool) -> Result<(), String> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        if let Some(limit) = self.limit {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.JobMemoryLimit = limit;
+        }
+        if kill_on_close {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.raw(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "set Windows job limits: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish_suspended_setup(&self, root: &std::process::Child) -> Result<(), String> {
+        // After the root resumes and its identity is durable, the job must
+        // outlive AFT. Until then, only AFT can hold a job handle so its death
+        // closes the last handle and removes an interrupted launch.
+        self.set_limits(false)?;
+        match self.retain_in_root(root.as_raw_handle()) {
+            Err(_) if unsafe { WaitForSingleObject(root.as_raw_handle(), 0) } == WAIT_OBJECT_0 => {
+                // A short-lived root may exit before it can retain the handle.
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub fn attach_pending(
@@ -175,24 +221,8 @@ impl Job {
                 pid,
             ))
             .map_err(|error| format!("open gated root: {error}"))?;
-            // A job's name disappears when the last handle closes, even if it
-            // still has members. Let the gated root keep a non-inheritable,
-            // query-only handle so another AFT can open the job after restart.
-            let mut retained = std::ptr::null_mut();
-            if DuplicateHandle(
-                GetCurrentProcess(),
-                self.raw(),
-                root.as_raw_handle(),
-                &mut retained,
-                JOB_QUERY,
-                0,
-                0,
-            ) == 0
-            {
-                return Err(format!(
-                    "retain job in gated root: {}",
-                    io::Error::last_os_error()
-                ));
+            if !self.kill_during_setup {
+                self.retain_in_root(root.as_raw_handle())?;
             }
             if AssignProcessToJobObject(self.raw(), root.as_raw_handle()) == 0 {
                 return Err(format!(
@@ -202,6 +232,30 @@ impl Job {
             }
             Ok(())
         }
+    }
+
+    fn retain_in_root(&self, root: HANDLE) -> Result<(), String> {
+        // A job's name disappears when the last handle closes, even if it has
+        // members. The root keeps a query-only handle so replay can reopen it.
+        let mut retained = std::ptr::null_mut();
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.raw(),
+                root,
+                &mut retained,
+                JOB_QUERY,
+                0,
+                0,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "retain job in root: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
     pub fn exceeded(&self) -> bool {

@@ -195,7 +195,8 @@ impl BgTaskRegistry {
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
-        let mut windows_job = Job::prepare(memory_limit_mib, &task_id)?;
+        let mut windows_job = Job::prepare_suspended(memory_limit_mib, &task_id)?;
+        metadata.windows_job = windows_job.is_some();
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -223,6 +224,7 @@ impl BgTaskRegistry {
             &mut io_handles,
             false,
             windows_job.is_some(),
+            memory_limit_mib.is_some_and(|mib| mib != 0),
             None,
         ) {
             Ok(child) => child,
@@ -246,6 +248,12 @@ impl BgTaskRegistry {
         if windows_job.is_some() {
             if let Err(error) = Job::attach_pending(&mut windows_job, &task_id, child_pid)
                 .and_then(|()| {
+                    #[cfg(test)]
+                    super::windows_job_tests::pause_piped_launch(
+                        "before-persist",
+                        &paths,
+                        child_pid,
+                    );
                     self.persist_windows_launch(
                         &mut metadata,
                         &paths,
@@ -254,7 +262,31 @@ impl BgTaskRegistry {
                         memory_limit_mib,
                     )
                 })
-                .and_then(|()| resume_suspended_child(child_pid))
+                .and_then(|()| {
+                    #[cfg(test)]
+                    super::windows_job_tests::pause_piped_launch(
+                        "after-persist",
+                        &paths,
+                        child_pid,
+                    );
+                    resume_suspended_child(child_pid)
+                })
+                .and_then(|()| {
+                    if let Some(job) = &windows_job {
+                        // Replay may adopt this root only after it has resumed.
+                        // Keep kill-on-close armed until that state is durable.
+                        metadata.status = BgTaskStatus::Running;
+                        self.persist_task(&paths, &metadata)
+                            .map_err(|error| error.to_string())?;
+                        job.finish_suspended_setup(&child).map_err(|error| {
+                            crate::slog_warn!(
+                                "could not hand off Windows bash task {task_id}: {error}"
+                            );
+                            "spawn aborted".to_string()
+                        })?;
+                    }
+                    Ok(())
+                })
             {
                 log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
                 if let Some(job) = &windows_job {
@@ -276,14 +308,15 @@ impl BgTaskRegistry {
                 .insert(task_id.clone(), monitor);
         }
         log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
-        metadata.status = BgTaskStatus::Running;
-        metadata.child_pid = Some(child_pid);
-        metadata.record_child_identity(child_pid);
-        metadata.pgid = None;
-        if let Err(error) = self.persist_task(&paths, &metadata) {
-            crate::slog_warn!(
-                "running bash task {task_id} persistence failed; retaining live task: {error}"
-            );
+        if metadata.status == BgTaskStatus::Starting {
+            metadata.status = BgTaskStatus::Running;
+            metadata.child_pid = Some(child_pid);
+            metadata.record_child_identity(child_pid);
+            if let Err(error) = self.persist_task(&paths, &metadata) {
+                crate::slog_warn!(
+                    "running bash task {task_id} persistence failed; retaining live task: {error}"
+                );
+            }
         }
 
         let task = Arc::new(BgTask {

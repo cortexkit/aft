@@ -728,3 +728,34 @@ impl BgTaskRegistry {
         true
     }
 }
+
+pub(super) fn replay_starting_metadata(
+    mut metadata: PersistedTask,
+    paths: &TaskPaths,
+    marker: Option<ExitMarker>,
+    process_alive: bool,
+    memory_reason: Option<String>,
+) -> PersistedTask {
+    #[cfg(windows)]
+    let process_alive = if metadata.mode == BgMode::Pipes {
+        super::windows_kill::terminate_interrupted_launch(&metadata);
+        false
+    } else {
+        process_alive
+    };
+
+    if let Some(marker) = marker {
+        return replay_terminal_metadata(metadata, paths, marker, None, memory_reason);
+    }
+    if process_alive {
+        crate::slog_info!("background task {} replay Starting -> Running: durable child identity child_pid={:?} pgid={:?}", metadata.task_id, metadata.child_pid, metadata.pgid);
+        metadata.status = BgTaskStatus::Running;
+    } else if metadata.child_pid.is_some() || metadata.pgid.is_some() {
+        let reason = restart_fate_unknown_reason(&metadata, paths);
+        metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
+    } else {
+        crate::slog_warn!("background task {} replay Starting -> Failed: spawn aborted; no child identity was released", metadata.task_id);
+        metadata.mark_terminal(BgTaskStatus::Failed, None, Some("spawn aborted".into()));
+    }
+    metadata
+}

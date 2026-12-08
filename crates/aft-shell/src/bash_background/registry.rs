@@ -7114,28 +7114,13 @@ impl BgTaskRegistry {
         match metadata.status {
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;
-                if let Some(marker) = marker {
-                    metadata = scope_runtime::replay_terminal_metadata(
-                        metadata,
-                        &paths,
-                        marker,
-                        None,
-                        memory_reason,
-                    );
-                } else if process_alive {
-                    crate::slog_info!("background task {} replay Starting -> Running: durable child identity child_pid={:?} pgid={:?}", metadata.task_id, metadata.child_pid, metadata.pgid);
-                    metadata.status = BgTaskStatus::Running;
-                } else if metadata.child_pid.is_some() || metadata.pgid.is_some() {
-                    let reason = restart_fate_unknown_reason(&metadata, &paths);
-                    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
-                } else {
-                    crate::slog_warn!("background task {} replay Starting -> Failed: spawn aborted; no child identity was released", metadata.task_id);
-                    metadata.mark_terminal(
-                        BgTaskStatus::Failed,
-                        None,
-                        Some("spawn aborted".to_string()),
-                    );
-                }
+                metadata = scope_runtime::replay_starting_metadata(
+                    metadata,
+                    &paths,
+                    marker,
+                    process_alive,
+                    memory_reason,
+                );
                 metadata.completion_delivered |= completion_was_delivered;
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;

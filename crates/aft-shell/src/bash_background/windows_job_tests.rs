@@ -1,3 +1,4 @@
+use super::super::persistence::read_task;
 use super::*;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -10,6 +11,7 @@ const SESSION: &str = "windows-job";
 const SYNCHRONIZE: u32 = 0x0010_0000;
 // A job can report zero active processes before a terminated process handle is signaled.
 const PROCESS_EXIT_WAIT_MS: u32 = 10_000;
+const STOP_PHASE: &str = "AFT_TEST_WINDOWS_PIPED_STOP_PHASE";
 
 struct Process(OwnedHandle);
 
@@ -304,4 +306,176 @@ fn windows_job_assignment_refusal_does_not_release_capped_command() {
             "capped payload ran (pty={pty})"
         );
     }
+}
+
+pub(super) fn pause_piped_launch(phase: &str, paths: &TaskPaths, pid: u32) {
+    if std::env::var(STOP_PHASE).as_deref() == Ok(phase) {
+        std::fs::write(paths.dir.join("paused"), pid.to_string()).unwrap();
+        // The parent kills this test process while it still owns the job.
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("the test did not interrupt the launcher at {phase}");
+    }
+}
+
+#[test]
+fn windows_job_interrupted_piped_launch_is_cleaned_up() {
+    use super::super::memory_limit::windows::Job;
+
+    let test = format!(
+        "{}::windows_job_interrupted_piped_launch_is_cleaned_up",
+        module_path!().split_once("::").unwrap().1
+    );
+    if std::env::var_os(STOP_PHASE).is_some() {
+        spawn(
+            &BgTaskRegistry::default(),
+            &std::env::current_dir().unwrap(),
+            "printf ran > ran",
+            false,
+        );
+        panic!("the launcher did not stop at the requested phase");
+    }
+
+    for (phase, retain_job) in [
+        ("before-persist", false),
+        ("after-persist", false),
+        ("after-persist", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("tasks");
+        let session = session_tasks_dir(&storage, SESSION);
+        let mut launcher = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(STOP_PHASE, phase)
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let _launcher_cleanup = Process::open(launcher.id());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (paths, pid) = loop {
+            let paused = std::fs::read_dir(&session)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .find_map(|entry| {
+                    let id = entry.file_name();
+                    let layout = resolve_task_layout(&session, id.to_str()?).ok()?;
+                    let pid = std::fs::read_to_string(layout.paths.dir.join("paused"))
+                        .ok()?
+                        .parse()
+                        .ok()?;
+                    Some((layout.paths, pid))
+                });
+            if let Some(paused) = paused {
+                break paused;
+            }
+            assert!(
+                launcher.try_wait().unwrap().is_none(),
+                "launcher exited before {phase}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "launcher did not pause at {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let root = Process::open(pid);
+        let checkpoint = read_task(&paths.json).unwrap();
+        assert_eq!(checkpoint.status, BgTaskStatus::Starting);
+        assert_eq!(
+            checkpoint.child_pid,
+            (phase == "after-persist").then_some(pid)
+        );
+        assert_eq!(root.wait(0), WAIT_TIMEOUT);
+        let held = retain_job.then(|| Job::open(&paths.task_id, None).unwrap());
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+
+        if held.is_some() {
+            // The test runner holds the job open across the launcher crash.
+            // Replay must kill it rather than adopt the live, suspended root.
+            assert_eq!(root.wait(0), WAIT_TIMEOUT);
+        } else {
+            assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0, "{phase}");
+        }
+        let restarted = BgTaskRegistry::default();
+        restarted.replay_session(&storage, SESSION).unwrap();
+        assert!(
+            restarted.task(&paths.task_id).unwrap().is_terminal(),
+            "{phase}"
+        );
+        assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0, "{phase}");
+        assert!(!dir.path().join("ran").exists(), "{phase}");
+    }
+}
+
+#[test]
+fn windows_job_git_bash_exit_status_survives_registry_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = BgTaskRegistry::default();
+    let task_id = spawn(
+        &original,
+        dir.path(),
+        "while [ ! -f release ]; do sleep 0.1; done; exit 42",
+        false,
+    );
+    let paths = original.task(&task_id).unwrap().paths.clone();
+    let pid = read_task(&paths.json).unwrap().child_pid.unwrap();
+    let root = Process::open(pid);
+    original.detach();
+    drop(original);
+    let restarted = BgTaskRegistry::default();
+    restarted
+        .replay_session(&dir.path().join("tasks"), SESSION)
+        .unwrap();
+    assert!(!restarted.task(&task_id).unwrap().is_terminal());
+    assert_eq!(root.wait(0), WAIT_TIMEOUT);
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0);
+    let done = restarted
+        .status(&task_id, SESSION, None, None, 8192)
+        .unwrap();
+    assert_eq!(done.exit_code, Some(42), "{done:?}");
+}
+
+#[test]
+fn windows_job_piped_powershell_long_environment_refuses_only_capped_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let spawn = |cap, command| {
+        registry.spawn_with_shell(
+            SpawnPlan::Unsandboxed,
+            command,
+            super::super::BashShell::Powershell,
+            PathBuf::from("pwsh.exe"),
+            SESSION.into(),
+            dir.path().into(),
+            HashMap::from([("AFT_LONG_PIPE_ENV".into(), "x".repeat(8192))]),
+            super::super::HardKill::After(Duration::from_secs(30)),
+            cap,
+            dir.path().join("tasks"),
+            4,
+            false,
+            false,
+            None,
+        )
+    };
+    assert_eq!(
+        spawn(Some(256), "New-Item capped-ran").unwrap_err(),
+        super::super::windows_waiter::STARTER_PATH_REFUSAL,
+    );
+    let task_id = spawn(
+        None,
+        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output $env:AFT_LONG_PIPE_ENV.Length",
+    )
+    .unwrap();
+    let paths = registry.task(&task_id).unwrap().paths.clone();
+    let root = Process::open(read_task(&paths.json).unwrap().child_pid.unwrap());
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0);
+    assert_eq!(
+        std::fs::read_to_string(&paths.stdout).unwrap().trim(),
+        "8192"
+    );
+    assert!(!paths.dir.join("powershell-waiter.bat").exists());
+    assert!(!dir.path().join("capped-ran").exists());
 }

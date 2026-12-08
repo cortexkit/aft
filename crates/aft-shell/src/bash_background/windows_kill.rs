@@ -14,6 +14,29 @@ pub(super) fn verified_root(metadata: &PersistedTask) -> Option<u32> {
     }
 }
 
+pub(super) fn terminate_interrupted_launch(metadata: &PersistedTask) {
+    // Closing the setup handle normally kills the suspended root. Another AFT
+    // instance can keep the job open, or an older launcher can leave a handle
+    // in the root.
+    let job = scope_spawn::reopen_windows_job(metadata).ok().flatten();
+    let pid = verified_root(metadata).filter(|&pid| is_process_alive(pid));
+    if job.is_none() && pid.is_none() {
+        return;
+    }
+    if let Some(note) = terminate(
+        metadata,
+        job.as_deref(),
+        pid,
+        &mut || log_bash_kill(&metadata.task_id, pid, None, "spawn_memory_gate_failed"),
+        |pid| !is_process_alive(pid),
+    ) {
+        crate::slog_warn!(
+            "could not confirm cleanup of interrupted Windows task {}: {note}",
+            metadata.task_id
+        );
+    }
+}
+
 pub(super) fn terminate(
     metadata: &PersistedTask,
     job: Option<&Job>,
