@@ -69,7 +69,7 @@ cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 async-trait = "0.1"
 cortexkit-project-identity = "=0.1.6"
-cortexkit-claustrum-client = { version = "=0.20.0", default-features = false, features = ["consumer"] }
+cortexkit-claustrum-client = { version = "=0.20.2", default-features = false, features = ["consumer"] }
 jsonschema = { version = "0.33", default-features = false }
 serde_path_to_error = "0.1"
 subc-protocol = "=0.40.0"
