@@ -25349,7 +25349,7 @@ mod tests {
                 "session".to_string(),
                 dir.path().to_path_buf(),
                 environment,
-                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                crate::bash_background::HardKill::After(Duration::from_secs(90)),
                 None,
                 dir.path().to_path_buf(),
                 10,
@@ -25391,7 +25391,10 @@ mod tests {
         );
         let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
         let task = registry.task_for_session(&task_id, "session").unwrap();
-        let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(10));
+        // Generous: a cold Windows PowerShell 5.1 start on a hosted Windows Arm
+        // runner took longer than 10 s before its first statement. A blocked
+        // stdin read still fails here, just later.
+        let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(60));
         assert_eq!(
             marker.as_deref().map(str::trim),
             Some("0"),
