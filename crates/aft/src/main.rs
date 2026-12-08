@@ -553,9 +553,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     }
 
     // Cache maintenance runs before logging and the application start.
-    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
+    if invocation.path() == "cache clean-old" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(cli::prune_legacy::run(args));
+        std::process::exit(cli::clean_old::run(args));
     }
 
     // Keep the lease outside every context and module-loop lifetime. It is
