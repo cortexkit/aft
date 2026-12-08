@@ -9086,6 +9086,7 @@ impl AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
+        let worker_control_mode = path_access::worker_control_mode(self, worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let linked_worktrees = if outside_ask && linked_worktree::in_head_scope() {
             roots
@@ -9105,6 +9106,7 @@ impl AppContext {
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
             policy.install_scope_grants(grants, worker);
+            policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;
             if standalone && outside_ask {
                 policy.standalone_temp_roots =
@@ -9137,19 +9139,6 @@ impl AppContext {
         Some(root)
     }
 
-    fn current_call_is_worker(&self) -> bool {
-        let Some(scope) = crate::access_policy::current_scope() else {
-            return false;
-        };
-        let Some(db) = self.db() else {
-            return false;
-        };
-        let Ok(conn) = db.lock() else {
-            return false;
-        };
-        crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
-    }
-
     fn worker_root_search_refusal(
         &self,
         req_id: &str,
@@ -9159,7 +9148,7 @@ impl AppContext {
         search_tool?;
         if !relative_components_under_root(&normalize_path(original))
             .is_some_and(|relative| relative.as_os_str().is_empty())
-            || !self.current_call_is_worker()
+            || !path_access::current_call_is_worker(self)
             || !matches!(
                 crate::access_policy::current_ask_route(),
                 crate::access_policy::AskRoute::Consent { .. }
@@ -9344,13 +9333,15 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
-            if preserve_final {
-                policy.decide_tree_write(&identity)
-            } else if operation == AccessOperation::Read {
-                policy.decide_resolved(operation, &identity, owned_artifact)
-            } else {
-                policy.decide(operation, &identity, owned_artifact)
-            }
+            path_access::decide(
+                self,
+                policy,
+                original,
+                &identity,
+                operation,
+                preserve_final,
+                owned_artifact,
+            )
         };
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -9411,6 +9402,7 @@ impl AppContext {
             {
                 let reason = match denial {
                     AccessDenial::Floor => "denied_floor",
+                    AccessDenial::ProjectControl => path_access::PROJECT_CONTROL_CODE,
                     AccessDenial::OutsideRoots => "outside_roots_denied",
                     AccessDenial::ReadOnly => "access_read_only",
                     AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
@@ -9490,6 +9482,9 @@ impl AppContext {
                 "denied_floor",
                 policy.floor_denial_message(operation, &identity, original, owned_artifact),
             )),
+            AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                Err(path_access::project_control_refusal(self, req_id, original))
+            }
             AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
                 let root = self
                     .config()

@@ -1,5 +1,10 @@
 #![doc(hidden)]
 
+use crate::access_policy::project_controls::{aft_controls, GIT_ENTRY};
+#[cfg(unix)]
+use crate::access_policy::project_controls::{
+    git_controls, EXECUTION_CONTROLS, GIT_INFO, MAX_CONTROL_DEPTH, MAX_CONTROL_ENTRIES,
+};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -10,50 +15,6 @@ use std::{
 };
 
 #[cfg(unix)]
-fn git_controls(dir: &Path) -> [PathBuf; 3] {
-    ["config", "config.worktree", "hooks"].map(|name| dir.join(name))
-}
-
-fn aft_controls(root: &Path) -> [PathBuf; 2] {
-    [
-        root.join(".cortexkit/aft.jsonc"),
-        root.join(".cortexkit/aft/filters"),
-    ]
-}
-
-// These paths are consumed by editors, agents or shell tooling outside the
-// worker sandbox. Protect the names even if they do not exist yet so backends
-// with pathname denies also block creation.
-#[cfg(unix)]
-const PROJECT_EXECUTION_CONTROLS: &[&str] = &[
-    ".mcp.json",
-    ".vscode",
-    ".idea",
-    ".claude/commands",
-    ".claude/agents",
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".cursor",
-    ".zed",
-    ".opencode",
-    "opencode.json",
-    "opencode.jsonc",
-    ".pi",
-    ".codex",
-    ".github/copilot-instructions.md",
-    ".bashrc",
-    ".bash_profile",
-    ".profile",
-    ".zshrc",
-    ".zshenv",
-    ".envrc",
-    ".zprofile",
-    ".gitconfig",
-    ".gitmodules",
-    ".ripgreprc",
-];
-
-#[cfg(unix)]
 pub(super) fn shell_denies(
     root: &Path,
     git: &super::GitPolicy,
@@ -61,11 +22,7 @@ pub(super) fn shell_denies(
 ) -> Result<Vec<PathBuf>, String> {
     let mut denies = checkout_control_denies(root, git)?;
     if worker {
-        denies.extend(
-            PROJECT_EXECUTION_CONTROLS
-                .iter()
-                .map(|name| root.join(name)),
-        );
+        denies.extend(EXECUTION_CONTROLS.iter().map(|name| root.join(name)));
     }
     Ok(denies)
 }
@@ -118,11 +75,6 @@ pub(super) fn protect_project_link_targets(
 }
 
 #[cfg(unix)]
-const MAX_CONTROL_ENTRIES: usize = 4096;
-#[cfg(unix)]
-const MAX_CONTROL_DEPTH: usize = 32;
-
-#[cfg(unix)]
 struct ProjectControlWalk<'a> {
     writable_dirs: &'a [PathBuf],
     writable_files: &'a [PathBuf],
@@ -145,7 +97,7 @@ impl<'a> ProjectControlWalk<'a> {
             visited_dirs: HashSet::new(),
             denies: BTreeSet::new(),
         };
-        for name in PROJECT_EXECUTION_CONTROLS {
+        for name in EXECUTION_CONTROLS {
             walk.visit(root, Path::new(name), 0)?;
         }
         Ok(walk.denies)
@@ -277,7 +229,7 @@ pub(super) fn checkout_control_denies(
     git: &super::GitPolicy,
 ) -> Result<Vec<PathBuf>, String> {
     let mut denies = Vec::new();
-    let default_git_dir = root.join(".git");
+    let default_git_dir = root.join(GIT_ENTRY);
     let git_dirs = if git.read_roots.is_empty() {
         std::slice::from_ref(&default_git_dir)
     } else {
@@ -299,14 +251,14 @@ pub(super) fn checkout_control_denies(
     // Protect the common info directory so a read-only mount also blocks
     // creation of a missing attributes file.
     if let Some((git_dir, common_dir)) = &git.linked {
-        denies.push(common_dir.join("info"));
-        denies.push(git_dir.join("info/attributes"));
+        denies.push(common_dir.join(GIT_INFO));
+        denies.push(git_dir.join(GIT_INFO).join("attributes"));
         // Binding pointers must stay immutable too: redirecting one would
         // replace the operator-owned configuration used on the next spawn.
-        denies.push(root.join(".git"));
+        denies.push(root.join(GIT_ENTRY));
         denies.extend(["commondir", "gitdir"].map(|name| git_dir.join(name)));
     } else {
-        denies.extend(git_dirs.iter().map(|dir| dir.join("info")));
+        denies.extend(git_dirs.iter().map(|dir| dir.join(GIT_INFO)));
     }
     denies.extend(aft_controls(root));
     Ok(denies)
@@ -325,7 +277,7 @@ pub fn remote_control_denies(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut denies = aft_controls(root).into_iter().collect::<Vec<_>>();
     // Remote tools do not need to update Git metadata, even when .git is a
     // worktree pointer or is absent when the request arrives.
-    denies.push(root.join(".git"));
+    denies.push(root.join(GIT_ENTRY));
     Ok(denies)
 }
 

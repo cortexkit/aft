@@ -268,7 +268,11 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
                 run.contains(&format!("writable: {}", path.display())),
                 "{run}"
             );
-            assert_ne!(current, original);
+            if path == &policy {
+                assert_eq!(current, original, "AFT did not restore its project config");
+            } else {
+                assert_ne!(current, original);
+            }
         } else {
             assert!(
                 run.contains(&format!("read-only: {}", path.display())),

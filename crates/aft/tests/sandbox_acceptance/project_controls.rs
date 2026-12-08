@@ -101,6 +101,7 @@ pub(super) fn check(root: &Path, worker: bool, expect_fallback: bool) {
             let run = shell.run(mode, &script, false);
 
             let protects = full && worker && !expect_fallback;
+            let rolls_back = cfg!(target_os = "linux") && full && worker;
             for (bind, file, label, bind_exists, file_exists) in [
                 (&mcp, &mcp, "MCP", mcp_exists, mcp_exists),
                 (&editor, &tasks, "TASKS", editor_exists, tasks_exist),
@@ -113,12 +114,16 @@ pub(super) fn check(root: &Path, worker: bool, expect_fallback: bool) {
                     run.lines().any(|line| line == marker),
                     "worker={worker} {mode} {case}: expected {marker}\n{run}"
                 );
-                if denied && !file_exists {
+                if (denied || rolls_back) && !file_exists {
                     assert!(!file.exists(), "{file:?} was created");
                 } else {
                     assert_eq!(
                         fs::read_to_string(file).unwrap(),
-                        if denied { ORIGINAL } else { UPDATED },
+                        if denied || rolls_back {
+                            ORIGINAL
+                        } else {
+                            UPDATED
+                        },
                         "unexpected contents of {file:?}"
                     );
                 }
@@ -139,10 +144,7 @@ pub(super) fn check(root: &Path, worker: bool, expect_fallback: bool) {
                     }
                 }
             }
-            assert_eq!(
-                editor.exists(),
-                !protects || cfg!(target_os = "linux") || editor_exists
-            );
+            assert_eq!(editor.exists(), (!protects && !rolls_back) || editor_exists);
             assert_eq!(fs::read_to_string(ordinary).unwrap(), "ordinary\n");
         }
     }

@@ -1,11 +1,78 @@
 use std::path::{Path, PathBuf};
 
-use crate::access_policy::{self, AccessOperation, AccessPolicy, OutsideRoots};
+use crate::access_policy::{self, AccessDecision, AccessOperation, AccessPolicy, OutsideRoots};
 use crate::policy_path::{
     canonicalize_with_link_budget, is_link_loop, resolve_read_path, try_policy_path,
     ReadPathResolution,
 };
 use crate::protocol::Response;
+
+pub(super) const PROJECT_CONTROL_CODE: &str = "access_project_control";
+
+pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
+    let Some(scope) = access_policy::current_scope() else {
+        return false;
+    };
+    let Some(db) = ctx.db() else {
+        return false;
+    };
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
+}
+
+pub(super) fn worker_control_mode(
+    ctx: &super::AppContext,
+    worker: bool,
+) -> Option<crate::config::SandboxMode> {
+    worker.then(|| {
+        let principal = crate::sandbox_spawn::current_authenticated_principal();
+        crate::sandbox_spawn::with_worker_jail(true, || {
+            crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
+        })
+    })
+}
+
+pub(super) fn decide(
+    ctx: &super::AppContext,
+    policy: &AccessPolicy,
+    original: &Path,
+    identity: &Path,
+    operation: AccessOperation,
+    preserve_final: bool,
+    owned_artifact: bool,
+) -> AccessDecision {
+    if operation == AccessOperation::Read && !preserve_final {
+        return policy.decide_resolved(operation, identity, owned_artifact);
+    }
+    let spelled = crate::path_identity::normalize_path(&ctx.resolve_relative_path(original));
+    policy.decide_file_write(&spelled, identity, preserve_final)
+}
+
+pub(super) fn project_control_refusal(
+    ctx: &super::AppContext,
+    req_id: &str,
+    path: &Path,
+) -> Response {
+    let root = ctx.config().project_root.clone();
+    let relative = root
+        .as_ref()
+        .and_then(|root| {
+            path.strip_prefix(root)
+                .or_else(|_| path.strip_prefix(ctx.resolved_path_restriction_root(root)))
+                .ok()
+        })
+        .unwrap_or(path);
+    let path = relative.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Response::error(
+        req_id,
+        PROJECT_CONTROL_CODE,
+        format!("{path} is a project control file (editor, agent, shell or Git settings). Worker sessions can't change it; ask the agent that started you."),
+    )
+}
 
 pub(super) fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();

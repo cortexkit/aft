@@ -555,7 +555,7 @@ pub(crate) mod local_launch;
 pub(crate) use local_launch::{restore_local_launch, save_local_launch};
 
 impl SpawnPlan {
-    fn policy(&self) -> &Self {
+    pub(crate) fn policy(&self) -> &Self {
         #[cfg(unix)]
         if let Self::Prepared { plan, .. } = self {
             return plan.policy();

@@ -7,6 +7,8 @@ pub mod frames;
 
 pub mod buffer;
 pub mod capture_cut;
+#[cfg(target_os = "linux")]
+mod control_rollback;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
