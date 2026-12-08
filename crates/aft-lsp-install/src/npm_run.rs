@@ -28,6 +28,8 @@ use crate::version::{
 };
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+const INSTALL_TIMEOUT_REASON: &str = "npm install exceeded its 120-second deadline";
+const GROUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;
 const PROBE_RETRY: TimeDelta = TimeDelta::minutes(5);
@@ -612,7 +614,8 @@ async fn run_install(
         let mut child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let guard = ProcessLock(Some(lock));
         let tree = Tree(child.id().expect("new npm process has a PID"));
-        let (result, interrupted) = tokio::select! {
+        let deadline = time::Instant::now() + INSTALL_TIMEOUT;
+        let (mut result, mut interrupted) = tokio::select! {
             biased;
             () = terminate::cancelled(&cancelled) => (Run::Cancelled, true),
             status = child.wait() => match status {
@@ -620,15 +623,31 @@ async fn run_install(
                 Ok(status) => (Run::Failed(format!("npm install exited with {status}")), false),
                 Err(error) => (Run::Failed(format!("could not wait for npm install: {error}")), true),
             },
-            () = time::sleep(INSTALL_TIMEOUT) => (Run::Failed("npm install exceeded its 120-second deadline".into()), true),
+            () = time::sleep_until(deadline) => (Run::Failed(INSTALL_TIMEOUT_REASON.into()), true),
         };
-        let confirmed = matches!(child.try_wait(), Ok(Some(status)) if !cfg!(windows) || !interrupted || status.success())
+        let mut confirmed = matches!(child.try_wait(), Ok(Some(status)) if !cfg!(windows) || !interrupted || status.success())
             && !tree.needs_cleanup();
-        let result = if !confirmed && matches!(result, Run::Finished) {
-            Run::Failed("npm install exited before its process group".into())
-        } else {
-            result
-        };
+        if !confirmed && matches!(result, Run::Finished) {
+            // Reaping npm doesn't guarantee its process group has disappeared yet.
+            let drain_deadline = (time::Instant::now() + GROUP_DRAIN_GRACE).min(deadline);
+            tokio::select! {
+                biased;
+                () = terminate::cancelled(&cancelled) => {
+                    result = Run::Cancelled;
+                    interrupted = true;
+                }
+                () = time::sleep_until(deadline) => {
+                    result = Run::Failed(INSTALL_TIMEOUT_REASON.into());
+                    interrupted = true;
+                }
+                drained = tree.wait_for_exit(&mut child, drain_deadline) => {
+                    confirmed = drained;
+                    if !drained {
+                        result = Run::Failed("npm install exited before its process group".into());
+                    }
+                }
+            }
+        }
         let confirmed = confirmed || tree.terminate(&mut child, true).await;
         // The fixture still terminates the real child; only confirmation is faulted.
         Ok(finish_install(guard, result, confirmed && !(interrupted && unconfirmed_for_test)))

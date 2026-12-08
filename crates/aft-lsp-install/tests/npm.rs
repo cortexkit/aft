@@ -479,11 +479,20 @@ async fn npm_cutoff_failed_probe_uses_selected_command() {
 
 #[tokio::test]
 async fn npm_success_waits_for_process_group_to_empty() {
+    check_npm_group_drain(true).await;
+}
+
+#[tokio::test]
+async fn npm_success_fails_and_terminates_a_group_that_does_not_empty() {
+    check_npm_group_drain(false).await;
+}
+
+async fn check_npm_group_drain(release_group_member: bool) {
     let temp = tempfile::tempdir().unwrap();
     let body = format!(
         r#"{INSTALL_BODY}
 (
-    trap '' TERM
+    trap ': > group-member-terminated; exit 0' TERM
     : > group-member-started
     attempts=0
     while ! test -f release-group-member; do
@@ -528,16 +537,31 @@ printf '%s\n' "$$" > leader-pid
     })
     .await
     .expect("installer did not reap npm");
-    let lock_still_held = InstallLock::try_acquire(&paths, PKG, now()).unwrap().is_none();
-    fs::write(dir.join("release-group-member"), b"").unwrap();
+    let lock_still_held = InstallLock::try_acquire(&paths, PKG, now())
+        .unwrap()
+        .is_none();
+    if release_group_member {
+        fs::write(dir.join("release-group-member"), b"").unwrap();
+    }
     let result = tokio::time::timeout(Duration::from_secs(8), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(matches!(result, NpmOutcome::Installed { .. }), "{result:?}");
+    if release_group_member {
+        assert!(matches!(result, NpmOutcome::Installed { .. }), "{result:?}");
+        assert!(dir.join("group-member-finished").is_file());
+    } else {
+        assert!(
+            matches!(&result, NpmOutcome::Failed { retry_at: None, reason } if reason == "npm install exited before its process group"),
+            "{result:?}"
+        );
+        assert!(dir.join("group-member-terminated").is_file());
+    }
     assert!(lock_still_held);
-    assert!(dir.join("group-member-finished").is_file());
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    assert!(!paths.install_lock(PKG).exists());
 }
 
 const SLOW_EXIT: &str = r#"
