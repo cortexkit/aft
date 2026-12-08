@@ -477,6 +477,69 @@ async fn npm_cutoff_failed_probe_uses_selected_command() {
     assert!(!validator.paths().package(PKG).join("package.json").exists());
 }
 
+#[tokio::test]
+async fn npm_success_waits_for_process_group_to_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{INSTALL_BODY}
+(
+    trap '' TERM
+    : > group-member-started
+    attempts=0
+    while ! test -f release-group-member; do
+        attempts=$((attempts + 1))
+        test "$attempts" -lt 400 || exit 1
+        sleep 0.02
+    done
+    : > group-member-finished
+) &
+while ! test -f group-member-started; do sleep 0.02; done
+printf '%s\n' "$$" > leader-pid
+: > leader-exiting
+"#
+    );
+    let installer = offline(vec![real_layout(&temp.path().join("npm"), "10.0.0", &body)]);
+    let validator = validator(temp.path());
+    let paths = validator.paths().clone();
+    let dir = paths.package(PKG);
+    let task = tokio::spawn(async move {
+        installer
+            .install(
+                &validator,
+                server("typescript").unwrap(),
+                options(Some(PIN)),
+                || false,
+                || {},
+            )
+            .await
+    });
+    // Keep a group member alive until the installer has reaped the npm leader.
+    await_file(&dir.join("leader-exiting")).await;
+    let pid = fs::read_to_string(dir.join("leader-pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    })
+    .await
+    .expect("installer did not reap npm");
+    let lock_still_held = InstallLock::try_acquire(&paths, PKG, now()).unwrap().is_none();
+    fs::write(dir.join("release-group-member"), b"").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, NpmOutcome::Installed { .. }), "{result:?}");
+    assert!(lock_still_held);
+    assert!(dir.join("group-member-finished").is_file());
+}
+
 const SLOW_EXIT: &str = r#"
 (
     trap 'touch worker-exited; exit 0' TERM
