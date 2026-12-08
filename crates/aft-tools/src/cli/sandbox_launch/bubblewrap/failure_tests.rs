@@ -42,6 +42,7 @@ fn bwrap_failures_child() {
                 &InnerProfile {
                     profile,
                     unenforced: vec![],
+                    listing_dirs: vec![],
                 },
             )
             .unwrap();
