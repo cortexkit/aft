@@ -1310,26 +1310,26 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
     );
 
     assert_eq!(response["success"], true, "response: {response:#}");
-    // This fixture disables the callgraph. Its unavailable dead-code analysis
-    // makes an unscoped result PARTIAL, independently of the retired deadline.
     assert_eq!(response["complete"], false, "response: {response:#}");
     assert!(
-        response["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("PARTIAL — dead code unavailable:")),
+        response["text"].as_str().is_some_and(|text| {
+            text.starts_with("PARTIAL — ") && text.contains("dead code unavailable:")
+        }),
         "response: {response:#}"
     );
+    let summary = &response["summary"];
     assert_eq!(
-        response["summary"]["dead_code"]["reason"],
+        summary["dead_code"]["reason"],
         "call graph is disabled (indexes.callgraph=false)"
     );
+    // Counting uncached symbols can hit its own deadline; the metrics file tally still survives.
+    assert_eq!(summary["metrics"]["files"], 2, "response: {response:#}");
+    let duplicates = &summary["duplicates"];
     assert!(
-        response["summary"]["duplicates"]["count"]
-            .as_u64()
-            .is_some_and(|count| count > 0),
+        duplicates["count"].as_u64().is_some_and(|count| count > 0),
         "the retired deadline must not prevent duplicate analysis: {response:#}"
     );
-    assert!(response["summary"]["duplicates"].get("status").is_none());
+    assert!(duplicates.get("status").is_none());
 }
 
 #[test]

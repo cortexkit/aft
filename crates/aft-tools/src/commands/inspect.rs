@@ -6046,12 +6046,9 @@ mod fresh_payload_tests {
     #[test]
     fn disabled_inspect_categories_tool_call_dispatches_no_tier2_jobs() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("lib.ts"),
-            "export const unused = 1; // TODO: fixture\n",
-        )
-        .unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let source = root.join("lib.ts");
+        std::fs::write(&source, "export const unused = 1; // TODO: fixture\n").unwrap();
         let mut config = Config {
             project_root: Some(root.clone()),
             storage_dir: Some(root.join("storage")),
@@ -6065,12 +6062,14 @@ mod fresh_payload_tests {
         .unwrap();
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_harness(crate::harness::Harness::Opencode);
+        // Warm the symbol cache before dispatch so the test measures which categories run,
+        // not whether the first TypeScript parse fits the scanner's deadline.
+        crate::parser::FileParser::with_symbol_cache(ctx.symbol_cache())
+            .extract_symbols(&source)
+            .expect("cache the fixture's TypeScript symbols");
         let manager = ctx.inspect_manager();
         let metrics_wait = manager.non_expiring_metrics_wait_for_test();
-        for params in [
-            serde_json::json!({}),
-            serde_json::json!({"scope":root.join("lib.ts")}),
-        ] {
+        for params in [serde_json::json!({}), serde_json::json!({"scope":source})] {
             let req = RawRequest {
                 id: "off".to_string(),
                 command: "inspect".to_string(),
@@ -6081,6 +6080,7 @@ mod fresh_payload_tests {
             let response = handle_inspect(&req, &ctx);
             assert!(response.success, "{}", response.data);
             assert_eq!(response.data["complete"], true, "{}", response.data);
+            assert_eq!(response.data["summary"]["metrics"]["symbols"], 1);
             assert!(response.data["text"]
                 .as_str()
                 .unwrap()
