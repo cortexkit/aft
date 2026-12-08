@@ -2664,10 +2664,9 @@ pub(super) fn submit_deferred_bash(
                         if !program_call || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        translated.args.insert(
-                            "permissions_granted".to_string(),
-                            Value::Array(grants.into_iter().map(Value::String).collect()),
-                        );
+                        let head = !program_call && matches!(bind_trust, BindTrust::FirstParty);
+                        let grants = program_approval::rerun_grants(grants, &translated.args, head);
+                        translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
                     }
                     // `worker_session` comes from the plugin-set field of the subc
                     // call body, never from the agent's arguments: an agent must not be able to claim it is a

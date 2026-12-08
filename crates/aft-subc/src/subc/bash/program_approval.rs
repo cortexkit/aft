@@ -42,6 +42,33 @@ impl ProgramReplyWindowForTest {
     }
 }
 
+/// The grants an approved rerun carries. A first-party head without a run
+/// owner answers the shell scanner's asks itself and retries with those
+/// grants in its own arguments; they are kept beside the approved grants so
+/// the rerun still passes the scanner. An escape grant comes only from the
+/// person's approval card, so the head's own `esc_` entries are dropped.
+/// Every other caller reruns with the approved grants alone.
+pub(super) fn rerun_grants(
+    approved: Vec<String>,
+    args: &serde_json::Map<String, Value>,
+    head: bool,
+) -> Vec<String> {
+    let mut grants = approved;
+    if head {
+        let own: Vec<String> = args
+            .get("permissions_granted")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|grant| !grant.starts_with("esc_") && !grants.iter().any(|g| g == grant))
+            .map(str::to_owned)
+            .collect();
+        grants.extend(own);
+    }
+    grants
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     identity: RouteIdentity,
