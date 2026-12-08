@@ -193,6 +193,7 @@ impl BgTaskRegistry {
             changed_files: crate::bash_changed_files::current(),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
+            shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
             scope_key: metadata

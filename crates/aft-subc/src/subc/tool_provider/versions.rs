@@ -31,7 +31,6 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("edit", INITIAL),
     ("glob", ToolVersion::new(1, 1, 0)),
     ("grep", ToolVersion::new(1, 1, 0)),
-    ("import", INITIAL),
     ("inspect", INITIAL),
     ("move", INITIAL),
     ("outline", ToolVersion::new(1, 1, 0)),

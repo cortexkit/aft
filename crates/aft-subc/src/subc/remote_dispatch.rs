@@ -40,7 +40,6 @@ fn edit_operation(wire_name: &str) -> Option<&'static str> {
         "apply_patch" => Some("patch"),
         "aft_delete" => Some("delete"),
         "aft_move" => Some("move"),
-        "aft_import" => Some("import"),
         "ast_grep_replace" => Some("ast_replace"),
         "bash" => Some("bash"),
         _ => None,

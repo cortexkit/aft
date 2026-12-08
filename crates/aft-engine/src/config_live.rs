@@ -25,6 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod schema;
+mod watch_sync;
+
+pub use watch_sync::start_post_ack_config_watches;
 
 use crate::watcher_filter::config_events::is_config_file_name;
 pub use crate::watcher_filter::config_events::{
@@ -96,8 +99,15 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
             .project_hold_active
             .store(false, Ordering::Release);
     }
-    ctx.begin_configure_ack_step("config_watches");
-    sync_config_watches(ctx);
+    if crate::semantic_admission::daemon_bind_scope().is_some() {
+        // The daemon schedules reconciliation only after writing the bind ack.
+        ctx.config_live()
+            .daemon_watches
+            .get_or_init(Default::default);
+    } else {
+        ctx.begin_configure_ack_step("config_watches");
+        sync_config_watches(ctx);
+    }
 }
 
 /// Per-root live reload state, owned by the root's `AppContext`.
@@ -105,8 +115,9 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
 pub struct ConfigLiveState {
     applied_bind_snapshot: AtomicU64,
     signal: Arc<ConfigReloadSignal>,
-    sources: parking_lot::Mutex<Option<ConfigSources>>,
+    sources: Arc<parking_lot::Mutex<Option<ConfigSources>>>,
     watches: parking_lot::Mutex<ContextWatches>,
+    daemon_watches: std::sync::OnceLock<watch_sync::DaemonWatchSync>,
     /// Whether the running project watcher covers `<root>/.cortexkit/`.
     project_watcher_sees_config: AtomicBool,
     /// The last reload error logged, so a file that stays broken is reported once.
@@ -150,6 +161,28 @@ impl ConfigLiveState {
     /// Whether a reload is due now (debounce elapsed).
     pub fn reload_due(&self) -> bool {
         self.signal.is_due()
+    }
+
+    #[doc(hidden)]
+    pub fn project_config_attach_check(&self) -> Option<impl FnOnce() + Send + 'static> {
+        self.daemon_watches.get().map(|_| self.attach_check(true))
+    }
+
+    fn attach_check(&self, project: bool) -> impl FnOnce() + Send + 'static {
+        let sources = Arc::clone(&self.sources);
+        let signal = self.signal();
+        move || {
+            let tier = sources.lock().as_ref().map(|sources| {
+                if project {
+                    sources.project.clone()
+                } else {
+                    sources.user.clone()
+                }
+            });
+            if let Some(tier) = tier {
+                check_config_tier(&tier, &signal);
+            }
+        }
     }
 
     pub fn sources(&self) -> Option<ConfigSources> {
@@ -209,16 +242,19 @@ impl ConfigLiveState {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn wait_for_watch_attachment(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let watches = self.watches.lock();
-        for watch in [watches.user.as_ref(), watches.project_fallback.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            let (attached, _) = watch
-                .attached
+        let attachments: Vec<_> = {
+            let watches = self.watches.lock();
+            [watches.user.as_ref(), watches.project_fallback.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|watch| (watch.file.clone(), Arc::clone(&watch.attached)))
+                .collect()
+        };
+        for (file, attachment) in attachments {
+            let (attached, _) = attachment
                 .1
                 .wait_timeout_while(
-                    watch.attached.0.lock().unwrap(),
+                    attachment.0.lock().unwrap(),
                     deadline.saturating_duration_since(Instant::now()),
                     |attached| !*attached,
                 )
@@ -226,7 +262,7 @@ impl ConfigLiveState {
             assert!(
                 *attached,
                 "config watch did not attach to {}",
-                watch.file.display()
+                file.display()
             );
         }
     }
@@ -241,6 +277,15 @@ pub fn sync_config_watches(ctx: &AppContext) {
     if config_watches_disabled(ctx) {
         return;
     }
+    if let Some(dispatch) = ctx.config_live().daemon_watches.get() {
+        let _ = dispatch.request(false);
+    } else {
+        sync_config_watches_now(ctx, false, false);
+    }
+}
+
+fn sync_config_watches_now(ctx: &AppContext, daemon: bool, catch_up: bool) {
+    let generation = ctx.configure_generation();
     let state = ctx.config_live();
     let Some(sources) = state.sources() else {
         return;
@@ -257,23 +302,59 @@ pub fn sync_config_watches(ctx: &AppContext) {
             .path
             .as_ref()
             .is_some_and(|path| config_path_is_symlink(path));
-    let mut watches = state.watches.lock();
-
     let wanted_user = sources
         .owns_user_watch
         .then_some(sources.user.path.clone())
         .flatten();
-    if watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref() {
-        watches.user = wanted_user.map(|path| {
-            ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters())
-        });
-    }
-
     let wanted_project = (!covered).then_some(sources.project.path.clone()).flatten();
-    if watches.project_fallback.as_ref().map(ConfigFileWatch::file) != wanted_project.as_deref() {
-        watches.project_fallback = wanted_project.map(|path| {
-            ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters())
-        });
+    let start = |path, project| {
+        let check =
+            daemon.then(|| Box::new(state.attach_check(project)) as Box<dyn FnOnce() + Send>);
+        ConfigFileWatch::start_for_root(path, state.signal(), ctx.index_watcher_counters(), check)
+    };
+    if !daemon {
+        let mut watches = state.watches.lock();
+        if watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref() {
+            watches.user = wanted_user.map(|path| start(path, false));
+        }
+        if watches.project_fallback.as_ref().map(ConfigFileWatch::file) != wanted_project.as_deref()
+        {
+            watches.project_fallback = wanted_project.map(|path| start(path, true));
+        }
+        return;
+    }
+    let (replace_user, replace_project) = {
+        let watches = state.watches.lock();
+        (
+            watches.user.as_ref().map(ConfigFileWatch::file) != wanted_user.as_deref(),
+            watches.project_fallback.as_ref().map(ConfigFileWatch::file)
+                != wanted_project.as_deref(),
+        )
+    };
+    // Neither the watch slots nor the lifecycle gate may be held while the OS
+    // starts threads. A concurrent unbind must be able to take the old handles.
+    let user = replace_user.then(|| wanted_user.map(|path| start(path, false)));
+    let project = replace_project.then(|| wanted_project.map(|path| start(path, true)));
+    let check_user = sources.owns_user_watch && !matches!(&user, Some(Some(_)));
+    let check_project = !matches!(&project, Some(Some(_)));
+    let installed = ctx.run_if_subc_bound_generation(generation, || {
+        let mut watches = state.watches.lock();
+        if let Some(user) = user {
+            watches.user = user;
+        }
+        if let Some(project) = project {
+            watches.project_fallback = project;
+        }
+    });
+    if catch_up && installed.is_some() {
+        // Existing watches may not have seen an edit between the bind's file
+        // read and publication. New watches check when they attach instead.
+        if check_user {
+            check_config_tier(&sources.user, &state.signal);
+        }
+        if check_project {
+            check_config_tier(&sources.project, &state.signal);
+        }
     }
 }
 
@@ -366,6 +447,12 @@ fn read_tier(recorded: &TierSource) -> TierRead {
             }
         }
         Err(error) => TierRead::Error(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
+fn check_config_tier(recorded: &TierSource, signal: &ConfigReloadSignal) {
+    if !matches!(read_tier(recorded), TierRead::Use(current) if &current == recorded) {
+        signal.request_now();
     }
 }
 
@@ -470,6 +557,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .map(|root| root.display().to_string())
         .unwrap_or_default();
 
+    let installer_read_sequence = aft_base::lsp_install_state::installer_settings_read_sequence();
     let user_read = sources.approved_user.as_ref().map_or_else(
         || read_tier(&sources.user),
         |approved| {
@@ -533,6 +621,19 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
                 crate::root_cache::prepare_cache_root(config);
             });
         }
+        // Use the settings we actually read, not a Config that a concurrent
+        // configure may have published from a different user observation.
+        let tiers: Vec<_> = tier_for(&user).into_iter().collect();
+        let mut observed = Config::default();
+        let diagnostics = crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+            &tiers,
+            published.harness.as_ref(),
+            &mut observed,
+        );
+        if diagnostics.errors.is_empty() {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &observed);
+        }
         return ReloadOutcome::Unchanged;
     }
     let project_changed = project.text != sources.project.text;
@@ -561,15 +662,19 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
 
     // A configure that publishes between the read and the swap wins; the
     // resolve is then repeated once against its snapshot.
+    use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let mut attempts = 0;
     let (applied, deferred, dropped, held) = loop {
         attempts += 1;
         let published = ctx.config_unpinned();
         let mut candidate = published.as_ref().clone();
-        let diagnostics = crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+        let diagnostics = resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             published.harness.as_ref(),
             &mut candidate,
+            mode,
         );
         if !diagnostics.errors.is_empty() {
             return keep_last_good(
@@ -591,12 +696,12 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             .collect();
         let held = if project_changed || holding {
             let mut floor = published.as_ref().clone();
-            let user_only_diagnostics =
-                crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
-                    &user_only_tiers,
-                    published.harness.as_ref(),
-                    &mut floor,
-                );
+            let user_only_diagnostics = resolve_config_onto_with_diagnostics_for_mode(
+                &user_only_tiers,
+                published.harness.as_ref(),
+                &mut floor,
+                mode,
+            );
             // The previous project text was accepted when it was applied; if
             // it no longer resolves, the published config is the floor.
             if !user_only_diagnostics.errors.is_empty() {
@@ -630,10 +735,14 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             live.applied.push("experimental.lsp_ty");
             live.deferred.retain(|key| *key != "experimental.lsp_ty");
         }
-        if live.applied.is_empty() && live.next.user_formatting == published.user_formatting {
+        if !live.should_publish(&published) {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &live.next);
             break (live.applied, live.deferred, dropped, held);
         }
         if let Some(next) = ctx.publish_config_if_current_retaining(&published, live.next) {
+            ctx.app()
+                .post_lsp_install_settings(installer_read_sequence, &next);
             push_live_setters(ctx, &published, &next);
             break (live.applied, live.deferred, dropped, held);
         }
@@ -881,6 +990,14 @@ pub struct LiveApply {
     pub deferred: Vec<&'static str>,
 }
 
+impl LiveApply {
+    fn should_publish(&self, published: &Config) -> bool {
+        !self.applied.is_empty()
+            || self.next.user_formatting != published.user_formatting
+            || self.next.lsp_install_disabled != published.lsp_install_disabled
+    }
+}
+
 macro_rules! restart_settings {
     ($field:ident) => {
         $field!("edit_mode", hashline_enabled);
@@ -969,6 +1086,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("formatter", formatter);
     live!("checker", checker);
     // Tool surface and path restriction.
+    live!("dev.text_overrides", text_overrides);
     live!("restrict_to_project_root", restrict_to_project_root);
     live!("url_fetch_allow_private", url_fetch_allow_private);
     // Indexes, views, callgraph, standing roots.
@@ -1033,6 +1151,12 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     );
     // LSP.
     live!("lsp.diagnostics_on_edit", diagnostics_on_edit);
+    live!("lsp.auto_install", lsp_auto_install);
+    live!("lsp.grace_days", lsp_grace_days);
+    live!("lsp.versions", lsp_versions);
+    // Installation honors the user list immediately. Language-server selection
+    // still defers `lsp.disabled`, so do not report the same key as applied.
+    next.lsp_install_disabled = candidate.lsp_install_disabled.clone();
     // Semantic search.
     live!("semantic.query_timeout_ms", semantic.query_timeout_ms);
     live!("semantic.query_instruction", semantic.query_instruction);
@@ -1074,9 +1198,6 @@ fn classification_is_exhaustive(config: &Config) {
         max_background_bash_tasks: _,
         bash_permissions: _,
         search_index_max_file_size: _,
-        lsp_paths_extra: _,
-        lsp_auto_install_binaries: _,
-        lsp_inflight_installs: _,
         storage_dir: _,
         storage_lease: _,
         cache_unavailable: _,
@@ -1124,6 +1245,10 @@ fn classification_is_exhaustive(config: &Config) {
         remote_exec,
         experimental_lsp_ty: _,
         lsp_servers: _,
+        lsp_auto_install: _,
+        lsp_grace_days: _,
+        lsp_versions: _,
+        lsp_install_disabled: _,
         invalid_lsp_initialization_options: _,
         disabled_lsp: _,
         diagnostics_on_edit: _,
@@ -1135,6 +1260,7 @@ fn classification_is_exhaustive(config: &Config) {
         lsp_user_worker_rust_analyzers: _,
         url_fetch_allow_private: _,
         disabled_tools: _,
+        text_overrides: _,
         idle,
     } = config;
     let crate::config::IndexesConfig {
@@ -1253,21 +1379,30 @@ impl ConfigFileWatch {
     /// Watch `file` and call `on_change` for each relevant event.
     pub fn start_with(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
-        Self::start_with_counters(file, on_change, counters)
+        Self::start_with_counters(file, on_change, counters, None)
+    }
+
+    /// Also invoke the callback after registration to catch edits before attachment.
+    pub fn start_with_catch_up(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
+        let check = on_change.clone();
+        Self::start_with_counters(file, on_change, counters, Some(Box::new(move || check())))
     }
 
     fn start_for_root(
         file: PathBuf,
         signal: Arc<ConfigReloadSignal>,
         counters: Arc<crate::context::WatcherCounters>,
+        catch_up: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
-        Self::start_with_counters(file, Arc::new(move || signal.request()), counters)
+        Self::start_with_counters(file, Arc::new(move || signal.request()), counters, catch_up)
     }
 
     fn start_with_counters(
         file: PathBuf,
         on_change: Arc<dyn Fn() + Send + Sync>,
         counters: Arc<crate::context::WatcherCounters>,
+        catch_up: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
@@ -1286,6 +1421,7 @@ impl ConfigFileWatch {
                     on_change,
                     thread_shutdown,
                     counters,
+                    catch_up,
                     #[cfg(any(test, feature = "test-support"))]
                     thread_attached,
                     #[cfg(any(test, feature = "test-support"))]
@@ -1528,6 +1664,7 @@ fn run_config_file_watch(
     on_change: Arc<dyn Fn() + Send + Sync>,
     shutdown: Arc<AtomicBool>,
     counters: Arc<crate::context::WatcherCounters>,
+    catch_up: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(any(test, feature = "test-support"))] attached: Arc<(
         std::sync::Mutex<bool>,
         std::sync::Condvar,
@@ -1566,6 +1703,13 @@ fn run_config_file_watch(
     let mut target = None;
     if refresh_config_target_watch(&file, &mut target, &attachment, &tx, &counters, true) {
         on_change();
+    }
+    if let Some(check) = catch_up {
+        // A watch cannot report edits made before native registration. The
+        // attachment check compares the current file with the applied text.
+        if !shutdown.load(Ordering::Acquire) {
+            check();
+        }
     }
     let mut next_target_check = Instant::now() + CONFIG_TARGET_RECHECK;
     #[cfg(any(test, feature = "test-support"))]
@@ -1779,10 +1923,10 @@ use crate::dir_identity::{dir_identity, DirIdentity};
 /// at their next bind instead.
 pub fn start_process_user_config_watch(
     path: PathBuf,
-    roots: impl Fn() -> Vec<Arc<AppContext>> + Send + Sync + 'static,
+    on_change: impl Fn() + Send + Sync + 'static,
 ) -> ConfigFileWatch {
     set_process_user_config_path(path.clone());
-    ConfigFileWatch::start_with(path, Arc::new(move || request_reload_for_roots(&roots())))
+    ConfigFileWatch::start_with_catch_up(path, Arc::new(on_change))
 }
 
 /// Ask each root to re-read its config files once the debounce has passed.
@@ -1800,6 +1944,64 @@ pub(crate) fn staged_sources_empty_for_test() -> bool {
 #[cfg(test)]
 #[path = "config_live_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod lsp_install_settings_tests {
+    use super::*;
+
+    #[test]
+    fn installer_updates_are_live_but_server_disablement_is_deferred() {
+        let published = Config::default();
+        let candidate = Config {
+            lsp_auto_install: false,
+            lsp_grace_days: 14,
+            lsp_versions: [("typescript".into(), "5.9.3".into())].into(),
+            lsp_install_disabled: ["typescript".into()].into(),
+            disabled_lsp: ["typescript".into()].into(),
+            ..published.clone()
+        };
+        let live = apply_live_config(&published, &candidate, &published);
+
+        assert_eq!(
+            live.applied,
+            ["lsp.auto_install", "lsp.grace_days", "lsp.versions"]
+        );
+        assert_eq!(live.deferred, ["lsp.disabled"]);
+        assert!(!live.next.lsp_auto_install);
+        assert_eq!(live.next.lsp_grace_days, 14);
+        assert_eq!(live.next.lsp_versions, candidate.lsp_versions);
+        assert_eq!(
+            live.next.lsp_install_disabled,
+            candidate.lsp_install_disabled
+        );
+        assert!(live.next.disabled_lsp.is_empty());
+        assert!(live.should_publish(&published));
+    }
+
+    #[test]
+    fn raw_disabled_change_publishes_even_with_no_reported_key() {
+        let published = Config {
+            // Selecting ty already disables Pyright for language-server selection.
+            experimental_lsp_ty: true,
+            disabled_lsp: ["python".into()].into(),
+            ..Config::default()
+        };
+        let candidate = Config {
+            lsp_install_disabled: ["python".into()].into(),
+            ..published.clone()
+        };
+        let live = apply_live_config(&published, &candidate, &published);
+
+        assert!(live.applied.is_empty());
+        assert!(live.deferred.is_empty());
+        assert_eq!(
+            live.next.lsp_install_disabled,
+            candidate.lsp_install_disabled
+        );
+        assert!(live.should_publish(&published));
+        assert!(!apply_live_config(&candidate, &candidate, &published).should_publish(&candidate));
+    }
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_config_file {

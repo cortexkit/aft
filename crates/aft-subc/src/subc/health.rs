@@ -29,6 +29,8 @@ use contention::{root_health_rollup_state, scheduler_contention_degraded, RootCo
 #[path = "health/demand.rs"]
 mod demand;
 pub(super) mod dependencies;
+mod dispatch_guards;
+pub(super) use dispatch_guards::{DeferredBashWaitGuard, ResponseTaskGuard};
 pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
 mod indexing_progress;
@@ -40,6 +42,7 @@ mod reply_tracking;
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
 mod root_evidence;
+mod standing_roots;
 mod storage_disk;
 pub(super) use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
@@ -47,6 +50,7 @@ use rollup_timing::RollupStepTimer;
 use root_evidence::{
     health_failure_evidence, health_failure_field, health_nondefault, root_findings_evidence,
 };
+use standing_roots::{standing_health_entries, StandingHealthEntry};
 
 /// Why the idle reaper kept an existing, unbound root that is past its idle
 /// TTL. Deleted roots are counted separately in the census's `blockers`.
@@ -586,6 +590,7 @@ struct FrameOperation {
 }
 
 pub(super) struct DispatchPathMetrics {
+    pub(super) text_overrides: Arc<super::tool_provider::text_overrides::Registry>,
     pub(super) watch_delivery: Arc<super::watch_delivery::WatchDelivery>,
     pub(super) completion_delivery: super::push::CompletionDelivery,
     unanswered_tools: StdMutex<HashMap<(super::RouteChannel, u64), UnansweredTool>>,
@@ -658,6 +663,7 @@ impl DispatchPathMetrics {
     pub(super) fn new() -> Self {
         Self {
             watch_delivery: Arc::default(),
+            text_overrides: Arc::default(),
             completion_delivery: Default::default(),
             unanswered_tools: StdMutex::new(HashMap::new()),
             origin: Instant::now(),
@@ -1430,50 +1436,6 @@ impl DispatchPathMetrics {
             let bounded_bytes = status.map_or(body_bytes, |body| body.bytes.len());
             log(&format!("subc root broadcast pressure: root={} kind={kind} body_bytes={body_bytes} route_count={routes} recipients={routes} bounded_body_bytes={bounded_bytes} details_omitted={compacted} top_level_field_bytes={fields}", root.as_path().display()));
         }
-    }
-}
-
-pub(super) struct DeferredBashWaitGuard {
-    metrics: Arc<DispatchPathMetrics>,
-}
-
-impl DeferredBashWaitGuard {
-    pub(super) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
-        metrics
-            .deferred_bash_waits_in_flight
-            .fetch_add(1, Ordering::Relaxed);
-        Self {
-            metrics: Arc::clone(metrics),
-        }
-    }
-}
-
-impl Drop for DeferredBashWaitGuard {
-    fn drop(&mut self) {
-        self.metrics
-            .deferred_bash_waits_in_flight
-            .fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-pub(super) struct ResponseTaskGuard {
-    metrics: Arc<DispatchPathMetrics>,
-}
-
-impl ResponseTaskGuard {
-    pub(super) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
-        metrics.response_tasks_live.fetch_add(1, Ordering::Relaxed);
-        Self {
-            metrics: Arc::clone(metrics),
-        }
-    }
-}
-
-impl Drop for ResponseTaskGuard {
-    fn drop(&mut self) {
-        self.metrics
-            .response_tasks_live
-            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -4265,7 +4227,7 @@ fn build_health_diagnostic_rollup(
 mod rollup_bench;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[path = "health/rollup_stage_profile.rs"]
+#[path = "health/rollup_stage_profile_tests.rs"]
 mod rollup_stage_profile;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -9078,6 +9040,14 @@ mod tests {
     #[test]
     fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
         let cache = HealthRollupCache::new();
+        cache.clock_ms.store(0, Ordering::Relaxed);
+        let scan = |elapsed, budget| {
+            super::super::diagnostics_findings::with_root_scan_clock_for_test(
+                elapsed,
+                budget,
+                || json!(cache.findings(1_000_000)),
+            )
+        };
         let executor = Executor::new();
         let app = crate::test_app();
         let context = test_ctx();
@@ -9129,7 +9099,22 @@ mod tests {
         assert!(metrics["cache_unavailable_omitted"].as_u64().unwrap() > 0);
         health_section_sizes("200-root diagnostic report", metrics.as_object().unwrap());
         assert!(metrics["metrics_bytes"].as_u64().unwrap() <= HEALTH_METRICS_BUDGET_BYTES as u64);
-        let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+
+        // A zero budget reproduces the timeout. The default budget must also
+        // expire at 20 ms, even though report trimming does not need a real clock.
+        for (elapsed, budget) in [
+            (Duration::ZERO, Some(Duration::ZERO)),
+            (Duration::from_millis(20), None),
+        ] {
+            let findings = scan(elapsed, budget);
+            assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+            let row = &findings[0];
+            assert_eq!(row["check"], "root_health");
+            assert_eq!(row["severity"], "warn");
+            assert_eq!(row["key"], "unavailable/root_scan_deadline");
+            assert_eq!(row["count"], 200);
+        }
+        let findings = scan(Duration::from_millis(19), None);
         assert!(findings.as_array().unwrap().is_empty(), "{findings}");
 
         // A failure beyond the rendered roots must not disappear with their detail.
@@ -9149,7 +9134,7 @@ mod tests {
         rollup.findings_metrics["roots"][hidden]["diagnostics_evidence"]["database_open_failed"] =
             json!(true);
         cache.publish(Some(rollup));
-        let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+        let findings = scan(Duration::from_millis(19), None);
         assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
         assert_eq!(findings[0]["check"], "database_open");
     }
@@ -11950,9 +11935,11 @@ mod tests {
         std::fs::create_dir(&storage).unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn health_fixture() {}\n").unwrap();
         let git = |args: &[&str]| {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(&root));
-            let output = command.args(args).output().unwrap();
+            let output = crate::git_test_support::git_command()
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "health fixture git: {}",
@@ -12307,98 +12294,6 @@ mod tests {
 
     #[cfg(test)]
     use aft_engine::test_bridge::search_misc::WatcherRescanIntervalTestExt as _;
-}
-
-#[derive(Clone)]
-struct StandingHealthEntry {
-    literal_path: String,
-    root_id: Option<ProjectRootId>,
-    artifact_key: Option<String>,
-    refusal: Option<String>,
-}
-
-/// Read the configuration snapshot already held by an actor and inspect the
-/// standing database without creating or reconciling any durable state. Health
-/// must report a pinned-path refusal without turning the report itself into a
-/// lifecycle owner.
-fn standing_health_entries(
-    actor_entries: &[(ProjectRootId, Arc<crate::context::AppContext>)],
-) -> Vec<StandingHealthEntry> {
-    let mut snapshots = actor_entries
-        .iter()
-        .map(|(root_id, ctx)| (root_id.clone(), ctx.config()))
-        .collect::<Vec<_>>();
-    snapshots.sort_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()));
-    let Some((_, config)) = snapshots
-        .iter()
-        .find(|(_, config)| config.harness.is_some())
-        .or_else(|| snapshots.first())
-    else {
-        return Vec::new();
-    };
-
-    let database_path =
-        crate::storage_path::storage_dir(config.storage_dir.as_deref()).join("aft.db");
-    let database = crate::db::open_readonly(&database_path).ok();
-    let mut entries = std::collections::BTreeMap::new();
-    for root in &config.index.roots {
-        entries.entry(root.path.clone()).or_insert_with(|| {
-            standing_health_entry(root, database.as_ref(), database_path.parent().unwrap())
-        });
-    }
-    entries.into_values().collect()
-}
-
-fn standing_health_entry(
-    root: &crate::config::IndexRootConfig,
-    database: Option<&crate::db::TrackedConnection>,
-    storage: &Path,
-) -> StandingHealthEntry {
-    let recorded = database
-        .and_then(|database| {
-            crate::db::standing_roots::get_standing_root(database, &root.path).ok()
-        })
-        .flatten();
-    match crate::scoped_key::resolve_standing_root_in_storage(&root.path, storage, false) {
-        Ok(resolved) => {
-            let refusal = recorded
-                .as_ref()
-                .and_then(|record| resolved_path_drift_refusal(record, &resolved));
-            let use_recorded_identity = refusal.is_some();
-            let root_path = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .map(|record| record.resolved_target.as_str())
-                    .unwrap_or(&resolved.resolved_target)
-            } else {
-                &resolved.resolved_target
-            };
-            let artifact_key = if use_recorded_identity {
-                recorded
-                    .as_ref()
-                    .and_then(standing_artifact_key_from_record)
-                    .or_else(|| Some(resolved.artifact_key.clone()))
-            } else {
-                Some(resolved.artifact_key)
-            };
-            StandingHealthEntry {
-                literal_path: root.path.clone(),
-                root_id: ProjectRootId::from_path(Path::new(root_path)).ok(),
-                artifact_key,
-                refusal,
-            }
-        }
-        Err(error) => StandingHealthEntry {
-            literal_path: root.path.clone(),
-            root_id: recorded.as_ref().and_then(|record| {
-                ProjectRootId::from_path(Path::new(&record.resolved_target)).ok()
-            }),
-            artifact_key: recorded
-                .as_ref()
-                .and_then(standing_artifact_key_from_record),
-            refusal: Some(format!("standing root resolution failed: {error}")),
-        },
-    }
 }
 
 fn resolved_path_drift_refusal(

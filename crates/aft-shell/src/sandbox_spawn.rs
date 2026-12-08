@@ -92,6 +92,10 @@ pub use host::*;
 
 #[cfg(unix)]
 mod build_slots;
+#[cfg(unix)]
+mod native_launch;
+#[cfg(unix)]
+use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
@@ -415,7 +419,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -434,6 +438,7 @@ impl PartialEq for PreparedTask {
         self.0.paths.task_id == other.0.paths.task_id
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
+            && self.1 == other.1
     }
 }
 
@@ -543,6 +548,12 @@ pub enum SpawnPlan {
         mismatch_class: Option<&'static str>,
     },
 }
+
+#[cfg(unix)]
+#[path = "sandbox_spawn/launcher_argv.rs"]
+mod launcher_argv;
+#[cfg(unix)]
+use launcher_argv::{launcher_argv, LauncherWireMode};
 
 #[cfg(unix)]
 #[path = "sandbox_spawn/local_launch.rs"]
@@ -1285,19 +1296,22 @@ fn verify_payload(
     environment_file
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
-    Ok(PreparedTask(Arc::new(PreparedTaskInner {
-        secret_runtime: Mutex::new(None),
-        provider_preflight: Mutex::new(None),
-        paths: task.paths,
-        dirs: task.dirs,
-        digest,
-        environment,
-        command_bytes: Arc::new(command_bytes),
-        wrapper_bytes: Arc::new(wrapper_bytes),
-        _command_file: Arc::new(command),
-        _wrapper_file: Arc::new(wrapper),
-        _environment_file: Arc::new(environment_file),
-    })))
+    Ok(PreparedTask(
+        Arc::new(PreparedTaskInner {
+            secret_runtime: Mutex::new(None),
+            provider_preflight: Mutex::new(None),
+            paths: task.paths,
+            dirs: task.dirs,
+            digest,
+            environment,
+            command_bytes: Arc::new(command_bytes),
+            wrapper_bytes: Arc::new(wrapper_bytes),
+            _command_file: Arc::new(command),
+            _wrapper_file: Arc::new(wrapper),
+            _environment_file: Arc::new(environment_file),
+        }),
+        LauncherWireMode::Current,
+    ))
 }
 
 #[cfg(unix)]
@@ -1672,6 +1686,7 @@ fn build_native_profile(
     task_bundle_dir: &Path,
     mode: SandboxMode,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::Paths);
     let env_home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1737,6 +1752,7 @@ fn build_native_profile(
 
     if mode == SandboxMode::Off {
         let temp = create_task_temp_dir(&task_io_dir)?;
+        enter_profile_step(ProfileStep::Body);
         let result = SandboxProfile::build(
             project_roots,
             Vec::new(),
@@ -1767,10 +1783,15 @@ fn build_native_profile(
     let result = (|| {
         let finalize = |mut profile: SandboxProfile| -> Result<SandboxProfile, String> {
             #[cfg(target_os = "linux")]
-            linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            {
+                enter_profile_step(ProfileStep::Backend);
+                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            }
+            enter_profile_step(ProfileStep::Credentials);
             add_credential_floor(&mut profile, &env_home, &project_roots)?;
             #[cfg(target_os = "macos")]
             deny_macos_operator_ssh_agent(&mut profile);
+            enter_profile_step(ProfileStep::Canonicalize);
             let profile = profile
                 .canonicalize_for_launch()
                 .map_err(|error| error.to_string())?;
@@ -1778,8 +1799,10 @@ fn build_native_profile(
             Ok(profile)
         };
         if mode == SandboxMode::Credentials {
+            enter_profile_step(ProfileStep::Credentials);
             return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
         }
+        enter_profile_step(ProfileStep::CheckoutControls);
         let git_policies = project_roots
             .iter()
             .map(|root| resolve_git_policy(root))
@@ -1795,6 +1818,7 @@ fn build_native_profile(
                 &temp_dir,
             )?);
         }
+        enter_profile_step(ProfileStep::AccessPolicy);
         let mut policy = ctx.access_policy("").map_err(|response| {
             response.data["message"]
                 .as_str()
@@ -1817,6 +1841,7 @@ fn build_native_profile(
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
+            enter_profile_step(ProfileStep::WorkerPool);
             grant_worker_pool_reads(
                 &home,
                 &project_roots,
@@ -1826,6 +1851,7 @@ fn build_native_profile(
         }
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
+        enter_profile_step(ProfileStep::CheckoutControls);
         let mut control_roots = if jailed {
             project_roots.clone()
         } else {
@@ -1843,6 +1869,7 @@ fn build_native_profile(
         // cannot be created refuses the worker launch. Head shells get an
         // explicit read grant so a canary left by an earlier worker, inside
         // otherwise private storage, never makes a head look jailed.
+        enter_profile_step(ProfileStep::Credentials);
         let canary_dirs = crate::worker_jail_canary::prepare_homes(&home, jailed)?;
         if !jailed {
             policy
@@ -1854,6 +1881,7 @@ fn build_native_profile(
         if jailed {
             install_worker_mktemp(&temp_dir)?;
         }
+        enter_profile_step(ProfileStep::Body);
         for (root, git_policy) in project_roots.iter().zip(&git_policies) {
             #[cfg(target_os = "linux")]
             write_deny_nested.push(root.join(".git"));
@@ -1979,14 +2007,18 @@ fn build_native_profile(
         profile.write_deny_nested = write_deny_nested;
         profile.read_deny.extend(shell_read_deny);
         #[cfg(target_os = "linux")]
-        linux_mount_policy::strict(
-            &mut profile,
-            ctx,
-            &home,
-            &env_home,
-            &project_roots,
-            &control_roots,
-        )?;
+        {
+            enter_profile_step(ProfileStep::Backend);
+            linux_mount_policy::strict(
+                &mut profile,
+                ctx,
+                &home,
+                &env_home,
+                &project_roots,
+                &control_roots,
+            )?;
+        }
+        enter_profile_step(ProfileStep::Credentials);
         add_credential_floor(&mut profile, &env_home, &project_roots)?;
         #[cfg(target_os = "macos")]
         {
@@ -2040,13 +2072,17 @@ fn build_native_profile(
             profile.writable_files = jail.files;
         }
         protect_worker_credential_services(&mut profile, &home)?;
+        enter_profile_step(ProfileStep::Canonicalize);
         profile = profile
             .canonicalize_for_launch()
             .map_err(|error| error.to_string())?;
         refuse_store_overlap(&profile, &session_store, &task_io_dir)?;
 
         #[cfg(target_os = "linux")]
-        let profile = launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?;
+        let profile = {
+            enter_profile_step(ProfileStep::Backend);
+            launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?
+        };
         verify_worker_gh_fence(&profile)?;
 
         Ok(profile)
@@ -5066,13 +5102,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
         let duplicate = unsafe { libc::dup(readable_fd.as_raw_fd()) };
         if duplicate < 0 {
             let error = std::io::Error::last_os_error();
+            let parent = parent.display();
             return Err(std::io::Error::new(
                 error.kind(),
-                format!(
-                    "failed to duplicate directory fd for {}: {}",
-                    parent.display(),
-                    error
-                ),
+                format!("failed to duplicate directory fd for {parent}: {error}"),
             ));
         }
         let directory = unsafe { libc::fdopendir(duplicate) };
@@ -5103,7 +5136,10 @@ impl ReadDirectoryLister for SecureReadDirectoryLister {
                         format!("failed while enumerating {}: {error}", parent.display()),
                     ));
                 }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                // Like std, use a byte offset because readdir entries may be unaligned.
+                let offset = std::mem::offset_of!(libc::dirent, d_name);
+                let name = unsafe { CStr::from_ptr(entry.cast::<u8>().add(offset).cast()) };
+                let name = name.to_bytes();
                 if name == b"." || name == b".." {
                     continue;
                 }
@@ -6351,74 +6387,6 @@ pub(crate) fn probe_command_for_plan(
     crate::bash_background::process::start_new_session(&mut command);
     disclaim_command_for_plan(plan, &mut command, env)?;
     Ok(command)
-}
-
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn launcher_argv(
-    profile: &SandboxProfile,
-    launcher_path: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    _task_marker: &Path,
-    marker_fds: Option<(RawFd, RawFd)>,
-    _prepared: Option<&PreparedTask>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
-    let profile_json = serde_json::to_string(profile)
-        .map_err(|error| format!("failed to serialize sandbox profile: {error}"))?;
-    // With marker descriptors, a `/bin/sh` supervisor records an exit status
-    // when the launcher fails before the target runs. Exit status 78 alone
-    // cannot say who failed, because the target may legitimately exit 78
-    // after the launcher has exec'd it. The launcher therefore writes the
-    // `sandbox_unavailable` failure marker itself, through `--failure-fd`,
-    // only when confinement could not be applied; the supervisor reads that
-    // marker instead of guessing from the status.
-    let Some((exit_fd, failure_fd)) = marker_fds else {
-        let mut wrapped = vec![
-            OsString::from("sandbox-launch"),
-            OsString::from("--profile-json"),
-            OsString::from(profile_json),
-            OsString::from("--"),
-            program.to_os_string(),
-        ];
-        #[cfg(feature = "test-timing-hooks")]
-        if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-            wrapped.splice(1..1, [OsString::from("--test-start-gate"), gate]);
-        }
-        wrapped.extend_from_slice(args);
-        return Ok((launcher_path.as_os_str().to_os_string(), wrapped, None));
-    };
-
-    let mut wrapped = vec![
-        OsString::from("-c"),
-        OsString::from(
-            r#"launcher=$1
-profile_json=$2
-exit_fd=$3
-failure_fd=$4
-shift 4
-"$launcher" sandbox-launch --profile-json "$profile_json" --failure-fd "$failure_fd" "$@"
-code=$?
-if [ "$code" -eq 78 ] && [ -s "/dev/fd/$failure_fd" ]; then
-  if [ ! -s "/dev/fd/$exit_fd" ]; then
-    printf "%s" "$code" >&"$exit_fd"
-  fi
-fi
-exit "$code""#,
-        ),
-        OsString::from("aft-sandbox-supervisor"),
-        launcher_path.as_os_str().to_os_string(),
-        OsString::from(profile_json),
-        OsString::from(exit_fd.to_string()),
-        OsString::from(failure_fd.to_string()),
-    ];
-    #[cfg(feature = "test-timing-hooks")]
-    if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-        wrapped.extend([OsString::from("--test-start-gate"), gate]);
-    }
-    wrapped.extend([OsString::from("--"), program.to_os_string()]);
-    wrapped.extend_from_slice(args);
-    Ok((OsString::from("/bin/sh"), wrapped, None))
 }
 
 #[cfg(not(unix))]

@@ -643,7 +643,7 @@ fn basal_session_run(parent: &RouteIdentity, worker: bool) -> RouteIdentity {
 #[test]
 fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
     use crate::access_policy::ApprovalMode;
-    use std::{fs, process::Command};
+    use std::fs;
 
     let _storage = crate::test_env::without_storage_override();
     let dir = tempfile::tempdir().unwrap();
@@ -657,7 +657,7 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
         fs::create_dir(folder).unwrap();
     }
     let git = |dir: &Path, args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git_test_support::git_command()
             .args([
                 "-c",
                 "user.name=AFT test",
@@ -666,9 +666,6 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
             ])
             .args(args)
             .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", base.join("no-global-config"))
-            .env("GIT_CONFIG_COUNT", "0")
             .output()
             .expect("git runs");
         assert!(output.status.success(), "git {args:?}: {output:?}");

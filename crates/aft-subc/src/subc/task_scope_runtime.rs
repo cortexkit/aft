@@ -189,8 +189,8 @@ where
     // hold it alongside the daemon-side future on the test thread's stack.
     heap_module_future(|| {
         run_module_loop_with_task_scopes(
-            read,
-            write,
+            Box::new(read),
+            Box::new(write),
             connection_file_path,
             shared_app,
             executor,

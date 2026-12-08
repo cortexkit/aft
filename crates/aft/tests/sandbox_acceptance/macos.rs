@@ -27,15 +27,15 @@ fn fixture_host() -> String {
 
 fn account_home() -> PathBuf {
     aft_base::worker_jail_canary::account_home()
-        .expect("resolve the Mac mini runner's account home from the password database")
+        .expect("resolve the macOS runner's account home from the password database")
 }
 
 fn verified_ci_keychain(account_home: &Path) -> PathBuf {
     let keychain = std::env::var_os(ACCEPTANCE_KEYCHAIN).map(PathBuf::from);
-    let expected = Path::new("/Users/ghrunner/Library/Keychains/ci.keychain-db");
+    let expected = account_home.join("Library/Keychains/aft-sandbox-acceptance.keychain-db");
     if keychain
         .as_deref()
-        .is_some_and(|path| path == expected && path.is_file())
+        .is_some_and(|path| path == expected.as_path() && path.is_file())
     {
         return keychain.unwrap();
     }
@@ -192,7 +192,7 @@ impl GitItem {
             .arg("default-keychain")
             .env("HOME", &account_home)
             .output()
-            .expect("query the Mac mini runner's default keychain");
+            .expect("query the macOS runner's default keychain");
         let stdout = String::from_utf8_lossy(&default.stdout);
         let stderr = String::from_utf8_lossy(&default.stderr);
         assert!(
@@ -317,11 +317,9 @@ impl GhItem {
             assert_ne!(
                 std::env::var(REQUIRE_OSXKEYCHAIN).as_deref(),
                 Ok("1"),
-                "Mac mini acceptance requires {GH_BINARY}"
+                "macOS acceptance requires {GH_BINARY}"
             );
-            eprintln!(
-                "raw gh keyring not tested: the Mac mini CI runner provisions gh for this probe"
-            );
+            eprintln!("raw gh keyring not tested: the macOS CI job provisions gh for this probe");
             return None;
         };
         let account_home = account_home();

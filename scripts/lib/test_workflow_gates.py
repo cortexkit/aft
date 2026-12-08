@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for GitHub Actions branch-filter glob semantics."""
+"""Unit tests for GitHub Actions workflow policies."""
 
 from __future__ import annotations
 
@@ -64,6 +64,88 @@ def workflow_job(job_id: str) -> str:
     if match is None:
         raise AssertionError(f"workflow job {job_id!r} is missing")
     return match.group(1)
+
+
+# Match Cargo invocations in shell steps, including the repository's indirect
+# entry points. Keep the wrapper list current when CI adds a Cargo runner.
+CARGO_STEP = re.compile(
+    r"(?<![\w.-])(?:cargo(?:\.exe)?(?:[ \t]+\+\S+)?|cargo-nextest(?:\.exe)?|cross)[ \t]+"
+    r"(?:build|check|clippy|doc|fetch|fmt|install|list|locate-project|metadata|nextest|"
+    r"package|publish|run|rustc|test|tree|update|verify-project|[bcrt]|-[vV]|--config|--version)\b"
+    r"|(?:scripts|checks)/(?:check-(?:crate-source-paths\.py|path-deps\.py|secret-test-fake\.sh|"
+    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|workspace-cache\.py)|dependency-direction\.py|"
+    r"publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
+    r"|\bbun run (?:build:all|build:rust|format(?::check)?|test:rust)(?![\w:-])"
+)
+CARGO_INCREMENTAL = "CARGO_INCREMENTAL"
+
+
+def cargo_incremental_violations(workflow: dict, actions: dict) -> list[str]:
+    def cargo_steps(steps, inherited, ancestors=()):
+        for step in steps:
+            effective = (step.get("env") or {}).get(CARGO_INCREMENTAL, inherited)
+            run = step.get("run") or ""
+            if CARGO_STEP.search(run):
+                yield " -> ".join((*ancestors, step.get("name") or run.splitlines()[0])), effective
+            action = (step.get("uses") or "").removeprefix("./")
+            # The crates retry job checks its automation out under this path.
+            action = action.removeprefix("automation/")
+            if action in actions:
+                if action in ancestors:
+                    raise AssertionError(f"recursive composite action: {action}")
+                yield from cargo_steps(actions[action], effective, (*ancestors, action))
+
+    # A reusable workflow has its own env, not the caller's. Each workflow is
+    # scanned on its own, while local composite actions inherit the calling step.
+    workflow_value = (workflow.get("env") or {}).get(CARGO_INCREMENTAL)
+    violations = []
+    for job_id, job in workflow["jobs"].items():
+        job_value = (job.get("env") or {}).get(CARGO_INCREMENTAL, workflow_value)
+        for step, effective in cargo_steps(job.get("steps") or [], job_value):
+            if job_value != "0":
+                violations.append(f"{job_id}: set CARGO_INCREMENTAL=0 in job or workflow env ({step})")
+                break
+            if effective != "0":
+                violations.append(f"{job_id}: {step} overrides CARGO_INCREMENTAL=0")
+    return violations
+
+
+class CargoIncrementalWorkflowTests(unittest.TestCase):
+    def test_cargo_jobs_disable_incremental_compilation(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        github = root / ".github"
+        actions = {}
+        violations = []
+        for pattern in ("action.yml", "action.yaml"):
+            for path in (github / "actions").rglob(pattern):
+                runs = workflow_gates.parse_workflow(str(path))["runs"]
+                if runs.get("using") == "composite":
+                    actions[path.parent.relative_to(root).as_posix()] = runs["steps"]
+        for path in sorted((github / "workflows").glob("*.y*ml")):
+            workflow = workflow_gates.parse_workflow(str(path))
+            violations.extend(f"{path.name}: {issue}" for issue in cargo_incremental_violations(workflow, actions))
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_finds_cargo_steps_in_local_composites_and_checks_env_precedence(self) -> None:
+        actions = {
+            ".github/actions/outer": [{"uses": "./.github/actions/inner"}],
+            ".github/actions/inner": [{"run": "bash ../automation/scripts/publish-crates.sh"}],
+        }
+        direct = {"run": "time cargo +stable build", "env": {CARGO_INCREMENTAL: "0"}}
+        composite: dict = {"uses": "./.github/actions/outer"}
+        workflow = {"jobs": {"build": {"steps": [direct]}, "publish": {"steps": [composite]}}}
+        self.assertEqual([issue.split(":")[0] for issue in cargo_incremental_violations(workflow, actions)],
+                         ["build", "publish"])
+
+        workflow["jobs"]["build"]["env"] = {CARGO_INCREMENTAL: "0"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^publish: set CARGO_INCREMENTAL=0")
+        workflow["env"] = {CARGO_INCREMENTAL: "0"}
+        self.assertEqual(cargo_incremental_violations(workflow, actions), [])
+        workflow["jobs"]["build"]["env"] = {CARGO_INCREMENTAL: "1"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^build: set CARGO_INCREMENTAL=0")
+        workflow["jobs"]["build"]["env"][CARGO_INCREMENTAL] = "0"
+        composite["env"] = {CARGO_INCREMENTAL: "1"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^publish: .* overrides CARGO_INCREMENTAL=0")
 
 
 class BunSetupWorkflowTests(unittest.TestCase):
@@ -763,6 +845,21 @@ class LightPREventGateTests(unittest.TestCase):
         self.assertEqual(download["with"]["name"],
                          "${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive")
 
+    def test_windows_integration_installs_rust_src_before_nextest(self) -> None:
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = action["runs"]["steps"]
+        windows = "inputs.platform == 'windows'"
+        toolchain = next(step for step in steps if step.get("uses") == "./.github/actions/windows-unit-rust")
+        nextest = next(step for step in steps if step.get("if") == windows and
+                       "./scripts/rust-test-gate.sh" in step.get("run", ""))
+        installs = [step for step in steps if "rustup component add rust-src" in step.get("run", "")]
+        self.assertEqual(len(installs), 1)
+        install = installs[0]
+        self.assertEqual(install["if"], windows + " && runner.environment == 'github-hosted'")
+        self.assertLess(steps.index(toolchain), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(nextest))
+        self.assertIn("/lib/rustlib/src/rust/library/Cargo.lock", install["run"])
+
 
 class CISpeedWorkflowTests(unittest.TestCase):
     def test_cross_checks_cmake_in_its_build_image_and_dev_rebuild_enables_grammars(self) -> None:
@@ -773,6 +870,8 @@ class CISpeedWorkflowTests(unittest.TestCase):
             build = next(step for step in job["steps"] if step.get("run", "").startswith("cross build"))
             self.assertEqual(build["env"][f"CROSS_TARGET_{target}_UNKNOWN_LINUX_GNU_PRE_BUILD"], "scripts/check-cmake.sh")
             self.assertEqual(build["env"]["CROSS_BUILD_OPTS"], "--no-cache")
+            effective_env = workflow["env"] | build["env"]
+            self.assertIn("CARGO_INCREMENTAL", effective_env["CROSS_BUILD_ENV_PASSTHROUGH"].split())
             self.assertFalse(any(step.get("name") == "Check CMake for wasm-grammars" for step in job["steps"]))
         self.assertIn("cargo build --release -p agent-file-tools --features wasm-grammars", (root / "scripts/dev-rebuild.sh").read_text())
 
@@ -1522,7 +1621,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
 
     def test_watcher_has_extra_time_only_on_arm64(self) -> None:
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+                         "${{ inputs.windows_arm64_only && 30 || 25 }}")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
@@ -1970,7 +2069,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             job["env"].get("LIBTEST_CARGO_CONFIG"),
             "profile.test.package.agent-file-tools.codegen-units=256",
         )
-        self.assertEqual(job["env"]["CARGO_INCREMENTAL"], "0")
+        self.assertEqual((suite["env"] | job["env"])["CARGO_INCREMENTAL"], "0")
         self.assertNotIn("CARGO_PROFILE_TEST_CODEGEN_UNITS", job["env"])
         # Leave room for the cold build on the hosted runner.
         self.assertEqual(job["timeout-minutes"], "140")
@@ -2011,6 +2110,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
         e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        acceptance_path = ".github/workflows/sandbox-acceptance.yml"
+        acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
+        caller = tests["jobs"]["sandbox-acceptance"]
+        self.assertEqual(caller["uses"], f"./{acceptance_path}")
+        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(acceptance["jobs"]["macos"]["runs-on"], "macos-26")
+        self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in jobs["unit-macos"]["needs"]}
         hosted["e2e-macos"] = e2e["jobs"]["e2e-macos"]
@@ -2020,7 +2126,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("steps.macos-hold", str(job))
-        for workflow in (tests, suite, e2e):
+        for workflow in (tests, suite, e2e, acceptance):
             for name, job in workflow["jobs"].items():
                 with self.subTest(job=name):
                     self.assertNotIn("mac-mini", str(job.get("runs-on", "")))

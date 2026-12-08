@@ -85,47 +85,14 @@ pub(super) fn resolve_unix_sandbox(
                 },
             )
         };
-        let resolved = crate::pinned_executable::with_task_image(task_bundle_dir, || {
-            let profile = match build_native_profile(ctx, principal, task_bundle_dir, mode) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    return setup_refusal(error);
-                }
-            };
-            let launcher_path = match native_launcher_path(ctx) {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = cleanup_task_temp_dir(&profile.temp_dir);
-                    return setup_refusal(format!("failed to locate the aft executable: {error}"));
-                }
-            };
-            crate::slog_info!(
-            "sandbox profile apply: tier=native task_kind={task_kind:?} writable_roots={} read_deny={}",
-            profile.writable_roots.len(),
-            profile.read_deny.len()
-        );
-            crate::slog_debug!(
-            "sandbox profile paths: tier=native writable_roots={:?} write_deny_nested={:?} read_deny={:?} socket_deny={:?} cache_roots={:?} temp_dir={:?}",
-            profile.writable_roots,
-            profile.write_deny_nested,
-            profile.read_deny,
-            profile.socket_deny,
-            profile.cache_roots,
-            profile.temp_dir
-        );
-            SpawnPlan::Launcher {
-                profile,
-                launcher_path,
-                task_launcher: cfg!(target_os = "linux")
-                    .then(|| crate::pinned_executable::task_executable(task_bundle_dir)),
-            }
-        });
-        match resolved {
-            Ok(plan) => plan,
-            Err(error) => setup_refusal(format!(
-                "failed to retain the startup executable for the task: {error}"
-            )),
-        }
+        native_launch::resolve_native_launch(
+            ctx,
+            principal,
+            task_bundle_dir,
+            task_kind,
+            mode,
+            setup_refusal,
+        )
     }
 
     #[cfg(all(not(unix), not(windows)))]

@@ -13,11 +13,11 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        check_model_param, composition_digest, schema_digest, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
+        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
+        SystemTextAnswer,
     },
-    describe::{Major, RoleDescribe},
-    errors, SystemTextFacts,
+    errors,
 };
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
@@ -27,11 +27,19 @@ use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
 mod attach;
+mod catalog_contract;
+#[cfg(test)]
+pub(super) use catalog_contract::describe;
+pub(super) use catalog_contract::{
+    describe_with_overrides, validate_catalog_request, validate_catalog_request_with_default,
+};
+mod catalog_guides;
 mod guidance;
 mod ledger_admission;
 mod ledger_stop;
 mod route_order;
 mod shell_detaches;
+pub(super) mod text_overrides;
 pub(super) mod versions;
 pub(super) use shell_detaches::ShellDetaches;
 #[cfg(test)]
@@ -208,41 +216,6 @@ pub(super) fn check_program_scope(
 /// asynchronous pattern watches on runner-hosted sessions.
 pub(crate) const SESSION_NOTICES: &str = cortexkit_role_tool_provider::SESSION_NOTICES_V1;
 
-pub(super) fn describe() -> Value {
-    serde_json::to_value(
-        RoleDescribe::new(
-            vec![Major {
-                version: "tool-provider/v1".into(),
-                ops: vec![
-                    "role.describe".into(),
-                    "tool.catalog".into(),
-                    "tool.views".into(),
-                    "tool.call".into(),
-                    "tool.withdraw".into(),
-                    super::call_yield::TOOL_YIELD.into(),
-                    cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION.into(),
-                    "late_results".into(),
-                    "late_results.ack".into(),
-                ],
-                stability: "alpha".into(),
-            }],
-            env!("CARGO_PKG_VERSION"),
-        )
-        .with_capabilities(vec![
-            "tool-catalog-confine/v1".into(),
-            cortexkit_role_tool_provider::CATALOG_MODEL.into(),
-            cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
-            "tool-views/v1".into(),
-            cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
-            SESSION_NOTICES.into(),
-            super::call_yield::CALL_YIELD.into(),
-            cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
-            cortexkit_role_tool_provider::HELD_RELEASE_V1.into(),
-        ]),
-    )
-    .expect("the commons role declaration is JSON")
-}
-
 // Each tool has explicit tags and result permissions: read and bash prohibit
 // replacement of line-addressed output, while powershell permits replacement.
 pub(super) const METADATA: &[(&str, &str, bool)] = &[
@@ -253,7 +226,7 @@ pub(super) const METADATA: &[(&str, &str, bool)] = &[
     ("edit", "code.edit/v1", false),
     ("patch", "code.edit/v1", false),
     ("grep", "code.search/v1", false),
-    ("glob", "code.search/v1", false),
+    ("glob", "code.files/v1", false),
     ("search", "code.search/v1", false),
     ("outline", "code.outline/v1", false),
     ("zoom", "code.outline/v1", false),
@@ -261,11 +234,10 @@ pub(super) const METADATA: &[(&str, &str, bool)] = &[
     ("callgraph", "code.callgraph/v1", false),
     ("conflicts", "aft:git.conflicts/v1", false),
     ("ast_search", "aft:code.ast_grep/v1", false),
-    ("ast_replace", "aft:code.ast_grep/v1", false),
-    ("delete", "code.files/v1", false),
-    ("move", "code.files/v1", false),
-    ("import", "aft:code.imports/v1", false),
-    ("safety", "aft:safety/v1", false),
+    ("ast_replace", "code.edit/v1", false),
+    ("delete", "code.edit/v1", false),
+    ("move", "code.edit/v1", false),
+    ("safety", "code.edit/v1", false),
     ("bash_status", "shell.exec/v1", false),
     ("bash_kill", "shell.exec/v1", false),
     ("bash_write", "shell.exec/v1", false),
@@ -759,86 +731,6 @@ impl HeadSettings {
     };
 }
 
-pub(super) fn validate_catalog_request(
-    body: Value,
-) -> Result<(CatalogRequest, CatalogPreset), ErrorBody> {
-    validate_catalog_request_with_default(body, CatalogPreset::Head)
-}
-
-pub(super) fn validate_catalog_request_with_default(
-    mut body: Value,
-    default: CatalogPreset,
-) -> Result<(CatalogRequest, CatalogPreset), ErrorBody> {
-    // Decode facts separately so malformed values name the contract's `facts`
-    // field rather than the generic catalog arguments field.
-    let facts = body
-        .as_object_mut()
-        .and_then(|body| body.remove("facts"))
-        .map(serde_json::from_value::<SystemTextFacts>)
-        .transpose()
-        .map_err(|e| errors::invalid_request("facts", e.to_string()))?;
-    let mut request: CatalogRequest = serde_json::from_value(body)
-        .map_err(|e| errors::invalid_request("arguments", e.to_string()))?;
-    request.facts = facts;
-    cortexkit_role_tool_provider::catalog::check_notice_templates_request(
-        &request,
-        &[cortexkit_role_tool_provider::SESSION_NOTICES_V1.to_owned()],
-    )?;
-    // The tool-provider contract reads a system-text item's preset as
-    // optional, where a missing preset asks for the provider's default text.
-    // AFT does not offer default text (its manifest does not declare
-    // system-text-default/v1), so it keeps refusing such an item with the
-    // error the contract's decoder gave while the preset was required. That
-    // decoder refused it before any other check ran, so this check runs first.
-    if request
-        .system_text
-        .as_ref()
-        .is_some_and(|item| item.preset.is_none())
-    {
-        return Err(errors::invalid_request(
-            "arguments",
-            "missing field `preset`",
-        ));
-    }
-    let preset = match request.preset.as_deref() {
-        Some(preset) => CatalogPreset::parse("preset", Some(preset))?,
-        None => default,
-    };
-    check_model_param(&request.params)?;
-    if let Some(key) = request
-        .params
-        .keys()
-        .find(|key| !matches!(key.as_str(), "model" | "tools"))
-    {
-        return Err(errors::invalid_request(
-            &format!("params.{key}"),
-            "unsupported catalog parameter",
-        ));
-    }
-    if let Some(item) = &request.system_text {
-        // Checked above: a system-text item without a preset never gets here.
-        let text_preset = item.preset.as_deref().unwrap_or_default();
-        if text_preset != "broca" && text_preset != preset.name() {
-            return Err(errors::invalid_request(
-                "system_text.preset",
-                format!(
-                    "AFT serves the {:?} system text beside the {:?} catalog preset, or the legacy \"broca\" text; this request asked for {:?}",
-                    preset.name(), preset.name(), text_preset
-                ),
-            ));
-        }
-        for (key, value) in &item.params {
-            if key != "worker" || !value.is_boolean() || text_preset != "broca" {
-                return Err(errors::invalid_request(
-                    &format!("system_text.params.{key}"),
-                    "unsupported system-text parameter",
-                ));
-            }
-        }
-    }
-    Ok((request, preset))
-}
-
 #[cfg(test)]
 thread_local! {
     pub(super) static CATALOG_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -848,7 +740,7 @@ thread_local! {
 /// blocking wait limit. Only remotely enabled sessions see bash's `runon`
 /// argument, and only sessions with `revision_reads` on see `ref`. A runner
 /// head's catalog follows the settings of a default configuration here; a
-/// project route renders with its own through [`catalog_for_route`].
+/// project route renders with its own through [`catalog_for_route_with_override`].
 pub(super) fn catalog_for_request(
     request: CatalogRequest,
     preset: CatalogPreset,
@@ -858,7 +750,7 @@ pub(super) fn catalog_for_request(
     revision_reads: bool,
     worker_wait_max_ms: u64,
 ) -> Result<Value, ErrorBody> {
-    catalog_for_route(
+    catalog_for_route_with_override(
         request,
         preset,
         disabled,
@@ -867,6 +759,7 @@ pub(super) fn catalog_for_request(
         worker_wait_max_ms,
         false,
         HeadSettings::from_config(&crate::config::Config::default()),
+        None,
     )
     .map(|rendered| rendered.answer)
 }
@@ -900,10 +793,7 @@ pub(super) struct RenderedCatalog {
     pub(super) bash_in_catalog: bool,
 }
 
-/// Render a project route's catalog under that project's `head` settings,
-/// confined to the project root when `confined`. For a runner head the reply
-/// also carries the hashline registration its edit and read tools need (see
-/// [`record_runner_head_edit_mode`]); any other catalog carries `None`.
+#[cfg(test)]
 pub(super) fn catalog_for_route(
     request: CatalogRequest,
     preset: CatalogPreset,
@@ -913,6 +803,34 @@ pub(super) fn catalog_for_route(
     worker_wait_max_ms: u64,
     confined: bool,
     head: HeadSettings,
+) -> Result<RenderedCatalog, ErrorBody> {
+    catalog_for_route_with_override(
+        request,
+        preset,
+        disabled,
+        powershell_available,
+        offers,
+        worker_wait_max_ms,
+        confined,
+        head,
+        None,
+    )
+}
+
+/// Render a project route's catalog under that project's `head` settings,
+/// confined to the project root when `confined`. For a runner head the reply
+/// also carries the hashline registration its edit and read tools need (see
+/// [`record_runner_head_edit_mode`]); any other catalog carries `None`.
+pub(super) fn catalog_for_route_with_override(
+    request: CatalogRequest,
+    preset: CatalogPreset,
+    disabled: &[String],
+    powershell_available: bool,
+    offers: (bool, bool),
+    worker_wait_max_ms: u64,
+    confined: bool,
+    head: HeadSettings,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     render_catalog(
         request,
@@ -926,6 +844,7 @@ pub(super) fn catalog_for_route(
             rich_ui: false,
             head,
         },
+        text_override,
     )
 }
 
@@ -937,6 +856,7 @@ pub(super) fn catalog_for_rich_ui_request(
     worker_wait_max_ms: u64,
     confined: bool,
     head: HeadSettings,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<Value, ErrorBody> {
     render_catalog(
         request,
@@ -950,6 +870,7 @@ pub(super) fn catalog_for_rich_ui_request(
             rich_ui: true,
             head,
         },
+        text_override,
     )
     .map(|rendered| rendered.answer)
 }
@@ -974,8 +895,7 @@ const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
 
 /// Rewrites every served description for the tool set this catalog serves.
 /// A reference to a served tool takes the name the tool is served under. A
-/// reference to a tool this catalog does not serve (the preset leaves it out,
-/// or the session disabled it) is removed together with the smallest stretch
+/// reference to a tool left out of the reply is removed with the smallest stretch
 /// of text that still reads on its own without it: a parenthetical, then a
 /// `;` clause, then a sentence, then the whole line. A model must never be
 /// steered to a tool it was not offered, or by a name it cannot call.
@@ -1250,9 +1170,13 @@ fn drop_absent_clauses(sentence: &str, served: &[String]) -> Option<String> {
 
 /// `text` with each reference to a served tool spelled as it is served.
 fn rename_served_tools(text: &str, served: &[String]) -> String {
+    render_tool_reference_names(text, tool_references(text, served))
+}
+
+fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    for reference in tool_references(text, served) {
+    for reference in references {
         if let Some(name) = reference.served {
             let before = &text[copied..reference.start];
             // "an aft_safety checkpoint" becomes "a safety checkpoint".
@@ -1323,30 +1247,30 @@ fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bo
     } else {
         ""
     };
-    let mut look_alikes: Vec<String> = ["aft_zoom", "aft_outline"]
+    let look_alikes: Vec<String> = ["aft_zoom", "aft_outline", "grep", "aft_search"]
         .into_iter()
         .filter(|name| serves(*name))
-        .chain(["grep"])
-        .chain(serves("aft_search").then_some("aft_search"))
         .map(|name| format!("`{name}`"))
         .collect();
-    look_alikes.push("conflict snippets".into());
-    let list = match look_alikes.split_last() {
-        Some((last, rest)) if rest.len() >= 2 => format!("{}, and {last}", rest.join(", ")),
-        _ => look_alikes.join(" and "),
+    let not_sources = match look_alikes.len() {
+        0 => String::new(),
+        1 => format!("{} and conflict snippets do not. ", look_alikes[0]),
+        _ => format!("{}, and conflict snippets do not. ", look_alikes.join(", ")),
     };
     format!(
-        "Only `read`{rewrites} mint hashline tags. {list} do not. After navigation, call `read` on every file and range the patch addresses."
+        "Only `read`{rewrites} mint hashline tags. {not_sources}After navigation, call `read` on every file and range the patch addresses."
     )
 }
 
-/// The hashline `edit` description with `sentence` as its last rule: the patch
-/// grammar of AFT's hashline integration, then which calls mint tags.
-fn hashline_edit_description(sentence: &str) -> String {
+/// Hashline patch grammar, with the tag-source rule only when `read` is offered.
+fn hashline_edit_description(sentence: Option<&str>) -> String {
     let (grammar, _) = crate::hashline::integration::HASHLINE_EDIT_DESCRIPTION
         .rsplit_once("\n- ")
         .expect("the hashline description ends with its tag-source rule");
-    format!("{grammar}\n- {sentence}")
+    match sentence {
+        Some(sentence) => format!("{grammar}\n- {sentence}"),
+        None => grammar.to_owned(),
+    }
 }
 
 /// `offers` is the session's (`runon`, `revision_reads`) pair: which
@@ -1360,9 +1284,10 @@ fn render_catalog(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let digest_only = request.digest_only == Some(true);
-    let (answer, registration) = render_catalog_answer(
+    let (mut answer, registration) = render_catalog_answer(
         request,
         preset,
         disabled,
@@ -1370,12 +1295,21 @@ fn render_catalog(
         offers,
         worker_wait_max_ms,
         options,
+        text_override,
     )?;
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
+    if let Some(selected) = text_override {
+        answer =
+            answer.with_text_override(CatalogTextOverride::new(&selected.name, &selected.digest));
+    }
+    let mut answer = serde_json::to_value(answer).expect("catalog is JSON");
+    let digest = catalog_content_digest(answer.clone(), preset);
     let answer = if digest_only {
-        json!({"generation": answer.generation, "catalog_digest": answer.catalog_digest})
+        json!({"generation": digest, "catalog_digest": digest})
     } else {
-        serde_json::to_value(answer).expect("catalog is JSON")
+        answer["generation"] = json!(digest);
+        answer["catalog_digest"] = json!(digest);
+        answer
     };
     Ok(RenderedCatalog {
         answer,
@@ -1392,9 +1326,11 @@ fn render_catalog_answer(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
+    selection: Option<&text_overrides::Selection>,
 ) -> Result<(CatalogAnswer, Option<RegistrationRequest>), ErrorBody> {
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
+    let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
     let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session(
         preset,
@@ -1482,21 +1418,11 @@ fn render_catalog_answer(
         edit_slot_survives: answer.tools.iter().any(|tool| tool.name == "edit"),
         read_slot_survives: answer.tools.iter().any(|tool| tool.name == "read"),
     });
-    let hashline_tags = registration
-        .filter(|registration| registration.effective())
-        .map(|_| {
-            let serves = |plugin_name: &str| {
-                answer.tools.iter().any(|tool| {
-                    crate::tool_gate::canonical_tool_name(&tool.name) == Some(plugin_name)
-                })
-            };
-            hashline_tag_source_sentence(serves("bash") && options.head.bash_rewrite, serves)
-        });
-    if let Some(sentence) = &hashline_tags {
+    let hashline_enabled = registration.is_some_and(|registration| registration.effective());
+    if hashline_enabled {
         for tool in &mut answer.tools {
             if tool.name == "edit" {
                 *tool = RUNNER_HEAD_TOOLS.hashline_edit.catalog.clone();
-                tool.description = Some(hashline_edit_description(sentence));
             }
         }
     }
@@ -1512,9 +1438,6 @@ fn render_catalog_answer(
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
     }
-    // Rewrite references against the full preset so narrowing returns the
-    // same entries as the full catalog.
-    render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
     // Every preset can settle a keyed call after its reply (a held shell
     // call, or a scoped call whose end was never observed), so every catalog
@@ -1539,17 +1462,67 @@ fn render_catalog_answer(
             ),
         }
     }
-    // Select by the final names, after model and route choices. Preserve the
-    // full catalog's entries and call registration; only discovery is narrowed.
-    let mut text_hashline_tags = hashline_tags.as_deref();
-    if request.params.contains_key("tools") {
-        let selected = select_tools(&request.params, &answer.tools)?;
-        if selected.len() != answer.tools.len() {
-            // The full catalog's guidance for editing with hashline tags can
-            // refer to tools omitted from this reply.
-            text_hashline_tags = None;
+    let direct = request.params.contains_key("direct");
+    let select = |tools: &mut Vec<CatalogTool>| -> Result<bool, ErrorBody> {
+        let selected = select_tools(&request.params, tools)?;
+        let selected = if direct {
+            select_direct(&request.params, &selected)?
+        } else {
+            selected
+        };
+        let narrowed = selected.len() != tools.len();
+        *tools = selected.into_iter().cloned().collect();
+        Ok(narrowed)
+    };
+    let mut narrowed = text_override.is_some_and(|text| text.hide_tools(&mut answer.tools));
+    // Keep the existing direct catalog when no override is selected. With an
+    // override, render the full visible entries before filtering either list.
+    let select_before_text = direct && text_override.is_none();
+    if select_before_text {
+        narrowed |= select(&mut answer.tools)?;
+    }
+    let hashline_tags = if hashline_enabled {
+        let serves = |plugin_name: &str| {
+            answer
+                .tools
+                .iter()
+                .any(|tool| crate::tool_gate::canonical_tool_name(&tool.name) == Some(plugin_name))
+        };
+        let sentence = serves("read").then(|| {
+            // Keep full replies byte-identical: the tag rule always included grep.
+            hashline_tag_source_sentence(serves("bash") && options.head.bash_rewrite, |name| {
+                (!narrowed && name == "grep") || serves(name)
+            })
+        });
+        if let Some(edit) = answer.tools.iter_mut().find(|tool| tool.name == "edit") {
+            edit.description = Some(hashline_edit_description(sentence.as_deref()));
         }
-        answer.tools = selected.into_iter().cloned().collect();
+        sentence
+    } else {
+        None
+    };
+    render_tool_references(&mut answer.tools);
+    let tool_names = |tools: &[CatalogTool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    if let Some(text_override) = text_override {
+        let visible = tool_names(&answer.tools);
+        text_override.replace_tool_text(&mut answer.tools, &visible);
+    }
+    let selects_tools = request.params.contains_key("tools");
+    if selects_tools && !select_before_text {
+        narrowed |= select(&mut answer.tools)?;
+    }
+    let served_names = text_override.map(|_| tool_names(&answer.tools));
+    if selects_tools {
+        let mut guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
+        if let (Some(selected), Some(served)) = (selection, &served_names) {
+            selected.replace_guides(&mut guides, served)?;
+        }
+        answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
@@ -1580,12 +1553,30 @@ fn render_catalog_answer(
                 .find(|name| **name == bare || same_tool(name, bare))
                 .map(|name| name.to_string())
         };
-        let text = guidance::render(
+        let system_text = text_override
+            .zip(served_names.as_ref())
+            .map(|(text, served)| {
+                text.system_text
+                    .iter()
+                    .map(|(section, replacement)| {
+                        (
+                            section.clone(),
+                            resolve_tool_references(replacement, served),
+                        )
+                    })
+                    .collect()
+            });
+        let text = guidance::render_with_overrides(
             preset,
             request.facts.as_ref(),
             &served,
             worker,
-            text_hashline_tags,
+            if narrowed {
+                None
+            } else {
+                hashline_tags.as_deref()
+            },
+            system_text.as_ref(),
         );
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
@@ -1600,12 +1591,6 @@ fn render_catalog_answer(
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
     }
-    let digest = catalog_content_digest(
-        serde_json::to_value(&answer).expect("catalog is JSON"),
-        preset,
-    );
-    answer.generation = digest.clone();
-    answer.catalog_digest = digest;
     Ok((answer, registration))
 }
 
@@ -2794,6 +2779,7 @@ impl LedgerEdge {
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
+        use persistence::timing;
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let Some(identity) = routes
             .get(&route)
@@ -2942,43 +2928,17 @@ impl LedgerEdge {
             Some(step_order::Resume::Replay(result)) => Some(*result),
             _ => None,
         };
-        let decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
-            let id = format!("step-key-{}-{}", route.channel, decoded.frame.header.corr);
+        let mut decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
             self.note_received(&decoded, routes);
-            match metrics
-                .step_order
-                .begin_key_check(decoded, &identity, candidate.clone())
-            {
-                Ok(check) => {
-                    let sweep_due = self.sweep_due(&identity.root, Instant::now());
-                    let (result_tx, result_rx) = oneshot::channel();
-                    let rx = executor.submit_async(
-                        identity.root.clone(),
-                        Lane::CallLedger,
-                        id.clone(),
-                        Box::new(move |ctx| {
-                            let result = ledger_admission::run(
-                                ctx,
-                                &id,
-                                candidate,
-                                None,
-                                include_tool_result_body,
-                                sweep_due,
-                            )
-                            .map(|result| result.map(|(admission, _)| admission));
-                            let _ = result_tx.send(result);
-                            Response::success(id, json!({}))
-                        }),
-                    );
-                    let metrics = metrics.clone();
-                    tokio::spawn(async move {
-                        let response = await_executor_response(rx, "ledger-admission".into()).await;
-                        metrics
-                            .step_order
-                            .key_checked(&check, result_rx.await.unwrap_or(Err(response)));
-                    });
-                    return Ok(());
-                }
+            match self.check_step_key(
+                decoded,
+                &identity,
+                candidate.clone(),
+                executor,
+                metrics,
+                include_tool_result_body,
+            ) {
+                Ok(()) => return Ok(()),
                 Err(decoded) => decoded,
             }
         } else {
@@ -3007,10 +2967,14 @@ impl LedgerEdge {
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        decoded.phase_trace.begin_pre_dispatch_wait("call_ledger");
         let rx = if let Some(replay) = replay {
             // A probe that found a row already selected the replay under the
             // durable admission transaction. Do not retry it as a new call.
-            let _ = result_tx.send(replay.map(|admission| (admission, None)));
+            let _ = result_tx.send((
+                replay.map(|admission| (admission, None)),
+                Default::default(),
+            ));
             None
         } else {
             let sweep_due = self.sweep_due(&root, Instant::now());
@@ -3025,15 +2989,17 @@ impl LedgerEdge {
                     } else {
                         State::DispatchStarted
                     };
-                    let result = ledger_admission::run(
-                        ctx,
-                        &request_id,
-                        candidate,
-                        Some(state),
-                        include_tool_result_body,
-                        sweep_due,
-                    )
-                    .map(|result| result.expect("fresh admission permits creating a row"));
+                    let result = timing::measure(|| {
+                        ledger_admission::run(
+                            ctx,
+                            &request_id,
+                            candidate,
+                            Some(state),
+                            include_tool_result_body,
+                            sweep_due,
+                        )
+                        .map(|result| result.expect("fresh admission permits creating a row"))
+                    });
                     let _ = result_tx.send(result);
                     Response::success(request_id, json!({}))
                 }),
@@ -3044,9 +3010,18 @@ impl LedgerEdge {
                 Some(rx) => Some(await_executor_response(rx, "ledger-admission".into()).await),
                 None => None,
             };
-            let result = result_rx
-                .await
-                .unwrap_or_else(|_| Err(response.expect("probe already sent its result")));
+            let (result, timing) = result_rx.await.unwrap_or_else(|_| {
+                (
+                    Err(response.expect("probe already sent its result")),
+                    Default::default(),
+                )
+            });
+            timing.record(
+                &mut decoded.phase_trace,
+                "call_ledger_worker",
+                "call_ledger_db_slot",
+                "call_ledger_db_lock",
+            );
             match result {
                 Ok((Admission::New, mut undispatched)) => {
                     let admitted = {
@@ -4990,7 +4965,6 @@ mod tests {
             ("ast_replace", false),
             ("delete", false),
             ("move", false),
-            ("import", false),
             ("safety", false),
             ("bash_status", false),
             ("bash_kill", false),
@@ -5487,10 +5461,10 @@ mod tests {
     #[test]
     fn metadata_is_a_bijection_with_host_manifest_and_disable_keys() {
         let expected: BTreeSet<_> = METADATA.iter().map(|(name, _, _)| *name).collect();
-        assert_eq!(expected.len(), 23);
+        assert_eq!(expected.len(), 22);
         for available in [false, true] {
             let inventory = tools(&[], available);
-            assert_eq!(inventory.len(), if available { 23 } else { 22 });
+            assert_eq!(inventory.len(), if available { 22 } else { 21 });
             for tool in &inventory {
                 assert!(expected.contains(tool.name.as_str()));
                 assert_eq!(tool.semantics, if tool.name == "bash" { 3 } else { 1 });
@@ -5923,6 +5897,12 @@ mod tests {
     fn full_catalog_goldens_and_digest_only_have_exact_identity() {
         let _legacy_catalog = versions::legacy_catalog();
         let platform = catalog_platform::CatalogPlatform::native();
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = text_overrides::tests::configured(
+            dir.path(),
+            &[("bench", r#"{"v":1,"tools":{"read":{"hidden":true}}}"#)],
+        );
+        assert!(overrides.advertised());
         let mut presets_seen = BTreeSet::new();
         for (_, raw) in CATALOG_FIXTURES {
             let fixtures: Value = serde_json::from_str(raw).unwrap();
@@ -5933,7 +5913,8 @@ mod tests {
                         .unwrap_or("head")
                         .to_string(),
                 );
-                check_catalog_golden(fixture, &platform);
+                check_catalog_golden(fixture, &platform, &Default::default());
+                check_catalog_golden(fixture, &platform, &overrides);
             }
         }
         let every: BTreeSet<String> = CatalogPreset::ALL
@@ -6045,20 +6026,30 @@ mod tests {
         reply
     }
 
-    fn check_catalog_golden(fixture: &Value, platform: &catalog_platform::CatalogPlatform) {
+    fn check_catalog_golden(
+        fixture: &Value,
+        platform: &catalog_platform::CatalogPlatform,
+        overrides: &text_overrides::Registry,
+    ) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
         let available = fixture["powershell_available"].as_bool().unwrap();
         let runon = remote_runs(fixture);
         let catalog = |request: Value, disabled: &[String], available: bool| {
-            catalog_for_session_with(
+            let (request, preset) = validate_catalog_request(request)?;
+            let selected = overrides.resolve(&request)?;
+            catalog_for_route_with_override(
                 request,
+                preset,
                 disabled,
                 available,
-                runon,
+                (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
                 head_settings(fixture),
+                selected.as_ref(),
             )
+            .map(|rendered| rendered.answer)
         };
         let request = fixture["request"].clone();
         let actual = catalog(request.clone(), &disabled, available).unwrap();
@@ -6462,17 +6453,8 @@ mod tests {
         let kept = ["bash", "aft_search", "aft_zoom"];
         let mut selected = request.clone();
         selected["params"]["tools"] = json!(kept);
+        selected["params"]["direct"] = json!(kept);
         let narrowed = catalog(selected, &[], false).unwrap();
-        let expected: Vec<_> = head["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|tool| kept.contains(&tool["name"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            serde_json::to_vec(&narrowed["tools"]).unwrap(),
-            serde_json::to_vec(&expected).unwrap(),
-        );
 
         let disabled: Vec<_> = names(&head)
             .into_iter()
@@ -6487,6 +6469,10 @@ mod tests {
         assert_eq!(
             names(&restricted).into_iter().collect::<BTreeSet<_>>(),
             kept.map(str::to_owned).into_iter().collect(),
+        );
+        assert_eq!(
+            description(&narrowed, "bash"),
+            description(&restricted, "bash")
         );
         let text = description(&restricted, "bash");
         assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), aft_zoom. When a list is cut,"));
@@ -6521,8 +6507,7 @@ mod tests {
         assert!(!names(&reply).contains(&"outline".to_string()));
     }
 
-    /// Every `aft_<tool>` reference left in a served description, with whether
-    /// the reply serves a tool under exactly that spelling.
+    /// References that do not exactly match the name of any tool in the reply.
     fn unresolved_references(reply: &Value) -> Vec<String> {
         let served = names(reply);
         let mut unresolved = Vec::new();
@@ -6577,6 +6562,102 @@ mod tests {
         assert!(description(&reply, "outline").contains(
             "zoom with `callgraph:true` gives one-level forward calls-out; use callgraph only for reverse callers or multi-level traces."
         ));
+    }
+
+    #[test]
+    fn singleton_direct_catalog_descriptions_name_only_the_selected_tool() {
+        let mut unresolved = Vec::new();
+        let standard = HeadSettings::UNCONFIGURED;
+        for (variant, request, head) in [
+            ("head", preset_request("head"), standard),
+            ("worker", preset_request("worker"), standard),
+            ("reader", preset_request("reader"), standard),
+            ("GPT head", model_request("head", "gpt-5.5"), standard),
+            (
+                "Claude head",
+                model_request("head", "claude-opus-5-5"),
+                standard,
+            ),
+            (
+                "hashline head",
+                model_request("head", "claude-opus-5-5"),
+                HeadSettings {
+                    hashline: true,
+                    ..standard
+                },
+            ),
+            (
+                "hashline head without bash rewrites",
+                model_request("head", "claude-opus-5-5"),
+                HeadSettings {
+                    hashline: true,
+                    bash_rewrite: false,
+                    ..standard
+                },
+            ),
+        ] {
+            for enabled_arguments in [false, true] {
+                let case = format!("{variant} (runon and ref: {enabled_arguments})");
+                let render = |body| {
+                    let (request, preset) = validate_catalog_request(body).unwrap();
+                    catalog_for_route(
+                        request,
+                        preset,
+                        &[],
+                        true,
+                        (enabled_arguments, enabled_arguments),
+                        crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                        false,
+                        head,
+                    )
+                    .unwrap()
+                    .answer
+                };
+                let full = render(request.clone());
+                for name in names(&full) {
+                    let mut request = request.clone();
+                    request["params"]["tools"] = json!([name]);
+                    request["params"]["direct"] = json!([name]);
+                    let selected = render(request);
+                    assert_eq!(names(&selected), [name.as_str()]);
+                    let before = &tool(&full, &name)["description"];
+                    let after = &tool(&selected, &name)["description"];
+                    if before != after {
+                        println!(
+                            "singleton-description {}",
+                            json!({"case": case, "tool": name, "before": before, "after": after})
+                        );
+                    }
+                    unresolved.extend(
+                        unresolved_references(&selected)
+                            .into_iter()
+                            .map(|reference| format!("{case} {reference}")),
+                    );
+                }
+            }
+        }
+        assert!(unresolved.is_empty(), "{}", unresolved.join("\n"));
+    }
+
+    #[test]
+    fn paired_direct_catalog_descriptions_keep_the_other_tool_under_its_served_name() {
+        for (mut request, outline, zoom) in [
+            (preset_request("worker"), "outline", "zoom"),
+            (model_request("head", "gpt-5.5"), "aft_outline", "aft_zoom"),
+        ] {
+            request["params"]["tools"] = json!([outline, zoom]);
+            request["params"]["direct"] = json!([outline, zoom]);
+            let paired = catalog(request.clone(), &[], true).unwrap();
+            let text = description(&paired, outline);
+            assert!(
+                text.contains(&format!("specific sections with {zoom}.")),
+                "{text}"
+            );
+            assert_eq!(unresolved_references(&paired), Vec::<String>::new());
+
+            request["params"]["tools"] = json!([outline, zoom, "grep"]);
+            assert_eq!(catalog(request, &[], true).unwrap(), paired);
+        }
     }
 
     /// Descriptions also name tools by their bare name, in two reference
@@ -6840,7 +6921,6 @@ mod tests {
                 for name in [
                     "aft_callgraph",
                     "aft_conflicts",
-                    "aft_import",
                     "aft_inspect",
                     "aft_outline",
                     "aft_safety",
@@ -6934,7 +7014,6 @@ mod tests {
             "ast_replace",
             "delete",
             "move",
-            "import",
             "safety",
         ];
         let head_names = [
@@ -6951,7 +7030,6 @@ mod tests {
             "ast_grep_replace",
             "aft_delete",
             "aft_move",
-            "aft_import",
             "aft_safety",
         ];
         for preset in ["head", "worker", "reader"] {
@@ -7128,6 +7206,150 @@ mod tests {
         assert_eq!(
             errors::invalid_request_field(&error),
             Some("params.tools[0]")
+        );
+    }
+
+    #[test]
+    fn catalog_tools_keeps_rendered_entries_in_provider_order() {
+        let mut request = model_request("head", "gpt-5.5");
+        let full = catalog(request.clone(), &[], true).unwrap();
+        let expected: Vec<_> = full["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| matches!(tool["name"].as_str(), Some("bash" | "bash_write")))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let reversed: Vec<_> = expected.iter().rev().map(|tool| &tool["name"]).collect();
+        request["params"]["tools"] = json!(reversed);
+        let selected = catalog(request, &[], true).unwrap();
+        assert_eq!(selected["tools"], json!(expected));
+    }
+
+    #[test]
+    fn catalog_direct_renders_references_for_only_the_direct_tools() {
+        let mut request = model_request("head", "gpt-5.5");
+        request["params"]["tools"] = json!(["bash", "aft_search", "aft_zoom"]);
+        request["params"]["direct"] = json!(["bash", "aft_search"]);
+        let reply = catalog(request, &[], true).unwrap();
+        let text = description(&reply, "bash");
+        assert!(text.contains("use aft_search"), "{text}");
+        assert!(!text.contains("aft_zoom"), "{text}");
+        assert!(unresolved_references(&reply).is_empty());
+    }
+
+    #[test]
+    fn catalog_direct_matches_published_vectors() {
+        let vectors: Value =
+            serde_json::from_str(cortexkit_role_tool_provider::vectors::CATALOG_DIRECT_JSON)
+                .unwrap();
+        let request = model_request("head", "gpt-5.5");
+        let full = catalog(request.clone(), &[], true).unwrap();
+        let served = vectors["served"].as_array().unwrap();
+        let entries = full["tools"].as_array().unwrap();
+        let aliases: HashMap<_, _> = served
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .zip(entries)
+            .collect();
+        assert_eq!(aliases.len(), served.len());
+        let translate = |value: &mut Value| {
+            if let Some(entry) = value.as_str().and_then(|name| aliases.get(name)) {
+                *value = entry["name"].clone();
+            }
+        };
+        for kind in ["accept", "refuse"] {
+            for case in vectors[kind].as_array().unwrap() {
+                let mut request = request.clone();
+                for (key, value) in case["params"].as_object().unwrap() {
+                    let mut value = value.clone();
+                    if let Some(list) = value.as_array_mut() {
+                        list.iter_mut().for_each(translate);
+                    } else {
+                        translate(&mut value);
+                    }
+                    request["params"][key] = value;
+                }
+                let direct = request["params"].get("direct").is_some();
+                let reply = catalog(request, &[], true);
+                if kind == "accept" {
+                    // Published tool-provider conformance requires legacy selections
+                    // to keep the full entries. Direct selections can reword descriptions.
+                    let comparable_entry = |entry: &Value| {
+                        let mut entry = entry.clone();
+                        if direct {
+                            entry.as_object_mut().unwrap().remove("description");
+                        }
+                        entry
+                    };
+                    let expected: Vec<_> = case["selected"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|name| comparable_entry(aliases[name.as_str().unwrap()]))
+                        .collect();
+                    let reply = reply.unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+                    let actual: Vec<_> = reply["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(comparable_entry)
+                        .collect();
+                    assert_eq!(
+                        serde_json::to_vec(&actual).unwrap(),
+                        serde_json::to_vec(&expected).unwrap(),
+                        "{}",
+                        case["name"]
+                    );
+                    if direct {
+                        assert!(unresolved_references(&reply).is_empty(), "{}", case["name"]);
+                    }
+                    if expected.is_empty() {
+                        assert!(reply["system_text"]["text"].is_string());
+                        assert_eq!(reply["system_text"]["tool_names"], json!([]));
+                    }
+                } else {
+                    let error = reply.unwrap_err();
+                    assert_eq!(error.code, case["error"]["code"], "{}", case["name"]);
+                    assert_eq!(
+                        errors::invalid_request_field(&error),
+                        case["error"]["detail"]["field"].as_str(),
+                        "{}",
+                        case["name"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_direct_guidance_names_only_direct_tools() {
+        let mut request = model_request("head", "gpt-5.5");
+        request["params"]["tools"] = json!(["aft_inspect", "aft_search", "aft_callgraph"]);
+        let checked = catalog(request.clone(), &[], true).unwrap();
+        let checked_text = checked["system_text"]["text"].as_str().unwrap();
+        request["params"]["direct"] = json!(["aft_search"]);
+        let direct = catalog(request.clone(), &[], true).unwrap();
+        let text = direct["system_text"]["text"].as_str().unwrap();
+        assert!(text.contains("aft_search"));
+        for name in ["aft_inspect", "aft_callgraph"] {
+            assert!(checked_text.contains(name), "{checked_text}");
+            assert!(!text.contains(name), "{text}");
+        }
+        assert_eq!(direct["system_text"]["tool_names"], json!(["aft_search"]));
+        assert_ne!(direct["catalog_digest"], checked["catalog_digest"]);
+
+        let mut only_search = model_request("head", "gpt-5.5");
+        only_search["params"]["tools"] = json!(["aft_search"]);
+        only_search["params"]["direct"] = json!(["aft_search"]);
+        assert_eq!(direct, catalog(only_search, &[], true).unwrap());
+        request["digest_only"] = json!(true);
+        assert_eq!(
+            catalog(request, &[], true).unwrap(),
+            json!({
+                "generation": direct["generation"],
+                "catalog_digest": direct["catalog_digest"],
+            })
         );
     }
 
@@ -7317,15 +7539,15 @@ mod tests {
     fn hashline_tag_rule_names_only_what_the_session_has() {
         let all = |_: &str| true;
         assert_eq!(
-            hashline_edit_description(&hashline_tag_source_sentence(true, all)),
+            hashline_edit_description(Some(&hashline_tag_source_sentence(true, all))),
             crate::hashline::integration::HASHLINE_EDIT_DESCRIPTION
         );
         assert_eq!(
-            hashline_tag_source_sentence(false, |name| name == "aft_search"),
+            hashline_tag_source_sentence(false, |name| matches!(name, "grep" | "aft_search")),
             "Only `read` mint hashline tags. `grep`, `aft_search`, and conflict snippets do not. After navigation, call `read` on every file and range the patch addresses."
         );
         assert_eq!(
-            hashline_tag_source_sentence(true, |_| false),
+            hashline_tag_source_sentence(true, |name| name == "grep"),
             "Only `read` (and accepted AFT `cat`/`head`/`tail` rewrites) mint hashline tags. `grep` and conflict snippets do not. After navigation, call `read` on every file and range the patch addresses."
         );
     }
@@ -7426,6 +7648,52 @@ mod tests {
             let text = serde_json::to_string(&reply).unwrap();
             assert!(!text.contains("hashline"), "{body}");
         }
+    }
+
+    #[test]
+    fn direct_hashline_edit_keeps_its_schema_and_names_only_served_tag_sources() {
+        let head = HeadSettings {
+            hashline: true,
+            ..HeadSettings::UNCONFIGURED
+        };
+        let mut body = model_request("head", "claude-opus-5-5");
+        let render = |body| {
+            let (request, preset) = validate_catalog_request(body).unwrap();
+            catalog_for_route(
+                request,
+                preset,
+                &[],
+                true,
+                (false, false),
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
+                head,
+            )
+            .unwrap()
+        };
+        let full = render(body.clone()).answer;
+        body["params"]["tools"] = json!(["edit"]);
+        body["params"]["direct"] = json!(["edit"]);
+        let only_edit = render(body.clone());
+        assert!(only_edit.registration.unwrap().effective());
+        assert_eq!(
+            tool(&only_edit.answer, "edit")["schema_digest"],
+            tool(&full, "edit")["schema_digest"]
+        );
+        let text = description(&only_edit.answer, "edit");
+        assert!(!text.contains("mint hashline tags"), "{text}");
+        assert!(unresolved_references(&only_edit.answer).is_empty());
+
+        body["params"]["tools"] = json!(["edit", "read"]);
+        body["params"]["direct"] = json!(["edit", "read"]);
+        let paired = render(body.clone()).answer;
+        let text = description(&paired, "edit");
+        assert!(text.contains("Only `read` mint hashline tags."), "{text}");
+        assert!(!text.contains("`grep`"), "{text}");
+        assert!(unresolved_references(&paired).is_empty());
+
+        body["params"]["tools"] = json!(["edit", "read", "bash", "grep"]);
+        assert_eq!(render(body).answer, paired);
     }
 
     #[test]
@@ -8138,6 +8406,58 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
+    async fn call_uses_major_version_from_the_overridden_catalog() {
+        let (_dir, root) = test_support::test_root("catalog-text-override");
+        let overrides = tempfile::tempdir().unwrap();
+        let mut metrics = DispatchPathMetrics::new();
+        metrics.text_overrides = text_overrides::tests::configured(
+            overrides.path(),
+            &[(
+                "bench",
+                r#"{"v":1,"tools":{"read":{"description":"Benchmark read."},"grep":{"hidden":true}}}"#,
+            )],
+        );
+        let metrics = Arc::new(metrics);
+        let mut identity = test_support::route_identity(&root, "catalog-text-override");
+        Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+        let ctx = test_support::test_ctx();
+        let reply = exchange_with_actor(
+            json!({"op":"tool.catalog","preset":"head","params":{"tools":["read"],"text_override":"bench"}}),
+            identity.clone(),
+            ctx.clone(),
+            &metrics,
+            |_, _| panic!("catalog does not dispatch tools"),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(answer["text_override"]["name"], "bench");
+        let tools = answer["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
+        assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
+        let pin = tool.schema_pin().encode().unwrap();
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        let call = exchange_with_actor(
+            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
+            identity, ctx, &metrics, |request, _| {
+                assert_eq!(request.command, "read");
+                CALLED.store(true, Ordering::SeqCst);
+                Response::success(request.id, json!({}))
+            },
+        ).await;
+        assert_eq!(
+            call.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&call.body)
+        );
+        let body: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(body["isError"], false, "{body}");
+        assert!(CALLED.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn tool_views_every_shipped_pin_remains_servable_on_the_real_handler() {
         let baseline: Value = serde_json::from_str(include_str!(
             "../../../aft/tests/fixtures/tool_views/shipped-v1.json"
@@ -8458,7 +8778,6 @@ pub(in crate::subc) mod route_tests {
             "aft_inspect",
             "aft_delete",
             "aft_move",
-            "aft_import",
             "aft_safety",
             "future_tool",
             "configure",
@@ -10020,7 +10339,6 @@ pub(in crate::subc) mod route_tests {
             .collect();
         let arguments = |bare: &str| match bare {
             "callgraph" => json!({"op": "callers", "path": "a.rs", "symbol": "f"}),
-            "import" => json!({"op": "organize", "path": "a.rs"}),
             "outline" => json!({"target": "a.rs"}),
             "safety" => json!({"op": "list"}),
             "search" => json!({"query": "f"}),
@@ -10055,7 +10373,6 @@ pub(in crate::subc) mod route_tests {
                 "aft_callgraph",
                 "aft_conflicts",
                 "aft_delete",
-                "aft_import",
                 "aft_inspect",
                 "aft_move",
                 "aft_outline",

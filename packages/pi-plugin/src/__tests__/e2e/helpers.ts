@@ -35,7 +35,6 @@ import { registerAstTools } from "../../tools/ast.js";
 import { registerConflictsTool } from "../../tools/conflicts.js";
 import { registerFsTools } from "../../tools/fs.js";
 import { registerHoistedTools } from "../../tools/hoisted.js";
-import { registerImportTools } from "../../tools/imports.js";
 import { registerNavigateTool } from "../../tools/navigate.js";
 import { registerReadingTools } from "../../tools/reading.js";
 import { registerSafetyTool } from "../../tools/safety.js";
@@ -60,9 +59,6 @@ const GROUP_A_CONFIGURE_KEYS = new Set([
   "harness",
   "project_root",
   "bash_permissions",
-  "lsp_paths_extra",
-  "lsp_auto_install_binaries",
-  "lsp_inflight_installs",
   "max_background_bash_tasks",
   "aft_search_registered",
   "_ort_dylib_dir",
@@ -329,7 +325,6 @@ export async function createHarness(
   if (surface.semantic) registerSemanticTool(api, ctx);
   registerNavigateTool(api, ctx);
   registerConflictsTool(api, ctx);
-  registerImportTools(api, ctx);
   registerSafetyTool(api, ctx);
   registerAstTools(api, ctx, surface);
   registerFsTools(api, ctx, surface);

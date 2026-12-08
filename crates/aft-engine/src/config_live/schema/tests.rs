@@ -73,6 +73,128 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn config_settings_dependencies_validate_and_survive_normalization() {
+    let declaration = settings_declaration();
+    let schema = Schema::new(declaration.clone()).expect("Subconscious accepts dependency marks");
+    for schema in [&declaration, schema.normalized()] {
+        let fields = &schema["properties"];
+        let remote = &fields["remote_exec"];
+        assert_eq!(remote["x-ck-requires"], json!(["exec-remote/v1"]));
+        assert_eq!(
+            remote["properties"]["default_demand"]["x-ck-shown-when"],
+            json!({"setting": "/remote_exec/enabled", "equals": true})
+        );
+        assert_eq!(remote["x-ck-platforms"], json!(["macos", "linux"]));
+        assert_eq!(
+            fields["durability"]["properties"]["macos_full_sync"]["x-ck-platforms"],
+            json!(["macos"])
+        );
+
+        let bash = &fields["bash"]["properties"];
+        for (key, platforms) in [
+            ("disclaim_privacy", json!(["macos"])),
+            ("linux_scope", json!(["linux"])),
+            ("linux_scope_max_runtime_secs", json!(["linux"])),
+            ("runon_env", json!(["macos", "linux"])),
+        ] {
+            assert_eq!(bash[key]["x-ck-platforms"], platforms, "bash.{key}");
+        }
+        assert_eq!(
+            fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
+            json!(["macos", "linux"])
+        );
+
+        for (backend, values) in [
+            (
+                &fields["semantic"]["properties"]["backend"],
+                ["fastembed", "openai_compatible", "ollama", "synapse"],
+            ),
+            (
+                &fields["search"]["properties"]["rerank"]["properties"]["backend"],
+                ["off", "onnx", "remote", "synapse"],
+            ),
+        ] {
+            assert!(backend.get("x-ck-requires").is_none());
+            let branches = backend["oneOf"].as_array().expect("titled backend choices");
+            assert_eq!(branches.len(), values.len());
+            for (branch, value) in branches.iter().zip(values) {
+                assert_eq!(branch["const"], value);
+                assert!(branch["title"].as_str().is_some_and(|s| !s.is_empty()));
+                if value == "synapse" {
+                    assert_eq!(branch["x-ck-requires"], json!(["local-embed-rerank/v1"]));
+                } else {
+                    assert!(branch.get("x-ck-requires").is_none(), "{value}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn config_settings_editor_keeps_plugin_preferences() {
+    let editor = editor_schema();
+    for path in PLUGIN_ONLY_KEYS.iter().copied().chain([
+        "bridge.request_timeout_ms",
+        "pi.tool_presentation",
+        "pi.external_access_ask",
+    ]) {
+        let pointer = format!("/properties/{}", path.replace('.', "/properties/"));
+        assert!(editor.pointer(&pointer).is_some(), "{path}");
+    }
+}
+
+#[test]
+fn config_settings_visible_stack_settings_have_levels() {
+    fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
+        if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
+            return;
+        }
+        if let Some(fields) = node["properties"].as_object() {
+            for (key, field) in fields {
+                let path = if parent.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{parent}.{key}")
+                };
+                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || field["x-ck-hidden"] == true {
+                    continue;
+                }
+                let index = match field["x-ck-level"].as_str() {
+                    Some("simple") => 0,
+                    Some("advanced") => 1,
+                    Some("expert") => 2,
+                    _ => panic!("missing or invalid level: {path}"),
+                };
+                counts[index] += 1;
+                walk(field, &path, counts);
+            }
+        }
+    }
+
+    let schema = validated();
+    let mut counts = [0; 3];
+    walk(schema.normalized(), "", &mut counts);
+    assert_eq!(counts, [14, 73, 33]);
+
+    for (path, expected) in [
+        ("indexes", "simple"),
+        ("indexes/properties/semantic", "simple"),
+        ("shell/properties/env_provider", "advanced"),
+        ("lsp/properties/auto_install", "advanced"),
+        ("lsp/properties/grace_days", "expert"),
+        ("lsp/properties/versions", "expert"),
+    ] {
+        assert_eq!(
+            schema
+                .normalized()
+                .pointer(&format!("/properties/{path}/x-ck-level")),
+            Some(&json!(expected)),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn config_settings_all_declared_properties_have_titles() {
     fn walk(node: &Value, path: &str) {
         if let Some(properties) = node.get("properties").and_then(Value::as_object) {
@@ -127,6 +249,20 @@ fn config_settings_approved_titles_and_harness_copies() {
         (
             "/properties/storage/properties/cache_dir/oneOf/2/title",
             "Separate folder",
+        ),
+        ("/properties/edit_mode/oneOf/0/title", "Find and replace"),
+        ("/properties/edit_mode/oneOf/1/title", "Tagged lines"),
+        (
+            "/properties/configure_warnings_delivery/oneOf/0/title",
+            "Pop-up notice",
+        ),
+        (
+            "/properties/configure_warnings_delivery/oneOf/1/title",
+            "Log file only",
+        ),
+        (
+            "/properties/configure_warnings_delivery/oneOf/2/title",
+            "Message in the chat",
         ),
     ] {
         assert_eq!(
@@ -327,22 +463,25 @@ fn config_settings_preserves_existing_descriptions_word_for_word() {
 
 #[test]
 fn config_settings_subconscious_defaults_match_ungated_resolution() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let context = ValidationContext::default();
     let effective = schema.review_tuple(&[], &context).unwrap().effective;
     assert!(effective.get("memory").is_none());
     assert!(effective.pointer("/shell/env_provider").is_none());
     assert!(effective.pointer("/semantic/model").is_none());
+    assert_eq!(effective["semantic"]["backend"], "synapse");
+    assert_eq!(effective["search"]["rerank"]["backend"], "synapse");
     assert!(effective.get("harnesses").is_none());
     assert_eq!(
         effective["storage"]["cache_dir"],
         json!({"kind": "default"})
     );
     let tier = user_fixture(effective);
-    let resolved = crate::config_resolve::resolve_config(&[tier]);
+    let resolved = resolve_config_for_mode(&[tier], None, ConfigMode::Subc(None));
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
-    assert_eq!(resolved.config.semantic.model, "all-MiniLM-L6-v2");
-    let empty = crate::config_resolve::resolve_config(&[]);
+    assert!(resolved.config.semantic.model.is_empty());
+    let empty = resolve_config_for_mode(&[], None, ConfigMode::Subc(None));
     assert_eq!(json!(resolved.config), json!(empty.config));
 }
 
@@ -422,6 +561,23 @@ fn config_settings_layer_policy_golden() {
         include_str!("../../../tests/fixtures/settings_wire/layers.golden")
     );
     validated();
+}
+
+#[test]
+fn config_settings_text_overrides_are_hidden_live_and_user_only() {
+    let schema = validated();
+    let dev = &schema.normalized()["properties"]["dev"];
+    let field = &dev["properties"]["text_overrides"];
+    assert_eq!(dev["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-apply"], "live");
+    assert!(field.get("x-ck-level").is_none());
+    let value = json!({"dev": {"text_overrides": {"": "must reach AFT to be reported invalid", "short": "/srv/bench/short.json"}}});
+    let context = ValidationContext::default();
+    assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &value, &context).is_err());
+    }
 }
 
 #[test]
@@ -536,6 +692,7 @@ fn config_settings_accepts_mac_user_shape_with_env_only_bash_override() {
 
 #[test]
 fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let provider = &schema.normalized()["properties"]["shell"]["properties"]["env_provider"];
     assert_eq!(provider["type"], "object");
@@ -552,8 +709,9 @@ fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
         .unwrap()
         .effective;
     assert!(effective.pointer("/shell/env_provider").is_none());
-    let reviewed = crate::config_resolve::resolve_config(&[user_fixture(effective)]);
-    let ungated = crate::config_resolve::resolve_config(&[user_fixture(blank)]);
+    let reviewed =
+        resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
+    let ungated = resolve_config_for_mode(&[user_fixture(blank)], None, ConfigMode::Subc(None));
     assert!(reviewed.errors.is_empty());
     assert!(ungated.errors.is_empty());
     assert!(reviewed.config.shell.env_provider.is_none());
@@ -751,4 +909,96 @@ fn config_settings_declares_only_keywords_subconscious_enforces() {
     let mut found = Vec::new();
     walk(&settings_declaration(), "", &mut found);
     assert!(found.is_empty(), "keywords Subconscious refuses: {found:?}");
+}
+
+#[test]
+fn config_settings_index_root_indexes_offer_exactly_resolved_kinds() {
+    // The resolver accepts exactly these names (see `resolve_index_config`);
+    // the schema only lists them so Settings shows a fixed choice.
+    let allowed: Vec<Value> = crate::config::IndexKind::ALL
+        .iter()
+        .map(|kind| json!(kind.as_str()))
+        .collect();
+    for name in ["search", "semantic", "callgraph"] {
+        assert!(
+            crate::config::IndexKind::from_name(name).is_some(),
+            "resolver must accept {name}"
+        );
+    }
+    assert_eq!(
+        allowed,
+        vec![json!("search"), json!("semantic"), json!("callgraph")]
+    );
+    let editor_items = editor_schema()
+        .pointer("/properties/index/properties/roots/items/properties/indexes/items")
+        .expect("index.roots[].indexes items")
+        .clone();
+    assert_eq!(editor_items["type"], "string");
+    assert_eq!(editor_items["enum"], Value::Array(allowed.clone()));
+    let served_items = settings_declaration()
+        .pointer("/properties/index/properties/roots/items/properties/indexes/items")
+        .expect("served index.roots[].indexes items")
+        .clone();
+    assert_eq!(served_items["type"], "string");
+    assert_eq!(served_items["enum"], Value::Array(allowed));
+    // Plain enum only, without per-value titles.
+    assert!(served_items.get("oneOf").is_none());
+    assert!(served_items.get("anyOf").is_none());
+    validated();
+}
+
+#[test]
+fn config_settings_titled_string_choices_keep_titles_and_refuse_unknown() {
+    // A titled string choice is a string node whose `oneOf` branches are
+    // each exactly `{const, title}`. The normalized schema keeps the titles
+    // for the Settings form, and values outside the declared constants are
+    // still refused.
+    let schema = validated();
+    let context = ValidationContext::default();
+    for (name, consts, titles) in [
+        (
+            "edit_mode",
+            &["default", "hashline"][..],
+            &["Find and replace", "Tagged lines"][..],
+        ),
+        (
+            "configure_warnings_delivery",
+            &["toast", "log", "chat"][..],
+            &["Pop-up notice", "Log file only", "Message in the chat"][..],
+        ),
+    ] {
+        let branches = schema.normalized()["properties"][name]["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} keeps a titled oneOf"));
+        assert_eq!(
+            branches
+                .iter()
+                .map(|branch| branch["const"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            consts,
+            "{name} consts"
+        );
+        assert_eq!(
+            branches
+                .iter()
+                .map(|branch| branch["title"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            titles,
+            "{name} titles"
+        );
+        for value in consts {
+            let mut layer = serde_json::Map::new();
+            layer.insert(name.to_owned(), json!(value));
+            schema
+                .validate_layer(Layer::User, &Value::Object(layer), &context)
+                .unwrap_or_else(|_| panic!("{name} accepts {value}"));
+        }
+        let mut layer = serde_json::Map::new();
+        layer.insert(name.to_owned(), json!("not a choice"));
+        let refused = schema
+            .validate_layer(Layer::User, &Value::Object(layer), &context)
+            .unwrap_err();
+        assert_eq!(refused.path, format!("/{name}"));
+        assert_eq!(refused.code, RefusalCode::ValueInvalid);
+    }
 }

@@ -254,7 +254,9 @@ mod health;
 mod installed_routes;
 #[cfg(test)]
 use installed_routes::{insert_route_channel, remove_root_channel};
-use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
+use installed_routes::{
+    register_actor_for_bind, remove_route_channel, RootChannels, RouteIdentity,
+};
 mod legacy_root;
 mod management;
 use management::{ManagementIdentity, ShellsRouteLifetime};
@@ -300,6 +302,7 @@ mod permissions;
 mod persistence;
 #[cfg(test)]
 mod prepared_bind_tests;
+mod project_folders;
 mod push;
 mod queued_call;
 use queued_call::AdmissionWait;
@@ -1583,6 +1586,11 @@ struct RootMeta {
     /// in flight, and quiescing the root cancels it, as route teardown
     /// cancels a route's own pending bind.
     identity_replay: Option<JobCancellation>,
+    project_holds: HashMap<RouteChannel, ProjectRootId>,
+    project_owner: Option<RouteChannel>,
+    project_bind: Option<project_folders::Bind>,
+    project_meaning: Option<project_folders::MeaningHold>,
+    project_retry_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -1819,6 +1827,11 @@ impl RootMeta {
             ttl_retention_logged: None,
             configure_tail_in_flight: false,
             identity_replay: None,
+            project_holds: HashMap::new(),
+            project_owner: None,
+            project_bind: None,
+            project_meaning: None,
+            project_retry_at: None,
         }
     }
 
@@ -2263,22 +2276,14 @@ fn reap_idle_roots_with_presence(
     for (root_id, meta) in live_roots.iter_mut() {
         let deleted = presence.update_absence(root_id, meta);
         let deletion_confirmed = meta.consecutive_missing_sweeps >= 2;
-        let has_bound_route = root_channels
-            .get(root_id)
-            .is_some_and(|channels| !channels.is_empty());
+        let has_bound_route = !meta.project_holds.is_empty()
+            || root_channels
+                .get(root_id)
+                .is_some_and(|channels| !channels.is_empty());
         let has_pending_bind = pending_bind_roots.contains(root_id);
 
-        if deletion_confirmed
-            && meta.goodbye_quiesce_at.is_some()
-            && !root_quiesce::has_live_route_bind(root_id, pending_binds)
-        {
-            root_quiesce::quiesce_root(
-                root_id,
-                meta,
-                executor,
-                QuiescedLsp::ReapInBackground,
-                "root_reclaim",
-            );
+        if deletion_confirmed {
+            project_folders::reclaim_deleted_root(root_id, meta, pending_binds, executor);
         }
 
         // A connected route is not activity. Release only resident handles;
@@ -3689,13 +3694,17 @@ async fn teardown_installed_route(
         let has_pending_bind = pending_binds
             .values()
             .any(|pending| pending.bind_root_id == identity.root);
-        if route_removal_will_quiesce_root(
-            &identity.root,
-            channel,
-            root_channels,
-            has_pending_bind,
-            replacement_root,
-        ) {
+        if !live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| !meta.project_holds.is_empty())
+            && route_removal_will_quiesce_root(
+                &identity.root,
+                channel,
+                root_channels,
+                has_pending_bind,
+                replacement_root,
+            )
+        {
             if let Some(ctx) = executor.actor_context(&identity.root) {
                 // Fence deferred admissions before the final route disappears
                 // from the loop-owned routing tables.
@@ -3707,9 +3716,20 @@ async fn teardown_installed_route(
     // cannot run before the route is removed and a completion is recorded for replay.
     delay_route_detach_for_test(lifecycle_probe).await;
     if let Some(identity) = remove_route_channel(routes, &mut root_channels.channels, channel) {
+        project_folders::remove_route_hold(
+            channel,
+            live_roots,
+            root_channels,
+            pending_binds,
+            executor,
+        );
         metrics.completion_delivery.route_closed(channel);
         metrics.close_shell_reply_route(channel);
-        let defer_quiesce = goodbye_grace && !root_channels.contains_key(&identity.root);
+        let has_project_hold = live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| !meta.project_holds.is_empty());
+        let defer_quiesce =
+            goodbye_grace && !has_project_hold && !root_channels.contains_key(&identity.root);
         if defer_quiesce {
             // Publish the route removal without enabling extra background
             // refresh for a root whose only routes were workers.
@@ -3775,6 +3795,7 @@ async fn teardown_installed_route(
             );
         }
         if !defer_quiesce
+            && !has_project_hold
             && root_channels.release_if_unbound(&identity.root, pending_binds, replacement_root)
         {
             quiesce_unbound_root(&identity.root, live_roots, executor);
@@ -3894,8 +3915,8 @@ fn run_subc_mode_on_runtime_thread(
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
             run_module_loop_with_task_scopes(
-                read_half,
-                write_half,
+                Box::new(read_half),
+                Box::new(write_half),
                 connection_file_path,
                 shared_app,
                 executor_for_loop,
@@ -4335,7 +4356,9 @@ async fn connect_and_authenticate_once(
     Ok(stream)
 }
 
-use installed_routes::{process_route_bind_completion, RouteBindCompletion};
+use installed_routes::{
+    process_route_bind_completion, start_post_ack_configure_services, RouteBindCompletion,
+};
 
 #[allow(clippy::too_many_arguments)]
 async fn drain_pending_route_bind_completions(
@@ -4399,9 +4422,9 @@ pub use registration::AdoptedRegistration;
 
 /// Runs the `ModuleHello` → `HelloAck` sequence and the control/route loop.
 /// Stops on connection EOF, channel-0 Goodbye, or an executor response that requests whole-connection teardown.
-async fn run_module_loop_with_task_scopes<R, W>(
-    mut read: R,
-    mut write: W,
+async fn run_module_loop_with_task_scopes(
+    mut read: Box<dyn AsyncRead + Unpin + Send>,
+    mut write: Box<dyn AsyncWrite + Unpin + Send>,
     connection_file_path: &Path,
     shared_app: Arc<App>,
     executor: Arc<Executor>,
@@ -4417,11 +4440,7 @@ async fn run_module_loop_with_task_scopes<R, W>(
     using_registration: bool,
     #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
     #[cfg(test)] mut watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
-) -> Result<ModuleLoopExit, SubcError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<ModuleLoopExit, SubcError> {
     let spawn_role = readiness::SpawnRole::from_process_env();
     let manage_settings = startup_ctx.is_some();
     let hello = settings::negotiate(
@@ -4532,7 +4551,7 @@ where
         None
     };
     let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor));
+        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -4697,6 +4716,7 @@ where
         HashMap::new();
     let mut bg_unacked_keys_by_root: HashMap<ProjectRootId, HashSet<String>> = HashMap::new();
     let mut root_channels = RootChannels::default();
+    let mut project_folders = project_folders::Projects::default();
     let mut settings_waits = settings::BindWaits::default();
     let mut session_identity = SessionIdentities::default();
     let mut push_buffer = PushBuffer::default();
@@ -6199,6 +6219,7 @@ where
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
+                let mut holds = project_folders.observe(&routes, &live_roots, connection_file_path);
                 let reap = reap_idle_roots_with_presence(
                     now,
                     &mut live_roots,
@@ -6210,6 +6231,8 @@ where
                 );
                 root_presence.request(&live_roots);
                 for root_id in &reap.forgotten_deleted_roots {
+                    project_folders.forget(root_id);
+                    holds.remove(root_id);
                     dispatch_path_metrics.mark_frame_loop_step("purge_deleted_root_residents", "", 0);
                     bg_unacked_keys_by_root.remove(root_id);
                     let reclaim_frames = purge_deleted_root_residents(
@@ -6254,6 +6277,11 @@ where
                 if reap.evicted > 0 {
                     log::debug!("subc attach: reaped {} idle root(s)", reap.evicted);
                 }
+                project_folders.reconcile(project_folders::Runtime {
+                    app: &shared_app, executor: &executor, dispatch, push: &push_senders,
+                    standing: &standing_actor, storage: storage_dir,
+                    user_config: user_config_path.as_deref(), settings: session.as_deref(),
+                }, holds, &routes, &mut live_roots, &mut root_channels, &pending_binds);
                 dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
                 record_bg_runtime_from_snapshots(
                     &dispatch_path_metrics,
@@ -6302,6 +6330,7 @@ where
         }
     };
 
+    shared_app.publish_project_folder_readers(Default::default());
     drop(claim_lifetime);
     crate::secret::consent::shutdown().await;
     shells_service.drain().await;
@@ -6783,72 +6812,6 @@ async fn close_daemon_connection(
     }
 }
 
-/// `storage_dir` is the storage root the module selected at startup, the one
-/// its daemon storage lease covers. A new actor starts from it so that the
-/// bind's configure opens aft.db and the actor's other durable state in that
-/// same root. Starting from an empty `storage_dir` would let the actor fall
-/// back to the default data home and split the module's data in two whenever
-/// the module was started with an explicit storage path.
-fn register_actor_for_bind(
-    shared_app: &Arc<App>,
-    executor: &Arc<Executor>,
-    push_senders: &PushSenders,
-    bind_root_id: &ProjectRootId,
-    route_channel: u16,
-    root_was_live: bool,
-    storage_dir: &Path,
-) -> bool {
-    if executor.actor_registered(bind_root_id) {
-        log::debug!(
-            "subc attach: reusing actor for route {} root {}",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-        return false;
-    }
-
-    if root_was_live {
-        log::warn!(
-            "subc attach: recreating missing actor for live root {} on route {}",
-            bind_root_id.as_path().display(),
-            route_channel
-        );
-    }
-
-    let actor_ctx = Arc::new(AppContext::from_app(
-        Arc::clone(shared_app),
-        Config {
-            storage_dir: Some(storage_dir.to_path_buf()),
-            ..Config::default()
-        },
-    ));
-    install_bash_compressor(&actor_ctx);
-    actor_ctx.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
-    actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
-        push_senders.clone(),
-        bind_root_id.clone(),
-    )));
-    let inserted = executor.register_actor(bind_root_id.clone(), Arc::clone(&actor_ctx));
-    drop(actor_ctx);
-    if inserted {
-        // Do not insert into live_roots until configure succeeds: live_roots
-        // drives maintenance, and a half-configured new actor must not be
-        // maintenance-eligible before its route/session identity exists.
-        log::debug!(
-            "subc attach: registered actor for route {} root {}",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-    } else {
-        log::debug!(
-            "subc attach: actor appeared while binding route {} root {}; reusing it",
-            route_channel,
-            bind_root_id.as_path().display()
-        );
-    }
-    inserted
-}
-
 fn rollback_pending_bind_actor(
     executor: &Arc<Executor>,
     live_roots: &HashMap<ProjectRootId, RootMeta>,
@@ -6927,16 +6890,6 @@ mod route_bind_error_code_tests {
         );
     }
 }
-/// Open the root's database on the dedicated database-open thread now that the
-/// bind reply is out, instead of waiting for the root's configure tail. Tails
-/// are admitted a few at a time across all roots, so after a restart a root's
-/// tail can start minutes after its bind.
-fn start_post_ack_database_open(executor: &Executor, root_id: &ProjectRootId) {
-    if let Some(ctx) = executor.actor_context(root_id) {
-        crate::database_open::dispatch(&ctx);
-    }
-}
-
 fn queue_post_bind_configure_and_completion_maintenance(
     root_id: &ProjectRootId,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
@@ -7178,8 +7131,9 @@ async fn handle_route_bind_completion(
         meta.diagnostics_on_edit = completion.diagnostics_on_edit;
         meta.maintenance_poisoned = false;
     }
+    debug_assert!(ack_written);
+    start_post_ack_configure_services(executor, &completion.bind_root_id);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
-        debug_assert!(ack_written);
         if ctx.watcher_gap_pending() {
             crate::commands::configure::restore_subc_watcher(ctx.clone());
         }
@@ -7188,8 +7142,6 @@ async fn handle_route_bind_completion(
         }
     }
 
-    debug_assert!(ack_written);
-    start_post_ack_database_open(executor, &completion.bind_root_id);
     if let Some(identity) = routes.get(&route_id) {
         persistence::register_bound_scope(executor, route_id, identity);
     }
@@ -8476,7 +8428,8 @@ fn census_route_rows(
         .iter()
         .map(|(root_id, meta)| CensusRouteRow {
             root_id: root_id.clone(),
-            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len),
+            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len)
+                + meta.project_holds.len(),
             last_touched: meta.last_touched,
         })
         .collect()
@@ -9036,6 +8989,7 @@ async fn submit_provider_read(
     phase_trace.mark_executor_submitted();
     let (trace_tx, trace_rx) = oneshot::channel();
     let grant_executor = Arc::clone(executor);
+    let text_overrides = metrics.text_overrides.clone();
     let mut rx = submit_active_tool_call(
         executor,
         active,
@@ -9050,22 +9004,14 @@ async fn submit_provider_read(
         request,
         Box::new(move |ctx| {
             phase_trace.mark_job_admitted();
-            let result = if job_operation == "role.describe" {
-                Ok(tool_provider::describe())
-            } else if job_operation == "tool.views" {
-                tool_views::answer(body)
-            } else if job_operation.starts_with("grants.") && ctx.database_runtime_initializing() {
-                Err(subc_protocol::ErrorBody::new(
-                    "grants_unavailable",
-                    "scope persistence unavailable",
-                ))
-            } else if job_operation.starts_with("grants.") {
-                access_grants::operation(body, &job_operation, &identity, ctx, |scope, path| {
-                    permissions::stop_folder_tasks(&grant_executor, scope, path);
-                })
-            } else {
-                remote_policy::catalog(body, &identity, ctx)
-            };
+            let result = metadata_route::provider_read(
+                &job_operation,
+                body,
+                &identity,
+                ctx,
+                &grant_executor,
+                &text_overrides,
+            );
             if job_operation == "tool.catalog" {
                 if let Err(error) = &result {
                     // Name the refused field and AFT's own message so a refused plan
@@ -11539,7 +11485,7 @@ fn roots_with_bind_in_flight(
         .chain(
             live_roots
                 .iter()
-                .filter(|(_, meta)| meta.identity_replay.is_some())
+                .filter(|(_, meta)| meta.identity_replay.is_some() || meta.project_bind.is_some())
                 .map(|(root_id, _)| root_id.clone()),
         )
         .collect()
@@ -12009,7 +11955,7 @@ pub(crate) mod test_support {
         let (main_dir, main) = test_root(&format!("{name}-main"));
         let (linked_dir, linked) = test_root(&format!("{name}-linked"));
         let git = |args: &[&str]| {
-            let result = std::process::Command::new("git")
+            let result = crate::git_test_support::git_command()
                 .current_dir(main.as_path())
                 .args(args)
                 .output()
@@ -19307,9 +19253,12 @@ mod tests {
                     "initial",
                 ][..],
             ] {
-                let mut command = std::process::Command::new("git");
-                crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-                assert!(command.args(args).status().unwrap().success());
+                assert!(crate::git_test_support::git_command()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
             }
             let root = ProjectRootId::from_path(dir.path()).unwrap();
             let ctx = Arc::new(crate::test_context(
@@ -19503,9 +19452,12 @@ mod tests {
                     "initial",
                 ][..],
             ] {
-                let mut command = std::process::Command::new("git");
-                crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-                assert!(command.args(args).status().unwrap().success());
+                assert!(crate::git_test_support::git_command()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
             }
             let root = ProjectRootId::from_path(dir.path()).unwrap();
             let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
@@ -20576,7 +20528,7 @@ mod tests {
                 // mark the root bound and dispatch its database open.
                 acked_at[index] = Some(Instant::now());
                 root.ctx.mark_subc_bound();
-                start_post_ack_database_open(&executor, &root.root);
+                start_post_ack_configure_services(&executor, &root.root);
                 // Queue the root's configure tail; the executor admits only
                 // a few maintenance jobs, and admitted tails hold at process_flags.
                 tails.push(executor.submit_maintenance_async(
@@ -20912,7 +20864,7 @@ mod tests {
         // assertions. Run before child cleanup on unwind.
         let _diagnostics = RebindWaitDiagnostics(&executor, &fixture);
         fixture.ctx.mark_subc_bound();
-        start_post_ack_database_open(&executor, &fixture.root);
+        start_post_ack_configure_services(&executor, &fixture.root);
         assert!(
             wait_for_database_ready(&fixture.ctx, Duration::from_secs(5)).is_some(),
             "first bind's database opened without the configure tail"
@@ -21747,7 +21699,7 @@ mod compile_fence_tests {
     fn frame_loop_contains_no_direct_stderr_io() {
         let source = include_str!("mod.rs");
         let body = source
-            .split_once("async fn run_module_loop_with_task_scopes<")
+            .split_once("async fn run_module_loop_with_task_scopes(")
             .unwrap()
             .1
             .split_once("fn classify_connection_end(")
@@ -22100,7 +22052,7 @@ mod writer_setup_tests {
         let reader = include_str!("reader.rs");
         assert!(!reader.contains("tool_received"));
         let loop_source = source
-            .split("async fn run_module_loop_with_task_scopes<")
+            .split("async fn run_module_loop_with_task_scopes(")
             .nth(1)
             .unwrap()
             .split("fn classify_connection_end")

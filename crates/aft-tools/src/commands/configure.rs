@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aft_base::lsp_install_state::{BindTicket, InstallerSnapshot, InstallerStateHandle};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +20,7 @@ use crate::lsp::registry::{
     resolve_lsp_binary, resolve_server_binary, servers_for_file_in_pass, BiomeSelectionMemo,
     ServerDef, ServerKind,
 };
-use crate::parser::{detect_language, LangId};
+use crate::parser::LangId;
 use crate::protocol::{RawRequest, Response};
 pub(crate) use crate::runtime_drain::configure::ConfigureMaintenanceState;
 use crate::runtime_drain::configure::{
@@ -604,6 +605,7 @@ where
     let app = ctx.app();
     let db = app.db();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
+    let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
         .with_config_reload_signal(ctx.config_live().signal());
     let shared_gitignore = ctx.shared_gitignore();
@@ -632,6 +634,13 @@ where
                                     .map(|_| ())
                                     .map_err(|error| format!("watcher init failed: {error}")),
                             );
+                        }
+                        if result.is_ok() {
+                            // The backend cannot report edits made before its
+                            // shared config directory watch attached.
+                            if let Some(check) = check_config_on_attach {
+                                check();
+                            }
                         }
                         result
                     };
@@ -1022,11 +1031,6 @@ fn validate_storage_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn has_parent_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::ParentDir))
-}
-
 fn detect_worktree_bridge(ctx: &AppContext, project_root: &Path) -> (bool, Option<PathBuf>) {
     if let Some(result) = ctx.cached_worktree_bridge(project_root) {
         return result;
@@ -1096,17 +1100,6 @@ fn semantic_fingerprint_config_changed(
         || previous.subc_connection_file != next.subc_connection_file
 }
 
-fn should_clear_failed_spawns(
-    previous: &Config,
-    next: &Config,
-    equivalent_warm_config: bool,
-) -> bool {
-    !equivalent_warm_config
-        || previous.lsp_paths_extra != next.lsp_paths_extra
-        || previous.lsp_auto_install_binaries != next.lsp_auto_install_binaries
-        || previous.lsp_inflight_installs != next.lsp_inflight_installs
-}
-
 fn configs_equal_including_runtime_only_fields(previous: &Config, next: &Config) -> bool {
     if previous.disabled_lsp != next.disabled_lsp {
         return false;
@@ -1127,33 +1120,13 @@ fn configs_equal_including_runtime_only_fields(previous: &Config, next: &Config)
         && previous.diagnostics_on_edit == next.diagnostics_on_edit
         && previous.lsp_user_max_servers == next.lsp_user_max_servers
         && previous.lsp_user_worker_rust_analyzers == next.lsp_user_worker_rust_analyzers
+        && previous.lsp_auto_install == next.lsp_auto_install
+        && previous.lsp_grace_days == next.lsp_grace_days
+        && previous.lsp_versions == next.lsp_versions
+        && previous.lsp_install_disabled == next.lsp_install_disabled
         && previous.semantic.subc_connection_file == next.semantic.subc_connection_file
         && previous.semantic.route_project_root == next.semantic.route_project_root
         && previous.semantic.route_harness == next.semantic.route_harness
-}
-
-/// The plugin owns these three process-state fields: binary search directories,
-/// auto-installable binary names, and installs currently in flight. None changes
-/// project artifacts, watcher inputs, or the active server registry.
-fn only_lsp_process_state_changed(previous: &Config, next: &Config) -> bool {
-    let changed = previous.lsp_paths_extra != next.lsp_paths_extra
-        || previous.lsp_auto_install_binaries != next.lsp_auto_install_binaries
-        || previous.lsp_inflight_installs != next.lsp_inflight_installs;
-    if !changed {
-        return false;
-    }
-
-    let mut without_lsp_process_state = next.clone();
-    without_lsp_process_state
-        .lsp_paths_extra
-        .clone_from(&previous.lsp_paths_extra);
-    without_lsp_process_state
-        .lsp_auto_install_binaries
-        .clone_from(&previous.lsp_auto_install_binaries);
-    without_lsp_process_state
-        .lsp_inflight_installs
-        .clone_from(&previous.lsp_inflight_installs);
-    configs_equal_including_runtime_only_fields(previous, &without_lsp_process_state)
 }
 
 /// An equivalent bind may skip topology probes only while the topology memo and
@@ -1179,91 +1152,6 @@ fn fast_path_admissible(ctx: &AppContext, canonical_root: &Path, config: &Config
         return false;
     }
     !config.indexes.callgraph
-}
-
-/// Parse the `lsp_paths_extra` config param: an array of absolute directory
-/// paths the plugin wants AFT to search when resolving LSP binaries (used
-/// for the auto-install cache, e.g.
-/// `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`).
-///
-/// Rejects non-array values, non-string entries, empty strings, relative paths,
-/// parent traversal, and existing paths that do not resolve to directories.
-/// Non-existent paths are accepted silently — the resolver tolerates them and
-/// falls through to the next candidate.
-fn parse_lsp_paths_extra(value: &Value) -> Result<Vec<PathBuf>, String> {
-    let array = value
-        .as_array()
-        .ok_or_else(|| "configure: lsp_paths_extra must be an array of strings".to_string())?;
-
-    let mut paths = Vec::with_capacity(array.len());
-    for (index, entry) in array.iter().enumerate() {
-        let raw = entry
-            .as_str()
-            .ok_or_else(|| format!("configure: lsp_paths_extra[{index}] must be a string"))?;
-        if raw.is_empty() {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must not be empty"
-            ));
-        }
-        let path = PathBuf::from(raw);
-        if !path.is_absolute() {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must be an absolute path: {raw}"
-            ));
-        }
-        if has_parent_component(&path) {
-            return Err(format!(
-                "configure: lsp_paths_extra[{index}] must not contain '..' traversal: {raw}"
-            ));
-        }
-
-        match std::fs::canonicalize(&path) {
-            Ok(canonical) => {
-                if has_parent_component(&canonical) {
-                    return Err(format!(
-                        "configure: lsp_paths_extra[{index}] resolved path must not contain '..' traversal: {}",
-                        canonical.display()
-                    ));
-                }
-                if !canonical.is_dir() {
-                    return Err(format!(
-                        "configure: lsp_paths_extra[{index}] must resolve to a directory: {}",
-                        canonical.display()
-                    ));
-                }
-                paths.push(canonical);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                paths.push(path);
-            }
-            Err(error) => {
-                return Err(format!(
-                    "configure: lsp_paths_extra[{index}] could not be resolved: {error}"
-                ));
-            }
-        }
-    }
-    Ok(paths)
-}
-
-fn parse_string_set(
-    value: &Value,
-    field: &str,
-) -> Result<std::collections::HashSet<String>, String> {
-    let Some(entries) = value.as_array() else {
-        return Err(format!("configure: {field} must be an array of strings"));
-    };
-
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            entry
-                .as_str()
-                .map(|value| value.to_string())
-                .ok_or_else(|| format!("configure: {field}[{index}] must be a string"))
-        })
-        .collect()
 }
 
 fn is_custom_server(kind: &ServerKind) -> bool {
@@ -1796,23 +1684,44 @@ impl LspWarningCandidates {
         }
     }
 
-    fn warnings(&self, config: &Config) -> Vec<Value> {
+    #[cfg(test)]
+    fn warnings(&self, root: &Path, config: &Config, installer: &InstallerSnapshot) -> Vec<Value> {
+        self.warnings_matching(config, installer, false, |binary| {
+            !installer_warnings::is_inflight(installer, root, binary)
+        })
+    }
+
+    fn warnings_matching(
+        &self,
+        config: &Config,
+        installer: &InstallerSnapshot,
+        held: bool,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<Value> {
         let mut warnings = Vec::new();
         let mut seen_explicit_servers = HashSet::new();
         let mut warned_binaries = HashSet::new();
         let project_root = config.project_root.as_deref();
+        let missing_from_any_workspace = |workspaces: &HashMap<LspWarningWorkspace, ServerDef>| {
+            workspaces.iter().any(|(workspace, server)| {
+                resolve_server_binary(server, workspace.as_deref(), config, &installer.folders)
+                    .is_none()
+            })
+        };
 
         for ((_, binary), workspaces) in &self.builtins {
-            if !config.lsp_auto_install_binaries.contains(binary)
-                || config.lsp_inflight_installs.contains(binary)
-                || warned_binaries.contains(binary)
-            {
+            // Turning auto-install off ends the wait, but doesn't erase a
+            // warning we already held. Disabling the server does erase it.
+            let eligible = if held {
+                !installer.disabled_install_binaries.contains(binary)
+            } else {
+                installer.auto_install_binaries.contains(binary)
+            };
+            if !eligible || !include(binary) || warned_binaries.contains(binary) {
                 continue;
             }
 
-            if workspaces.iter().any(|(workspace, server)| {
-                resolve_server_binary(server, workspace.as_deref(), config).is_none()
-            }) {
+            if missing_from_any_workspace(workspaces) {
                 warned_binaries.insert(binary.clone());
                 warnings.push(json!({
                     "kind": "lsp_binary_missing",
@@ -1833,22 +1742,22 @@ impl LspWarningCandidates {
 
             let identity = (server.id.clone(), server.binary.clone());
             if server.disabled
-                || self.builtins.contains_key(&identity)
+                || !include(&server.binary)
                 || !seen_explicit_servers.insert(identity.clone())
+                || warned_binaries.contains(&server.binary)
             {
                 continue;
             }
 
-            if config.lsp_inflight_installs.contains(&server.binary) {
-                continue;
-            }
-
-            let resolves = if let Some((selected, workspace)) = self.custom.get(&identity) {
-                resolve_server_binary(selected, workspace.as_deref(), config).is_some()
+            let missing = if let Some(workspaces) = self.builtins.get(&identity) {
+                missing_from_any_workspace(workspaces)
+            } else if let Some((selected, workspace)) = self.custom.get(&identity) {
+                resolve_server_binary(selected, workspace.as_deref(), config, &installer.folders)
+                    .is_none()
             } else {
-                resolve_lsp_binary(&server.binary, project_root, &config.lsp_paths_extra).is_some()
+                resolve_lsp_binary(&server.binary, project_root, &installer.folders).is_none()
             };
-            if !resolves && warned_binaries.insert(server.binary.clone()) {
+            if missing && warned_binaries.insert(server.binary.clone()) {
                 warnings.push(json!({
                     "kind": "lsp_binary_missing",
                     "server": server.id,
@@ -1869,7 +1778,11 @@ fn detect_missing_lsp_binaries(files: &[PathBuf], config: &Config) -> Vec<Value>
     for file in files {
         lsp.observe(file, config);
     }
-    lsp.warnings(config)
+    lsp.warnings(
+        config.project_root.as_deref().unwrap(),
+        config,
+        &InstallerSnapshot::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1933,10 +1846,26 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
             std::fs::write(folder.join(format!("file{file}.json")), "{}").unwrap();
         }
     }
+    // Keep an unrelated checkout registered throughout the warning pass.
+    let other = tempfile::tempdir().unwrap();
+    let side = other.path().join("side");
+    std::fs::create_dir(&side).unwrap();
+    let other_checkout = crate::data_layer::runtime::DataCheckout::open_planes(
+        &crate::path_identity::canonicalize_normalized(&side),
+        &other.path().join("store"),
+        None,
+        crate::data_layer::checkout::Planes {
+            text: false,
+            callgraph: false,
+        },
+    )
+    .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut calls = Vec::new();
     ConfigureWarningWork {
         root: root.clone(),
+        installer_root: root.clone(),
+        installer: settled_warning_installer(&root),
         config: Arc::new(Config {
             project_root: Some(root.clone()),
             ..Default::default()
@@ -1954,9 +1883,13 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
         });
     });
     assert!(rx.try_recv().is_ok(), "the warning pass must publish");
-    // The streaming pass interleaves Biome discovery with the walk. Root
-    // lookups also include walk setup, which is independent of file count.
-    calls.retain(|path| path != &root);
+    assert!(
+        calls.iter().any(|path| path == other_checkout.root()),
+        "the inventory lookup must exercise an unrelated checkout root"
+    );
+    // Inventory lookup probes other checkout roots on this thread. Count
+    // only this project's descendants, excluding the root used for walk setup.
+    calls.retain(|path| path.starts_with(&root) && path != &root);
     calls.sort();
     assert_eq!(
         calls,
@@ -1991,6 +1924,8 @@ fn configure_warnings_cpu_measurement() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let work = ConfigureWarningWork {
         root: root.clone(),
+        installer_root: root.clone(),
+        installer: settled_warning_installer(&root),
         config: Arc::new(Config {
             project_root: Some(root),
             ..Default::default()
@@ -2034,6 +1969,8 @@ enum WarningBoundary {
 
 struct ConfigureWarningWork {
     root: PathBuf,
+    installer_root: PathBuf,
+    installer: (InstallerStateHandle, BindTicket),
     config: Arc<Config>,
     generation_flag: Arc<AtomicU64>,
     generation: u64,
@@ -2041,56 +1978,17 @@ struct ConfigureWarningWork {
     session_id: Option<String>,
 }
 
+#[path = "configure/installer_warnings.rs"]
+mod installer_warnings;
+
 impl ConfigureWarningWork {
-    // Per-call observers let tests supersede a worker at real work boundaries;
-    // production supplies a no-op observer rather than a process-wide delay.
-    fn run(self, mut boundary: impl FnMut(WarningBoundary)) {
-        let current = || self.generation_flag.load(Ordering::SeqCst) == self.generation;
-        boundary(WarningBoundary::Discovery);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::Walking);
-        signal_configure_deferred_walk_start_for_test();
-        let mut languages = HashSet::new();
-        let mut lsp = LspWarningCandidates::default();
-        self.visit_source_paths(
-            |path| {
-                if let Some(language) = detect_language(path) {
-                    languages.insert(language);
-                }
-                lsp.observe(path, &self.config);
-            },
-            #[cfg(test)]
-            &mut boundary,
-        );
-        boundary(WarningBoundary::Tools);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::ParsingTools);
-        let mut warnings = detect_missing_tools_for_languages(&languages, &self.config)
-            .into_iter()
-            .map(|warning| json!(warning))
-            .collect::<Vec<_>>();
-        boundary(WarningBoundary::Lsp);
-        if !current() {
-            return;
-        }
-        boundary(WarningBoundary::ResolvingLsp);
-        warnings.extend(lsp.warnings(&self.config));
-        boundary(WarningBoundary::Publication);
-        // The consumer still filters the check/send race; obsolete discovery
-        // must not knowingly queue a frame.
-        if !current() {
-            return;
-        }
-        let frame = crate::protocol::ConfigureWarningsFrame::new_with_session_id(
-            self.session_id,
-            self.root.display().to_string(),
-            warnings,
-        );
-        let _ = self.tx.send((self.generation, frame));
+    fn is_current(&self) -> bool {
+        self.generation_flag.load(Ordering::SeqCst) == self.generation
+    }
+
+    #[cfg(test)]
+    fn run(self, boundary: impl FnMut(WarningBoundary)) {
+        let _ = self.run_with_follow_up(boundary);
     }
 
     /// The root's source files, which the warnings need by path only (their
@@ -2146,6 +2044,143 @@ impl ConfigureWarningWork {
 }
 
 #[cfg(test)]
+fn settled_warning_installer(root: &Path) -> (InstallerStateHandle, BindTicket) {
+    let writer = aft_base::lsp_install_state::InstallerStateWriter::new();
+    let ticket = writer.bind(root.to_path_buf()).unwrap();
+    writer.settle(&ticket);
+    (writer.handle(), ticket)
+}
+
+#[cfg(test)]
+#[test]
+fn configure_warnings_only_suppress_installs_for_the_requested_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let binary = "aft-test-unavailable-bash-server";
+    let mut def = crate::lsp::registry::builtin_servers()
+        .into_iter()
+        .find(|def| def.kind == ServerKind::Bash)
+        .unwrap();
+    def.binary = binary.into();
+    let mut lsp = LspWarningCandidates::default();
+    lsp.builtins.insert(
+        ("bash".into(), binary.into()),
+        HashMap::from([(Some(root.to_path_buf()), def)]),
+    );
+    let mut config = Config {
+        project_root: Some(root.to_path_buf()),
+        ..Config::default()
+    };
+    let installer = InstallerStateHandle::fixed(InstallerSnapshot {
+        auto_install_binaries: HashSet::from([binary.into()]),
+        inflight_by_root: HashMap::from([(root.join("other"), HashSet::from([binary.into()]))]),
+        ..InstallerSnapshot::default()
+    });
+    assert_eq!(lsp.warnings(root, &config, &installer.snapshot()).len(), 1);
+    assert!(lsp
+        .warnings(&root.join("other"), &config, &installer.snapshot())
+        .is_empty());
+
+    let empty = InstallerSnapshot::default();
+    assert!(lsp.warnings(root, &config, &empty).is_empty());
+    config.lsp_servers.push(crate::config::UserServerDef {
+        id: "bash".into(),
+        binary: binary.into(),
+        extensions: vec!["sh".into()],
+        args: Vec::new(),
+        root_markers: Vec::new(),
+        env: Default::default(),
+        initialization_options: None,
+        disabled: false,
+    });
+    let warnings = lsp.warnings(root, &config, &empty);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "an explicit built-in override still warns"
+    );
+    assert_eq!(warnings[0]["server"], "bash");
+}
+
+#[cfg(test)]
+#[test]
+fn configure_warnings_use_the_snapshot_between_settlement_and_the_lsp_boundary() {
+    use aft_base::lsp_install_state::InstallerStateWriter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let binary = "aft-test-warning-lsp";
+    let writer = InstallerStateWriter::new();
+    let mut draft = writer.draft();
+    draft
+        .snapshot
+        .inflight_by_root
+        .insert(root.clone(), HashSet::from([binary.into()]));
+    assert!(writer.publish(draft));
+    let ticket = writer.bind(root.clone()).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tools_tx, tools_rx) = crossbeam_channel::bounded(1);
+    let (lsp_tx, lsp_rx) = crossbeam_channel::bounded(1);
+    let work = ConfigureWarningWork {
+        root: root.clone(),
+        installer_root: root.clone(),
+        installer: (writer.handle(), ticket.clone()),
+        config: Arc::new(Config {
+            project_root: Some(root.clone()),
+            lsp_servers: vec![crate::config::UserServerDef {
+                id: "warning-server".into(),
+                binary: binary.into(),
+                extensions: vec!["warningtest".into()],
+                args: Vec::new(),
+                root_markers: Vec::new(),
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            }],
+            ..Config::default()
+        }),
+        generation_flag: Arc::new(AtomicU64::new(1)),
+        generation: 1,
+        tx,
+        session_id: None,
+    };
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            work.run(|at| match at {
+                WarningBoundary::ParsingTools => tools_tx.send(()).unwrap(),
+                WarningBoundary::Lsp => {
+                    let mut draft = writer.draft();
+                    draft
+                        .snapshot
+                        .inflight_by_root
+                        .insert(root.clone(), HashSet::from([binary.into()]));
+                    assert!(writer.publish(draft));
+                    lsp_tx.send(()).unwrap();
+                }
+                _ => {}
+            });
+        });
+        let tools = tools_rx.recv_timeout(Duration::from_secs(2));
+        let before_settlement = lsp_rx.recv_timeout(Duration::from_millis(100));
+        let mut draft = writer.draft();
+        draft.snapshot.inflight_by_root.clear();
+        assert!(writer.publish(draft));
+        writer.settle(&ticket);
+        worker.join().unwrap();
+        assert!(tools.is_ok());
+        assert_eq!(
+            before_settlement,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        );
+    });
+    let frame = rx.try_recv().unwrap().1;
+    assert!(frame
+        .warnings
+        .iter()
+        .any(|warning| { warning["kind"] == "lsp_binary_missing" && warning["binary"] == binary }));
+}
+
+#[cfg(test)]
 fn assert_warning_superseded_at(phase: WarningBoundary) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("one.rs"), "fn fixture() {}\n").unwrap();
@@ -2154,6 +2189,8 @@ fn assert_warning_superseded_at(phase: WarningBoundary) {
     let mut observed = Vec::new();
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: flag.clone(),
         generation: 1,
@@ -2217,6 +2254,8 @@ fn audit01_warning_current_generation_publishes() {
     let (tx, rx) = crossbeam_channel::unbounded();
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: Arc::new(AtomicU64::new(2)),
         generation: 2,
@@ -2238,6 +2277,8 @@ fn configure_warning_walk_does_not_buffer_source_paths() {
     let mut retained = None;
     ConfigureWarningWork {
         root: root.path().to_path_buf(),
+        installer_root: root.path().to_path_buf(),
+        installer: settled_warning_installer(root.path()),
         config: Arc::new(Config::default()),
         generation_flag: Arc::new(AtomicU64::new(1)),
         generation: 1,
@@ -2284,6 +2325,8 @@ fn configure_warnings_list_files_from_the_published_index_store_without_walking(
         let before = entries();
         ConfigureWarningWork {
             root: root.clone(),
+            installer_root: root.clone(),
+            installer: settled_warning_installer(&root),
             config: Arc::clone(&config),
             generation_flag: Arc::new(AtomicU64::new(1)),
             generation: 1,
@@ -2907,6 +2950,12 @@ fn handle_configure_inner(
         );
     }
     ctx.begin_configure_ack_step("tier_file_reads");
+    let installer_read_sequence = (!recovery).then(|| {
+        bind_config.as_ref().map_or_else(
+            aft_base::lsp_install_state::installer_settings_read_sequence,
+            |prepared| prepared.installer_read_sequence(),
+        )
+    });
     let (tiers, user_config_migration) = if recovery {
         (Vec::new(), None)
     } else if let Some(snapshot) = bind_config.as_ref() {
@@ -2921,10 +2970,13 @@ fn handle_configure_inner(
     let config_diagnostics = if recovery {
         crate::config_resolve::ResolveDiagnostics::default()
     } else {
-        crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
+        use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+        let connection = ctx.app().subc_connection_file();
+        resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             Some(&harness),
             &mut next_config,
+            ConfigMode::from_daemon_connection(connection.as_deref()),
         )
     };
     let config_dropped_keys = config_diagnostics.dropped;
@@ -3050,25 +3102,6 @@ fn handle_configure_inner(
     };
     if let Some(v) = params.get("bash_permissions").and_then(|v| v.as_bool()) {
         next_config.bash_permissions = v;
-    }
-    if let Some(v) = params.get("lsp_paths_extra") {
-        next_config.lsp_paths_extra = match parse_lsp_paths_extra(v) {
-            Ok(paths) => paths,
-            Err(error) => return Response::error(&req.id, "invalid_request", error),
-        };
-    }
-    if let Some(v) = params.get("lsp_auto_install_binaries") {
-        next_config.lsp_auto_install_binaries =
-            match parse_string_set(v, "lsp_auto_install_binaries") {
-                Ok(binaries) => binaries,
-                Err(error) => return Response::error(&req.id, "invalid_request", error),
-            };
-    }
-    if let Some(v) = params.get("lsp_inflight_installs") {
-        next_config.lsp_inflight_installs = match parse_string_set(v, "lsp_inflight_installs") {
-            Ok(binaries) => binaries,
-            Err(error) => return Response::error(&req.id, "invalid_request", error),
-        };
     }
     if let Some(v) = params
         .get("search_index_max_file_size")
@@ -3281,48 +3314,14 @@ fn handle_configure_inner(
                     ctx.configure_generation()
                 );
             }
+            let app = ctx.app();
+            app.cancel_lsp_install_warning_route(canonical_root, &log_ctx::current_session());
+            if let Some(sequence) = installer_read_sequence {
+                app.post_lsp_install_settings(sequence, &next_config);
+            }
+            app.request_lsp_install(canonical_root.clone());
             ctx.begin_configure_ack_phase("ack_ready");
             log_slow_configure_prefix(ctx, prefix_started_at);
-            return Response::success(
-                &req.id,
-                json!({
-                    "project_root": root_path.display().to_string(),
-                    "warnings": configure_warnings,
-                    "warnings_pending": false,
-                    "config_dropped_keys": config_dropped_keys
-                        .iter()
-                        .map(|d| json!({ "key": d.key, "tier": d.tier, "reason": d.reason }))
-                        .collect::<Vec<_>>(),
-                }),
-            );
-        }
-        if session_already_bound && only_lsp_process_state_changed(&previous_config, &next_config) {
-            // Publishes a new config, so readers must not overlap it.
-            if let Some(deferred) = defer_to_exclusive_configure(&req.id) {
-                return deferred;
-            }
-            if let Some(token) = crate::executor::current_job_cancellation() {
-                if !token.try_seal_committed() {
-                    return Response::error(
-                        &req.id,
-                        "request_cancelled",
-                        "configure cancelled: the requesting route was torn down or its bind deadline expired",
-                    );
-                }
-            }
-            let path_count = next_config.lsp_paths_extra.len();
-            {
-                let mut lsp = ctx.lsp();
-                lsp.set_search_paths(next_config.lsp_paths_extra.clone());
-                lsp.clear_failed_spawns();
-            }
-            ctx.set_config(next_config.clone());
-            ctx.begin_configure_ack_phase("ack_ready");
-            log_slow_configure_prefix(ctx, prefix_started_at);
-            slog_info!(
-                "configure: lsp paths updated in place ({} dirs), no reconfigure",
-                path_count
-            );
             return Response::success(
                 &req.id,
                 json!({
@@ -3525,6 +3524,12 @@ fn handle_configure_inner(
             );
         }
 
+        let app = ctx.app();
+        app.cancel_lsp_install_warning_route(&canonical_cache_root, &log_ctx::current_session());
+        if let Some(sequence) = installer_read_sequence {
+            app.post_lsp_install_settings(sequence, &next_config);
+        }
+        app.request_lsp_install(canonical_cache_root.clone());
         ctx.begin_configure_ack_phase("ack_ready");
         log_slow_configure_prefix(ctx, prefix_started_at);
         return Response::success(
@@ -3718,9 +3723,6 @@ fn handle_configure_inner(
     if semantic_fingerprint_config_changed(&previous_config.semantic, &next_config.semantic) {
         ctx.advance_semantic_fingerprint_generation();
     }
-    ctx.begin_configure_ack_step("lsp_search_paths");
-    ctx.lsp()
-        .set_search_paths(next_config.lsp_paths_extra.clone());
     ctx.begin_configure_ack_step("config_publish");
     ctx.set_config(next_config.clone());
     wait_on_configure_commit_gate_for_test(&canonical_cache_root);
@@ -3981,8 +3983,6 @@ fn handle_configure_inner(
     if sync_bash_compress_flag {
         ctx.sync_bash_compress_flag();
     }
-    let clear_failed_spawns =
-        should_clear_failed_spawns(&previous_config, &next_config, equivalent_warm_config);
     let storage_root = crate::storage_path::storage_dir(next_config.storage_dir.as_deref());
     ctx.begin_configure_ack_phase("maintenance_enqueue");
     let enqueue_result = ctx.enqueue_configure_maintenance(ConfigureMaintenanceJob {
@@ -4000,7 +4000,7 @@ fn handle_configure_inner(
         refresh_project_runtime,
         sync_bash_compress_flag,
         reset_filter_registry: !equivalent_warm_config,
-        clear_failed_spawns,
+        clear_failed_spawns: !equivalent_warm_config,
         supersede_search_artifact_persistence: !equivalent_warm_config,
         supersede_semantic_artifact_persistence: !equivalent_warm_config && !semantic_build_adopted,
     });
@@ -4012,21 +4012,34 @@ fn handle_configure_inner(
     }
     slog_info!("project root set: {}", root_path.display());
 
-    let config_snapshot = ctx.config().clone();
+    let app = ctx.app();
+    let session_id_for_bg = log_ctx::current_session();
+    let warning_route =
+        app.lsp_install_warning_route(canonical_cache_root.clone(), session_id_for_bg.clone());
+    if let Some(sequence) = installer_read_sequence {
+        app.post_lsp_install_settings(sequence, &next_config);
+    }
+    let bind_ticket = if root_too_broad {
+        None
+    } else {
+        app.request_lsp_install(canonical_cache_root.clone())
+    };
 
     // Defer the full source-file walk + language detection +
     // formatter/checker/LSP missing-binary detection to a background thread.
     // On a normal project this finishes in <1 s and pushes a
     // `ConfigureWarningsFrame` for the plugin to surface; on a huge directory
     // it may take seconds-to-minutes, but configure itself returns now.
-    let warnings_pending =
-        !reconciling_indexes && !root_too_broad && ctx.progress_sender_handle().is_some();
-    if warnings_pending {
+    let warning_ticket =
+        bind_ticket.filter(|_| !reconciling_indexes && ctx.progress_sender_handle().is_some());
+    let warnings_pending = warning_ticket.is_some();
+    if let Some(ticket) = warning_ticket {
         let warning_tx = ctx.configure_warnings_sender();
-        let session_id_for_bg = log_ctx::current_session();
         let work = ConfigureWarningWork {
             root: root_path.clone(),
-            config: config_snapshot.clone(),
+            installer_root: canonical_cache_root,
+            installer: (app.installer_state(), ticket),
+            config: ctx.config().clone(),
             generation_flag: ctx.configure_generation_flag(),
             generation: configure_generation,
             tx: warning_tx,
@@ -4035,7 +4048,9 @@ fn handle_configure_inner(
         let run_deferred_walk = move || {
             log_ctx::with_session(session_id_for_bg, || {
                 delay_configure_deferred_walk_for_test();
-                work.run(|_| {});
+                if let Some(held) = work.run_with_follow_up(|_| {}) {
+                    app.observe_lsp_install(held.deliver(warning_route));
+                }
             });
         };
         if run_configure_deferred_walk_synchronously_for_test() {
@@ -5096,6 +5111,194 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    pub(super) async fn stall_github_requests() -> (tokio::net::TcpListener, reqwest::Client) {
+        aft_base::platform_tls::install_default_provider();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        (proxy, client)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configure_warnings_do_not_wait_for_pending_installer_generation() {
+        use super::{ConfigureWarningWork, WarningBoundary};
+        use aft_engine::context::App;
+        use aft_engine::executor::{ExecutorConfig, Lane};
+        use std::fs::{self, File};
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::AsyncReadExt;
+
+        let (proxy, client) = stall_github_requests().await;
+        let cache = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let maintenance_root = tempfile::tempdir().unwrap();
+        let root_a = aft_engine::path_identity::canonicalize_normalized(a.path());
+        let root_b = aft_engine::path_identity::canonicalize_normalized(b.path());
+        for root in [&root_a, &root_b] {
+            fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+            fs::write(root.join(".texlabroot"), "").unwrap();
+        }
+        fs::write(root_b.join("main.py"), "print(1)\n").unwrap();
+        fs::write(root_b.join("pyproject.toml"), "").unwrap();
+        let pyright_pkg = cache.path().join("lsp-packages/pyright");
+        fs::create_dir_all(&pyright_pkg).unwrap();
+        let peer = File::create(pyright_pkg.join(".aft-installing.guard")).unwrap();
+        peer.lock().unwrap();
+
+        let app = Arc::new(
+            App::new_with_lsp_installer_for_test(aft_engine::LspInstallerInputs {
+                client,
+                registry: "https://npm-fixture.invalid".parse().unwrap(),
+                npm_candidates: Vec::new(),
+                cache_root: cache.path().to_owned(),
+                github_token: None,
+                lease_window: Duration::from_secs(60),
+                clock: Arc::new(|| std::time::SystemTime::now().into()),
+            })
+            .unwrap(),
+        );
+        let mut settings = Config::default();
+        settings
+            .lsp_versions
+            .insert("latex-lsp/texlab".into(), "v1".into());
+        app.post_lsp_install_settings(1, &settings);
+        app.request_lsp_install(root_a.clone()).unwrap();
+        // Hold the HTTPS tunnel open without replying. No traffic leaves the fixture.
+        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut connect = [0; 31];
+        tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(connect.starts_with(b"CONNECT api.github.com:443 "));
+        assert!(app.installer_state().snapshot().inflight_by_root[&root_a].contains("texlab"));
+
+        settings.project_root = Some(root_b.clone());
+        settings
+            .lsp_versions
+            .insert("pyright".into(), "1.1.1".into());
+        // Request both missing binaries explicitly so the warning assertion
+        // does not depend on which file types the source inventory includes.
+        settings.lsp_servers = [("texlab", "texlab"), ("python", "pyright-langserver")]
+            .into_iter()
+            .map(|(id, binary)| crate::config::UserServerDef {
+                id: id.into(),
+                binary: binary.into(),
+                extensions: Vec::new(),
+                args: Vec::new(),
+                root_markers: Vec::new(),
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            })
+            .collect();
+        app.post_lsp_install_settings(2, &settings);
+        let settings = Arc::new(settings);
+        let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), (*settings).clone()));
+        let maintenance = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
+        ctx.mark_subc_bound();
+        maintenance.mark_subc_bound();
+        let executor = crate::context::Executor::with_config(ExecutorConfig {
+            pool_size: 2,
+            read_cap: 1,
+            actor_cap: 1,
+            heavy_permits: 1,
+            drr_quantum: 1,
+        });
+        let root_id = aft_engine::path_identity::ProjectRootId::from_path(&root_b).unwrap();
+        let maintenance_id =
+            aft_engine::path_identity::ProjectRootId::from_path(maintenance_root.path()).unwrap();
+        assert!(executor.register_actor(root_id.clone(), ctx));
+        assert!(executor.register_actor(maintenance_id.clone(), maintenance));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let state = app.installer_state();
+        let start = Instant::now();
+        let bind = executor.submit_async(
+            root_id,
+            Lane::Mutating,
+            "fixture-bind".into(),
+            Box::new({
+                let app = Arc::clone(&app);
+                let root = root_b.clone();
+                move |_| {
+                    let ticket = app.request_lsp_install(root.clone()).unwrap();
+                    let work = ConfigureWarningWork {
+                        root: root.clone(),
+                        installer_root: root,
+                        installer: (app.installer_state(), ticket),
+                        config: settings,
+                        generation_flag: Arc::new(AtomicU64::new(1)),
+                        generation: 1,
+                        tx,
+                        session_id: Some("fixture-session".into()),
+                    };
+                    std::thread::spawn(move || {
+                        work.run(|boundary| {
+                            if boundary == WarningBoundary::Discovery {
+                                started_tx.send(()).unwrap();
+                            }
+                        })
+                    });
+                    Response::success("fixture-bind", json!({}))
+                }
+            }),
+        );
+        let finished = executor.submit_maintenance_async(
+            maintenance_id,
+            Lane::MaintenanceCommit,
+            "fixture-maintenance".into(),
+            Box::new(|_| Response::success("fixture-maintenance", json!({}))),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), bind)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), finished)
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        let remaining = || Duration::from_secs(5).saturating_sub(start.elapsed());
+        started_rx.recv_timeout(remaining()).unwrap();
+        let (_, frame) = rx.recv_timeout(remaining()).unwrap();
+        assert_eq!(frame.frame_type, "configure_warnings");
+        let inflight = &state.snapshot().inflight_by_root[&root_b];
+        assert!(
+            inflight.contains("pyright-langserver") && inflight.contains("texlab"),
+            "unexpected flight for the new bind: {inflight:?}"
+        );
+        let missing = |binary: &str| {
+            frame
+                .warnings
+                .iter()
+                .any(|w| w["kind"] == "lsp_binary_missing" && w["binary"] == binary)
+        };
+        assert!(
+            !missing("texlab"),
+            "an unrelated settings edit should not settle the Texlab flight: {:?}",
+            frame.warnings
+        );
+        assert!(
+            !missing("pyright-langserver"),
+            "this bind validated a relevant busy cache"
+        );
+        drop(stalled);
+    }
 
     #[test]
     fn watcher_spawn_failure_leaves_runtime_uninstalled() {
@@ -5151,8 +5354,7 @@ mod tests {
 
     use super::{
         external_ignore_watch_paths, handle_configure, install_project_watcher_with,
-        only_lsp_process_state_changed, parse_lsp_paths_extra, project_root_is_too_broad,
-        should_clear_failed_spawns, slow_configure_prefix_line, validate_storage_dir,
+        project_root_is_too_broad, slow_configure_prefix_line, validate_storage_dir,
         ConfigureMaintenanceStage, WATCHER_GENERATION,
     };
     use crate::cache_freshness::{self, VerifyArtifact, WarmVerifyPlan};
@@ -5299,7 +5501,7 @@ mod tests {
             create_task_layout, read_task, write_task, PersistedTask,
         };
 
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let project = tempfile::tempdir().unwrap();
@@ -5926,6 +6128,12 @@ mod tests {
         std::fs::write(path, doc).unwrap();
     }
 
+    fn isolated_data_home_fixture(name: &str) -> Option<PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            command.env("XDG_DATA_HOME", dir.join("xdg-data"));
+        })
+    }
+
     #[test]
     fn configure_registers_effective_hashline_and_reports_edit_slot_downgrade() {
         let project = tempfile::tempdir().unwrap();
@@ -6428,19 +6636,15 @@ mod tests {
 
     #[test]
     fn configure_without_storage_dir_defaults_to_shared_storage_root() {
-        let _env_guard = home_env_mutex();
+        let Some(temp) = isolated_data_home_fixture(concat!(
+            module_path!(),
+            "::configure_without_storage_dir_defaults_to_shared_storage_root"
+        )) else {
+            return;
+        };
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let _aft_cache_dir = EnvVarGuard::remove("AFT_CACHE_DIR");
-        let temp = tempfile::tempdir().unwrap();
-        let sandboxed_data_home = temp.path().join("xdg-data");
-        let _xdg_data_home = EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            sandboxed_data_home
-                .to_str()
-                .expect("temporary path is UTF-8"),
-        );
-        init_git_fixture(temp.path());
+        init_git_fixture(&temp);
 
         // Test contexts normally seed a private per-App store. This fixture
         // deliberately exercises the shared default under its temporary XDG
@@ -6454,7 +6658,7 @@ mod tests {
             },
         );
         let req = configure_request_with_params(json!({
-            "project_root": temp.path(),
+            "project_root": temp,
             "harness": "opencode",
             "config": [user_tier(json!({
                 "indexes": { "trigram": false, "semantic": false, "callgraph": false }
@@ -6470,7 +6674,7 @@ mod tests {
         let resolved = ctx.config().storage_dir.clone();
         assert_eq!(
             resolved,
-            Some(sandboxed_data_home.join("cortexkit").join("aft")),
+            Some(temp.join("xdg-data/cortexkit/aft")),
             "configure must default storage_dir to the shared storage root"
         );
     }
@@ -6509,9 +6713,6 @@ mod tests {
     }
 
     fn cache_tier_failure(transport: &str, failure: &str) {
-        // Tests elsewhere set AFT_STORAGE_DIR process-wide, which outranks the
-        // storage_dir this fixture configures; hold the shared env lock without it.
-        let _storage_env = crate::test_env::without_storage_override();
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         let storage = temp.path().join("storage");
@@ -6610,7 +6811,6 @@ mod tests {
     #[test]
     fn configure_rejected_user_document_keeps_the_last_good_cache_location() {
         for failure in ["unparseable", "unreadable"] {
-            let _storage_env = crate::test_env::without_storage_override();
             let temp = tempfile::tempdir().unwrap();
             let project = temp.path().join("project");
             let storage = temp.path().join("storage");
@@ -6711,7 +6911,6 @@ mod tests {
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, project, ctx, request) = cache_retry_fixture();
             let calls = Arc::new(AtomicUsize::new(0));
@@ -6790,7 +6989,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, project, ctx, request) = cache_retry_fixture();
             aft_engine::test_bridge::bash_remote::with_openat_file_hook(
@@ -6831,7 +7029,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_first_temp, _, first, first_request) = cache_retry_fixture();
             let (_second_temp, _, second, second_request) = cache_retry_fixture();
@@ -6889,7 +7086,6 @@ mod tests {
             advance_clock_for_test, with_clock_for_test,
         };
 
-        let _storage_override = crate::test_env::without_storage_override();
         with_clock_for_test(|| {
             let (_temp, _, ctx, request) = cache_retry_fixture();
             aft_engine::test_bridge::bash_remote::with_openat_file_hook(
@@ -6939,7 +7135,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_cache_coordination_busy_bind_retries_once_while_bound() {
-        let _storage_override = crate::test_env::without_storage_override();
         fn inject_busy(
             _: std::os::fd::RawFd,
             name: &std::ffi::OsStr,
@@ -7070,18 +7265,16 @@ mod tests {
 
     #[test]
     fn configure_writes_cache_key_memo_to_explicit_storage_only() {
-        let _env_guard = home_env_mutex();
+        let Some(temp) = isolated_data_home_fixture(concat!(
+            module_path!(),
+            "::configure_writes_cache_key_memo_to_explicit_storage_only"
+        )) else {
+            return;
+        };
         let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _aft_cache_dir = EnvVarGuard::remove("AFT_CACHE_DIR");
-        let temp = tempfile::tempdir().expect("create fixture root");
-        let default_data_root = temp.path().join("default-data");
-        let _xdg_data_home = EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            default_data_root.to_str().expect("temporary path is UTF-8"),
-        );
         let default_storage = crate::storage_path::storage_dir(None);
-        let project = temp.path().join("project");
-        let storage = temp.path().join("configured-storage");
+        let project = temp.join("project");
+        let storage = temp.join("configured-storage");
         init_git_fixture(&project);
 
         let ctx = test_context();
@@ -8435,7 +8628,7 @@ mod tests {
 
     #[test]
     fn configure_defers_large_tree_file_walk_until_after_ack() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let _delay_walk = EnvVarGuard::set("AFT_TEST_CONFIGURE_DEFERRED_WALK_DELAY_MS", "2000");
@@ -8480,7 +8673,9 @@ mod tests {
         assert!(response.data.get("source_file_count").is_none());
         assert!(ctx.drain_configure_warnings().is_empty());
 
-        let walk_start_deadline = Instant::now() + Duration::from_secs(5);
+        // The walk is held back 2 s by the hook above, so on a slow runner it
+        // can start well after that; this waits for an event that will come.
+        let walk_start_deadline = Instant::now() + Duration::from_secs(30);
         while !walk_start_file.exists() {
             assert!(
                 Instant::now() < walk_start_deadline,
@@ -8492,13 +8687,13 @@ mod tests {
         // The deferred walk still completes and publishes its frame (for
         // missing-binary warnings); only the count field is gone.
         let frame =
-            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(5));
+            wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(30));
         assert_eq!(frame.frame_type, "configure_warnings");
     }
 
     #[test]
     fn configure_publishes_bash_compression_before_deferred_maintenance() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -8523,7 +8718,7 @@ mod tests {
 
     #[test]
     fn equivalent_reconfigure_replays_new_sessions_but_not_same_session_rebinds() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         super::reset_configure_replay_session_calls_for_test();
@@ -8733,16 +8928,19 @@ mod tests {
         );
     }
 
-    /// Serialize the home-root tests below on the process-wide env lock.
-    /// They mutate process-global `HOME` / `USERPROFILE` env vars, and `cargo
-    /// test` runs unit tests concurrently within the same process — without
-    /// serialization a parallel `set_var("HOME", X)` in another env-mutating
-    /// test (e.g. the gitignore-neutralizing tests in `context.rs`) can race
-    /// `resolve_home_dir()` here and produce flaky failures. A module-local
-    /// mutex is not enough: the lock must be shared with every other test
-    /// that touches these variables.
-    fn home_env_mutex() -> crate::test_env::ProcessEnvLockGuard {
+    /// Serialize in-process tests that change watcher settings or Git config.
+    fn configure_env_lock() -> crate::test_env::ProcessEnvLockGuard {
         crate::test_env::process_env_lock()
+    }
+
+    fn isolated_home_fixture(
+        name: &str,
+        create_home: impl FnOnce(&Path) -> PathBuf,
+    ) -> Option<PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            let home = create_home(dir);
+            command.env("HOME", &home).env("USERPROFILE", &home);
+        })
     }
 
     /// Shared mutex serializing the watcher tests below. They install watcher
@@ -8841,13 +9039,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_filesystem_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         assert_broad_configure_root(std::path::Path::new("/"));
     }
 
     #[test]
     fn configure_volume_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         let (volume, _) = crate::volume::volume_anchor(&canonical).unwrap();
@@ -8857,7 +9055,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn configure_windows_drive_root_disables_root_work() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         assert_broad_configure_root(canonical.ancestors().last().unwrap());
@@ -8865,15 +9063,22 @@ mod tests {
 
     #[test]
     fn account_home_and_ancestors_are_broad_when_environment_home_differs() {
-        let _env = home_env_mutex();
-        let account_tree = tempfile::tempdir().unwrap();
-        let account_home = account_tree.path().join("account-home");
+        let Some(dir) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::account_home_and_ancestors_are_broad_when_environment_home_differs"
+            ),
+            |dir| {
+                let home = dir.join("project/.home");
+                std::fs::create_dir_all(&home).unwrap();
+                home
+            },
+        ) else {
+            return;
+        };
+        let account_home = dir.join("account-home");
         std::fs::create_dir(&account_home).unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let override_home = project.path().join(".home");
-        std::fs::create_dir(&override_home).unwrap();
-        let _home = EnvVarGuard::set("HOME", override_home.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", override_home.to_str().unwrap());
+        let project = dir.join("project");
         let account_home = account_home.canonicalize().unwrap();
 
         for root in account_home.ancestors().filter(|root| root.is_dir()) {
@@ -8884,32 +9089,39 @@ mod tests {
             );
         }
         assert!(
-            !project_root_is_too_broad(project.path(), false, Some(&account_home)),
+            !project_root_is_too_broad(&project, false, Some(&account_home)),
             "a project must remain narrow when HOME points inside it"
         );
         assert!(
-            !project_root_is_too_broad(project.path(), false, None),
+            !project_root_is_too_broad(&project, false, None),
             "an unknown account home must not broaden protection beyond the volume root"
         );
-        let volume = crate::volume::volume_anchor(project.path()).unwrap().0;
+        let volume = crate::volume::volume_anchor(&project).unwrap().0;
         assert!(project_root_is_too_broad(&volume, false, None));
     }
 
     #[test]
     fn configure_home_override_inside_project_keeps_root_work_enabled() {
-        let _env = home_env_mutex();
+        let Some(project) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::configure_home_override_inside_project_keeps_root_work_enabled"
+            ),
+            |dir| {
+                let home = dir.join(".home");
+                std::fs::create_dir(&home).unwrap();
+                home
+            },
+        ) else {
+            return;
+        };
         let _git = crate::test_env::hermetic_git_env_guard();
         let _watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "0");
         let _sync = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
-        let project = tempfile::tempdir().unwrap();
-        init_git_fixture(project.path());
-        let override_home = project.path().join(".home");
-        std::fs::create_dir(&override_home).unwrap();
-        let _home = EnvVarGuard::set("HOME", override_home.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", override_home.to_str().unwrap());
+        init_git_fixture(&project);
         let ctx = test_context();
         let req = configure_request_with_params(json!({
-            "project_root": project.path(), "harness": "runner", "storage_dir": ctx._storage.path(),
+            "project_root": project, "harness": "runner", "storage_dir": ctx._storage.path(),
             "config": [user_tier(json!({
                 "indexes": {"trigram": true, "semantic": true, "callgraph": true},
 
@@ -8933,22 +9145,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_symlinked_home_disables_root_work() {
-        let _env = home_env_mutex();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let alias = dir.path().join("alias");
-        std::fs::create_dir(&home).unwrap();
-        create_dir_symlink(&home, &alias);
-        let _home = EnvVarGuard::set("HOME", alias.to_str().unwrap());
-        let _profile = EnvVarGuard::set("USERPROFILE", alias.to_str().unwrap());
-        assert_broad_configure_root(&home);
-        assert_broad_configure_root(&alias);
+        let Some(dir) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::configure_symlinked_home_disables_root_work"
+            ),
+            |dir| {
+                let home = dir.join("home");
+                let alias = dir.join("alias");
+                std::fs::create_dir(&home).unwrap();
+                create_dir_symlink(&home, &alias);
+                alias
+            },
+        ) else {
+            return;
+        };
+        assert_broad_configure_root(&dir.join("home"));
+        assert_broad_configure_root(&dir.join("alias"));
     }
 
     #[cfg(unix)]
     #[test]
     fn configure_filesystem_root_still_reads_absolute_path() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let ctx = test_context();
         let req = configure_request_with_params(json!({
             "project_root": "/", "harness": "runner", "storage_dir": ctx._storage.path(),
@@ -8974,7 +9193,7 @@ mod tests {
 
     #[test]
     fn configure_normal_project_keeps_root_work_enabled() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let _git = crate::test_env::hermetic_git_env_guard();
         let _watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "0");
         let _sync = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -9020,7 +9239,7 @@ mod tests {
     /// nothing to serve it.
     #[test]
     fn configure_with_only_semantic_search_on_binds_the_index_store() {
-        let _env = home_env_mutex();
+        let _env = configure_env_lock();
         let _git = crate::test_env::hermetic_git_env_guard();
         let project = tempfile::tempdir().unwrap();
         init_git_fixture(project.path());
@@ -9050,29 +9269,16 @@ mod tests {
 
     #[test]
     fn handle_configure_enters_degraded_mode_when_project_root_is_home() {
-        let _guard = home_env_mutex();
-        // Simulate the Desktop-launches-from-`~` case by pointing `HOME` at a
-        // tempdir and using that same tempdir as `project_root`. The
-        // canonical-equality check inside `handle_configure` is the same
-        // mechanism that catches real `$HOME` regardless of HOME mutation.
-        let temp = tempfile::tempdir().unwrap();
-        let canonical = std::fs::canonicalize(temp.path()).unwrap();
-
-        // Save + restore HOME so we don't pollute other tests in the
-        // same process (Rust runs tests in parallel by default but env
-        // mutation is process-global). For Windows, USERPROFILE is the
-        // var `resolve_home_dir` checks after HOME.
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        // SAFETY: env mutation is sound here — this is single-threaded test
-        // setup. The matching restore at the bottom runs even on assertion
-        // failure because Rust's panic path executes drop order, but we make
-        // the env writes explicit for clarity.
-        unsafe {
-            std::env::set_var("HOME", &canonical);
-            std::env::set_var("USERPROFILE", &canonical);
-        }
-
+        // Simulate a desktop launch from `~` by binding the child's home.
+        let Some(home) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::handle_configure_enters_degraded_mode_when_project_root_is_home"
+            ),
+            Path::to_path_buf,
+        ) else {
+            return;
+        };
         let ctx = test_context();
         // Supply search_index/semantic_search as a user config TIER (how real
         // configures carry core fields under reset resolution). The point of this
@@ -9080,24 +9286,11 @@ mod tests {
         // user config enables them — so they must actually be enabled by the tier
         // first, then asserted off below.
         let req = configure_request_with_params(json!({
-            "project_root": temp.path(),
+            "project_root": home,
             "harness": "opencode",
             "config": [user_tier(json!({ "indexes": { "trigram": true, "semantic": true } }))],
         }));
         let response = handle_configure_for_test(&req, &ctx);
-
-        // Restore env immediately so a later assertion failure doesn't leak.
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        drop(_guard);
 
         assert!(response.success);
         assert!(ctx.is_degraded(), "expected degraded mode for HOME root");
@@ -9123,23 +9316,20 @@ mod tests {
 
     #[test]
     fn handle_configure_stays_full_featured_for_subdirectory_of_home() {
-        let _guard = home_env_mutex();
         // A real subdirectory of `$HOME` (the legitimate case: most projects
         // live under `~/Work`, `~/Documents`, etc.) must NOT trip the
-        // degraded gate. We point HOME at a tempdir and configure against a
-        // nested subdir to confirm subdirs pass through.
-        let temp = tempfile::tempdir().unwrap();
-        let subdir = temp.path().join("project");
+        // degraded gate.
+        let Some(home) = isolated_home_fixture(
+            concat!(
+                module_path!(),
+                "::handle_configure_stays_full_featured_for_subdirectory_of_home"
+            ),
+            Path::to_path_buf,
+        ) else {
+            return;
+        };
+        let subdir = home.join("project");
         std::fs::create_dir(&subdir).unwrap();
-        let canonical_home = std::fs::canonicalize(temp.path()).unwrap();
-
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &canonical_home);
-            std::env::set_var("USERPROFILE", &canonical_home);
-        }
-
         let ctx = test_context();
         // search_index is a core-domain field that arrives via a config TIER on
         // every real configure (P1 relocation). With reset-onto-default resolution
@@ -9148,24 +9338,12 @@ mod tests {
         let req = configure_request_with_params(json!({
             "project_root": subdir,
             "harness": "opencode",
-            "storage_dir": temp.path().join("storage"),
+            "storage_dir": home.join("storage"),
             "config": [user_tier(json!({
                 "indexes": { "trigram": true, "semantic": false, "callgraph": false },
             }))],
         }));
         let response = handle_configure_for_test(&req, &ctx);
-
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        drop(_guard);
 
         assert!(response.success);
         assert!(
@@ -9188,21 +9366,6 @@ mod tests {
     #[cfg(unix)]
     fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) {
         std::os::unix::fs::symlink(src, dst).unwrap();
-    }
-
-    #[cfg(windows)]
-    fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::windows::fs::symlink_dir(src, dst).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::unix::fs::symlink(src, dst).unwrap();
-    }
-
-    #[cfg(windows)]
-    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) {
-        std::os::windows::fs::symlink_file(src, dst).unwrap();
     }
 
     #[test]
@@ -9238,76 +9401,6 @@ mod tests {
         path.push("..");
         path.push("cache");
         assert!(validate_storage_dir(path.to_str().unwrap()).is_ok());
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_existing_directory_after_canonicalize() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("cache").join("node_modules").join(".bin");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let paths = parse_lsp_paths_extra(&json!([dir])).unwrap();
-
-        assert_eq!(paths, vec![std::fs::canonicalize(&dir).unwrap()]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_nonexistent_directory_for_later_install() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("pending").join("node_modules").join(".bin");
-
-        let paths = parse_lsp_paths_extra(&json!([missing])).unwrap();
-
-        assert_eq!(paths, vec![missing]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_existing_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("not-a-dir");
-        std::fs::write(&file, "not a directory").unwrap();
-
-        let error = parse_lsp_paths_extra(&json!([file])).unwrap_err();
-
-        assert!(error.contains("must resolve to a directory"));
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_parent_traversal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let traversing = tmp.path().join("project").join("..").join("outside");
-
-        let error = parse_lsp_paths_extra(&json!([traversing])).unwrap_err();
-
-        assert!(error.contains("must not contain '..' traversal"));
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_accepts_symlink_to_directory_as_target() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target-dir");
-        let link = tmp.path().join("linked-dir");
-        std::fs::create_dir_all(&target).unwrap();
-        create_dir_symlink(&target, &link);
-
-        let paths = parse_lsp_paths_extra(&json!([link])).unwrap();
-
-        assert_eq!(paths, vec![std::fs::canonicalize(&target).unwrap()]);
-    }
-
-    #[test]
-    fn parse_lsp_paths_extra_rejects_symlink_to_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target-file");
-        let link = tmp.path().join("linked-file");
-        std::fs::write(&target, "not a directory").unwrap();
-        create_file_symlink(&target, &link);
-
-        let error = parse_lsp_paths_extra(&json!([link])).unwrap_err();
-
-        assert!(error.contains("must resolve to a directory"));
     }
 
     #[test]
@@ -9839,112 +9932,29 @@ mod tests {
     }
 
     #[test]
-    fn lsp_paths_extra_change_clears_failed_spawns_for_retry() {
-        let previous = Config::default();
-        let mut next = previous.clone();
-        next.lsp_paths_extra.push(PathBuf::from("/cache/lsp/.bin"));
-
-        assert!(should_clear_failed_spawns(&previous, &next, true));
-        assert!(!should_clear_failed_spawns(&previous, &previous, true));
-    }
-
-    #[test]
-    fn only_plugin_lsp_process_state_is_fast_path_eligible() {
+    fn configure_equivalence_includes_user_installer_settings() {
         let previous = Config::default();
         for mutate in [
-            |config: &mut Config| config.lsp_paths_extra.push(PathBuf::from("/cache/lsp")),
+            |config: &mut Config| config.lsp_auto_install = false,
+            |config: &mut Config| config.lsp_grace_days += 1,
             |config: &mut Config| {
-                config
-                    .lsp_auto_install_binaries
-                    .insert("test-lsp".to_string());
+                config.lsp_versions.insert("pyright".into(), "1.2.3".into());
             },
             |config: &mut Config| {
-                config.lsp_inflight_installs.insert("test-lsp".to_string());
+                config.lsp_install_disabled.insert("pyright".into());
             },
         ] {
             let mut next = previous.clone();
             mutate(&mut next);
-            assert!(only_lsp_process_state_changed(&previous, &next));
+            assert!(!super::configs_equal_including_runtime_only_fields(
+                &previous, &next
+            ));
         }
-
-        let mut semantic = previous.clone();
-        semantic.semantic.max_files += 1;
-        semantic.lsp_paths_extra.push(PathBuf::from("/cache/lsp"));
-        assert!(!only_lsp_process_state_changed(&previous, &semantic));
-
-        let mut sandbox = previous.clone();
-        sandbox.sandbox.profile.head = crate::config::SandboxMode::Strict;
-        sandbox.lsp_paths_extra.push(PathBuf::from("/cache/lsp"));
-        assert!(!only_lsp_process_state_changed(&previous, &sandbox));
-
-        let mut previous_with_disabled = previous;
-        previous_with_disabled.disabled_lsp = ["pyright", "typescript"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let mut paths_with_disabled = previous_with_disabled.clone();
-        paths_with_disabled
-            .lsp_paths_extra
-            .push(PathBuf::from("/cache/lsp"));
-        assert!(only_lsp_process_state_changed(
-            &previous_with_disabled,
-            &paths_with_disabled
-        ));
-    }
-
-    #[test]
-    fn lsp_paths_only_reconfigure_makes_new_binary_lazy_start_discoverable() {
-        let _env_guard = home_env_mutex();
-        let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let root = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let lsp_bin = tempfile::tempdir().unwrap();
-        let binary_name = "aft-test-configure-pushed-lsp";
-        let source = root.path().join("sample.pushedpath");
-        std::fs::write(&source, "test\n").unwrap();
-        std::fs::write(root.path().join("custom-root.json"), "{}\n").unwrap();
-        init_git_fixture(root.path());
-        let ctx = test_context();
-        let base_params = json!({
-            "project_root": root.path(),
-            "harness": "opencode",
-            "storage_dir": storage.path(),
-            "config": [user_tier(json!({
-                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-                "lsp": {"servers": {"pushed-path": {
-                    "extensions": ["pushedpath"],
-                    "binary": binary_name,
-                    "args": [],
-                    "root_markers": ["custom-root.json"],
-                    "disabled": false
-                }}}
-            }))]
-        });
-        let initial = configure_request_with_session(base_params.clone(), "session-a");
-        assert!(handle_configure_for_test(&initial, &ctx).success);
-        super::drain_deferred_configure_maintenance(&ctx);
-        assert!(!ctx
-            .lsp()
-            .navigation_requires_deferred_execution(&source, ctx.config().as_ref()));
-
-        let binary = lsp_bin.path().join(binary_name);
-        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
-        let generation = ctx.configure_generation();
-        let mut lsp_params = base_params;
-        lsp_params["lsp_paths_extra"] = json!([lsp_bin.path()]);
-        let update = configure_request_with_session(lsp_params, "session-a");
-        assert!(handle_configure_for_test(&update, &ctx).success);
-
-        assert_eq!(ctx.configure_generation(), generation);
-        assert!(ctx
-            .lsp()
-            .navigation_requires_deferred_execution(&source, ctx.config().as_ref()));
     }
 
     #[test]
     fn project_semantic_and_sandbox_reconfigures_still_take_full_path() {
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
 
@@ -10339,7 +10349,7 @@ mod tests {
         let _watcher_guard = watcher_test_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _enable_watcher = EnvVarGuard::remove("AFT_TEST_DISABLE_FILE_WATCHER");
         let _sync_watcher = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -10399,7 +10409,7 @@ mod tests {
         let _watcher_guard = watcher_test_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _enable_watcher = EnvVarGuard::remove("AFT_TEST_DISABLE_FILE_WATCHER");
         let _sync_watcher = EnvVarGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
@@ -10493,7 +10503,7 @@ mod tests {
             samples[samples.len() / 2]
         }
 
-        let _env_guard = home_env_mutex();
+        let _env_guard = configure_env_lock();
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
         let fixture = tempfile::tempdir().unwrap();

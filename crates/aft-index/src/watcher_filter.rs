@@ -4735,13 +4735,18 @@ mod tests {
         );
         let handle = thread::spawn(move || {
             assert!(!filter.project_root_was_deleted(Instant::now()));
+            // The five-second bound is the probe schedule, checked here without
+            // timing: an idle thread sleeps no longer than the check interval.
+            assert!(filter.next_recv_timeout() <= ROOT_DELETED_CHECK_INTERVAL);
             ready_tx.send(()).unwrap();
             filter.run(raw_rx);
         });
         ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        // Delete just after a successful probe to exercise the full idle bound.
+        // Delete just after a successful probe so detection needs the idle
+        // probe. A loaded runner can deschedule the thread past the interval,
+        // so the end-to-end wait only asks that detection happens.
         fs::remove_dir(root.path()).unwrap();
-        let event = dispatch_rx.recv_timeout(Duration::from_millis(5500));
+        let event = dispatch_rx.recv_timeout(Duration::from_secs(30));
         shutdown.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         drop(raw_tx);

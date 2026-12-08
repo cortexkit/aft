@@ -917,6 +917,7 @@ struct Exchange<'a, Io> {
 
 #[derive(Debug)]
 enum SendFailure {
+    Budget(RouteOutcome),
     Outcome(RouteOutcome),
     Module { code: String, message: String },
 }
@@ -924,7 +925,7 @@ enum SendFailure {
 impl SendFailure {
     fn into_outcome(self) -> RouteOutcome {
         match self {
-            Self::Outcome(outcome) => outcome,
+            Self::Budget(outcome) | Self::Outcome(outcome) => outcome,
             Self::Module { code, .. } if code == "module_warming" => RouteOutcome::RelayRefusal {
                 text: refusal_text(
                     "AFT",
@@ -982,6 +983,14 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
         self.budget.as_millis() as u64
     }
 
+    fn write_window_fits(&self, body: &Value, remaining: Duration) -> bool {
+        // Explicit debug/test budget overrides deliberately allow shorter waits.
+        // Production must not enqueue a write that cannot get its full reply window.
+        body["op"] != BOT_REQUEST_OPERATION
+            || self.budget != RELAY_BUDGET
+            || remaining >= MIN_WRITE_DISPATCH_BUDGET
+    }
+
     /// Each attempt gets only what is left of the exchange's budget. With
     /// nothing left the request is not sent at all, which is a known
     /// not-sent outcome rather than an unknown one.
@@ -992,13 +1001,8 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
         })?;
         let now = self.io.now();
         let remaining = self.deadline().saturating_duration_since(now);
-        // Explicit debug/test budget overrides deliberately allow shorter waits.
-        // Production must not enqueue a write that cannot get its full reply window.
-        if body["op"] == BOT_REQUEST_OPERATION
-            && self.budget == RELAY_BUDGET
-            && remaining < MIN_WRITE_DISPATCH_BUDGET
-        {
-            return Err(SendFailure::Outcome(
+        if !self.write_window_fits(body, remaining) {
+            return Err(SendFailure::Budget(
                 RouteOutcome::GovernanceUnavailableTimedOut {
                     stage: ProbeStage::Request,
                     elapsed_ms: now.saturating_duration_since(self.started).as_millis() as u64,
@@ -1006,7 +1010,7 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
             ));
         }
         if remaining.is_zero() {
-            return Err(SendFailure::Outcome(RouteOutcome::Unavailable(format!(
+            return Err(SendFailure::Budget(RouteOutcome::Unavailable(format!(
                 "the gh relay's {} ms budget ran out before the request could be sent; nothing was sent",
                 self.budget_ms()
             ))));
@@ -1167,11 +1171,21 @@ async fn exchange(
     let mut reminted = false;
     let mut pre_read_retried = false;
     let mut sent_steps = Vec::new();
+    let mut connector_home_reply = None;
     loop {
-        let mut reply = match exchange.send(body).await {
-            Ok(bytes) => parse_reply(&bytes),
+        let previous_connector_home_reply = connector_home_reply.take();
+        let (mut reply, retry_cutoff) = match exchange.send(body).await {
+            Ok(bytes) => (parse_reply(&bytes), false),
             Err(SendFailure::Module { code, .. }) if code == "module_warming" => {
-                Reply::Warming { origin: "AFT" }
+                (Reply::Warming { origin: "AFT" }, false)
+            }
+            // A delayed wake may leave too little time to send the retry.
+            // No new request went out, so keep the refusal already received.
+            Err(error @ SendFailure::Budget(_)) => {
+                let Some(reply) = previous_connector_home_reply else {
+                    return error.into_outcome();
+                };
+                (reply, true)
             }
             Err(error) => return error.into_outcome(),
         };
@@ -1217,44 +1231,60 @@ async fn exchange(
                 }
             }
         }
-        let retry_same_nonce = match &reply {
+        let (retry_same_nonce, not_sent_code) = match &reply {
             Reply::Refused { code, facts, .. } | Reply::ModuleRefused { code, facts } => {
                 if facts.not_sent {
-                    // Safe to resend does not mean useful to resend: deterministic
-                    // read refusals (including 404/422) will just refuse again.
-                    Some(
-                        facts.retry_same_nonce == Some(true)
-                            && code_prefix(code) == "pre_dispatch_read_incomplete"
-                            && matches!(
-                                detail_field(code_detail(code), "reason").as_deref(),
-                                Some("transport_unknown" | "lease_expired")
-                            )
-                            && !pre_read_retried,
+                    // The connector-home lease can return, and a pre-dispatch
+                    // read can succeed after a transport failure or lease expiry.
+                    // Deterministic refusals (including 404/422) will recur.
+                    let kind = code_prefix(code);
+                    let useful = match kind {
+                        "connector_home_not_held" => true,
+                        "pre_dispatch_read_incomplete" => {
+                            !pre_read_retried
+                                && matches!(
+                                    detail_field(code_detail(code), "reason").as_deref(),
+                                    Some("transport_unknown" | "lease_expired")
+                                )
+                        }
+                        _ => false,
+                    };
+                    (
+                        Some(facts.retry_same_nonce == Some(true) && useful),
+                        Some(kind),
                     )
                 } else {
-                    facts.retry_same_nonce
+                    (facts.retry_same_nonce, None)
                 }
             }
-            _ => None,
+            _ => (None, None),
         };
         let mut retry_budget_ms = None;
-        if retry_same_nonce == Some(true) {
+        if retry_same_nonce == Some(true) && !retry_cutoff {
             if let Some(outcome) = mismatch {
                 return outcome;
             }
             // Pre-read retries have their own one-retry cap. Other explicit
             // retries keep the final backoff and stop at the shared deadline.
             let delay = transient_delays[transient_retries.min(transient_delays.len() - 1)];
-            if exchange.io.now() + delay < exchange.deadline() {
+            let retry_at = exchange.io.now() + delay;
+            let connector_home = not_sent_code == Some("connector_home_not_held");
+            if retry_at < exchange.deadline()
+                && (!connector_home
+                    || exchange.write_window_fits(body, exchange.deadline() - retry_at))
+            {
                 exchange.io.sleep(delay).await;
-                if matches!(&reply, Reply::Refused { facts, .. } | Reply::ModuleRefused { facts, .. } if facts.not_sent)
-                {
-                    pre_read_retried = true;
+                pre_read_retried |= not_sent_code == Some("pre_dispatch_read_incomplete");
+                if connector_home {
+                    connector_home_reply = Some(reply);
                 }
                 transient_retries += 1;
                 continue;
             }
-            retry_budget_ms = Some(exchange.budget_ms());
+            // Keep the existing connector-home refusal text after retries stop.
+            if !connector_home {
+                retry_budget_ms = Some(exchange.budget_ms());
+            }
         }
         match reply {
             Reply::Warming { origin } => {

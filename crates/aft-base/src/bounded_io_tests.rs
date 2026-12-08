@@ -286,8 +286,9 @@ fn walk_directory_probes_reuse_the_owned_helper() {
     let dir = tempfile::tempdir().unwrap();
     let child = dir.path().join("child");
     std::fs::create_dir(&child).unwrap();
-    let budget =
-        Budget::after(Duration::from_secs(5)).with_access_budget(Duration::from_millis(200));
+    // Generous limits: this test counts helper launches, and a slow first
+    // helper start on a loaded runner must not end the walk early.
+    let budget = Budget::after(Duration::from_secs(60)).with_access_budget(Duration::from_secs(30));
     with_budget(Some(budget.clone()), || {
         let (_, completion) = run_walk(dir.path(), None, 0usize, move |_, progress| {
             probe_directory(&child, None)?;

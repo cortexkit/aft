@@ -59,7 +59,6 @@ export const OMP_TOOL_TIERS: Readonly<Record<string, OmpToolTier>> = {
   apply_patch: "write",
   aft_delete: "write",
   aft_move: "write",
-  aft_import: "write",
   aft_safety: "write",
   ast_grep_replace: "write",
   // Run commands, or act on running ones.

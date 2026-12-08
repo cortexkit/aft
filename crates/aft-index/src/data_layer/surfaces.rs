@@ -2598,18 +2598,30 @@ mod status_disk_tests {
     #[test]
     fn operator_projection_marks_an_expired_walk_as_partial() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("store"), b"first").unwrap();
-        let usage = measure_disk_usage(
-            dir.path(),
-            family_id(),
-            None,
-            DISK_ENTRY_CAP,
-            Instant::now(),
-        )
-        .unwrap();
-        assert_eq!(usage.stop, Some(DiskUsageStop::Deadline));
+        let builds = dir.path().join("builds");
+        std::fs::create_dir(&builds).unwrap();
+        std::fs::write(builds.join("growing.tmp"), b"first").unwrap();
+        let measurement = DiskMeasurement::for_family(dir.path(), family_id());
+        // The worker starts with an expired deadline, regardless of filesystem speed.
+        measurement.set_walk_budget_for_test(Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener: super::super::runtime::StatusListener = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        measurement.on_change(&listener);
+        assert_eq!(measurement.observe(dir.path()), (None, true));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        {
+            let sample = measurement.sample.lock().unwrap();
+            assert!(!sample.running);
+            assert_eq!(
+                sample.last_walk.unwrap().usage.stop,
+                Some(DiskUsageStop::Deadline)
+            );
+        }
+        assert_eq!(measurement.observe(dir.path()), (None, true));
 
-        let payload = status_for_disk_usage(dir.path(), usage);
+        let payload = status_for_disk_measurement(dir.path(), measurement);
         assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
         assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
     }
@@ -2626,6 +2638,10 @@ mod status_disk_tests {
             completed: Some(now),
             ..DiskSample::default()
         };
+        status_for_disk_measurement(dir, measurement)
+    }
+
+    fn status_for_disk_measurement(dir: &Path, measurement: Arc<DiskMeasurement>) -> Value {
         let mut report = DataStoreReport::both(PlaneReport::of(READY));
         report.family_dir = Some(dir.to_path_buf());
         report.disk_measurement = Some(measurement);
@@ -2645,6 +2661,9 @@ mod status_disk_tests {
         std::fs::write(&scratch, b"first").unwrap();
         let stamp = std::fs::metadata(&builds).unwrap().modified().unwrap();
         let measurement = DiskMeasurement::for_family(dir.path(), family_id());
+        // A completion notification can report a partial walk. Measure reuse
+        // and expiry here without relying on the production I/O deadline.
+        measurement.set_walk_budget_for_test(Duration::from_secs(30));
         let (tx, rx) = std::sync::mpsc::channel();
         let listener: super::super::runtime::StatusListener = Arc::new(move || {
             let _ = tx.send(());
@@ -2678,9 +2697,10 @@ mod status_disk_tests {
             let mut sample = measurement.sample.lock().unwrap();
             assert_eq!(sample.walks, 1);
             assert_eq!(sample.last_walk.unwrap().reuse_until, initial_expiry);
-            // Simulate expiration just after the stamp check, without
-            // expiring the ordinary 60-second probe cadence.
-            let expires = sample.started.unwrap() + Duration::from_nanos(1);
+            // End reuse at an instant already reached. Backdate the last probe
+            // so that it started before this limit but is still inside the throttle window.
+            let expires = sample.started.unwrap();
+            sample.started = Some(expires - Duration::from_secs(1));
             sample.last_walk.as_mut().unwrap().reuse_until = expires;
         }
         assert_eq!(measurement.observe(dir.path()), (Some(5), true));

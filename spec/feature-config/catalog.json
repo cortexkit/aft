@@ -148,17 +148,6 @@
       "prerequisites": []
     },
     {
-      "id": "aft_import",
-      "kind": "tool",
-      "group": "Editing",
-      "order": 13,
-      "binding": {
-        "path": "disabled_tools",
-        "tool_name": "aft_import"
-      },
-      "prerequisites": []
-    },
-    {
       "id": "aft_move",
       "kind": "tool",
       "group": "Editing",

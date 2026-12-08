@@ -332,12 +332,50 @@ pub fn run_diagnostics_category(
             }
         }
     }
-    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
-        &manager,
-        sweep_deadline
+    let validate_saved = || {
+        let deadline = sweep_deadline
             .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
-            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
-    );
+            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET);
+        crate::lsp::manager::LspManager::saved_rust_checks_unlocked(&manager, deadline)
+    };
+    let collect = |sweep: Option<&ScopedSweep>| {
+        if applicability_is_empty {
+            // With no applicable producer, there is no diagnostic artifact to wait for.
+            DiagnosticsCollection {
+                applicability_is_empty: true,
+                ..DiagnosticsCollection::default()
+            }
+        } else {
+            collect_warm_working_set(
+                ctx,
+                snapshot,
+                expected_producers,
+                scoped.as_ref().map(|(_, producer_keys)| producer_keys),
+                scoped
+                    .as_ref()
+                    .map(|(candidates, _)| candidates.files.as_slice()),
+                sweep,
+            )
+        }
+    };
+    let warming_inputs = if scoped.is_some()
+        && sweep_deadline.is_some()
+        && !applicability_is_empty
+        && !expected_producers.is_empty()
+    {
+        let lsp = manager.lock();
+        expected_producers
+            .iter()
+            .map(|key| Some((key, lsp.warming_rust_check_input_stamp(key)?)))
+            .collect::<Option<HashMap<_, _>>>()
+    } else {
+        None
+    };
+    // Read the warm store before validating a cold Rust record. If it avoids
+    // all per-file work, the validation already follows the last read and does
+    // not need a second, potentially slow, fingerprint.
+    let early_collection = warming_inputs.as_ref().map(|_| collect(None));
+    let saved = validate_saved();
     let warm_files = if scoped.is_none() {
         manager
             .lock()
@@ -377,25 +415,31 @@ pub fn run_diagnostics_category(
     if let Some(sweep) = &mut sweep {
         sweep.revalidate_requested_reports();
     }
-    let mut collection = if applicability_is_empty {
-        // No applicable producer means there is no diagnostic artifact to wait
-        // for; the empty category is authoritative for this applicability snapshot.
-        DiagnosticsCollection {
-            applicability_is_empty: true,
-            ..DiagnosticsCollection::default()
-        }
-    } else {
-        collect_warm_working_set(
-            ctx,
-            snapshot,
-            expected_producers,
-            scoped.as_ref().map(|(_, producer_keys)| producer_keys),
-            scoped
-                .as_ref()
-                .map(|(candidates, _)| candidates.files.as_slice()),
-            sweep.as_ref(),
-        )
+    let inputs_unchanged = || {
+        warming_inputs.as_ref().is_some_and(|inputs| {
+            let lsp = manager.lock();
+            inputs
+                .iter()
+                .all(|(key, stamp)| lsp.warming_rust_check_input_stamp(key) == Some(*stamp))
+        })
     };
+    let reuse_saved = warming_inputs.as_ref().is_some_and(|inputs| {
+        !saved.is_empty()
+            && saved.keys().all(|key| inputs.contains_key(key))
+            && sweep
+                .as_ref()
+                .is_some_and(|sweep| sweep.eligible_files.is_empty())
+    });
+    let early_collection = if reuse_saved {
+        // A watcher edit can arrive after the fingerprint. Deliver queued events
+        // before checking the input stamps, even though no files were opened.
+        ctx.forward_queued_watcher_changes();
+        early_collection.filter(|_| inputs_unchanged())
+    } else {
+        None
+    };
+    let reuse_saved = early_collection.is_some();
+    let mut collection = early_collection.unwrap_or_else(|| collect(sweep.as_ref()));
     collection.indexing_gaps = indexing_gaps
         .iter()
         .map(|(server, reason)| ((server_id(server), server.root.clone()), reason.clone()))
@@ -524,12 +568,11 @@ pub fn run_diagnostics_category(
 
     // Revalidate after per-file work. A successful early validation only skips
     // the cold wait; it cannot certify inputs which changed during that wait.
-    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
-        &manager,
-        sweep_deadline
-            .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
-            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
-    );
+    let saved = if reuse_saved && inputs_unchanged() {
+        saved
+    } else {
+        validate_saved()
+    };
     // A cargo check that completed during this request still needs this
     // re-verification, which is bounded by the same phase deadline the check
     // used. When it runs out of time the producer stays unknown, but its reason
@@ -2285,6 +2328,152 @@ mod payload_count_tests {
             "unscoped refresh should not send any TypeScript diagnostics requests"
         );
         assert_eq!(refresh, [rust_file]);
+    }
+
+    #[test]
+    fn scoped_inspect_keeps_restored_compiler_evidence_while_rust_is_indexing() {
+        let (payload, probes) = restore_during_rust_startup(false);
+        assert_eq!(
+            payload["coverage"]["files"], 1,
+            "{probes} validation probes; {payload:#}"
+        );
+        assert_eq!(probes, 2);
+        assert!(
+            payload["by_producer"]["rust"]["errors"].is_null(),
+            "{payload:#}"
+        );
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        assert!(
+            payload["notes"]
+                .to_string()
+                .contains("last completed check"),
+            "{payload:#}"
+        );
+    }
+
+    #[test]
+    fn scoped_inspect_revalidates_restored_check_if_rust_input_changes_after_validation() {
+        let (payload, probes) = restore_during_rust_startup(true);
+        assert_eq!(probes, 3, "{payload:#}");
+        assert_eq!(payload["coverage"]["files"], 0, "{payload:#}");
+        assert!(
+            payload["by_producer"]["rust"]["errors"].is_null(),
+            "{payload:#}"
+        );
+        assert!(
+            !payload["notes"]
+                .to_string()
+                .contains("last completed check"),
+            "{payload:#}"
+        );
+    }
+
+    fn restore_during_rust_startup(edit_after_validation: bool) -> (serde_json::Value, usize) {
+        use crate::inspect::diagnostics_host::DiagnosticsHost;
+        use crate::inspect::test_support::DiagnosticsFixture;
+        use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
+        use crate::lsp::manager::{start_servers_for_file_unlocked, LspManager};
+        use std::time::Duration;
+
+        struct Host<'a> {
+            fixture: DiagnosticsFixture,
+            before_forward: &'a dyn Fn(&DiagnosticsFixture),
+        }
+
+        impl DiagnosticsHost for Host<'_> {
+            fn lsp_manager(&self) -> Arc<parking_lot::Mutex<LspManager>> {
+                self.fixture.lsp_manager()
+            }
+
+            fn forward_queued_watcher_changes(&self) {
+                (self.before_forward)(&self.fixture);
+            }
+        }
+
+        let (_temp, mut snapshot, file, [rust, _]) = saved_rust_fixture();
+        snapshot.config = Arc::new(Config::default());
+        let storage = tempfile::tempdir().unwrap();
+        let fixture = DiagnosticsFixture::default();
+        let binary = crate::fake_lsp_test_helper::fake_server_binary();
+        {
+            let mut lsp = fixture.lsp();
+            lsp.override_binary(ServerKind::Rust, binary.clone());
+            lsp.set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "disabled");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        }
+        start_servers_for_file_unlocked(|| fixture.lsp(), &file, &snapshot.config);
+        assert!(fixture.lsp().server_is_warming(&rust));
+
+        let (entered, probes) = crossbeam_channel::unbounded();
+        let (release, proceed) = crossbeam_channel::unbounded();
+        let check = CompletedRustCheck::restored_fixture(
+            &rust.root,
+            storage.path(),
+            Runtime {
+                binary,
+                args: Vec::new(),
+                env: Default::default(),
+                options: None,
+                launch_env: None,
+                validation_gate: Some((entered, proceed)),
+            },
+        );
+        fixture
+            .lsp()
+            .install_completed_rust_check_for_test(&rust, check);
+
+        // Let both initial validations finish: the one that skips waiting for
+        // Rust to settle, and the one that skips opening covered files.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        // Without an edit, hold any later probe past the reply deadline. With
+        // an edit, let the new fingerprint prove that the saved record is stale.
+        if edit_after_validation {
+            release.send(()).unwrap();
+        }
+        let saved = LspManager::saved_rust_checks_unlocked(
+            &fixture.lsp_manager(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert!(saved[&rust].covers(&file));
+        let forwards = std::cell::Cell::new(0);
+        let edited = std::cell::Cell::new(false);
+        let ctx = Host {
+            fixture,
+            before_forward: &|fixture| {
+                forwards.set(forwards.get() + 1);
+                // The second flush is after validation skipped the file sweep.
+                if edit_after_validation && forwards.get() == 2 {
+                    let text = "pub fn answer() -> u8 { missing }\n";
+                    std::fs::write(&file, text).unwrap();
+                    let mut lsp = fixture.lsp();
+                    let before = lsp.warming_rust_check_input_stamp(&rust).unwrap();
+                    lsp.notify_file_changed_if_running(&file, text, &snapshot.config)
+                        .unwrap();
+                    assert_ne!(lsp.warming_rust_check_input_stamp(&rust), Some(before));
+                    edited.set(true);
+                }
+            },
+        };
+        let super::JobOutcome::Fresh { payload } = super::run_diagnostics_category(
+            &ctx,
+            &snapshot,
+            &JobScope::for_project(&rust.root),
+            true,
+            None,
+            false,
+            &[],
+            &[],
+            std::slice::from_ref(&rust),
+            &[],
+            Some(Instant::now() + Duration::from_secs(10)),
+            Vec::new(),
+        ) else {
+            panic!("scoped diagnostics must return a payload")
+        };
+        drop(release);
+        assert_eq!(edited.get(), edit_after_validation);
+        (payload, probes.try_iter().count())
     }
 
     #[test]

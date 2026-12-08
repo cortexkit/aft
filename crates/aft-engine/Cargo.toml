@@ -1,6 +1,6 @@
 [package]
 name = "aft-engine"
-version = "0.69.0"
+version = "0.71.0"
 edition = "2021"
 description = "Analysis and execution engine for Agent Foundational Toolkit"
 license = "MIT"
@@ -8,6 +8,10 @@ repository = "https://github.com/cortexkit/aft"
 rust-version.workspace = true
 exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
 autotests = false
+
+[[test]]
+name = "lsp_install_acceptance"
+required-features = ["test-support"]
 
 [lints.rust]
 # The ignored navigation profile is enabled explicitly for manual measurements.
@@ -31,15 +35,16 @@ secret-test-fake = ["aft-base/secret-test-fake"]
 semantic-chunk-census = ["aft-index/semantic-chunk-census"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.69.0" }
-aft-db = { path = "../aft-db", version = "0.69.0" }
-aft-edit = { path = "../aft-edit", version = "0.69.0" }
-aft-github = { path = "../aft-github", version = "0.69.0" }
-aft-index = { path = "../aft-index", version = "0.69.0" }
-aft-inspect = { path = "../aft-inspect", version = "0.69.0" }
-aft-parse = { path = "../aft-parse", version = "0.69.0" }
-aft-shell = { path = "../aft-shell", version = "0.69.0" }
-aft-store = { path = "../aft-store", version = "0.69.0" }
+aft-base = { path = "../aft-base", version = "0.71.0" }
+aft-db = { path = "../aft-db", version = "0.71.0" }
+aft-edit = { path = "../aft-edit", version = "0.71.0" }
+aft-github = { path = "../aft-github", version = "0.71.0" }
+aft-index = { path = "../aft-index", version = "0.71.0" }
+aft-inspect = { path = "../aft-inspect", version = "0.71.0" }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.71.0" }
+aft-parse = { path = "../aft-parse", version = "0.71.0" }
+aft-shell = { path = "../aft-shell", version = "0.71.0" }
+aft-store = { path = "../aft-store", version = "0.71.0" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -110,10 +115,10 @@ oxc_span = "0.126"
 oxc_str = "0.126"
 rustc-hash = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.69.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.71.0" }
 # The placeholder grammar, key-location rules and audit record AFT's vault
 # seam speaks. AFT owns the crate; basal links it later.
-secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
+secret-rules = { path = "../secret-rules", version = "0.71.0", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
 http-body-util = "0.1"
@@ -136,7 +141,6 @@ cortexkit-paths = "0.1"
 glob = "0.3"
 which = "7"
 url = "2"
-unicode-normalization = "0.1"
 content_inspector = "0.2.4"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -145,6 +149,7 @@ rayon = "1"
 # Use rustls-platform-verifier for per-connection OS trust checks instead of
 # enumerating native roots while every reqwest client is built.
 reqwest.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The connector layer reqwest accepts is a tower layer; the URL fetcher wraps
 # connection setup with one to tell a stalled connect from a silent server.
 # Both crates are already in the tree through reqwest.
@@ -173,7 +178,7 @@ markup5ever_rcdom = "0.38"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-tool-provider = "=0.15.31"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
@@ -188,7 +193,7 @@ subc-protocol = "=0.39.3"
 subc-control = "=0.47.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"
-subc-config = "=0.1.17"
+subc-config = "=0.1.23"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
@@ -199,7 +204,7 @@ vte = "0.15"
 jsonc-parser = { version = "0.33", features = ["cst"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = { version = "=0.6.1", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "=0.6.1", features = ["background_threads_runtime_support", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = { version = "=0.6.1", features = ["stats"] }
 tikv-jemalloc-sys = "=0.6.1"
 
@@ -227,18 +232,19 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # ECMA-style look-around for validating JSON Schema patterns in tests.
 fancy-regex = "0.14"
-aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
-aft-edit = { path = "../aft-edit", version = "0.69.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.69.0", features = ["test-support"] }
-aft-index = { path = "../aft-index", version = "0.69.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.69.0", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.69.0", features = ["test-support"] }
-aft-shell = { path = "../aft-shell", version = "0.69.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.71.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.71.0", features = ["test-support"] }
+aft-edit = { path = "../aft-edit", version = "0.71.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.71.0", features = ["test-support"] }
+aft-index = { path = "../aft-index", version = "0.71.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.71.0", features = ["test-support"] }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.71.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.71.0", features = ["test-support"] }
+aft-shell = { path = "../aft-shell", version = "0.71.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.30"
-cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.35"
+cortexkit-role-tool-provider = { version = "=0.15.31", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 async-trait = "0.1"

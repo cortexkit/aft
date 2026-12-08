@@ -151,7 +151,20 @@ pub(crate) fn restore_local_launch(
     if hash.finalize().to_hex().as_str() != expected {
         return Err(SNAPSHOT_DIGEST_MISMATCH.into());
     }
-    let snapshot: SavedLocalLaunch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let (snapshot, wire_mode): (SavedLocalLaunch, _) = match serde_json::from_str(json) {
+        Ok(snapshot) => (snapshot, LauncherWireMode::Current),
+        Err(_) => {
+            // The compatibility decoder only translates the saved launcher's `relaxed`
+            // mode. The retained launcher still needs that spelling on its command line.
+            let snapshot = aft_base::config::persisted_sandbox::decode(
+                json,
+                &[&["policy", "Launcher", "profile", "mode"]],
+            )
+            .map_err(|e| e.to_string())?;
+            (snapshot, LauncherWireMode::LegacyRelaxed)
+        }
+    };
     let environment: ChildEnvironment = snapshot.environment.into_iter().collect();
     let plan = match snapshot.policy {
         SavedSpawnPolicy::Unsandboxed => SpawnPlan::Unsandboxed,
@@ -174,7 +187,7 @@ pub(crate) fn restore_local_launch(
                     "refusing Linux local fallback for {}: {reason}",
                     task.paths.task_id
                 );
-                SNAPSHOT_DIGEST_MISMATCH
+                format!("local fallback launcher validation failed: {reason}")
             })?;
             SpawnPlan::Launcher {
                 profile,
@@ -192,7 +205,7 @@ pub(crate) fn restore_local_launch(
             task_launcher: None,
         },
     };
-    let prepared = verify_payload(
+    let mut prepared = verify_payload(
         crate::bash_background::persistence::ResolvedTask {
             paths: task.paths.clone(),
             dirs: task.dirs.clone(),
@@ -206,6 +219,7 @@ pub(crate) fn restore_local_launch(
         Some(blake3::Hash::from_bytes(snapshot.payload_digest)),
         false,
     )?;
+    prepared.1 = wire_mode;
     let env = environment
         .into_iter()
         .map(|(k, v)| {
@@ -230,3 +244,7 @@ pub(crate) fn restore_local_launch(
 #[cfg(all(test, target_os = "linux"))]
 #[path = "local_launch_pin_tests.rs"]
 mod pin_tests;
+
+#[cfg(all(test, unix))]
+#[path = "local_launch_tests.rs"]
+mod tests;

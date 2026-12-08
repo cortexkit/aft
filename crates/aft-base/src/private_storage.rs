@@ -236,6 +236,8 @@ fn tighten_within(root: &Path, path: &Path) {
         let relative = path.strip_prefix(root).map_err(io::Error::other)?;
         // Open each component relative to its pinned parent. O_NOFOLLOW on just
         // the final path would still chmod a target through a symlinked ancestor.
+        #[cfg(any(test, feature = "test-support"))]
+        crate::pinned_dir::work_counts::record_private_directory_open();
         let mut directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -245,6 +247,8 @@ fn tighten_within(root: &Path, path: &Path) {
                 return Ok(());
             };
             let name = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
+            #[cfg(any(test, feature = "test-support"))]
+            crate::pinned_dir::work_counts::record_private_directory_open();
             let fd = unsafe {
                 libc::openat(
                     directory.as_raw_fd(),

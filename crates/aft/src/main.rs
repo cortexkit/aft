@@ -1,5 +1,6 @@
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
+mod doctor;
 mod standalone_input;
 
 #[cfg(test)]
@@ -9,12 +10,6 @@ mod backup_bookkeeping_dispatch_tests;
 /// names the operation behind a large allocation or a burst of many.
 #[global_allocator]
 static GLOBAL_ALLOCATOR: aft::alloc_trace::TracingAllocator = aft::alloc_trace::TracingAllocator;
-
-// jemalloc reads this before main; MALLOC_CONF can still override the default.
-// Do not set decay options: the measured Linux configuration uses their defaults.
-#[cfg(target_os = "linux")]
-#[no_mangle]
-pub static mut malloc_conf: *const std::ffi::c_char = b"background_thread:true\0".as_ptr().cast();
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "alloc_trace/linux_allocator_tests.rs"]
@@ -84,6 +79,24 @@ const PARSE_ERROR_LOG_BYTES: usize = 200;
 
 fn uses_subc_stderr(first_arg: Option<&str>, has_connection_file: bool) -> bool {
     has_connection_file && !matches!(first_arg, Some("profile" | "warmup"))
+}
+
+#[cfg(target_os = "linux")]
+fn enable_server_allocator_background_threads() {
+    // jemalloc already applies MALLOC_CONF at startup. Its read-only option
+    // cannot distinguish an explicit false from the default, so check for the
+    // override before changing the live setting. Leave the measured decay
+    // defaults alone.
+    if std::env::var_os("MALLOC_CONF").is_some_and(|conf| {
+        conf.as_encoded_bytes()
+            .split(|&byte| byte == b',')
+            .any(|option| option == b"background_thread:false")
+    }) {
+        return;
+    }
+    if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
+        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +287,33 @@ mod db_unit_test_fence {
     }
 }
 
-fn main() {
+/// Stack for the thread that runs AFT's entry point and the standalone request
+/// loop. The loop handles every tool call itself, including compiling and
+/// running downloaded WebAssembly grammars, which needs several MiB of stack
+/// for a large grammar. Linux and macOS give the process main thread 8 MiB, but
+/// Windows gives it only 1 MiB, so the same request ended the process there
+/// with a stack overflow. Executor workers use the same 8 MiB.
+const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> std::process::ExitCode {
+    // Run everything on a thread with an explicit stack size, so every platform
+    // gives a request the same stack instead of the operating system's
+    // main-thread default. The name stays "main" so panic messages and logs
+    // read the same as before.
+    let entry = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(ENTRY_THREAD_STACK_BYTES)
+        .spawn(run_entry)
+        .expect("spawn AFT entry thread");
+    match entry.join() {
+        Ok(code) => code,
+        // The panic hook already reported it on the entry thread; unwinding
+        // here keeps the exit status of a panicking `main`.
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
@@ -289,7 +328,7 @@ fn main() {
         }
         if invocation.version_requested() {
             println!("aft {}", env!("CARGO_PKG_VERSION"));
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
             let manifest = aft::subc::manifest::build_manifest();
@@ -297,11 +336,34 @@ fn main() {
                 "{}",
                 serde_json::to_string(&manifest).expect("serialize AFT manifest")
             );
-            return;
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.is_doctor() {
+            return doctor::run(&args[1..]);
         }
         Some(invocation)
     };
+    run(invocation);
+    std::process::ExitCode::SUCCESS
+}
 
+/// Runs the `aft cache <subcommand>` group without starting the application.
+///
+/// `Invocation::parse` already consumes `aft cache <subcommand>`, so each
+/// subcommand skips the three leading words (binary, `cache`, subcommand).
+/// Bare `aft cache` never reaches here (early exit prints its help first);
+/// it prints the group help again as a backstop.
+fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
+    match path {
+        "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        _ => {
+            cli::help::print_usage("cache");
+            0
+        }
+    }
+}
+
+fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
@@ -507,9 +569,9 @@ fn main() {
     }
 
     // Cache maintenance runs before logging and the application start.
-    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(cli::prune_legacy::run(args));
+    if invocation.path() == "cache" || invocation.path().starts_with("cache ") {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        std::process::exit(run_cache_command(invocation.path(), argv));
     }
 
     // Keep the lease outside every context and module-loop lifetime. It is
@@ -545,6 +607,13 @@ fn main() {
     // not an outer daemon's. The gh-shim entry point above runs first and
     // keeps its legitimate read of these markers.
     aft::agent_child_env::scrub_inherited_process_markers();
+
+    // Enable background purging at runtime rather than as an allocator build
+    // default: short-lived helpers do not need to start a purge thread.
+    #[cfg(target_os = "linux")]
+    if invocation.path().is_empty() || subc_connection_file.is_some() {
+        enable_server_allocator_background_threads();
+    }
 
     // Environment capture and scrubbing must precede worker creation, while
     // the named global pool must precede context construction and index work.
@@ -1743,9 +1812,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "edit_symbol" => aft::commands::edit_symbol::handle_edit_symbol(&req, ctx),
         "edit_match" => aft::commands::edit_match::handle_edit_match(&req, ctx),
         "batch" => aft::commands::batch::handle_batch(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
@@ -2085,9 +2151,6 @@ fn is_validating_mutation_command(command: &str) -> bool {
             | "edit_symbol"
             | "batch"
             | "apply_patch"
-            | "add_import"
-            | "remove_import"
-            | "organize_imports"
             | "inline_symbol"
             | "extract_function"
             | "move_symbol"
@@ -2098,10 +2161,7 @@ fn is_validating_mutation_command(command: &str) -> bool {
 /// commands above through `tool_call`.
 fn is_validating_mutation_tool(name: &str) -> bool {
     let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(
-        bare_name,
-        "write" | "edit" | "apply_patch" | "import" | "refactor"
-    )
+    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
 }
 
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
@@ -4022,7 +4082,7 @@ mod deferred_semantic_search_tests {
         let prefixed_tool = request(
             "t",
             "tool_call",
-            serde_json::json!({"name": "aft_import", "arguments": {}}),
+            serde_json::json!({"name": "aft_edit", "arguments": {}}),
         );
         let outline_tool = request(
             "t",
@@ -4988,7 +5048,11 @@ mod policy_environment_startup_tests {
         // A Windows checkout may convert line endings to CRLF, so search a
         // copy with LF endings.
         let source = include_str!("main.rs").replace("\r\n", "\n");
-        let (_, main) = source.split_once("\nfn main() {\n").unwrap();
+        // `main` answers help, version, manifest and doctor before handing the
+        // rest of startup to `run`, which builds config and runtime contexts.
+        let (_, main) = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {\n")
+            .unwrap();
         let (main, _) = main.split_once("\n}\n").unwrap();
         let registration = main
             .find("aft::commands::policy_environment::register();")
@@ -5007,5 +5071,37 @@ mod policy_environment_startup_tests {
                 "worker policy must be registered before {call}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_command_tests {
+    use super::run_cache_command;
+    use std::ffi::OsString;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cache_clean_old_help_skips_the_consumed_subcommand_word() {
+        // `aft cache clean-old --help` arrives as ["aft", "cache",
+        // "clean-old", "--help"]; clean_old only accepts ["--help"], so the
+        // dispatcher must drop the three leading words. Passing them through
+        // fails with "Unexpected argument: clean-old" (exit 2).
+        assert_eq!(
+            run_cache_command(
+                "cache clean-old",
+                argv(&["aft", "cache", "clean-old", "--help"])
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn bare_cache_prints_the_group_help() {
+        // Bare `aft cache` is answered by early exit before dispatch; the
+        // dispatcher keeps the same output as a backstop.
+        assert_eq!(run_cache_command("cache", argv(&["aft", "cache"])), 0);
     }
 }

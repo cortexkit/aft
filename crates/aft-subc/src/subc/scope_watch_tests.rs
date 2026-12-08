@@ -656,7 +656,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             control.clone(),
             executor.clone(),
             poll_interval(),
-            move || work_scopes(watched_executor.clone(), watched_runs.clone()),
+            erase_scope_source(move || work_scopes(watched_executor.clone(), watched_runs.clone())),
             Some(
                 crate::subc::speech_startup::Readiness::from_started_service_for_test(
                     service.clone(),

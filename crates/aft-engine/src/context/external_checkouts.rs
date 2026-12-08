@@ -1,42 +1,198 @@
 #![doc(hidden)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::data_layer::surfaces;
 use crate::memory::MemoryEstimate;
 use crate::parent_search::external::ExternalSearch;
 
-use super::AppContext;
+use super::{App, AppContext};
+
+/// A snapshot of route-held index readers and their status associations.
+/// The loop owns the holds; merely looking one up cannot keep it bound.
+#[derive(Default)]
+pub struct ProjectFolderReaders {
+    readers: HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>,
+    agents: HashMap<PathBuf, BTreeSet<String>>,
+}
+
+impl ProjectFolderReaders {
+    #[doc(hidden)]
+    pub fn record(
+        &mut self,
+        origin: &Path,
+        session: &str,
+        root: &Path,
+        reader: &Arc<AppContext>,
+        agent: Option<&str>,
+    ) {
+        self.readers
+            .entry((origin.to_path_buf(), session.to_owned()))
+            .or_default()
+            .push((root.to_path_buf(), Arc::downgrade(reader)));
+        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
+            self.agents
+                .entry(root.to_path_buf())
+                .or_default()
+                .insert(agent.to_owned());
+        }
+    }
+}
+
+impl App {
+    #[doc(hidden)]
+    pub fn publish_project_folder_readers(&self, readers: ProjectFolderReaders) {
+        *self.project_folder_readers.write() = readers;
+    }
+}
+
+impl AppContext {
+    /// Check a discovered index member without asking for access to a path
+    /// the request did not name.
+    #[doc(hidden)]
+    pub fn validate_index_member(
+        &self,
+        request: &str,
+        session: &str,
+        path: &Path,
+        tool: super::WorkerSearchTool,
+    ) -> Result<PathBuf, crate::protocol::Response> {
+        // A plugin can allocate an approval ticket during validation. Other
+        // routes only return a refusal to their dispatcher, so the caller
+        // can honor an existing allow-once grant without issuing a new ask.
+        let allow_approval = !matches!(
+            crate::access_policy::current_ask_route(),
+            crate::access_policy::AskRoute::Plugin { .. }
+        );
+        self.validate_read_path_with_approval(
+            request,
+            session,
+            path,
+            super::ReadPathPurpose::IndexMember(tool),
+            allow_approval,
+        )
+    }
+
+    /// Find a held checkout for an explicit, already admitted path. Callers
+    /// keep enforcing the origin context's path policy, never the reader's.
+    #[doc(hidden)]
+    pub fn held_project_folder(&self, session: &str, path: &Path) -> Option<(PathBuf, Arc<Self>)> {
+        let origin = crate::path_identity::normalize_path(&self.canonical_cache_root_opt()?);
+        let key = (origin, session.to_owned());
+        if !self
+            .app
+            .project_folder_readers
+            .read()
+            .readers
+            .contains_key(&key)
+        {
+            return None;
+        }
+        let path =
+            crate::path_identity::normalize_path(&crate::bounded_io::canonicalize(path).ok()?);
+        if path.starts_with(&key.0) {
+            return None;
+        }
+        self.app
+            .project_folder_readers
+            .read()
+            .readers
+            .get(&key)?
+            .iter()
+            .filter(|(root, _)| {
+                path.starts_with(root) && !root.starts_with(&key.0) && !key.0.starts_with(root)
+            })
+            .min_by_key(|(root, _)| root.components().count())
+            .and_then(|(root, reader)| Some((root.clone(), reader.upgrade()?)))
+            .filter(|(_, reader)| reader.holds_project_folder_index())
+    }
+
+    /// The actor's existing checkout. Unlike `data_checkout`, this cannot
+    /// open a checkout if the last hold went away while the caller resolved
+    /// its path, or if the actor has not published an index yet.
+    #[doc(hidden)]
+    pub fn project_folder_checkout(&self) -> Option<Arc<DataCheckout>> {
+        if !self.holds_project_folder_index() || self.watcher_gap_pending() {
+            return None;
+        }
+        self.data_checkout.lock().clone()
+    }
+
+    fn holds_project_folder_index(&self) -> bool {
+        self.project_folder_index_held
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn project_folder_agent_ids(&self) -> Vec<String> {
+        if !self.holds_project_folder_index() {
+            return Vec::new();
+        }
+        self.canonical_cache_root_opt()
+            .and_then(|root| {
+                let root = crate::path_identity::normalize_path(&root);
+                self.app
+                    .project_folder_readers
+                    .read()
+                    .agents
+                    .get(&root)
+                    .map(|ids| ids.iter().cloned().collect())
+            })
+            .unwrap_or_default()
+    }
+}
 
 const EXTERNAL_CHECKOUT_CAP: usize = 8;
 
-/// Recently used published external checkouts, from least to most recent.
+#[derive(Default)]
+pub(super) struct ExternalSearchCache {
+    pub(super) checkouts: Mutex<ExternalCheckouts>,
+    generation: AtomicU64,
+}
+
+/// Recently used published and held external checkouts, least recent first.
 /// The cached handles also go away when the owning context releases idle artifacts.
 #[derive(Default)]
-pub(super) struct ExternalCheckouts(VecDeque<(PathBuf, Arc<ExternalSearch>)>);
+pub(super) struct ExternalCheckouts {
+    entries: VecDeque<ExternalEntry>,
+    generation: u64,
+}
+
+type ExternalEntry = (PathBuf, bool, Arc<ExternalSearch>);
 
 impl ExternalCheckouts {
-    fn touch(&mut self, root: &Path) -> Option<Arc<ExternalSearch>> {
-        let index = self.0.iter().position(|(key, _)| key == root)?;
-        let entry = self.0.remove(index).expect("located external checkout");
-        let search = Arc::clone(&entry.1);
-        self.0.push_back(entry);
+    fn advance(&mut self, generation: u64) -> VecDeque<ExternalEntry> {
+        if self.generation == generation {
+            return VecDeque::new();
+        }
+        self.generation = generation;
+        std::mem::take(&mut self.entries)
+    }
+
+    fn touch(&mut self, root: &Path, held: bool) -> Option<Arc<ExternalSearch>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(key, watched, _)| key == root && *watched == held)?;
+        let entry = self
+            .entries
+            .remove(index)
+            .expect("located external checkout");
+        let search = Arc::clone(&entry.2);
+        self.entries.push_back(entry);
         Some(search)
     }
 
-    fn insert(
-        &mut self,
-        root: PathBuf,
-        search: Arc<ExternalSearch>,
-    ) -> Option<(PathBuf, Arc<ExternalSearch>)> {
-        let evicted = if self.0.len() == EXTERNAL_CHECKOUT_CAP {
-            self.0.pop_front()
+    fn insert(&mut self, entry: ExternalEntry) -> Option<ExternalEntry> {
+        let evicted = if self.entries.len() == EXTERNAL_CHECKOUT_CAP {
+            self.entries.pop_front()
         } else {
             None
         };
-        self.0.push_back((root, search));
+        self.entries.push_back(entry);
         evicted
     }
 }
@@ -50,15 +206,57 @@ impl AppContext {
         root: &Path,
         bind: impl FnOnce() -> Option<ExternalSearch>,
     ) -> Option<Arc<ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.touch(root) {
-            return Some(search);
-        }
-        let search = Arc::new(bind()?);
-        let evicted = external.insert(root.to_path_buf(), Arc::clone(&search));
+        self.cached_external_search(root, false, |_| true, bind)
+    }
+
+    pub(crate) fn cached_external_search(
+        &self,
+        root: &Path,
+        held: bool,
+        matches: impl Fn(&ExternalSearch) -> bool,
+        bind: impl FnOnce() -> Option<ExternalSearch>,
+    ) -> Option<Arc<ExternalSearch>> {
+        let mut external = self.data_external.checkouts.lock();
+        let generation = self.data_external.generation.load(Ordering::Acquire);
+        let obsolete = external.advance(generation);
+        let cached = external.touch(root, held);
+        let stale = if cached.as_ref().is_some_and(|search| !matches(search)) {
+            external.entries.pop_back()
+        } else {
+            None
+        };
         drop(external);
-        drop(evicted);
-        Some(search)
+        drop(obsolete);
+        if stale.is_none() && cached.is_some() {
+            return cached;
+        }
+        drop((stale, cached));
+
+        let search = Arc::new(bind()?);
+        let mut external = self.data_external.checkouts.lock();
+        let current = self.data_external.generation.load(Ordering::Acquire);
+        let obsolete = external.advance(current);
+        let mut winner = None;
+        let mut evicted = None;
+        if current == generation {
+            if let Some(cached) = external.touch(root, held) {
+                winner = Some(cached);
+            } else {
+                evicted = external.insert((root.to_path_buf(), held, Arc::clone(&search)));
+            }
+        }
+        drop(external);
+        drop((obsolete, evicted));
+        // A raced bind may have used a different checkout or configuration.
+        Some(winner.filter(|cached| matches(cached)).unwrap_or(search))
+    }
+
+    #[doc(hidden)]
+    pub fn mark_external_searches_for_eviction(&self) {
+        // Hold release runs on the frame loop; let a query drop obsolete checkouts.
+        self.data_external
+            .generation
+            .fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn with_external_checkout_memory(
@@ -66,7 +264,7 @@ impl AppContext {
         data_layer: Option<MemoryEstimate>,
         reuse_dirty: bool,
     ) -> Option<MemoryEstimate> {
-        let Some(cache) = self.data_external.try_lock() else {
+        let Some(cache) = self.data_external.checkouts.try_lock() else {
             let mut estimate = data_layer
                 .unwrap_or_else(MemoryEstimate::busy)
                 .gap("external_checkout_cache_busy");
@@ -75,13 +273,13 @@ impl AppContext {
             }
             return Some(estimate);
         };
-        if cache.0.is_empty() {
+        if cache.entries.is_empty() {
             return data_layer;
         }
         let handles: Vec<_> = cache
-            .0
+            .entries
             .iter()
-            .map(|(root, search)| (root.as_os_str().len(), Arc::clone(search)))
+            .map(|(root, _, search)| (root.as_os_str().len(), Arc::clone(search)))
             .collect();
         drop(cache);
 
@@ -180,23 +378,20 @@ pub type MemberIdentities = HashMap<Vec<u8>, (u64, bool)>;
 /// Static members' verdicts by path, valid for one read policy.
 pub type StaticDecisions = HashMap<Vec<u8>, bool>;
 
-/// One checkout's admission state, kept across requests: member identities
-/// (independent of policy), static verdicts for the last policy, and the
-/// last view's summary. A new view re-examines only the members whose record
-/// changed, and a member's static verdict is reused while its path and the
-/// policy are the same. The session's own checkout keeps one in the context;
-/// each side copy keeps its own.
+/// One checkout's admission state, kept across requests. Each recent policy
+/// retains the member identities behind its static verdicts, so changes seen
+/// under one policy do not accidentally validate another policy's verdicts.
+/// The session checkout, each held checkout and each side copy have their own.
 #[derive(Default)]
 pub struct ReadCountCache {
-    identities: Mutex<MemberIdentities>,
-    decisions: Mutex<Option<(PolicyKey, Arc<StaticDecisions>)>>,
-    views: Mutex<Option<(ReadCountKey, Arc<ViewAdmission>)>>,
+    slots: Mutex<VecDeque<PolicySlot>>,
 }
 
-#[derive(PartialEq, Eq)]
-struct ReadCountKey {
-    view: String,
+struct PolicySlot {
     policy: PolicyKey,
+    identities: MemberIdentities,
+    statics: Arc<StaticDecisions>,
+    view: Option<(String, Arc<ViewAdmission>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -247,29 +442,32 @@ impl ReadCountCache {
             missing_plugin_route: ctx.missing_plugin_route(),
             results: crate::bash_background::task_storage_dir(ctx),
         };
-        let key = ReadCountKey { view, policy };
-        let mut views = self.views.lock();
-        if let Some((cached, admission)) = &*views {
-            if *cached == key {
-                return Arc::clone(admission);
+        const POLICY_SLOTS: usize = 4;
+        let mut slots = self.slots.lock();
+        let mut slot = if let Some(index) = slots.iter().position(|slot| slot.policy == policy) {
+            slots.remove(index).expect("located policy slot")
+        } else {
+            if slots.len() == POLICY_SLOTS {
+                slots.pop_front();
             }
-        }
-        // Release the previous summary's hold on the verdicts, so they are
-        // updated in place rather than copied.
-        views.take();
-        let mut identities = self.identities.lock();
-        let mut decisions = self.decisions.lock();
-        if decisions
-            .as_ref()
-            .is_none_or(|(policy, _)| *policy != key.policy)
-        {
-            *decisions = Some((key.policy.clone(), Arc::default()));
-        }
-        let (_, statics) = decisions.as_mut().expect("set above");
-        let mut admission = compute(&mut identities, Arc::make_mut(statics));
-        admission.statics = Arc::clone(statics);
-        let admission = Arc::new(admission);
-        *views = Some((key, Arc::clone(&admission)));
+            PolicySlot {
+                policy,
+                identities: MemberIdentities::new(),
+                statics: Arc::default(),
+                view: None,
+            }
+        };
+        let admission = match slot.view.take() {
+            Some((cached, admission)) if cached == view => admission,
+            _ => {
+                // Drop the previous summary before updating its verdicts.
+                let mut admission = compute(&mut slot.identities, Arc::make_mut(&mut slot.statics));
+                admission.statics = Arc::clone(&slot.statics);
+                Arc::new(admission)
+            }
+        };
+        slot.view = Some((view, Arc::clone(&admission)));
+        slots.push_back(slot);
         admission
     }
 }
@@ -290,19 +488,28 @@ impl AppContext {
         policy: &crate::access_policy::AccessPolicy,
         identity: &Path,
     ) -> Option<bool> {
-        use crate::access_policy::AccessDecision;
+        match self.path_only_read_decision(req_id, policy, identity)? {
+            crate::access_policy::AccessDecision::Allow => Some(true),
+            crate::access_policy::AccessDecision::Deny(_) => Some(false),
+            crate::access_policy::AccessDecision::Ask => None,
+        }
+    }
+
+    pub(crate) fn path_only_read_decision(
+        &self,
+        req_id: &str,
+        policy: &crate::access_policy::AccessPolicy,
+        identity: &Path,
+    ) -> Option<crate::access_policy::AccessDecision> {
+        use crate::access_policy::{AccessDecision, AccessDenial};
         if self.output_files.result_path_for_policy(self, identity) {
-            return Some(false);
+            return Some(AccessDecision::Deny(AccessDenial::Floor));
         }
         let in_roots = policy.roots.iter().any(|root| identity.starts_with(root));
         if !in_roots && (self.missing_plugin_route() || super::confinement::for_request(req_id)) {
             return None;
         }
-        match policy.decide_read_by_path(identity)? {
-            AccessDecision::Allow => Some(true),
-            AccessDecision::Deny(_) => Some(false),
-            AccessDecision::Ask => None,
-        }
+        policy.decide_read_by_path(identity)
     }
 }
 

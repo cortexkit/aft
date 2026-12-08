@@ -73,6 +73,29 @@ pub fn inspect_reasking_tier1_deadline(
     }
 }
 
+/// Ask inspect until its metrics count every file's symbols. A cold metrics
+/// pass on a loaded runner can stop early and report the metrics as
+/// incomplete; fixtures that compare a cold answer with a warm one need the
+/// cold answer complete first. `ask` is the fixture's own inspect call, so it
+/// keeps whatever prerequisites that fixture seeds. The loop is bounded so a
+/// real stall still returns the incomplete answer for the caller to assert on.
+#[allow(dead_code)]
+pub fn inspect_until_metrics_complete(
+    mut ask: impl FnMut() -> serde_json::Value,
+) -> serde_json::Value {
+    use std::time::{Duration, Instant};
+    let liveness_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let value = ask();
+        if value["summary"]["metrics"]["symbols_complete"] == true
+            || Instant::now() >= liveness_deadline
+        {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// For fixtures starting a language server, re-ask inspect once on an explicit
 /// request-budget exhaustion reason, Rust's cold, unauthoritative producer gap,
 /// or a TypeScript server that timed out on its sync request.
@@ -132,13 +155,27 @@ pub fn inspect_retrying_cold_deadline(
 /// producer and the panic includes the last report.
 #[allow(dead_code)] // Shared with watcher_integration, which has no inspect tests.
 pub fn poll_inspect_until(
+    inspect: impl FnMut() -> serde_json::Value,
+    expectation: &str,
+    ready: impl FnMut(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    poll_inspect_for(
+        inspect,
+        expectation,
+        std::time::Duration::from_secs(180),
+        ready,
+    )
+}
+
+pub fn poll_inspect_for(
     mut inspect: impl FnMut() -> serde_json::Value,
     expectation: &str,
+    timeout: std::time::Duration,
     mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     use std::time::{Duration, Instant};
 
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + timeout;
     let mut response = inspect();
     loop {
         if ready(&response) {

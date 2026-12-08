@@ -2464,6 +2464,7 @@ pub(super) fn submit_deferred_bash(
         )
         .with_reply_clock(reply_budget),
     );
+    metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files
         != crate::config::BashChangedFiles::Off
         && (server_completion
@@ -2664,10 +2665,9 @@ pub(super) fn submit_deferred_bash(
                         if !program_call || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        translated.args.insert(
-                            "permissions_granted".to_string(),
-                            Value::Array(grants.into_iter().map(Value::String).collect()),
-                        );
+                        let head = !program_call && matches!(bind_trust, BindTrust::FirstParty);
+                        let grants = program_approval::rerun_grants(grants, &translated.args, head);
+                        translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
                     }
                     // `worker_session` comes from the plugin-set field of the subc
                     // call body, never from the agent's arguments: an agent must not be able to claim it is a
@@ -6744,7 +6744,7 @@ mod grant_path_tests {
             .lock()
             .unwrap()
             .insert(dir.path().into(), daemon.connection().clone());
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")
@@ -7249,7 +7249,7 @@ mod grant_path_tests {
         )
         .await;
         let (dir, root) = super::super::test_support::test_root("runon-capture");
-        assert!(std::process::Command::new("git")
+        assert!(crate::git_test_support::git_command()
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .env_remove("GIT_DIR")

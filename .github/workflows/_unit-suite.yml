@@ -53,6 +53,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_INCREMENTAL: "0"
   # Preserve the compiler cache daemon and its statistics between build steps.
   SCCACHE_IDLE_TIMEOUT: "0"
   # Other refs and the soak can still read main's shared compiler cache.
@@ -85,7 +86,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -157,7 +157,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -210,7 +209,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -369,7 +367,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -545,7 +542,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -837,7 +833,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: "false"
     steps:
       - uses: actions/checkout@v5
@@ -870,7 +865,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: thin
     steps:
       - uses: actions/checkout@v5
@@ -909,7 +903,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -964,7 +957,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1059,7 +1051,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
       # Non-incremental Cargo builds default to 16 codegen units. Split the
       # large library harness more finely without changing dependency profiles,
       # debug assertions, unwind behavior, or the backtrace probe's line tables.
@@ -1175,7 +1166,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
       LIBTEST_CARGO_CONFIG: profile.test.package.agent-file-tools.codegen-units=256
     steps:
       - uses: actions/checkout@v5
@@ -1232,7 +1222,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1527,7 +1516,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -1623,7 +1611,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1721,7 +1708,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1900,7 +1886,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2007,7 +1992,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2120,7 +2104,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       max-parallel: 9
@@ -2222,13 +2205,14 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 20 }}
+    # On x64 the gate itself takes about 18 minutes, and a main run then saves
+    # the Rust cache in a post step, which ran past a 20-minute limit.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 25 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2409,7 +2393,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2502,14 +2485,15 @@ jobs:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A change low in the crate stack misses the compiler cache, and the arm64
+    # runner then spends about 16 minutes building aft before the tests start.
+    timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 

@@ -921,7 +921,6 @@ describe("loadAftConfig", () => {
       "aft_callgraph",
       "aft_conflicts",
       "aft_delete",
-      "aft_import",
       "aft_inspect",
       "aft_move",
       "aft_outline",
@@ -949,7 +948,7 @@ describe("loadAftConfig", () => {
     });
 
     expect((JSON.parse(result.stdout) as { disabled_tools: string[] }).disabled_tools).toHaveLength(
-      23,
+      22,
     );
   });
 

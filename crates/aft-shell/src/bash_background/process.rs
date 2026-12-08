@@ -10,15 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The Unix payload wrapper runs the user's command in the same shell that
-/// owns the pipeline. Bash exposes per-segment statuses as `PIPESTATUS`, while
-/// zsh exposes them as `pipestatus`; plain POSIX sh has neither and therefore
-/// receives the original command without a capture suffix. The status stream
-/// is published in the task's already-writable io directory only after the
-/// pipeline finishes. Temporarily closing an inherited capture descriptor is
-/// insufficient: some shells pass their saved redirection copy to pipeline
-/// children. Exit/failure markers belong only to the outer wrapper. Windows
-/// shells have no portable per-segment status equivalent.
 #[cfg(unix)]
 // POSIX command exits cannot produce this signed marker. Windows uses the full
 // 32-bit exit range, so neither this gate nor its marker interpretation is used there.
@@ -53,6 +44,113 @@ macro_rules! shell_oom_priority {
 #[cfg(target_os = "linux")]
 pub(crate) use shell_oom_priority;
 
+// The wrapper's checks on its own descriptors (type, size, identity) must ask
+// about the open descriptor, not the /dev/fd/N path. On macOS that path is one
+// vnode per descriptor number, shared by every process, and stat() on it races
+// the same stat() in any other process: it can fail with EBADF or report a mix
+// of both processes' file types. Wrappers running side by side check the same
+// descriptor numbers, so a check could fail and the run would go uncaptured.
+// BSD stat(1) with no file operand describes its standard input through
+// fstat(), so the macOS checks redirect the descriptor there. It is named by
+// absolute path because a GNU stat earlier in PATH reads `-f` differently.
+// Linux resolves /dev/fd/N through the caller's own /proc entry, which no other
+// process changes, so it keeps the shell's own tests.
+
+/// Outer-shell function: true when descriptor $2 is a regular file and is the
+/// same file path $1 names, and $1 is not a symlink.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_regular_file_at_fn {
+    () => {
+        r#"fd_is_regular_file_at() {
+  [ ! -L "$1" ] || return
+  fd_identity=$(/usr/bin/stat -f '%HT %d %i' 2>/dev/null <&"$2") &&
+    path_identity=$(/usr/bin/stat -f '%d %i' -- "$1" 2>/dev/null) || return
+  [ "$fd_identity" = "Regular File $path_identity" ]
+}
+"#
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_regular_file_at_fn {
+    () => {
+        r#"# Where /dev/fd/N reports another device, -ef fails and the inode
+# numbers are compared instead.
+fd_is_regular_file_at() {
+  [ ! -L "$1" ] && [ -f "/dev/fd/$2" ] || return
+  [ "$1" -ef "/dev/fd/$2" ] && return
+  fd_inode=$(ls -diL -- "/dev/fd/$2" 2>/dev/null) &&
+    path_inode=$(ls -di -- "$1" 2>/dev/null) || return
+  fd_inode=${fd_inode#"${fd_inode%%[0-9]*}"}
+  path_inode=${path_inode#"${path_inode%%[0-9]*}"}
+  fd_inode=${fd_inode%%[!0-9]*}
+  [ -n "$fd_inode" ] && [ "$fd_inode" = "${path_inode%%[!0-9]*}" ]
+}
+"#
+    };
+}
+
+/// Payload-shell test, true when descriptor `$fd` has any content. The text
+/// sits inside single quotes, so it holds none. If the descriptor cannot be
+/// examined, the macOS form counts it as having content, which keeps any
+/// startup EXIT trap rather than replacing it.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_nonempty {
+    ($fd:literal) => {
+        concat!(
+            r#"builtin test "$(exec /usr/bin/stat -f %z 2>/dev/null <&"#,
+            $fd,
+            r#")" != 0"#
+        )
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_nonempty {
+    ($fd:literal) => {
+        concat!("builtin test -s /dev/fd/", $fd)
+    };
+}
+
+/// Payload-shell test, true when descriptor `$fd` is an empty regular file.
+/// `$fd` may close the surrounding single quotes to splice in a number.
+#[cfg(target_os = "macos")]
+macro_rules! fd_is_empty_regular_file {
+    ($fd:literal) => {
+        concat!(
+            r#"builtin test "$(exec /usr/bin/stat -f %HT:%z 2>/dev/null <&"#,
+            $fd,
+            r#")" = "Regular File:0""#
+        )
+    };
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+macro_rules! fd_is_empty_regular_file {
+    ($fd:literal) => {
+        concat!(
+            "builtin test -f /dev/fd/",
+            $fd,
+            " && builtin test ! -s /dev/fd/",
+            $fd
+        )
+    };
+}
+
+/// Bash and zsh keep per-segment pipeline statuses only in the shell that ran
+/// the pipeline, which is also the shell running the user's command. So the
+/// command runs as that shell's own `-c` script, byte for byte, after a
+/// one-line prefix that sets an EXIT trap to report the statuses unless a
+/// startup trap needs to be preserved. Nothing is added after the command:
+/// appended text could be absorbed by a trailing backslash or pipe or an
+/// unterminated heredoc and become part of the command.
+///
+/// The payload shell never sees an artifact path, only a descriptor to an
+/// unlinked staging file. The command can rewrite variables or helpers, and
+/// it can make its shell report well-formed but false statuses (the only
+/// effect is a wrong note about a segment), but it cannot choose where the
+/// report is written. The outer POSIX shell keeps every path, validates what
+/// came back and publishes it. Capture is enabled only when the launch plan
+/// does not restrict filesystem writes beyond the user's own permissions.
+/// Plain POSIX sh has no per-segment status array and runs the original
+/// command unchanged.
 #[cfg(unix)]
 pub(crate) const PAYLOAD_WRAPPER: &[u8] = concat!(
     r#"#!/bin/sh
@@ -70,36 +168,120 @@ pipeline_shell=$5
   fi
   exec </dev/null
 fi
-case "$pipeline_status_path:$pipeline_shell" in
-  ?*:bash)
-    "$shell" -c "__aft_pipeline_status=\$1
-shift
-$command
-__aft_code=\$? __aft_ps=(\"\${PIPESTATUS[@]}\")
-__aft_status_tmp=\"\${__aft_pipeline_status}.tmp.\$\$\"
-(umask 077; set -C; printf '%s\\n' \"\${__aft_ps[@]}\" > \"\$__aft_status_tmp\") 2>/dev/null &&
-  mv -f -- \"\$__aft_status_tmp\" \"\$__aft_pipeline_status\" 2>/dev/null ||
-  rm -f -- \"\$__aft_status_tmp\" 2>/dev/null
-exit \"\$__aft_code\"" "$shell" "$pipeline_status_path" 3>&- 4>&-
+pipeline_path_is_safe() {
+  [ -d "$pipeline_dir" ] && [ ! -L "$pipeline_dir" ] &&
+    [ ! -L "$pipeline_status_path" ] &&
+    { [ ! -e "$pipeline_status_path" ] || [ -f "$pipeline_status_path" ]; }
+}
+# Staging files are opened once with <>, which neither truncates nor waits on
+# a FIFO, and checked through the open descriptor before it is used, so a file
+# swapped in before the open is refused and one swapped in after it is never
+# written.
+"#,
+    fd_is_regular_file_at_fn!(),
+    r#"publish_pipeline_status() {
+  pipeline_path_is_safe || return
+  # Read bytes so command substitution cannot silently strip untrusted NULs.
+  # One extra byte lets us detect an oversized snapshot without reading it all.
+  octets=$(od -An -v -tu1 -N 4097 <&6) || return
+  bytes=0
+  text= line=
+  for octet in $octets; do
+    bytes=$((bytes + 1))
+    [ "$bytes" -le 4096 ] || return
+    case "$octet" in
+      10)
+        [ -n "$line" ] || return
+        text="$text$line
+"
+        line=
+        ;;
+      4[89]|5[0-7]) line=$line$((octet - 48)) ;;
+      *) return ;;
+    esac
+  done
+  [ -n "$text" ] && [ -z "$line" ] || return
+  publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
+  if { fd_is_regular_file_at "$publish_tmp" 7 && printf '%s' "$text" >&7; } 7<>"$publish_tmp" &&
+    pipeline_path_is_safe; then
+    mv -f -- "$publish_tmp" "$pipeline_status_path" && return
+  fi
+  rm -f -- "$publish_tmp"
+}
+run_captured_pipeline() {
+  # The payload shell runs the user's command, which can rewrite any variable
+  # or define functions named like our helpers, so it gets descriptor 5 on an
+  # already-unlinked staging file and never a path. Its prefix moves that
+  # descriptor to a high number a command is unlikely to use (19 in bash; in
+  # zsh, which cannot name descriptors above 9, the first free one from 10)
+  # and has the EXIT trap write the statuses there. A shell cannot mark the
+  # descriptor close-on-exec, so the command's children inherit it; it is a
+  # regular file, so it cannot hold a wait open the way a pipe would. Junk
+  # written to it fails validation below. A command that sets or clears its
+  # own EXIT trap, or execs another program, simply publishes nothing.
+  # In bash 3.2, a command that reopens descriptor 19 without closing it first
+  # can still write to the capture file instead of its own file.
+  rm -f -- "$capture_path" || return
+  ran_payload=yes
+  "$shell" -c "$capture_prefix$command" "$shell" 3>&- 4>&- 6<&-
+  code=$?
+  publish_pipeline_status 5>&- 2>/dev/null
+}
+# The trap first saves the status array, since every later command resets it.
+# It writes only while the descriptor is still an empty regular file, so a
+# command that reused the number for its own non-empty file or a pipe gets
+# nothing added, and `|| builtin :` keeps a failed write from tripping set -e.
+# A shell's exit status is not changed by its EXIT trap.
+# List traps in the payload shell itself: a subshell can lose them. The listing
+# goes to descriptor 5, not the command's stdout; the publisher rejects it
+# because it is not a list of numeric statuses.
+case "$pipeline_shell" in
+  bash)
+    # A forked segment can inherit the trap on expansion errors, but only the
+    # main shell has the whole pipeline's statuses. Bash 3.2 has no BASHPID,
+    # so ask a child shell for its parent PID instead.
+    capture_prefix='if ! builtin trap -p EXIT 2>/dev/null >&5 || "#,
+    fd_is_nonempty!("5"),
+    r#"; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'exec 19>&5 5>&-; builtin trap '\''builtin set -- "${PIPESTATUS[@]}"; builtin test "${BASHPID-$(exec /bin/sh -c "echo \$PPID")}" = "$$" && "#,
+    fd_is_empty_regular_file!("19"),
+    r#" && builtin printf "%s\n" "$@" 2>/dev/null >&19 || builtin :'\'' EXIT; fi; '
     ;;
-  ?*:zsh)
-    "$shell" -c "__aft_pipeline_status=\$1
-shift
-$command
-__aft_code=\$? __aft_ps=(\"\${pipestatus[@]}\")
-__aft_status_tmp=\"\${__aft_pipeline_status}.tmp.\$\$\"
-(umask 077; set -C; printf '%s\\n' \"\${__aft_ps[@]}\" > \"\$__aft_status_tmp\") 2>/dev/null &&
-  mv -f -- \"\$__aft_status_tmp\" \"\$__aft_pipeline_status\" 2>/dev/null ||
-  rm -f -- \"\$__aft_status_tmp\" 2>/dev/null
-exit \"\$__aft_code\"" "$shell" "$pipeline_status_path" 3>&- 4>&-
+  zsh)
+    # Unlike bash, zsh can only list all traps, so skip capture if it lists any
+    # rather than risk replacing an EXIT trap (including a TRAPEXIT function).
+    # Parse the descriptor allocation in zsh mode even if .zshenv disables
+    # brace syntax. The command still runs with the startup options intact.
+    capture_prefix='if ! builtin trap 2>/dev/null >&5 || "#,
+    fd_is_nonempty!("5"),
+    r#"; then exec 5>&-; else '
+    capture_prefix=$capture_prefix'builtin emulate zsh -c '\''exec {__aft_status_fd}>&5 5>&-'\''; builtin trap '\''builtin set -- "${pipestatus[@]}"; "#,
+    fd_is_empty_regular_file!(r"'\''$__aft_status_fd'\''"),
+    r#" && builtin printf "%s\n" "$@" 2>/dev/null >&'\''$__aft_status_fd'\'' || builtin :'\'' EXIT; builtin unset __aft_status_fd; fi; '
     ;;
-  *)
-    # POSIX sh has no per-segment pipeline status array; preserve the original
-    # invocation instead of changing its semantics with a best-effort guess.
-    "$shell" -c "$command" 3>&- 4>&-
-    ;;
+  *) capture_prefix= ;;
 esac
-code=$?
+ran_payload=no
+if [ -n "$capture_prefix" ] && [ -n "$pipeline_status_path" ]; then
+  pipeline_dir=${pipeline_status_path%/*}
+  if pipeline_path_is_safe &&
+    capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null); then
+    # Descriptor 5 is the payload's write end; 6 is a separate open with its
+    # own offset, so the validator reads from the start.
+    {
+      fd_is_regular_file_at "$capture_path" 5 &&
+        fd_is_regular_file_at "$capture_path" 6 &&
+        run_captured_pipeline
+    } 5<>"$capture_path" 6<>"$capture_path"
+    if [ "$ran_payload" = no ]; then
+      rm -f -- "$capture_path"
+    fi
+  fi
+fi
+if [ "$ran_payload" = no ]; then
+  "$shell" -c "$command" 3>&- 4>&-
+  code=$?
+fi
 printf "%s" "$code" >&"$exit_fd"
 exit "$code"
 "#
@@ -151,6 +333,10 @@ pub(crate) fn observe_oom_priority_failure(marker: &Path) {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "payload_wrapper_tests.rs"]
+mod payload_wrapper_tests;
 
 #[cfg(test)]
 mod tests {
@@ -283,46 +469,66 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    #[test]
-    fn payload_wrapper_captures_bash_and_zsh_pipeline_statuses() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
-        use std::process::Command;
-
+    fn pipeline_shells() -> Vec<(&'static str, &'static str)> {
         let mut shells = vec![("/bin/bash", "bash")];
         if Path::new("/bin/zsh").is_file() {
             shells.push(("/bin/zsh", "zsh"));
         }
+        shells
+    }
 
-        for (shell, kind) in shells {
-            let temp = tempfile::tempdir().expect("create wrapper test directory");
-            let exit_path = temp.path().join("exit");
-            let status_path = temp.path().join("pipeline ' status");
-            let exit_file = std::fs::File::create(&exit_path).expect("create exit marker");
-            let status_file = std::fs::File::create(&status_path).expect("create status file");
-            let original_status_inode = status_file.metadata().unwrap().ino();
-            let failure_file = std::fs::File::create(temp.path().join("failure")).unwrap();
-            let mut command = Command::new("/bin/sh");
-            command.args([
+    #[cfg(unix)]
+    fn run_pipeline_payload(
+        shell: &str,
+        kind: &str,
+        payload: &str,
+        status_path: &Path,
+        workdir: &Path,
+    ) -> std::process::Output {
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+
+        let exit_file = std::fs::File::create(workdir.join("exit")).unwrap();
+        let failure_file = std::fs::File::create(workdir.join("failure")).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
                 "-c",
                 std::str::from_utf8(PAYLOAD_WRAPPER).expect("wrapper is UTF-8"),
                 "aft-payload-wrapper",
                 shell,
-                "false | true",
+                payload,
                 "3",
-                status_path.to_str().unwrap(),
-                kind,
-            ]);
-            crate::sandbox_spawn::apply_marker_fd_allowlist(
-                &mut command,
-                exit_file.as_raw_fd(),
-                failure_file.as_raw_fd(),
-            )
-            .unwrap();
-            let result = command.status().expect("run payload wrapper");
-            drop(exit_file);
-            drop(status_file);
-            assert!(result.success(), "wrapper failed for {kind}");
+            ])
+            .arg(status_path)
+            .arg(kind)
+            .current_dir(workdir);
+        crate::sandbox_spawn::apply_marker_fd_allowlist(
+            &mut command,
+            exit_file.as_raw_fd(),
+            failure_file.as_raw_fd(),
+        )
+        .unwrap();
+        command.output().expect("run payload wrapper")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_wrapper_captures_bash_and_zsh_pipeline_statuses() {
+        use std::os::unix::fs::MetadataExt;
+
+        for (shell, kind) in pipeline_shells() {
+            let temp = tempfile::tempdir().expect("create wrapper test directory");
+            let exit_path = temp.path().join("exit");
+            let status_path = temp.path().join("pipeline ' status");
+            let status_file = std::fs::File::create(&status_path).expect("create status file");
+            let original_status_inode = status_file.metadata().unwrap().ino();
+            let result =
+                run_pipeline_payload(shell, kind, "false | true", &status_path, temp.path());
+            assert!(
+                result.status.success(),
+                "wrapper failed for {kind}: {result:?}"
+            );
             assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "1\n0\n");
             assert_ne!(
                 std::fs::metadata(&status_path).unwrap().ino(),
@@ -330,6 +536,138 @@ mod tests {
                 "status must be published through an atomic rename"
             );
             assert_eq!(std::fs::read_to_string(&exit_path).unwrap(), "0");
+        }
+    }
+
+    #[cfg(unix)]
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_ignores_shell_state() {
+        // The command shares the shell that captures pipeline statuses, so any
+        // variable or helper it can reach must not choose where the status is
+        // written. The victim file must stay untouched and no stray files appear.
+        for (shell, kind) in pipeline_shells() {
+            let temp = tempfile::tempdir().unwrap();
+            let victim = temp.path().join("victim");
+            let v = victim.to_str().unwrap();
+            let setups = [
+                format!("__aft_pipeline_status='{v}'"),
+                format!("export __aft_pipeline_status='{v}'"),
+                format!("readonly __aft_pipeline_status='{v}'"),
+                format!("typeset -g __aft_pipeline_status='{v}'"),
+                format!("eval \"__aft_pipeline_status='{v}'\""),
+                "__aft_pipeline_status=''".to_string(),
+                "unset __aft_pipeline_status".to_string(),
+                format!("__aft_status_tmp='{v}'"),
+                format!("readonly __aft_status_tmp='{v}'"),
+                "readonly __aft_status_tmp=''".to_string(),
+                "unset __aft_status_tmp".to_string(),
+                "readonly __aft_code=0 __aft_ps=''".to_string(),
+                "mv() { return 1; }; rm() { return 1; }; printf() { return 1; }".to_string(),
+            ];
+            for setup in setups {
+                let status = temp.path().join("pipeline");
+                std::fs::write(&status, b"").unwrap();
+                std::fs::write(&victim, b"keep").unwrap();
+                let payload = format!("{setup}\nfalse | true");
+                let result = run_pipeline_payload(shell, kind, &payload, &status, temp.path());
+                assert!(result.status.success(), "{kind}: {setup}: {result:?}");
+                assert_eq!(
+                    std::fs::read_to_string(&status).unwrap(),
+                    "1\n0\n",
+                    "{kind}: {setup}"
+                );
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "{kind}: {setup}");
+                assert_eq!(
+                    dir_entries(temp.path()),
+                    ["exit", "failure", "pipeline", "victim"],
+                    "{kind}: {setup}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_rejects_malformed_or_missing_snapshot() {
+        // The command runs in the shell that reports its statuses, so it can
+        // corrupt or skip that report (here by shadowing the `builtin` helper,
+        // or by replacing the shell). Nothing is published then and the exit
+        // status stays authoritative. It could equally report well-formed but
+        // false statuses, which would be published; what it cannot choose is
+        // where the report is written.
+        for (shell, kind) in pipeline_shells() {
+            for (payload, code) in [
+                ("builtin() { command printf 'evil\\n'; }\nfalse | true", 0),
+                ("false | true\nexec /bin/sh -c 'exit 3'", 3),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let status = temp.path().join("pipeline");
+                std::fs::write(&status, b"").unwrap();
+                let result = run_pipeline_payload(shell, kind, payload, &status, temp.path());
+                assert_eq!(
+                    result.status.code(),
+                    Some(code),
+                    "{kind}: {payload}: {result:?}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join("exit")).unwrap(),
+                    code.to_string()
+                );
+                assert!(
+                    std::fs::read(&status).unwrap().is_empty(),
+                    "{kind}: {payload}"
+                );
+                assert_eq!(
+                    dir_entries(temp.path()),
+                    ["exit", "failure", "pipeline"],
+                    "{kind}: {payload}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_status_refuses_symlinked_status_paths() {
+        for (shell, kind) in pipeline_shells() {
+            // A status file that is a symlink is never written through or replaced.
+            let temp = tempfile::tempdir().unwrap();
+            let victim = temp.path().join("victim");
+            std::fs::write(&victim, b"keep").unwrap();
+            let status = temp.path().join("pipeline");
+            std::os::unix::fs::symlink(&victim, &status).unwrap();
+            let result = run_pipeline_payload(shell, kind, "false | true", &status, temp.path());
+            assert!(result.status.success(), "{kind}: {result:?}");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "{kind}");
+            assert!(std::fs::symlink_metadata(&status)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // Nor is anything staged in a status directory reached through a symlink.
+            let real_dir = temp.path().join("real");
+            std::fs::create_dir(&real_dir).unwrap();
+            let linked_dir = temp.path().join("linked");
+            std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
+            let result = run_pipeline_payload(
+                shell,
+                kind,
+                "false | true",
+                &linked_dir.join("pipeline"),
+                temp.path(),
+            );
+            assert!(result.status.success(), "{kind}: {result:?}");
+            assert!(dir_entries(&real_dir).is_empty(), "{kind}");
         }
     }
 
@@ -390,6 +728,17 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::process::Command;
 
+        // A pipeline-capturing shell keeps its status descriptor open while
+        // the command runs: the statuses are written by an EXIT trap after the
+        // command, and a shell cannot mark a descriptor close-on-exec, so the
+        // command's children inherit it. The rule against stray descriptors
+        // exists so a leaked pipe cannot hold a wait open; this one is a
+        // handle to an unlinked regular file in the task's folder, which
+        // cannot do that. Junk written to it fails the wrapper's validation,
+        // and a command could write well-formed false statuses through it,
+        // but it cannot choose where the wrapper publishes them. So in every
+        // pipeline shell exactly one such regular-file descriptor is required,
+        // never a pipe, and none at all without capture.
         let mut shells = vec![("/bin/sh", ""), ("/bin/bash", "bash")];
         if Path::new("/bin/zsh").is_file() {
             shells.push(("/bin/zsh", "zsh"));
@@ -408,7 +757,7 @@ mod tests {
                 let probe = temp.path().join("probe");
                 // A redirection probe would create Bash's own saved stderr fd
                 // and falsely report it as an inherited control descriptor.
-                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nprintf clean\n".as_bytes()).unwrap();
+                crate::executable_cache::write_executable(&probe, "#!/bin/bash\nif [ ! -c /dev/fd/0 ] || IFS= read -r input; then\n  echo 'command stdin was not restored to /dev/null' >&2\n  exit 44\nfi\nif [ ! -e /dev/fd/1 ] || [ ! -e /dev/fd/2 ]; then\n  echo 'descriptor lookup cannot see open stdio' >&2\n  exit 43\nfi\nstatus_fd=\nfor fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n  if [ -e \"/dev/fd/$fd\" ]; then\n    if [ -n \"$AFT_PROBE_EXPECT_STATUS_FD\" ] && [ -z \"$status_fd\" ] && [ -f \"/dev/fd/$fd\" ] && [ ! -p \"/dev/fd/$fd\" ] && [ ! -S \"/dev/fd/$fd\" ]; then\n      status_fd=$fd\n      continue\n    fi\n    echo \"leaked control fd $fd\" >&2\n    exit 42\n  fi\ndone\nif [ -n \"$AFT_PROBE_EXPECT_STATUS_FD\" ] && [ -z \"$status_fd\" ]; then\n  echo 'pipeline status descriptor not found' >&2\n  exit 45\nfi\nprintf clean\n".as_bytes()).unwrap();
                 let payload = if pipeline {
                     format!("'{}' | cat", probe.display())
                 } else {
@@ -430,6 +779,11 @@ mod tests {
                     kind,
                     "wait-for-identity",
                 ]);
+                if pipeline {
+                    command.env("AFT_PROBE_EXPECT_STATUS_FD", "1");
+                } else {
+                    command.env_remove("AFT_PROBE_EXPECT_STATUS_FD");
+                }
                 crate::sandbox_spawn::apply_marker_fd_allowlist(
                     &mut command,
                     exit.as_raw_fd(),
@@ -517,7 +871,37 @@ mod tests {
                     "{shell}: {payload}"
                 );
                 assert_eq!(captured.stdout, reference.stdout, "{shell}: {payload}");
-                assert!(status_path.is_file(), "{shell}: capture was not published");
+                // zsh runs a pipeline's last stage in the main shell, so the
+                // last case's EXIT trap replaces the one the wrapper sets to
+                // record statuses. The command's trap wins (its output is
+                // compared above) and nothing is published; bash runs that
+                // stage in a subshell and still publishes.
+                let command_replaces_status_trap = kind == "zsh" && payload.contains("trap");
+                if status_path.is_file() == command_replaces_status_trap {
+                    // Passes on developer Macs and the macOS build server but
+                    // failed once on a GitHub-hosted macOS runner, so name what
+                    // the payload shell sees there.
+                    let probe = Command::new(shell)
+                        .args([
+                            "-c",
+                            "builtin trap -p EXIT; echo \"trap_rc=$? pid=$$ child_ppid=$(exec /bin/sh -c 'echo $PPID')\"",
+                        ])
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap();
+                    let env_names: Vec<String> = std::env::vars_os()
+                        .filter_map(|(name, _)| name.into_string().ok())
+                        .filter(|name| name.contains("BASH") || name.contains("ENV"))
+                        .collect();
+                    panic!(
+                        "{shell}: {payload}: published={} expected={}; wrapper stderr={:?}; probe stdout={:?} stderr={:?}; env names={env_names:?}",
+                        status_path.is_file(),
+                        !command_replaces_status_trap,
+                        String::from_utf8_lossy(&captured.stderr),
+                        String::from_utf8_lossy(&probe.stdout),
+                        String::from_utf8_lossy(&probe.stderr),
+                    );
+                }
                 assert_eq!(
                     std::fs::read_to_string(exit_path).unwrap(),
                     reference.status.code().unwrap().to_string()

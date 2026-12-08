@@ -154,20 +154,20 @@ fn validate_user(value: &Value) -> Result<ConfigTier, String> {
             return Err("/shell/env_provider".into());
         }
     }
-    if value.pointer("/semantic/backend").and_then(Value::as_str) == Some("synapse")
-        && value
-            .pointer("/semantic/model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("/semantic/model".into());
-    }
     Ok(tier)
+}
+
+fn resolve_daemon_user_tier(tier: &ConfigTier) -> crate::config_resolve::ResolveResult {
+    crate::config_resolve::resolve_config_for_mode(
+        std::slice::from_ref(tier),
+        None,
+        crate::config_resolve::ConfigMode::Subc(None),
+    )
 }
 
 fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
     let tier = validate_user(&view.effective).map_err(|_| "invalid_settings_view")?;
-    let resolved = crate::config_resolve::resolve_config(std::slice::from_ref(&tier));
+    let resolved = resolve_daemon_user_tier(&tier);
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
         return Err("invalid_settings_view");
     }
@@ -275,9 +275,10 @@ impl Session {
         }
         let user = self.user.clone();
         let candidate = next.clone();
+        let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
             let (tier, config) = resolve_user(&candidate)?;
-            let old = crate::config_resolve::resolve_config(&[user.snapshot()]).config;
+            let old = resolve_daemon_user_tier(&user.snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
                 .into_iter()
@@ -287,6 +288,7 @@ impl Session {
             }
             aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
             crate::memory::profile::publish(config.memory);
+            overrides.configure(&config);
             user.replace(tier);
             Ok(())
         })

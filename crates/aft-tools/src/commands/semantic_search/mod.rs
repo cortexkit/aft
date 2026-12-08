@@ -23,7 +23,10 @@ pub use crate::search_state::memo;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
+mod query_embedding;
 pub use crate::search_b2::plan_table;
+use query_embedding::embed_query_for_dimension;
+pub use query_embedding::with_precomputed_query_vector;
 pub mod planner;
 pub mod provenance;
 mod recall_audit;
@@ -535,40 +538,6 @@ pub(crate) fn search_cancellation_requested() -> bool {
 /// verification (its durable flag that only a full `aft index` run clears)
 /// or files changed since the snapshot the checkout holds; the answer is then
 /// partial.
-fn external_data_layer_search(
-    req: &RawRequest,
-    ctx: &AppContext,
-    root: &Path,
-    external: &crate::commands::data_search::ExternalSearch,
-) -> Response {
-    let (mut response, drift) = external.search(req, ctx);
-    if !response.success {
-        return response;
-    }
-    let mut metadata = if ctx.daemonless_query_mode() {
-        standing_snapshot_metadata(root, Some(&ctx.storage_dir()))
-    } else {
-        ExternalBorrowMetadata::default()
-    };
-    metadata.record_drift(drift, false);
-    let stale = metadata.stale_cli_snapshot();
-    if let Some(body) = response.data.as_object_mut() {
-        body.insert(
-            "external_root".into(),
-            serde_json::json!(root.display().to_string()),
-        );
-        if stale {
-            let warnings = body
-                .entry("warnings")
-                .or_insert_with(|| serde_json::json!([]));
-            if let Some(warnings) = warnings.as_array_mut() {
-                warnings.push(serde_json::json!(STALE_CLI_SNAPSHOT_WARNING));
-            }
-        }
-    }
-    stale_cli_snapshot_partial_response(response, stale)
-}
-
 fn cancelled_search_response(req: &RawRequest) -> Response {
     cancelled_search_response_from_id(&req.id)
 }
@@ -2288,6 +2257,7 @@ fn handle_external_bounded_lexical_fallback(
             None,
             params.include_tests,
             Instant::now() + external_exact::SWEEP_BUDGET,
+            |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
             return cancelled_search_response(req);
@@ -8041,7 +8011,7 @@ fn embed_query_for_data(
 ) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
-    embed_query_for_dimension(query, ctx, dimension)
+    embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
 }
 
 /// The semantic lane's candidates from the data layer's meaning plane, and
@@ -8080,7 +8050,7 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
     crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
-    let index_dimension = {
+    let (index_dimension, pin) = {
         let semantic_index =
             try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
                 .ok_or_else(|| {
@@ -8089,152 +8059,14 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
                         INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
                     )
                 })?;
-        semantic_index.as_ref().and_then(|index| {
-            crate::commands::data_search::MeaningIndex::Snapshot(index).dimension()
+        semantic_index.as_ref().map_or((None, None), |index| {
+            (
+                crate::commands::data_search::MeaningIndex::Snapshot(index).dimension(),
+                index.fingerprint().and_then(|fp| fp.synapse_default_pin()),
+            )
         })
     };
-    embed_query_for_dimension(query, ctx, index_dimension)
-}
-
-thread_local! {
-    /// A query vector the caller already computed for one query text; see
-    /// [`with_precomputed_query_vector`].
-    static PRECOMPUTED_QUERY_VECTOR: std::cell::RefCell<Option<(String, Vec<f32>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Restores the previous precomputed query vector when dropped, so a panic in
-/// the search cannot leave a stale vector on the thread.
-struct PrecomputedQueryVectorGuard(Option<(String, Vec<f32>)>);
-
-impl Drop for PrecomputedQueryVectorGuard {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-/// Runs `run` with `vector` standing in for the embedding of `query` on this
-/// thread: a search of exactly that query text uses the vector instead of
-/// asking the context's model. Everything after the embedding is unchanged, so
-/// when the vector comes from the same model and query text, the answer is
-/// byte-identical to the normal path. A multi-repository parent folder uses
-/// this to embed a query once and search its child repositories in parallel
-/// without a model per child.
-pub fn with_precomputed_query_vector<R>(
-    query: &str,
-    vector: Vec<f32>,
-    run: impl FnOnce() -> R,
-) -> R {
-    let previous =
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| slot.borrow_mut().replace((query.to_owned(), vector)));
-    let _restore = PrecomputedQueryVectorGuard(previous);
-    run()
-}
-
-fn precomputed_query_vector(query: &str) -> Option<Vec<f32>> {
-    PRECOMPUTED_QUERY_VECTOR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|(text, _)| text == query)
-            .map(|(_, vector)| vector.clone())
-    })
-}
-
-fn embed_query_for_dimension(
-    query: &str,
-    ctx: &AppContext,
-    index_dimension: Option<usize>,
-) -> Result<Vec<f32>, String> {
-    if let Some(query_vector) = precomputed_query_vector(query) {
-        check_query_dimension(&query_vector, index_dimension)?;
-        return Ok(query_vector);
-    }
-    let semantic_config = ctx.config().semantic.clone();
-    let query_budget = QueryBudget::from_config(&semantic_config);
-    let mut model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-        ctx.semantic_embedding_model().lock()
-    });
-    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-    crate::semantic_index::observe_query_embedding_phase("model_mutex_first_acquired");
-
-    if model_ref.is_none() {
-        drop(model_ref);
-
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_start");
-        // Building the query model (loading it, or reaching the backend) is
-        // part of the first query's embedding wait.
-        let constructed_model = waits::timed(waits::SearchWait::Embed, || {
-            EmbeddingModel::from_config_for_query(&semantic_config)
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_end");
-        let constructed_model = constructed_model?;
-
-        model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_mutex_second_acquired");
-        if model_ref.is_none() {
-            *model_ref = Some(constructed_model);
-        } else {
-            drop(model_ref);
-            {
-                let _discarded_model = constructed_model;
-            }
-            model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-                ctx.semantic_embedding_model().lock()
-            });
-            #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-            crate::semantic_index::observe_query_embedding_phase("model_mutex_reacquired");
-        }
-    }
-
-    let model = model_ref
-        .as_mut()
-        .ok_or_else(|| "embedding model was not initialized".to_string())?;
-    // Cached queries should not wait behind another query's backend round trip.
-    let mut query_model = model.share_for_query();
-    drop(model_ref);
-    let known_dimension = query_model.known_dimension();
-    // Preserve the backend's timeout marker for `classify_embed_query_error`.
-    let query_vector = waits::timed(waits::SearchWait::Embed, || {
-        query_model.embed_query_cached(query, query_budget)
-    })
-    .map_err(|error| format!("failed to embed query: {error}"))?;
-    check_query_dimension(&query_vector, index_dimension)
-        .inspect_err(|_| query_model.discard_rejected_query(query, &query_vector))?;
-    // Update the installed model after accepting the backend's dimension.
-    if query_model.known_dimension() != known_dimension {
-        if let Some(model) = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        })
-        .as_mut()
-        {
-            model.adopt_query_dimension(&query_model);
-        }
-    }
-
-    Ok(query_vector)
-}
-
-fn check_query_dimension(
-    query_vector: &[f32],
-    index_dimension: Option<usize>,
-) -> Result<(), String> {
-    if let Some(index_dimension) = index_dimension {
-        if index_dimension != query_vector.len() {
-            return Err(format!(
-                "semantic embedding dimension mismatch: query backend returned {}, index expects {}. Rebuild the semantic index for the active backend/model.",
-                query_vector.len(),
-                index_dimension
-            ));
-        }
-    }
-
-    Ok(())
+    embed_query_for_dimension(query, ctx, index_dimension, pin.as_ref())
 }
 
 /// Classified query-embedding failure: the user-facing `detail` line that names
@@ -10793,14 +10625,22 @@ mod tests {
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        let (exited, exit) = std::sync::mpsc::channel();
+        EXITED.set(Some(exited));
         let started = Instant::now();
         let _budget = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(80),
         )));
         let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
         assert_eq!(response.data["code"], "search_lanes_unavailable");
-        assert!(started.elapsed() >= Duration::from_millis(80));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let (reason, exited_at) = exit.try_recv().expect("first-text wait exited");
+        assert_eq!(reason, FirstTextWaitExit::Timeout);
+        let waited = exited_at.duration_since(started);
+        assert!(waited >= Duration::from_millis(80), "{waited:?}");
+        // The wait's own limit is 8 s, so a timeout well before it can only
+        // come from the 80 ms request budget. A slow runner may add a lot to
+        // 80 ms, so this bound stays far from both.
+        assert!(waited < Duration::from_secs(4), "{waited:?}");
     }
 
     #[tokio::test]
@@ -11738,6 +11578,40 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_synapse_meaning_search_returns_keyword_results_promptly() {
+        use aft_engine::test_bridge::search_misc::rerank::synapse;
+        let (_daemon, path, server) = synapse::fake_daemon(Vec::new(), false);
+        let mut semantic = synapse::config(path);
+        semantic.model.clear();
+        semantic.timeout_ms = 25_000;
+        semantic.query_timeout_ms = 30_000;
+        let (_project, _storage, ctx, _model_free) = served_over_fake_synapse(semantic);
+        let started = Instant::now();
+        let response = response_value(handle_semantic_search(
+            &semantic_request("where remix panel mounted option switching handled", 5),
+            &ctx,
+        ));
+        let elapsed = started.elapsed();
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["lexical_only_fallback"], true, "{response}");
+        assert!(
+            !response["results"].as_array().unwrap().is_empty(),
+            "{response}"
+        );
+        let text = response["text"].as_str().unwrap();
+        assert!(
+            text.contains("Semantic search unavailable; returning lexical-only fallback results."),
+            "{text}"
+        );
+        assert!(text.contains("not registered"), "{text}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "search waited for Synapse: {elapsed:?}"
+        );
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
     fn lane_paused_query_returns_lexical_results_with_approved_gap() {
         use aft_engine::test_bridge::search_misc::semantic::pause_test_support::*;
         aft_engine::test_bridge::search_misc::semantic::with_lane_pause_clock(START, |clock| {
@@ -11833,7 +11707,7 @@ mod tests {
             ),
         );
 
-        let query = || embed_query_for_dimension("same query", &ctx, Some(2));
+        let query = || embed_query_for_dimension("same query", &ctx, Some(2), None);
         assert!(query().unwrap_err().contains("returned 3, index expects 2"));
         assert_eq!(query().unwrap(), vec![1.0; 2]);
         assert_eq!(query().unwrap(), vec![1.0; 2]);
@@ -12878,11 +12752,38 @@ mod tests {
     /// than calling the runtime missing.
     #[test]
     fn waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting() {
+        const CHILD: &str = "AFT_TEST_ONNX_DOWNLOAD_DISCLOSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An explicit runtime path bypasses the download check. A storage
+            // override points it at a different directory, even if another test
+            // clears the override after the checkout binds. Run this fixture alone
+            // with neither override instead of changing the parent process's env.
+            let name = concat!(
+                module_path!(),
+                "::waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting"
+            );
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                    .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("ORT_DYLIB_PATH")
+                    .env_remove("AFT_STORAGE_DIR")
+                    .output()
+                    .expect("run ONNX download fixture in a separate process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "ONNX download fixture exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let project = tempfile::tempdir().expect("create project dir");
         let storage = tempfile::tempdir().expect("create storage dir");
         let (root, ctx) = data_layer_context(project.path(), storage.path());
-        // The plugin's installer holds this lock, with its pid, while it
-        // downloads.
+        // The plugin holds this lock with its own PID until the download ends.
         let lock = storage
             .path()
             .join("onnxruntime")
@@ -12892,10 +12793,15 @@ mod tests {
         let _failing =
             aft_engine::test_bridge::display_data::data_layer::meaning::fail_model_loads_for_test(
                 &root,
-                "ONNX Runtime not found. dlopen('libonnxruntime.so') failed: no such file.",
+                "ONNX Runtime not found. Simulated model load failure.",
             );
         wait_for_data_semantic(&ctx, |data| {
-            matches!(data.status(), SemanticIndexStatus::Building { stage, .. }
+            let status = data.status();
+            assert!(
+                !matches!(status, SemanticIndexStatus::Failed(_)),
+                "the meaning plane failed instead of waiting: {status:?}"
+            );
+            matches!(status, SemanticIndexStatus::Building { stage, .. }
                 if stage == crate::semantic_index::WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE)
         });
 

@@ -1,5 +1,7 @@
 //! Read-only diagnoses from evidence the serving process already keeps.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -301,9 +303,47 @@ fn unknown(check: &str, reason: &str, now: u64) -> Finding {
     )
 }
 
+fn root_scan_deadline(unexamined: usize, now: u64) -> Finding {
+    Finding {
+        severity: Severity::Warn,
+        count: unexamined as u64,
+        ..unknown("root_health", "root_scan_deadline", now)
+    }
+}
+
 fn root_key(root: &Value) -> String {
     let label = root["project_root"].as_str().unwrap_or("unidentified-root");
     format!("{:x}", Sha256::digest(label.as_bytes()))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct RootScanClock {
+    elapsed: Duration,
+    budget: Option<Duration>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOT_SCAN_CLOCK_FOR_TEST: std::cell::Cell<Option<RootScanClock>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_root_scan_clock_for_test<T>(
+    elapsed: Duration,
+    budget: Option<Duration>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct RestoreClock(Option<RootScanClock>);
+    impl Drop for RestoreClock {
+        fn drop(&mut self) {
+            ROOT_SCAN_CLOCK_FOR_TEST.set(self.0);
+        }
+    }
+
+    let _restore =
+        RestoreClock(ROOT_SCAN_CLOCK_FOR_TEST.replace(Some(RootScanClock { elapsed, budget })));
+    run()
 }
 
 pub(super) fn from_health(
@@ -313,14 +353,25 @@ pub(super) fn from_health(
     now: u64,
     index_plane_outages: &[super::health::index_planes::IndexPlaneOutage],
 ) -> Vec<Finding> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    let started_at = Instant::now();
+    let budget = Duration::from_millis(20);
+    #[cfg(test)]
+    let clock = ROOT_SCAN_CLOCK_FOR_TEST.get();
+    #[cfg(test)]
+    let budget = clock.and_then(|clock| clock.budget).unwrap_or(budget);
+    let deadline = started_at + budget;
     from_health_with_budget(
         metrics,
         age_ms,
         stale_reason,
         now,
         index_plane_outages,
-        || std::time::Instant::now() >= deadline,
+        || {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = clock.map_or(now, |clock| started_at + clock.elapsed);
+            now >= deadline
+        },
     )
 }
 
@@ -373,16 +424,14 @@ fn from_health_with_budget(
         None => findings.push(unknown("semantic_backend", "backend_state_unmeasured", now)),
     }
     if let Some(roots) = metrics["roots"].as_array() {
-        'roots: for root in roots {
-            let key = root_key(root);
+        'roots: for (index, root) in roots.iter().enumerate() {
+            // Count the current root too if its evidence scan was interrupted.
+            let unexamined = roots.len() - index;
             if exhausted() {
-                findings.push(unknown(
-                    "root_health",
-                    &format!("{key}/root_scan_deadline"),
-                    now,
-                ));
-                continue;
+                findings.push(root_scan_deadline(unexamined, now));
+                break;
             }
+            let key = root_key(root);
             if let Some(reserves) = root["view_disk_full"].as_object() {
                 for (plane, reserve) in reserves {
                     if let Some(message) = reserve["message"].as_str() {
@@ -427,12 +476,8 @@ fn from_health_with_budget(
             } else if let Some(domains) = root["suspended_domains"].as_array() {
                 for domain in domains {
                     if exhausted() {
-                        findings.push(unknown(
-                            "root_health",
-                            &format!("{key}/domain_scan_deadline"),
-                            now,
-                        ));
-                        continue 'roots;
+                        findings.push(root_scan_deadline(unexamined, now));
+                        break 'roots;
                     }
                     let domain_name = domain["domain"].as_str().unwrap_or("unknown");
                     // Hash labels rather than returning roots, custom server names or error text.
@@ -462,12 +507,8 @@ fn from_health_with_budget(
             if let Some(failures) = evidence["lsp_start_failures"].as_object() {
                 for (server, count) in failures {
                     if exhausted() {
-                        findings.push(unknown(
-                            "root_health",
-                            &format!("{key}/server_scan_deadline"),
-                            now,
-                        ));
-                        continue 'roots;
+                        findings.push(root_scan_deadline(unexamined, now));
+                        break 'roots;
                     }
                     if let Some(count) = count.as_u64().filter(|n| *n > 0) {
                         let server_key = format!("{key}/{:x}", Sha256::digest(server.as_bytes()));
@@ -786,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_findings_root_deadline_names_every_unexamined_root() {
+    fn diagnostics_findings_root_deadline_keeps_failures_from_examined_roots() {
         let mut metrics = healthy_metrics();
         let root = metrics["roots"][0].clone();
         metrics["roots"] = json!((0..200)
@@ -796,40 +837,36 @@ mod tests {
                 root
             })
             .collect::<Vec<_>>());
+        metrics["roots"][0]["diagnostics_evidence"]["database_open_failed"] = json!(true);
         let mut calls = 0;
         let findings = from_health_with_budget(&metrics, Some(0), None, 1_000_000, &[], || {
             calls += 1;
             calls > 1
         });
-        assert_eq!(findings.len(), 199);
-        for (finding, root) in findings
-            .iter()
-            .zip(metrics["roots"].as_array().unwrap().iter().skip(1))
-        {
-            assert_eq!(finding.check, "root_health");
-            assert_eq!(finding.severity, Severity::Error);
-            assert_eq!(
-                finding.samples[0]["reason"],
-                format!("{}/root_scan_deadline", root_key(root))
-            );
-        }
+        assert_eq!(calls, 2);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].check, "database_open");
+        assert_eq!(findings[0].key, root_key(&metrics["roots"][0]));
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[1].key, "unavailable/root_scan_deadline");
+        assert_eq!(findings[1].severity, Severity::Warn);
+        assert_eq!(findings[1].count, 199);
+        assert_eq!(
+            findings[1].summary,
+            "AFT could not determine this check from its recorded evidence."
+        );
         assert!(!serde_json::to_string(&findings)
             .unwrap()
             .contains("/private/"));
     }
 
     #[test]
-    fn diagnostics_findings_nested_deadlines_keep_remaining_roots() {
-        for (field, entries, reason) in [
-            (
-                "suspended_domains",
-                json!([{"domain": "custom"}]),
-                "domain_scan_deadline",
-            ),
+    fn diagnostics_findings_nested_deadlines_count_the_interrupted_root() {
+        for (field, entries) in [
+            ("suspended_domains", json!([{"domain": "custom"}])),
             (
                 "diagnostics_evidence",
                 json!({"database_open_failed": false, "lsp_start_failures": {"custom": 1}}),
-                "server_scan_deadline",
             ),
         ] {
             let mut metrics = healthy_metrics();
@@ -841,13 +878,11 @@ mod tests {
                 calls += 1;
                 calls > 1
             });
-            assert_eq!(findings.len(), 2);
-            assert_eq!(findings[0].check, "root_health");
-            assert!(findings[0].samples[0]["reason"]
-                .as_str()
-                .unwrap()
-                .ends_with(reason));
-            assert_eq!(findings[1].check, "root_health");
+            assert_eq!(calls, 2);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].key, "unavailable/root_scan_deadline");
+            assert_eq!(findings[0].severity, Severity::Warn);
+            assert_eq!(findings[0].count, 2);
         }
     }
 

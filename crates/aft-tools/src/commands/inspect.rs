@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use crate::alert_state::{AcceptedDiagnosticSnapshot, AcceptedObservationBatch};
+use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
@@ -315,226 +315,15 @@ fn wait_inspect_test_delay(
     }
 }
 
-struct DeferredInspectRootPermit {
-    root: PathBuf,
-}
-
-impl DeferredInspectRootPermit {
-    fn acquire(root: PathBuf, deadline: InspectRequestDeadline) -> Option<Self> {
-        let (roots, changed) = &*DEFERRED_INSPECT_ROOTS;
-        let mut active = roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while active.contains(&root) {
-            if inspect_cancellation_requested() || !deadline.has_work_budget() {
-                return None;
-            }
-            let wait = Duration::from_millis(50)
-                .min(deadline.work_at().saturating_duration_since(Instant::now()));
-            let (next, _) = changed
-                .wait_timeout(active, wait)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active = next;
-        }
-        if inspect_cancellation_requested() || !deadline.has_work_budget() {
-            return None;
-        }
-        active.insert(root.clone());
-        Some(Self { root })
-    }
-}
-
-impl Drop for DeferredInspectRootPermit {
-    fn drop(&mut self) {
-        let (roots, changed) = &*DEFERRED_INSPECT_ROOTS;
-        let mut active = roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.remove(&self.root);
-        changed.notify_one();
-    }
-}
-
-/// The stats and manifest hashes of a root's sources, its inventory, and the
-/// index-store checkout the inventory came from, if any: the final listing
-/// reads the same checkout, so both listings come from the same source.
-struct InspectRootStatSnapshot(
-    Vec<(PathBuf, u64, SystemTime)>,
-    Arc<crate::inspect::inventory::InspectInventory>,
-    Vec<(PathBuf, blake3::Hash)>,
-    Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-);
-
-impl std::fmt::Debug for InspectRootStatSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("InspectRootStatSnapshot")
-            .field(&self.0)
-            .field(&self.1)
-            .field(&self.2)
-            .field(&self.3.is_some())
-            .finish()
-    }
-}
-
-impl PartialEq for InspectRootStatSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.2 == other.2
-    }
-}
-
-impl Eq for InspectRootStatSnapshot {}
-
+mod census;
+use census::{
+    capture_inspect_root_stats_from, verify_final_root_stats, DeferredInspectRootPermit,
+    InspectRootStatSnapshot,
+};
 #[cfg(test)]
-fn capture_inspect_root_stats_until(
-    root: &Path,
-    deadline: Option<InspectRequestDeadline>,
-) -> Result<InspectRootStatSnapshot, String> {
-    capture_inspect_root_stats_from(root, deadline, None)
-}
-
-/// The root's stat snapshot, listing its sources from `checkout`'s current
-/// view when one is bound and stands in for a walk, and from a walk of the
-/// folder otherwise.
-fn capture_inspect_root_stats_from(
-    root: &Path,
-    deadline: Option<InspectRequestDeadline>,
-    checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-) -> Result<InspectRootStatSnapshot, String> {
-    capture_inspect_root_stats_while(
-        root,
-        checkout,
-        move || deadline.is_none_or(InspectRequestDeadline::has_work_budget),
-        move || {
-            deadline
-                .expect("checked request deadline")
-                .timeout_detail(InspectPhaseId::StatVerification)
-        },
-    )
-}
-
-fn capture_inspect_root_stats_while(
-    root: &Path,
-    checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-    has_work_budget: impl Fn() -> bool + Send + Sync + 'static,
-    timeout_detail: impl Fn() -> String,
-) -> Result<InspectRootStatSnapshot, String> {
-    #[cfg(test)]
-    let _profile = crate::walk_profile::Walk::start("freshness_listing");
-    let mut files = Vec::new();
-    let has_work_budget = Arc::new(has_work_budget);
-    let walk_budget = Arc::clone(&has_work_budget);
-    let from_store = checkout
-        .as_ref()
-        .and_then(|checkout| checkout.view())
-        .and_then(|view| crate::inspect::inventory::InspectInventory::from_checkout(root, &view));
-    let inventory = Arc::new(from_store.unwrap_or_else(|| {
-        crate::inspect::inventory::InspectInventory::collect(root, move || walk_budget())
-    }));
-    for file in &inventory.sources {
-        if !has_work_budget() {
-            return Err(timeout_detail());
-        }
-        #[cfg(test)]
-        INSPECT_STAT_CALLS.with(|count| count.set(count.get() + 1));
-        match std::fs::metadata(&file) {
-            Ok(metadata) => files.push((
-                file.clone(),
-                metadata.len(),
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err("a project file changed during inspect stat verification".to_string());
-            }
-            Err(error) => {
-                return Err(format!(
-                    "failed to stat {} during inspect verification: {error}",
-                    file.display()
-                ));
-            }
-        }
-        crate::tool_progress::report();
-    }
-    // An exhausted iterator may mean timeout, including roots with no source
-    // files at all. Never mistake a partial census for a fresh empty snapshot.
-    if !has_work_budget() {
-        return Err(timeout_detail());
-    }
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    // Manifest membership is shared with hash calculations during the request.
-    // Fence it too, so an added manifest cannot make a snapshot appear current.
-    let mut manifests = Vec::new();
-    for manifest in &inventory.manifests {
-        if !has_work_budget() {
-            return Err(timeout_detail());
-        }
-        let contents = crate::bounded_io::read(manifest, None).map_err(|error| {
-            format!(
-                "failed to stat {} during inspect verification: {error}",
-                manifest.display()
-            )
-        })?;
-        manifests.push((manifest.clone(), blake3::hash(&contents)));
-        crate::tool_progress::report();
-    }
-    if !has_work_budget() {
-        return Err(timeout_detail());
-    }
-    Ok(InspectRootStatSnapshot(
-        files, inventory, manifests, checkout,
-    ))
-}
-
-#[cfg(test)]
-thread_local! {
-    static INSPECT_STAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn verify_final_root_stats(
-    project_root: &Path,
-    initial_stats: &InspectRootStatSnapshot,
-    phase_log: &InspectPhaseLog,
-    deadline: InspectRequestDeadline,
-) -> Result<(), InspectTerminal> {
-    let phase_entry =
-        InspectPhaseEntry::category(InspectPhaseId::StatVerification, InspectCategory::Metrics)
-            .with_also_satisfied(InspectCategory::active().iter().copied());
-    if !deadline.has_work_budget() {
-        return Err(request_deadline_terminal(Some(phase_entry), deadline));
-    }
-    let stat_phase = phase_log.start(phase_entry);
-    match capture_inspect_root_stats_from(project_root, Some(deadline), initial_stats.3.clone()) {
-        Ok(final_stats) if final_stats == *initial_stats => {
-            stat_phase.complete();
-            Ok(())
-        }
-        Ok(_) => {
-            stat_phase.fail("project files changed while inspect was running");
-            Err(InspectTerminal::Interrupted)
-        }
-        Err(detail) if detail.contains("inspect_request_timeout") => {
-            stat_phase.fail(&detail);
-            Err(InspectTerminal::PhaseFailed {
-                failed_phase: Some(InspectPhaseEntry::category(
-                    InspectPhaseId::StatVerification,
-                    InspectCategory::Metrics,
-                )),
-                failure_reason: "inspect_request_timeout",
-                failure_detail: Some(detail),
-            })
-        }
-        Err(detail) => {
-            stat_phase.fail(&detail);
-            Err(InspectTerminal::PhaseFailed {
-                failed_phase: Some(InspectPhaseEntry::category(
-                    InspectPhaseId::StatVerification,
-                    InspectCategory::Metrics,
-                )),
-                failure_reason: "inspect_not_fresh",
-                failure_detail: Some(detail),
-            })
-        }
-    }
-}
+use census::{
+    capture_inspect_root_stats_until, capture_inspect_root_stats_while, INSPECT_STAT_CALLS,
+};
 
 mod entry;
 mod lsp_start;
@@ -841,19 +630,8 @@ fn handle_inspect_payload(
     }
 
     let manager = ctx.inspect_manager();
-    // Dead code reads its call graph from the root's checkout (see
-    // `inspect::data_sources`).
-    if snapshot
-        .config
-        .inspect
-        .category_enabled(InspectCategory::DeadCode)
-    {
-        if let Some(checkout) = ctx
-            .data_checkout()
-            .filter(|checkout| checkout.checkout().planes().callgraph)
-        {
-            manager.read_dead_code_from_data_layer(&snapshot.project_root, &checkout);
-        }
+    if let Some(checkout) = ctx.data_checkout() {
+        manager.bind_data_checkout(&snapshot.project_root, &checkout);
     }
     let blocking_tier1_deadline = phase_log.map(|_| {
         request_deadline.map_or_else(
@@ -1638,37 +1416,6 @@ fn refresh_status_bar_counts(ctx: &AppContext, outcomes: &BTreeMap<InspectCatego
     ctx.update_status_bar_todos(todos);
 }
 
-/// A blocking `aft_inspect` may update alert state only from accepted snapshots
-/// whose document versions were verified. Other inspect operations compute
-/// payloads or fleet values and must not update alert state.
-fn record_blocking_inspect_observations(
-    ctx: &AppContext,
-    req: &RawRequest,
-    snapshot: &InspectSnapshot,
-    accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-) {
-    if accepted_snapshots.is_empty() {
-        return;
-    }
-
-    let batch = match AcceptedObservationBatch::from_diagnostic_snapshots(
-        req.session(),
-        &snapshot.project_root,
-        ctx.current_lsp_observations(accepted_snapshots),
-    ) {
-        Ok(batch) => batch,
-        Err(error) => {
-            crate::slog_warn!(
-                "[inspect:diagnostics] omitted duplicate producer observation batch: {error}"
-            );
-            return;
-        }
-    };
-    if let Err(error) = ctx.accept_alert_observation_batch(&batch) {
-        crate::slog_warn!("[inspect:diagnostics] failed to accept observation batch: {error}");
-    }
-}
-
 /// `reports_diagnostics` is false only for a scoped inspect that did not
 /// select diagnostics; every other inspect first waits for the background
 /// applicability walk (see `wait_for_project_applicability_walk`).
@@ -1796,28 +1543,32 @@ fn run_blocking_inspect_body(
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    let initial_stats =
-        match capture_inspect_root_stats_from(&project_root, Some(deadline), ctx.data_checkout()) {
-            Ok(snapshot) => snapshot,
-            Err(detail) if detail.contains("inspect_request_timeout") => {
-                return build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    request_deadline_terminal(next_phase(&applicability), deadline),
-                );
-            }
-            Err(detail) => {
-                return build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    InspectTerminal::PhaseFailed {
-                        failed_phase: None,
-                        failure_reason: "inspect_not_fresh",
-                        failure_detail: Some(detail),
-                    },
-                );
-            }
-        };
+    let initial_stats = match capture_inspect_root_stats_from(
+        &project_root,
+        Some(deadline),
+        ctx.data_checkout(),
+        true,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(detail) if detail.contains("inspect_request_timeout") => {
+            return build_inspect_terminal(
+                &req.id,
+                &phase_log,
+                request_deadline_terminal(next_phase(&applicability), deadline),
+            );
+        }
+        Err(detail) => {
+            return build_inspect_terminal(
+                &req.id,
+                &phase_log,
+                InspectTerminal::PhaseFailed {
+                    failed_phase: None,
+                    failure_reason: "inspect_not_fresh",
+                    failure_detail: Some(detail),
+                },
+            );
+        }
+    };
     wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
     delay_inspect_body_from_env_for_test(deadline);
     if inspect_cancellation_requested() {
@@ -1940,10 +1691,10 @@ fn run_blocking_inspect_body(
         }
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    // A blocking inspection is an explicit diagnostics observation source. Keep
-    // accepted producer snapshots intact until the inspect response is built;
-    // flattened category payloads cannot recover producer ownership.
-    let (accepted_snapshots, indexing_gaps) = match wait_outcome {
+    // The quiescence wait drains accepted producer snapshots as a side effect.
+    // The diagnostics themselves stay in the language-server store, which the
+    // response below reads when it builds the diagnostics payload.
+    let (_, indexing_gaps) = match wait_outcome {
         Ok((snapshots, blocked, gaps)) => {
             if blocked {
                 phase_log.note_blocking_wait();
@@ -1976,7 +1727,6 @@ fn run_blocking_inspect_body(
             phase.complete();
         }
     }
-    let inspect_snapshot = build_snapshot(ctx).ok();
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -2032,9 +1782,6 @@ fn run_blocking_inspect_body(
             )
         }
         Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
-    }
-    if let Some(inspect_snapshot) = inspect_snapshot.as_ref().filter(|_| diagnostics_requested) {
-        record_blocking_inspect_observations(ctx, req, inspect_snapshot, accepted_snapshots);
     }
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -3402,7 +3149,9 @@ fn build_inspect_payload_with_offset(
             category_summary["total_analyzed_lines"] = serde_json::json!(0);
             category_summary["duplicated_percent"] = serde_json::json!(0.0);
         }
-        if category_is_incomplete(payload) {
+        if category_is_incomplete(payload)
+            || (*category == InspectCategory::Metrics && payload["symbols_complete"] == false)
+        {
             category_summary["complete"] = Value::Bool(false);
             let category_gaps = incomplete_category_gaps(*category, payload);
             category_summary["gaps"] = Value::Array(category_gaps.clone());
@@ -3450,7 +3199,11 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if sections.includes(*category) {
-            let detail = details_for(*category, payload, top_k, offset);
+            let detail = if *category == InspectCategory::Metrics {
+                summary[category.as_str()].clone()
+            } else {
+                details_for(payload, top_k, offset)
+            };
             let total_count = payload
                 .get("items")
                 .or_else(|| payload.get("groups"))
@@ -4704,11 +4457,7 @@ fn summary_for(category: InspectCategory, payload: &Value) -> Value {
 fn computed_summary_for(category: InspectCategory, payload: &Value) -> Value {
     let mut summary = match category {
         InspectCategory::Diagnostics => diagnostics_summary_for(payload),
-        InspectCategory::Metrics => serde_json::json!({
-            "files": payload.get("files").or_else(|| payload.pointer("/totals/file_count")).and_then(Value::as_u64).unwrap_or(0),
-            "symbols": payload.get("symbols").or_else(|| payload.pointer("/totals/symbol_count")).and_then(Value::as_u64).unwrap_or(0),
-            "loc": payload.get("loc").or_else(|| payload.pointer("/totals/loc")).and_then(Value::as_u64).unwrap_or(0),
-        }),
+        InspectCategory::Metrics => reply::metrics_summary_for(payload),
         InspectCategory::Todos => serde_json::json!({
             "count": count_from_payload(Some(payload)),
             "by_kind": payload.get("by_kind").or_else(|| payload.get("by_marker")).cloned().unwrap_or_else(|| serde_json::json!({})),
@@ -4972,10 +4721,7 @@ fn uncovered_files_details_for<'a>(
     (listed, total)
 }
 
-fn details_for(category: InspectCategory, payload: &Value, top_k: usize, offset: usize) -> Value {
-    if category == InspectCategory::Metrics {
-        return computed_summary_for(category, payload);
-    }
+fn details_for(payload: &Value, top_k: usize, offset: usize) -> Value {
     let items = payload
         .get("items")
         .or_else(|| payload.get("groups"))
@@ -6940,6 +6686,44 @@ mod fresh_payload_tests {
             serde_json::json!("2"),
         ] {
             assert!(parse_offset(&serde_json::json!({"offset": invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn inspect_metrics_symbol_gap_is_incomplete_in_summary_and_details() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Metrics,
+            serde_json::json!({
+                "files": 1, "symbols": 0, "loc": 2,
+                "symbols_complete": false, "symbols_counted_files": 0,
+                "skipped_files": [{"file": "src/app.ts", "reason": "analysis did not finish"}],
+                "skipped_files_count": 1,
+            }),
+        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
+
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "PARTIAL — metrics incomplete: 1 file skipped (analysis did not finish)"
+            ),
+            "{text}"
+        );
+        for shape in ["summary", "details"] {
+            let metrics = &payload[shape]["metrics"];
+            assert_eq!(metrics["loc"], 2);
+            assert_eq!(metrics["complete"], false);
+            assert_eq!(metrics["symbols_complete"], false);
+            assert_eq!(metrics["symbols_counted_files"], 0);
+            assert_eq!(metrics["skipped_files"][0]["file"], "src/app.ts");
+            assert_eq!(metrics["gaps"][0]["kind"], "analysis_incomplete");
         }
     }
 

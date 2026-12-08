@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 mod defaults;
 mod harness;
 mod layers;
+mod levels;
 mod titles;
 
 #[doc(hidden)]
@@ -14,6 +15,20 @@ pub fn settings_restart_required(path: &str) -> bool {
 }
 
 const MAP_KEY: &str = "^.+$";
+
+// These settings act only inside a plugin process, so the daemon never reads their values.
+const PLUGIN_ONLY_KEYS: &[&str] = &[
+    "$schema",
+    "auto_update",
+    "bridge",
+    "pi",
+    "bash.powershell_tool",
+    "configure_warnings_delivery",
+    "bash.host_fallback",
+    "bash.subagent_background",
+    "bash.detach_on_user_message",
+    "subc.client_reaper",
+];
 
 /// Generate the declaration without registering it or reading a settings file.
 pub fn settings_declaration() -> Value {
@@ -30,7 +45,25 @@ pub fn settings_declaration() -> Value {
         idle.insert("type".into(), json!("integer"));
     }
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
+    // AFT reports invalid names individually, so the daemon passes the map through intact.
+    schema["properties"]["dev"] = json!({
+        "type": "object",
+        "description": "Development settings for AFT benchmarks.",
+        "x-ck-hidden": true,
+        "properties": {
+            "text_overrides": {
+                "type": "object",
+                "description": "Map benchmark catalog text override names to absolute file paths.",
+                "additionalProperties": {"type": "string"},
+                "x-ck-hidden": true,
+                "x-ck-kind": "json"
+            }
+        }
+    });
     declare(&mut schema, "", Some(&defaults::values()), "", false);
+    annotate_string_choices(&mut schema);
+    annotate_backend_choices(&mut schema["properties"]);
+    levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.
     schema
@@ -79,6 +112,69 @@ fn annotate_cache_dir(cache_dir: &mut Value) {
     }
 }
 
+fn annotate_string_choices(schema: &mut Value) {
+    // Titled string choices use the fleet shape: a string node whose `oneOf`
+    // branches are each exactly `{const, title}`. The accepted values,
+    // defaults and descriptions stay unchanged; the branches only name them.
+    for (name, consts) in [
+        ("edit_mode", &["default", "hashline"][..]),
+        ("configure_warnings_delivery", &["toast", "log", "chat"][..]),
+    ] {
+        let title_key = |value: &str| format!("{name}: {value}");
+        let branches = Value::Array(
+            consts
+                .iter()
+                .map(|value| {
+                    json!({
+                        "const": value,
+                        "title": titles::title(&title_key(value))
+                            .expect("string choice title"),
+                    })
+                })
+                .collect(),
+        );
+        let top = schema["properties"][name]
+            .as_object_mut()
+            .expect("string choice setting");
+        top.insert("oneOf".into(), branches.clone());
+        top.remove("enum");
+        let harness = &mut schema["properties"]["harnesses"]["patternProperties"][MAP_KEY]
+            ["properties"][name];
+        if let Some(harness) = harness.as_object_mut() {
+            harness.insert("oneOf".into(), branches);
+            harness.remove("enum");
+        }
+    }
+}
+
+fn annotate_backend_choices(fields: &mut Value) {
+    for (path, pointer) in [
+        ("semantic.backend", "/semantic/properties/backend"),
+        (
+            "search.rerank.backend",
+            "/search/properties/rerank/properties/backend",
+        ),
+    ] {
+        let node = fields
+            .pointer_mut(pointer)
+            .and_then(Value::as_object_mut)
+            .expect("backend setting");
+        let Some(Value::Array(values)) = node.remove("enum") else {
+            panic!("expected string choices for {path}");
+        };
+        let branches = values.into_iter().map(|value| {
+            let value = value.as_str().expect("string backend choice");
+            let title = titles::title(&format!("{path}: {value}")).expect("backend choice title");
+            let mut branch = json!({"const": value, "title": title});
+            if value == "synapse" {
+                branch["x-ck-requires"] = json!(["local-embed-rerank/v1"]);
+            }
+            branch
+        });
+        node.insert("oneOf".into(), Value::Array(branches.collect()));
+    }
+}
+
 fn setup_sections(fields: &mut Value) {
     for (feature, order, recommended) in [
         (
@@ -96,6 +192,28 @@ fn setup_sections(fields: &mut Value) {
     }
 }
 
+fn annotate_dependencies(node: &mut serde_json::Map<String, Value>, path: &str) {
+    match path {
+        "remote_exec" => {
+            node.insert("x-ck-requires".into(), json!(["exec-remote/v1"]));
+        }
+        "remote_exec.default_demand" => {
+            node.insert(
+                "x-ck-shown-when".into(),
+                json!({"setting": "/remote_exec/enabled", "equals": true}),
+            );
+        }
+        _ => {}
+    }
+    let platforms: &[&str] = match path {
+        "bash.disclaim_privacy" | "durability.macos_full_sync" => &["macos"],
+        "bash.linux_scope" | "bash.linux_scope_max_runtime_secs" => &["linux"],
+        "bash.runon_env" | "remote_exec" | "sandbox.write_allow" => &["macos", "linux"],
+        _ => return,
+    };
+    node.insert("x-ck-platforms".into(), json!(platforms));
+}
+
 fn declare(
     schema: &mut Value,
     path: &str,
@@ -106,6 +224,10 @@ fn declare(
     let node = schema.as_object_mut().expect("settings schema node");
     if let Some(title) = titles::title(path) {
         node.insert("title".into(), json!(title));
+    }
+    // The settings validator rejects dependency marks inside dynamic maps such as harnesses.
+    if !harness {
+        annotate_dependencies(node, path);
     }
     let positional_default = node.remove("default");
     let default = if harness {

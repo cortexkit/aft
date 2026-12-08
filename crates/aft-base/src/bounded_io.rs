@@ -1071,6 +1071,28 @@ pub struct WalkCompletion {
     pub incomplete: bool,
     pub time_limit: bool,
 }
+
+#[derive(Debug)]
+struct WalkDeadlineElapsed;
+
+impl std::fmt::Display for WalkDeadlineElapsed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("walk deadline elapsed")
+    }
+}
+
+impl std::error::Error for WalkDeadlineElapsed {}
+
+fn walk_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, WalkDeadlineElapsed)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn walk_deadline_error_for_test() -> io::Error {
+    walk_deadline_error()
+}
+
 impl<T> WalkProgress<T> {
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
@@ -1172,7 +1194,12 @@ pub fn run_walk<T: Clone + Send + 'static>(
     });
     stopped.store(true, Ordering::Release);
     let failed = failure.is_some();
-    let time_limit = Instant::now() >= deadline;
+    let time_limit = Instant::now() >= deadline
+        || result.as_ref().is_err_and(|error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<WalkDeadlineElapsed>())
+        });
     let partial = result.is_err() || failed || time_limit;
     let named_gap = failure
         .as_ref()
@@ -1891,10 +1918,7 @@ fn run_with_timeout<T: Send + 'static>(
                 }
                 drop(activity);
                 if walk_deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "walk deadline elapsed",
-                    ));
+                    return Err(walk_deadline_error());
                 }
                 let hint = if cfg!(target_os = "macos") {
                     "; on macOS, check ck-aft access in Privacy & Security, then retry"
@@ -2386,7 +2410,14 @@ impl Reader {
 /// Open project content without waiting for a FIFO writer. Judge the opened
 /// handle so replacing an admitted path cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, false, false, None).map(|(file, _)| file)
+    open_content_file_with_observation(path, false, false)
+}
+
+/// Open content after a successful stat of a regular file. On Windows this
+/// lets the open wait out a POSIX replacement that briefly removes the name.
+#[doc(hidden)]
+pub fn open_observed_content_file(path: &Path) -> io::Result<std::fs::File> {
+    open_content_file_with_observation(path, false, true)
 }
 
 /// Read UTF-8 project content with the same opened-handle requirement.
@@ -2394,11 +2425,14 @@ pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     std::io::read_to_string(open_content_file(path.as_ref())?)
 }
 
-/// The same handle check without following a final symlink, for scratch and
-/// guarded temp reads. On Windows it opens a final reparse point itself, so
-/// the caller's opened-handle check sees and refuses it.
-pub(crate) fn open_content_file_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, true, true, None).map(|(file, _)| file)
+/// Checked scratch and temp reads ask to open the final reparse point itself,
+/// so the opened-handle check can refuse it instead of reading its target.
+pub(crate) fn open_content_file_with_observation(
+    path: &Path,
+    no_follow: bool,
+    observed_file: bool,
+) -> io::Result<std::fs::File> {
+    open_content_file_opened(path, no_follow, no_follow, observed_file, None).map(|(file, _)| file)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather
@@ -2408,6 +2442,7 @@ fn open_content_file_opened(
     path: &Path,
     _no_follow: bool,
     _reparse_point: bool,
+    _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
@@ -2422,6 +2457,12 @@ fn open_content_file_opened(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(windows)]
+    let file =
+        crate::windows_open_retry::retry_read_open(_observed_file, request_deadline(at), || {
+            options.open(path)
+        })?;
+    #[cfg(not(windows))]
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     // A checked read refuses a final link with its usual refusal, the same
@@ -2460,7 +2501,10 @@ fn regular_open_sized(
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some(), at)?;
+    // The direct callers already checked symlink metadata; the other callers
+    // just checked the target with metadata above.
+    let (file, size) =
+        open_content_file_opened(path, _no_follow, scratch_check.is_some(), true, at)?;
     crate::task_temp_reads::check_opened(path, scratch_check.as_ref(), &file)?;
     Ok((file, size))
 }

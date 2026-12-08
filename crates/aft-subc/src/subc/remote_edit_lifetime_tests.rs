@@ -341,7 +341,7 @@ async fn cancel_and_revoke_queued_edits(
 #[cfg(unix)]
 async fn refuses_checkout_control_edits(peer: &mut Peer, root: &Path) {
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = crate::git_test_support::git_command()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -508,7 +508,6 @@ fn every_remote_edit_spelling_requires_read_write() {
         ("patch", "apply_patch"),
         ("delete", "aft_delete"),
         ("move", "aft_move"),
-        ("import", "aft_import"),
         ("ast_replace", "ast_grep_replace"),
     ] {
         for spelling in [name, canonical] {

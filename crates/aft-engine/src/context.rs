@@ -49,14 +49,12 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use crate::lsp_install::InstallCoordinator;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
 
 use crate::access_policy::linked_worktree;
-use crate::alert_state::{
-    AcceptedObservationBatch, AcceptedObservationResult, AlertDeltaState, ObservationError,
-};
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
@@ -212,6 +210,8 @@ mod executor_adapter;
 pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
+mod status_debounce;
+use status_debounce::status_debounce_sender;
 
 pub type Executor = crate::executor::Executor<AppContext>;
 pub type ExecutorJob = crate::executor::ExecutorJob<AppContext>;
@@ -264,7 +264,6 @@ pub fn progress_origin_guard(
     }))
 }
 pub type SharedStdoutWriter = Arc<Mutex<BufWriter<io::Stdout>>>;
-const STATUS_DEBOUNCE_MS: u64 = 1_000;
 
 thread_local! {
     /// Config snapshots pinned by the requests running on this thread, keyed
@@ -777,7 +776,7 @@ impl RootHealthSnapshot {
 pub struct StatusEmitter {
     state: Arc<StatusEmitterState>,
     notify: mpsc::Sender<Weak<StatusEmitterState>>,
-    context: Mutex<Weak<AppContext>>,
+    context: Arc<Mutex<Weak<AppContext>>>,
     #[cfg(test)]
     pub(crate) snapshot_builds: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -847,6 +846,8 @@ struct HealthMemoryWalks {
 /// of reporting "pending" while it runs.
 #[derive(Default)]
 struct ProjectApplicabilityProgress {
+    /// Identifies the newest request so the worker can skip superseded walks.
+    requested: AtomicU64,
     /// The highest walk epoch that has finished, however it ended.
     settled: AtomicU64,
     gate: parking_lot::Mutex<ApplicabilityWalkGate>,
@@ -1298,7 +1299,7 @@ impl StatusEmitter {
                 emitting: AtomicBool::new(false),
             }),
             notify: status_debounce_sender(),
-            context: Mutex::new(Weak::new()),
+            context: Arc::default(),
             #[cfg(test)]
             snapshot_builds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1323,81 +1324,6 @@ impl StatusEmitter {
             *latest = Some(PendingStatusSnapshot::Context(context));
         }
         let _ = self.notify.send(Arc::downgrade(&self.state));
-    }
-}
-
-/// The sender into the one debounce thread that serves every context's status
-/// emitter. A thread per context would sit blocked for as long as the context
-/// lives, and the daemon keeps a context for every root it has served, idle
-/// or not.
-fn status_debounce_sender() -> mpsc::Sender<Weak<StatusEmitterState>> {
-    static SENDER: std::sync::LazyLock<mpsc::Sender<Weak<StatusEmitterState>>> =
-        std::sync::LazyLock::new(|| {
-            let (notify, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("aft-status-debounce".to_string())
-                .spawn(move || status_debounce_loop(rx))
-                .expect("spawn status debounce thread");
-            notify
-        });
-    SENDER.clone()
-}
-
-/// Coalesce status signals per emitter: the first signal opens a window of
-/// `STATUS_DEBOUNCE_MS`, later signals inside it only replace the pending
-/// snapshot, and the window's close pushes the latest one. Windows of
-/// different emitters run independently. Returns once every sender is gone.
-///
-/// This thread only keeps time. Building a push can read the project's
-/// filesystem, which may sit on a slow or unavailable mount, so each push is
-/// built and sent on a thread of its own: one stalled project then delays
-/// only its own status. An emitter whose previous push is still running gets
-/// its window re-armed, so its latest snapshot follows once that push ends
-/// and it never has more than one push thread.
-fn status_debounce_loop(rx: mpsc::Receiver<Weak<StatusEmitterState>>) {
-    // Every window has the same length, so arrival order is deadline order.
-    let mut windows: VecDeque<(Instant, Weak<StatusEmitterState>)> = VecDeque::new();
-    loop {
-        let now = Instant::now();
-        while windows
-            .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((_, state)) = windows.pop_front() else {
-                break;
-            };
-            // A context dropped inside its window pushes nothing.
-            let Some(strong) = state.upgrade() else {
-                continue;
-            };
-            if strong.emitting.swap(true, Ordering::AcqRel) {
-                windows.push_back((now + Duration::from_millis(STATUS_DEBOUNCE_MS), state));
-                continue;
-            }
-            spawn_status_emit(strong);
-        }
-        let signalled = match windows.front() {
-            Some((deadline, _)) => {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(state) => state,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            None => match rx.recv() {
-                Ok(state) => state,
-                Err(_) => return,
-            },
-        };
-        if !windows
-            .iter()
-            .any(|(_, open)| Weak::ptr_eq(open, &signalled))
-        {
-            windows.push_back((
-                Instant::now() + Duration::from_millis(STATUS_DEBOUNCE_MS),
-                signalled,
-            ));
-        }
     }
 }
 
@@ -1756,6 +1682,7 @@ pub enum WorkerSearchTool {
 enum ReadPathPurpose {
     File,
     Search(WorkerSearchTool),
+    IndexMember(WorkerSearchTool),
     Revision,
 }
 
@@ -2051,35 +1978,18 @@ pub struct App {
     open_routes: AtomicUsize,
     lsp_child_registry: crate::lsp::child_registry::LspChildRegistry,
     lsp_capacity: Arc<parking_lot::Mutex<crate::lsp::manager::ServerCapacity>>,
+    installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
+    project_folder_readers: parking_lot::RwLock<external_checkouts::ProjectFolderReaders>,
     #[cfg(any(test, feature = "test-support"))]
     test_storage: Option<tempfile::TempDir>,
 }
 
 impl App {
-    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self {
-            db: parking_lot::Mutex::new(None),
-            subc_connection_file: parking_lot::RwLock::new(None),
-            route_delivery_sessions: Arc::default(),
-            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
-            active_watchers: AtomicUsize::new(0),
-            active_actor_roots: AtomicUsize::new(0),
-            open_routes: AtomicUsize::new(0),
-            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
-            lsp_capacity: Arc::default(),
-            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
-            provider_factory,
-            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
-            #[cfg(any(test, feature = "test-support"))]
-            test_storage: crate::test_storage::storage_for_context(),
-        }
-    }
-
     /// Create the shared process `App` handle required by the actor split.
     pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
         Arc::new(Self::new(provider_factory))
@@ -2114,10 +2024,6 @@ impl App {
         }
         crate::test_storage::assert_context(&config);
         config
-    }
-
-    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
-        self.lsp_child_registry.clone()
     }
 
     pub fn publish_lifecycle_census(
@@ -2509,6 +2415,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
     /// legacy stores; only with `AFT_DATA_LAYER=1` (see
@@ -2531,7 +2438,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    data_external: external_checkouts::ExternalSearchCache,
     side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
@@ -2596,15 +2503,8 @@ pub struct AppContext {
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
     lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
-    /// Advances with every configuration publication; a background
-    /// language-server applicability walk stores its result only while it
-    /// still matches (see `refresh_project_applicability`).
-    project_applicability_epoch: Arc<AtomicU64>,
-    /// The highest `project_applicability_epoch` value whose applicability
-    /// walk has finished, however it ended. When it has caught up with
-    /// `project_applicability_epoch`, no walk for the current configuration
-    /// is still running.
-    project_applicability_progress: Arc<ProjectApplicabilityProgress>,
+    project_applicability: Arc<lsp_applicability::ProjectApplicability>,
+    installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,
     /// The last walk of this root's semantic index, trigram index and symbol
     /// cache that the health rollup made for its memory estimate. A later
     /// rollup reuses it while those indexes' `memory_shape` counters are
@@ -2709,9 +2609,6 @@ pub struct AppContext {
     /// The omission-preserving source of truth. Legacy projections never enter
     /// this cache, so a cache hit cannot recreate an absent category as zero.
     status_bar_cached: RwLock<StatusBarCache>,
-    /// Authoritative diagnostics observations are retained per session and
-    /// producer. Only explicit observation sources may mutate this state.
-    alert_state: parking_lot::Mutex<AlertDeltaState>,
     repeat_breaker: crate::repeat_state::RepeatBreaker,
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
@@ -2784,6 +2681,7 @@ impl Drop for ForceRestrictGuard<'_> {
 
 impl Drop for AppContext {
     fn drop(&mut self) {
+        drop(self.installer_applicability_observer.take());
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2889,6 +2787,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 }
 
 mod lsp_access;
+mod lsp_applicability;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
@@ -3014,11 +2913,10 @@ impl AppContext {
             .downcast_ref::<TreeSitterProvider>()
             .map(|provider| provider.symbol_cache())
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SymbolCache::new())));
-        let mut lsp_manager = LspManager::new();
+        let mut lsp_manager = LspManager::with_installer_state(app.installer_state());
         let lsp_pending_change_slot = lsp_manager.pending_change_slot();
         lsp_manager.set_server_capacity(Arc::clone(&app.lsp_capacity));
         lsp_manager.set_child_registry(app.lsp_child_registry());
-        lsp_manager.set_search_paths(config.lsp_paths_extra.clone());
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
@@ -3028,13 +2926,23 @@ impl AppContext {
         let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
+        let config = Arc::new(RwLock::new(Arc::new(config)));
+        let lsp_rust_worker_policy = lsp_manager.rust_worker_policy();
+        let lsp_diagnostics_activity = lsp_manager.diagnostics_activity();
+        let lsp_manager = Arc::new(parking_lot::Mutex::new(lsp_manager));
+        let project_applicability = Arc::new(lsp_applicability::ProjectApplicability::new(
+            Arc::clone(&lsp_manager),
+            Arc::clone(&status_emitter.context),
+        ));
+        let installer_applicability_observer =
+            project_applicability.observe_installer(&app, &config);
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
             backup: parking_lot::Mutex::new(backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            config,
             config_publication: parking_lot::Mutex::new(()),
             config_pin_identity: next_config_pin_identity(),
             config_live: crate::config_live::ConfigLiveState::default(),
@@ -3066,6 +2974,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
@@ -3117,11 +3026,11 @@ impl AppContext {
             watcher_thread: parking_lot::Mutex::new(None),
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
-            lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
-            lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
-            project_applicability_epoch: Arc::new(AtomicU64::new(0)),
-            project_applicability_progress: Arc::default(),
+            lsp_rust_worker_policy,
+            lsp_diagnostics_activity,
+            lsp_manager,
+            project_applicability,
+            installer_applicability_observer: Some(installer_applicability_observer),
             health_memory_walk: parking_lot::Mutex::new(HealthMemoryWalks::default()),
             lsp_post_edit_worker_running: Arc::new(AtomicBool::new(false)),
             lsp_watcher_forward_slot: Default::default(),
@@ -3168,7 +3077,6 @@ impl AppContext {
             fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
-            alert_state: parking_lot::Mutex::new(AlertDeltaState::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
             compression_aggregates,
             bash_background,
@@ -3626,16 +3534,6 @@ impl AppContext {
         self.status_bar_last_emitted.should_emit(session_id, counts)
     }
 
-    /// Record an atomic batch of complete per-producer diagnostics observations.
-    /// Callers must construct the batch from a source that proved the document
-    /// version; passive count reads have no access to this mutation boundary.
-    pub fn accept_alert_observation_batch(
-        &self,
-        batch: &AcceptedObservationBatch,
-    ) -> Result<Vec<AcceptedObservationResult>, ObservationError> {
-        self.alert_state.lock().accept_batch(batch)
-    }
-
     /// Invalidate the status-bar tsconfig-membership cache. Called from the
     /// watcher seam when a tsconfig-like file changes and from `configure`
     /// when the project root changes, so the next bar count re-reads from disk.
@@ -4088,7 +3986,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 
@@ -5627,189 +5525,26 @@ impl AppContext {
         self.note_request();
     }
 
-    /// Refreshes the project snapshot on one worker. Batches arriving during a
-    /// walk replace one pending request instead of creating waiting threads.
     fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        // Applicability only reads project files and LSP settings. A detached
-        // walk must not keep storage locks and pinned directories alive after
-        // the context's last storage-using owner has gone away.
-        let mut walk_config = (*config).clone();
-        walk_config.cache_lease = None;
-        walk_config.storage_lease = None;
-        let config = Arc::new(walk_config);
-        let progress = Arc::clone(&self.project_applicability_progress);
-        let mut refresh = progress.refresh.lock();
-        let epoch = self
-            .project_applicability_epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        let root_changed = root_changed
-            || refresh
-                .pending
-                .as_ref()
-                .is_some_and(|request| request.root_changed);
-        refresh.pending = Some(ApplicabilityRefresh {
-            config,
-            epoch,
-            root_changed,
-        });
-        if refresh.running {
-            return;
-        }
-        if refresh
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.config.project_root.is_none())
-        {
-            refresh.pending = None;
-            drop(refresh);
-            progress.settle(epoch);
-            return;
-        }
-        refresh.running = true;
-        drop(refresh);
-        let epochs = Arc::clone(&self.project_applicability_epoch);
-        let manager = Arc::clone(&self.lsp_manager);
-        let status_context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        #[cfg(test)]
-        progress.refresh_spawns.fetch_add(1, Ordering::SeqCst);
-        let worker_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new()
-            .name("aft-lsp-applicability".to_string())
-            .spawn(move || {
-                // A panic must release the worker reservation as well as waiters.
-                struct WorkerGuard(Arc<ProjectApplicabilityProgress>, bool);
-                impl Drop for WorkerGuard {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            let pending = {
-                                let mut refresh = self.0.refresh.lock();
-                                refresh.running = false;
-                                refresh.pending.take()
-                            };
-                            if let Some(request) = pending {
-                                self.0.settle(request.epoch);
-                            }
-                        }
-                    }
-                }
-                struct Settled(Arc<ProjectApplicabilityProgress>, u64);
-                impl Drop for Settled {
-                    fn drop(&mut self) {
-                        self.0.settle(self.1);
-                    }
-                }
-                let progress = worker_progress;
-                let mut worker = WorkerGuard(Arc::clone(&progress), true);
-                loop {
-                    let request = {
-                        let mut refresh = progress.refresh.lock();
-                        match refresh.pending.take() {
-                            Some(request) => request,
-                            None => {
-                                refresh.running = false;
-                                worker.1 = false;
-                                break;
-                            }
-                        }
-                    };
-                    let ApplicabilityRefresh {
-                        config,
-                        epoch,
-                        root_changed,
-                    } = request;
-                    let settled = Settled(Arc::clone(&progress), epoch);
-                    // Even a superseded root change must clear the previous root's
-                    // snapshot: a later watcher-only request may now own publication.
-                    if root_changed {
-                        manager.lock().clear_project_applicability();
-                    }
-                    let Some(root) = config.project_root.as_deref() else {
-                        continue;
-                    };
-                    let current = || epochs.load(Ordering::SeqCst) == epoch;
-                    progress.pause_while_held();
-                    if !current() {
-                        continue;
-                    }
-                    #[cfg(test)]
-                    progress.note_scan_for_test();
-                    let walk = match crate::lsp::manager::walk_applicable_area(
-                        root, None, &config, None,
-                    ) {
-                        Ok(walk) => walk,
-                        Err(error) => {
-                            // Entry-limit failures are logged by the cache once
-                            // per retry, not on every lookup during backoff.
-                            if !matches!(
-                                error,
-                                crate::lsp::manager::ApplicabilityResolutionError::EntryLimitReached { .. }
-                            ) {
-                                crate::slog_warn!(
-                                    "language-server applicability walk stopped early: {error:?}"
-                                );
-                            }
-                            if current() {
-                                let mut lsp = manager.lock();
-                                if current() {
-                                    lsp.clear_project_applicability();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    {
-                        let mut lsp = manager.lock();
-                        if !current() {
-                            continue;
-                        }
-                        let snapshot = lsp.classify_applicable_servers(walk, &config);
-                        lsp.store_project_applicability(snapshot);
-                    }
-                    // Waiters need the stored result, not status publication.
-                    drop(settled);
-                    if let Some(ctx) = status_context.upgrade() {
-                        ctx.signal_status_changed();
-                    }
-                }
-            });
-        if let Err(error) = spawned {
-            let pending = {
-                let mut refresh = progress.refresh.lock();
-                refresh.running = false;
-                refresh.pending.take()
-            };
-            if let Some(request) = pending {
-                progress.settle(request.epoch);
-            }
-            crate::slog_warn!("could not start the language-server applicability walk: {error}");
-        }
+        self.project_applicability.refresh(config, root_changed);
     }
 
-    /// Whether the applicability walk started by the latest configuration
-    /// publication is still running.
+    /// Whether the latest applicability refresh is still running.
     pub fn project_applicability_walk_running(&self) -> bool {
-        let latest = self.project_applicability_epoch.load(Ordering::SeqCst);
-        self.project_applicability_progress
-            .settled
-            .load(Ordering::SeqCst)
-            < latest
+        let progress = &self.project_applicability.progress;
+        let latest = progress.requested.load(Ordering::SeqCst);
+        progress.settled.load(Ordering::SeqCst) < latest
     }
 
-    /// Waits, at most `timeout`, until the language-server applicability walk
-    /// started by the latest configuration publication has finished. Returns
+    /// Waits, at most `timeout`, until the latest language-server applicability
+    /// refresh has finished. Returns
     /// whether it finished. Callers that turn applicability into a reported
     /// diagnostics state (blocking inspect, tests reading the status bar right
     /// after configure) use it so a walk still running is not reported as
     /// "pending" diagnostics.
     pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability_progress;
+        let progress = &self.project_applicability.progress;
         let mut gate = progress.gate.lock();
         gate.waiters += 1;
         let finished = loop {
@@ -5829,14 +5564,14 @@ impl AppContext {
     /// root's result does so before pausing.
     #[doc(hidden)]
     pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability_progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability_progress))
+        self.project_applicability.progress.gate.lock().held = true;
+        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
     }
 
     /// Test hook: how many callers are inside `wait_for_project_applicability`.
     #[doc(hidden)]
     pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability_progress.gate.lock().waiters
+        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -6873,31 +6608,6 @@ impl AppContext {
         Arc::clone(&self.inspect_manager)
     }
 
-    /// Standing ownership exempts a root from idle artifact eviction only. It
-    /// does not bypass strict verification, budgets, breaker checks, or leases.
-    pub fn set_standing_artifact_exempt(&self, exempt: bool) {
-        self.standing_artifact_exempt
-            .store(exempt, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub fn set_worker_only_routes(&self, worker_only: bool) {
-        self.worker_only_routes
-            .store(worker_only, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub(crate) fn background_callgraph_refresh_allowed(&self) -> bool {
-        !self.worker_only_routes.load(Ordering::Acquire)
-            || self.standing_artifact_exempt.load(Ordering::Acquire)
-    }
-
-    fn sync_background_callgraph_refresh(&self) {
-        if let Some(checkout) = self.data_checkout.lock().as_ref() {
-            checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
-        }
-    }
-
     pub fn cold_build_limiter(&self) -> Arc<crate::cold_build_limiter::ColdBuildLimiter> {
         Arc::clone(
             &self
@@ -7856,20 +7566,6 @@ impl AppContext {
     /// regression tests. A runtime remains counted until its thread exits.
     pub fn watcher_registry_count(&self) -> usize {
         self.app.watcher_count()
-    }
-
-    pub fn watcher_runtime_active(&self) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        // A finished thread is a dead runtime even while its handle is still
-        // installed (the backend can fail while drains are suppressed for an
-        // unbound root, leaving the queued error undrained). Treating it as
-        // active would block watcher restoration on rebind.
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live && self.watcher_rx.lock().is_some()
     }
 
     /// Return whether artifact eviction would discard work that still needs a
@@ -9564,7 +9260,7 @@ impl AppContext {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
         let search_tool = match purpose {
-            ReadPathPurpose::Search(tool) => Some(tool),
+            ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
         };
         if let Some(response) = self.worker_root_search_refusal(req_id, original, search_tool) {
@@ -9738,8 +9434,7 @@ impl AppContext {
             }
             AccessDecision::Ask => {
                 if !allow_approval {
-                    let root = self.config().project_root.clone().unwrap_or_default();
-                    return Err(path_error_response(req_id, original, &root));
+                    return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
                 let operation = if preserve_final {
                     AccessOperation::Write
@@ -11922,6 +11617,9 @@ mod callgraph_store_for_ops_tests {
 
 #[cfg(test)]
 mod status_emitter_tests {
+    use super::status_debounce::{
+        status_debounce_loop, status_debounce_loop_with_clock, STATUS_DEBOUNCE_MS,
+    };
     use super::*;
     use crate::parser::TreeSitterProvider;
 
@@ -12052,11 +11750,15 @@ mod status_emitter_tests {
         // stretched ten signals past 1 s and read the second, legitimate push
         // as a debounce failure (train 117). Measure the burst and retry it
         // until it fits; only then does the single-push assertion mean anything.
+        // The snapshot is built once: building it reads index state and took
+        // most of each burst on a stalled Windows runner, while the debounce
+        // under test only sees the signals.
+        let snapshot = ctx.build_status_snapshot();
         let mut attempts = 0;
         loop {
             let started = Instant::now();
             for _ in 0..10 {
-                ctx.status_emitter().signal(ctx.build_status_snapshot());
+                ctx.status_emitter().signal(snapshot.clone());
             }
             if started.elapsed() < Duration::from_millis(STATUS_DEBOUNCE_MS / 2) {
                 break;
@@ -12100,13 +11802,40 @@ mod status_emitter_tests {
 
     #[test]
     fn status_emitter_dropped_context_pushes_nothing() {
-        // A context dropped inside its open debounce window must not push.
-        let (ctx, rx) = ctx_with_frame_rx();
+        let (mut ctx, rx) = ctx_with_frame_rx();
+        let (notify, notifications) = mpsc::channel();
+        ctx.status_emitter.notify = notify;
+        let (opened_tx, opened) = mpsc::channel();
+        let (expire, expire_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let hang_guard = Duration::from_secs(60);
+        let worker = std::thread::spawn(move || {
+            status_debounce_loop_with_clock(notifications, |deadline| {
+                let Some(deadline) = deadline else {
+                    return Instant::now();
+                };
+                // The worker has queued the window. Only allow it to observe
+                // the deadline once the test has dropped the context.
+                opened_tx.send(()).expect("report open debounce window");
+                expire_rx.recv().expect("release debounce deadline");
+                deadline
+            });
+            let _ = done_tx.send(());
+        });
         ctx.status_emitter().signal(ctx.build_status_snapshot());
+        opened
+            .recv_timeout(hang_guard)
+            .expect("open debounce window");
         drop(ctx);
-        assert!(rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 300))
-            .is_err());
+        expire.send(()).expect("allow the debounce window to close");
+        // The loop processes the due window before seeing the disconnected
+        // input. A disconnected frame receiver has no queued push or live sender.
+        done.recv_timeout(hang_guard).expect("debounce loop exited");
+        worker.join().expect("status debounce worker");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "a context dropped inside its open debounce window must not push"
+        );
     }
 
     #[test]
@@ -12716,7 +12445,8 @@ mod configure_applicability_tests {
         ctx.refresh_project_applicability(Arc::new(config.clone()), false);
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
-            .project_applicability_progress
+            .project_applicability
+            .progress
             .refresh_spawns
             .load(Ordering::SeqCst);
         let before = crate::lsp::manager::applicability_metrics(&root).full_walks;
@@ -12726,7 +12456,8 @@ mod configure_applicability_tests {
             crate::lsp::manager::walk_applicable_area(&root, None, &config, None).unwrap();
         }
         assert_eq!(
-            ctx.project_applicability_progress
+            ctx.project_applicability
+                .progress
                 .refresh_spawns
                 .load(Ordering::SeqCst),
             spawns
@@ -12759,7 +12490,7 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         );
-        let progress = &ctx.project_applicability_progress;
+        let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -388,8 +388,6 @@ async fn configure_sends_an_owed_runner_cancel_without_binding_its_project() {
             dir.path().to_path_buf(),
         );
         tokio::task::spawn_blocking(move || {
-            // The configured storage root, not a worker-wide override.
-            let _storage = crate::test_env::without_storage_override();
             crate::commands::configure::handle_configure(
                 &crate::protocol::RawRequest {
                     id: "configure-other-project".into(),

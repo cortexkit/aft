@@ -114,6 +114,10 @@ fn assert_usage(text: &str) {
     assert!(text.contains("harness plugin"), "{text}");
     assert!(text.contains("CortexKit daemon"), "{text}");
     assert!(text.contains("--subc <connection-file>"), "{text}");
+    assert!(
+        text.lines().any(|line| line.starts_with("  doctor  ")),
+        "{text}"
+    );
     for name in [
         "--version",
         "--formats",
@@ -334,6 +338,53 @@ fn unknown_options_are_not_hidden_by_invalid_values_or_line_breaks() {
         &["--stray\nextra"],
         "aft: unknown option '--stray\\nextra'; see aft --help\n",
     );
+}
+
+#[test]
+fn doctor_help_lists_protocol_commands_and_options() {
+    for (args, names) in [
+        (&["doctor", "--help"][..], &["check", "fix", "manifest"][..]),
+        (
+            &["doctor", "check", "--help"][..],
+            &["--full", "--json"][..],
+        ),
+        (
+            &["doctor", "fix", "--help"][..],
+            &["--digest", "--full"][..],
+        ),
+    ] {
+        let invocation = run(args);
+        assert_eq!(invocation.output.status.code(), Some(0), "{args:?}");
+        assert!(invocation.output.stderr.is_empty(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&invocation.output.stdout);
+        for name in names {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.starts_with(&format!("  {name} "))),
+                "{args:?}: {stdout}"
+            );
+        }
+        assert_no_startup_files(&invocation);
+    }
+}
+
+#[test]
+fn doctor_protocol_refuses_unknown_options_on_stderr() {
+    assert_refusal(
+        &["doctor", "check", "--json", "--version"],
+        "aft doctor check: unknown option '--version'; see aft doctor check --help\n",
+    );
+}
+
+#[test]
+fn doctor_protocol_keeps_its_own_usage_errors() {
+    let invocation = run(&["doctor", "fix", "config.retired_keys"]);
+    assert_eq!(invocation.output.status.code(), Some(2));
+    assert!(invocation.output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&invocation.output.stderr);
+    assert!(stderr.starts_with("fix needs --digest; run "), "{stderr}");
+    assert_no_startup_files(&invocation);
 }
 
 #[test]

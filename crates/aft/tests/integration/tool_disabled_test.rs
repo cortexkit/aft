@@ -105,6 +105,38 @@ fn write_file(root: &Path, name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn standalone_retired_import_in_disabled_tools_keeps_configure_working() {
+    let mut f = fixture(Some(r#"{ "disabled_tools": ["aft_import"] }"#));
+    std::fs::create_dir_all(f.project.join(".cortexkit")).expect("create project config directory");
+    std::fs::write(
+        f.project.join(".cortexkit/aft.jsonc"),
+        r#"{ "disabled_tools": ["aft_delete", "aft_import"] }"#,
+    )
+    .expect("write project config");
+    reconfigure(&mut f, "project-config-with-retired-import");
+
+    write_file(&f.project, "kept.txt");
+    let read = tool_call(
+        &mut f.aft,
+        "read-kept-file",
+        "read",
+        json!({"path":"kept.txt"}),
+    );
+    assert_eq!(
+        read["success"], true,
+        "retired name must not affect read: {read:#}"
+    );
+    let delete = tool_call(
+        &mut f.aft,
+        "delete-kept-file",
+        "aft_delete",
+        json!({"files":["kept.txt"]}),
+    );
+    assert_disabled(&delete, "aft_delete", "active name in project config");
+    assert!(f.aft.shutdown().success());
+}
+
+#[test]
 fn standalone_default_user_config_refuses_move_and_delete() {
     // A user file with no `disabled_tools` key gets the default: move and
     // delete stay off.

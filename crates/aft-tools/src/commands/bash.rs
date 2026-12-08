@@ -582,6 +582,23 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             });
             spawn_workdir = cwd;
         } else {
+            // The approved escape reruns with only its own grant added, and the
+            // shell scanner still checks that rerun. Ask the scanner's
+            // questions first, so the caller answers them before the person
+            // is asked to approve the escape.
+            if params.escape_sandbox.is_some() {
+                let asks = scanner_permission_asks(
+                    &params,
+                    ctx,
+                    analysis_command,
+                    analysis_workdir,
+                    req.session(),
+                    false,
+                );
+                if !permissions_granted_cover(&asks, &params.permissions_granted) {
+                    return scanner_permission_required(&req.id, asks);
+                }
+            }
             #[cfg(unix)]
             let mut snapshot = None;
             #[cfg(unix)]
@@ -713,31 +730,18 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             == crate::config::SandboxMode::Strict
         && !crate::sandbox_spawn::principal_requires_strict(&principal)
         && host_escalation.is_none();
-    // The bash scanner parses POSIX grammar and must not treat PowerShell
-    // syntax as understood. PowerShell therefore takes an explicit, per-command
-    // approval path instead of a potentially unsafe rewrite or auto-allow.
-    let permission_asks = if params.shell.is_powershell() {
-        conservative_powershell_permission_asks(&params.command)
-    } else if defer_permission_asks || params.permissions_requested || ctx.config().bash_permissions
-    {
-        crate::bash_permissions::scan::scan_with_cwd_for_session(
-            analysis_command,
-            ctx,
-            analysis_workdir,
-            req.session(),
-        )
-    } else {
-        Vec::new()
-    };
+    let permission_asks = scanner_permission_asks(
+        &params,
+        ctx,
+        analysis_command,
+        analysis_workdir,
+        req.session(),
+        defer_permission_asks,
+    );
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {
-        return Response::error_with_data(
-            &req.id,
-            ERROR_PERMISSION_REQUIRED,
-            "bash command requires permission",
-            json!({ "asks": permission_asks }),
-        );
+        return scanner_permission_required(&req.id, permission_asks);
     }
 
     // Rewrite (cat→read, grep→grep tool, append→edit, …) resolves relative
@@ -1006,6 +1010,47 @@ fn external_approval_covers(granted: &str, target: &crate::access_policy::Access
             operation: AccessOperation::Read,
         }
         .covers_kind(AccessOperation::Read, target_path, target.kind)
+}
+
+/// The shell scanner's asks for one command. The POSIX scanner runs when the
+/// caller requested it, when bash permissions are configured, or when
+/// `force_scan` is set.
+///
+/// The bash scanner parses POSIX grammar and must not treat PowerShell
+/// syntax as understood. PowerShell therefore takes an explicit, per-command
+/// approval path instead of a potentially unsafe rewrite or auto-allow.
+fn scanner_permission_asks(
+    params: &BashParams,
+    ctx: &AppContext,
+    analysis_command: &str,
+    analysis_workdir: &Path,
+    session: &str,
+    force_scan: bool,
+) -> Vec<crate::bash_permissions::PermissionAsk> {
+    if params.shell.is_powershell() {
+        conservative_powershell_permission_asks(&params.command)
+    } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
+        crate::bash_permissions::scan::scan_with_cwd_for_session(
+            analysis_command,
+            ctx,
+            analysis_workdir,
+            session,
+        )
+    } else {
+        Vec::new()
+    }
+}
+
+fn scanner_permission_required(
+    id: &str,
+    asks: Vec<crate::bash_permissions::PermissionAsk>,
+) -> Response {
+    Response::error_with_data(
+        id,
+        ERROR_PERMISSION_REQUIRED,
+        "bash command requires permission",
+        json!({ "asks": asks }),
+    )
 }
 
 fn conservative_powershell_permission_asks(
@@ -2397,9 +2442,6 @@ mod tests {
 
     #[test]
     fn split_cache_root_bash_launch_persists_the_real_task_under_durable_storage() {
-        // Tests elsewhere set AFT_STORAGE_DIR process-wide, which outranks the
-        // configured storage_dir; hold the shared env lock without it.
-        let _storage_env = crate::test_env::without_storage_override();
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();

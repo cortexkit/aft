@@ -93,10 +93,20 @@ pub(super) fn catalog_records_edit_mode(body: &Value, identity: &RouteIdentity) 
         && tool_provider::head_catalog_key(identity).is_some()
 }
 
+#[cfg(test)]
 pub(super) fn catalog(
     body: Value,
     identity: &RouteIdentity,
     ctx: &AppContext,
+) -> Result<Value, subc_protocol::ErrorBody> {
+    catalog_with_overrides(body, identity, ctx, &Default::default())
+}
+
+pub(super) fn catalog_with_overrides(
+    body: Value,
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
     // The transport already gave this open a bounded asynchronous wait. Do not
     // re-enter the open or silently skip a required preset/policy persistence.
@@ -129,7 +139,7 @@ pub(super) fn catalog(
     }
     let preset = body.get("preset").and_then(Value::as_str).unwrap_or("head");
     let key = catalog_preset_key(identity, preset);
-    let answer = catalog_inner(body, identity, ctx)?;
+    let answer = catalog_inner(body, identity, ctx, overrides)?;
     if let Some(key) = key {
         // An absent pool allows discovery without an attestation. Once a pool
         // exists, do not acknowledge a fetch whose attestation could not commit.
@@ -173,6 +183,7 @@ fn catalog_inner(
     mut body: Value,
     identity: &RouteIdentity,
     ctx: &AppContext,
+    overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
     let needs_database = catalog_needs_policy_database(&body, identity);
     let preset = body
@@ -239,6 +250,7 @@ fn catalog_inner(
         body,
         default_catalog_preset(identity),
     )?;
+    let selected = overrides.resolve(&request)?;
     if super::carrier_read_only::restricted(identity) {
         // Catalog discovery must not let a read-only route persist policy or
         // grants on behalf of the session it is observing.
@@ -258,6 +270,7 @@ fn catalog_inner(
             worker_wait_max_ms,
             confined(ctx, identity)?,
             tool_provider::HeadSettings::from_config(&ctx.config()),
+            selected.as_ref(),
         );
     }
     let mut routing_policy = if preset == "worker"
@@ -305,7 +318,7 @@ fn catalog_inner(
         if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
             head.hashline = false;
         }
-        tool_provider::catalog_for_route(
+        tool_provider::catalog_for_route_with_override(
             request,
             catalog_preset,
             &identity.disabled_tools,
@@ -314,6 +327,7 @@ fn catalog_inner(
             worker_wait_max_ms,
             confined,
             head,
+            selected.as_ref(),
         )
     };
     if request.params.contains_key("tools")
@@ -628,7 +642,8 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     }
     #[cfg(test)]
     ctx.run_after_policy_memory_miss_hook_for_test();
-    let (Some(key), Some(db)) = (key(identity, Some("worker")), ctx.db()) else {
+    use super::persistence::timing;
+    let (Some(key), Some(db)) = (key(identity, Some("worker")), timing::slot(|| ctx.db())) else {
         // A busy handle slot can hide an empty, never-configured store from
         // the memory probe. Recheck after waiting for the slot off the loop.
         return if ctx.database_runtime_unconfigured() {
@@ -643,7 +658,7 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     for _ in 0..3 {
         let generation = ctx.policy_confinement_generation();
         ctx.note_policy_confinement_read();
-        let conn = db.lock().map_err(|_| policy_unavailable())?;
+        let conn = timing::connection(|| db.lock()).map_err(|_| policy_unavailable())?;
         let confined = store::confined(&conn, &key).map_err(|_| policy_unavailable())?;
         drop(conn);
         #[cfg(test)]

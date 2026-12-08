@@ -39,7 +39,7 @@ impl CandidateRequests {
 
     pub(super) async fn intercept(
         &mut self,
-        frame: DecodedFrame,
+        mut frame: DecodedFrame,
         a0: &A0Egress,
         pending: &mut HashMap<RouteChannel, PendingBind>,
         executor: &Arc<Executor>,
@@ -60,6 +60,7 @@ impl CandidateRequests {
         if frame.frame.header.ty != FrameType::Request || frame.frame.header.channel == 0 {
             return Ok(Some(frame));
         }
+        frame.phase_trace.mark_dispatch_poll();
         let route = route_key(frame.frame.header.channel, frame.frame.header.epoch);
         let Some(publication) = a0.publication(route) else {
             return Ok(Some(frame));
@@ -68,6 +69,7 @@ impl CandidateRequests {
             && self.count < HELD_REQUESTS
             && frame.frame.body.len() <= HELD_BYTES.saturating_sub(self.bytes)
         {
+            frame.phase_trace.begin_pre_dispatch_wait("route_bind");
             self.count += 1;
             self.bytes += frame.frame.body.len();
             self.held
@@ -502,7 +504,7 @@ mod tests {
     fn candidate_interception_precedes_all_admission_and_ready_frames_precede_new_ingress() {
         let source = include_str!("mod.rs");
         let body = source
-            .split_once("async fn run_module_loop_with_task_scopes<")
+            .split_once("async fn run_module_loop_with_task_scopes(")
             .unwrap()
             .1
             .split_once("fn classify_connection_end(")

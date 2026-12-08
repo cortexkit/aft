@@ -9,6 +9,20 @@ use super::{compact_inspect_reason, Sections};
 const MACRO_DISABLED: &str = "proc-macro expansion is disabled";
 const ANALYZER_WARMING_SUFFIX: &str = " (analyzer warming)";
 
+pub(super) fn metrics_summary_for(payload: &Value) -> Value {
+    let mut summary = serde_json::json!({
+        "files": payload.get("files").or_else(|| payload.pointer("/totals/file_count")).and_then(Value::as_u64).unwrap_or(0),
+        "symbols": payload.get("symbols").or_else(|| payload.pointer("/totals/symbol_count")).and_then(Value::as_u64).unwrap_or(0),
+        "loc": payload.get("loc").or_else(|| payload.pointer("/totals/loc")).and_then(Value::as_u64).unwrap_or(0),
+    });
+    for key in ["symbols_complete", "symbols_counted_files"] {
+        if let Some(value) = payload.get(key) {
+            summary[key] = value.clone();
+        }
+    }
+    summary
+}
+
 pub(super) fn render_skipped_categories(
     lines: &mut Vec<String>,
     summary: &Map<String, Value>,

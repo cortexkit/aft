@@ -21,7 +21,6 @@ import { createBashKillTool, createBashStatusTool, createBashTool } from "../pac
 import { conflictTools } from "../packages/opencode-plugin/src/tools/conflicts.ts";
 import { createReadTool, hoistedTools } from "../packages/opencode-plugin/src/tools/hoisted.ts";
 import { inspectTools } from "../packages/opencode-plugin/src/tools/inspect.ts";
-import { importTools } from "../packages/opencode-plugin/src/tools/imports.ts";
 import { navigationTools } from "../packages/opencode-plugin/src/tools/navigation.ts";
 import { readingTools } from "../packages/opencode-plugin/src/tools/reading.ts";
 import { safetyTools } from "../packages/opencode-plugin/src/tools/safety.ts";
@@ -58,7 +57,6 @@ type BareToolName =
   | "ast_replace"
   | "delete"
   | "move"
-  | "import"
   | "safety";
 
 interface BridgeCall {
@@ -147,23 +145,6 @@ function makeRuntime(): Parameters<ToolDefinition["execute"]>[1] {
   return runtime as unknown as Parameters<ToolDefinition["execute"]>[1];
 }
 
-
-function translateAftImportToolCall(rawArgs: Record<string, unknown>): BridgeCall {
-  const op = rawArgs.op;
-  const command = op === "add" ? "add_import" : op === "remove" ? "remove_import" : "organize_imports";
-  const params: Record<string, unknown> = { file: rawArgs.filePath };
-  if (rawArgs.module !== undefined) params.module = rawArgs.module;
-  if (rawArgs.names !== undefined) params.names = rawArgs.names;
-  if (rawArgs.defaultImport !== undefined) params.default_import = rawArgs.defaultImport;
-  if (rawArgs.namespace !== undefined) params.namespace = rawArgs.namespace;
-  if (rawArgs.alias !== undefined) params.alias = rawArgs.alias;
-  if (rawArgs.modifiers !== undefined) params.modifiers = rawArgs.modifiers;
-  if (rawArgs.importKind !== undefined) params.import_kind = rawArgs.importKind;
-  if (rawArgs.typeOnly !== undefined) params.type_only = rawArgs.typeOnly;
-  if (rawArgs.removeName !== undefined) params.name = rawArgs.removeName;
-  if (rawArgs.validate !== undefined) params.validate = rawArgs.validate;
-  return { command, params };
-}
 function translateAftSafetyToolCall(rawArgs: Record<string, unknown>): BridgeCall {
   const op = rawArgs.op;
   const command =
@@ -264,11 +245,6 @@ function makeCtx(
               calls.push(translated);
               return responseForCall(translated.command, translated.params);
             }
-            if (name === "import") {
-              const translated = translateAftImportToolCall(rawArgs);
-              calls.push(translated);
-              return responseForCall(translated.command, translated.params);
-            }
             if (name === "safety") {
               const translated = translateAftSafetyToolCall(rawArgs);
               calls.push(translated);
@@ -332,7 +308,6 @@ function tools(ctx: PluginContext): Record<BareToolName, ToolDefinition | undefi
     ast_replace: ast.ast_grep_replace ?? ast.aft_ast_replace,
     delete: hoisted.aft_delete,
     move: hoisted.aft_move,
-    import: importTools(ctx).aft_import,
     safety: safetyTools(ctx).aft_safety,
   };
 }
@@ -534,11 +509,6 @@ const TRANSLATE_CASES: TranslateCase[] = [
   { name: "delete_translate_files_recursive", tool_name: "delete", agent_args: { files: [`${PROJECT_ROOT}/src/delete-me.ts`, `${PROJECT_ROOT}/docs/delete-me.md`], recursive: "true" } },
   { name: "delete_empty_files", tool_name: "delete", expected_error: "delete: 'files' must be a non-empty array of paths", agent_args: { files: [] } },
   { name: "move_translate_paths", tool_name: "move", agent_args: { filePath: "src/move-from.ts", destination: "src/move-to.ts" } },
-  { name: "import_add_translate_full", tool_name: "import", agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", names: ["alpha"], defaultImport: "DefaultImport", namespace: "ns", alias: "Alias", modifiers: ["type"], importKind: "function", typeOnly: true, validate: "syntax" } },
-  { name: "import_remove_translate_name", tool_name: "import", agent_args: { op: "remove", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", removeName: "alpha" } },
-  { name: "import_organize_translate", tool_name: "import", agent_args: { op: "organize", filePath: `${PROJECT_ROOT}/src/main.ts` } },
-  { name: "import_add_missing_module", tool_name: "import", expected_error: "'module' is required for 'add' op", agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts` } },
-  { name: "import_missing_file_path", tool_name: "import", expected_error: "aft_import: missing required param 'filePath'", agent_args: { op: "organize" } },
   { name: "safety_undo_file", tool_name: "safety", agent_args: { op: "undo", path: `${PROJECT_ROOT}/src/main.ts` } },
   { name: "safety_history_file", tool_name: "safety", agent_args: { op: "history", path: `${PROJECT_ROOT}/src/main.ts` } },
   { name: "safety_checkpoint_files", tool_name: "safety", agent_args: { op: "checkpoint", name: "before-edit", files: [`${PROJECT_ROOT}/src/main.ts`, `${PROJECT_ROOT}/docs/guide.md`] } },
@@ -640,30 +610,6 @@ const FORMAT_CASES: FormatCase[] = [
       native_response_json: { id: "1", success: true, task_id: "bash-unknown", status: "fate_unknown", mode: "pipes", output_preview: output },
     },
   ]),
-  {
-    name: "import_add_added", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg" },
-    native_response_json: { id: "1", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", added: true, group: "External" },
-    server_text: `added pkg\nfile ${PROJECT_ROOT}/src/main.ts\ngroup External`,
-  },
-  {
-    name: "import_add_already_present", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "react" },
-    native_response_json: { id: "1", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "react", added: false, already_present: true },
-    server_text: `already present react\nfile ${PROJECT_ROOT}/src/main.ts\ngroup —`,
-  },
-  {
-    name: "import_add_partial_names", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "@cortexkit/anthropic-auth-core", names: ["PrimeManager", "LogTestRecord"], typeOnly: true },
-    native_response_json: { id: "fixture", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "@cortexkit/anthropic-auth-core", added: true, group: "external", added_names: ["PrimeManager"], already_imported_names: ["LogTestRecord"] },
-    server_text: `added PrimeManager; LogTestRecord already imported\nfile ${PROJECT_ROOT}/src/main.ts\ngroup external`,
-  },
-  {
-    name: "import_add_all_names_present", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", names: ["Value", "X as LocalX"], typeOnly: true },
-    native_response_json: { id: "fixture", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", added: false, already_present: true, added_names: [], already_imported_names: ["Value", "X as LocalX"] },
-    server_text: `Value, X as LocalX already imported\nfile ${PROJECT_ROOT}/src/main.ts\ngroup —`,
-  },
   { name: "status_text", tool_name: "status", agent_args: {}, native_response_json: { id: "1", success: true, text: "indexes ready" } },
   { name: "read_truncated_footer", tool_name: "read", agent_args: { filePath: "README.md" }, native_response_json: { id: "1", success: true, content: "1: hello\n", truncated: true, start_line: 1, end_line: 100, total_lines: 250 } },
   { name: "read_range_no_footer", tool_name: "read", agent_args: { filePath: "README.md", startLine: 1 }, native_response_json: { id: "1", success: true, content: "1: hello\n", truncated: true, start_line: 1, end_line: 100, total_lines: 250 } },
