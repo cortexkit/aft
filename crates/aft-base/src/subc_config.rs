@@ -271,6 +271,8 @@ pub fn catalog_disabled_tools(user_config_path: Option<&Path>) -> Vec<String> {
 pub fn catalog_user_config(
     user_config_path: Option<&Path>,
 ) -> Result<crate::config::Config, String> {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+
     let mut tiers = Vec::new();
     if let Some(path) = user_config_path {
         migrate_user_file(path);
@@ -286,7 +288,7 @@ pub fn catalog_user_config(
             Err(error) => return Err(error.to_string()),
         }
     }
-    let resolved = crate::config_resolve::resolve_config(&tiers);
+    let resolved = resolve_config_for_mode(&tiers, None, ConfigMode::Subc(None));
     if resolved.errors.is_empty() {
         Ok(resolved.config)
     } else {

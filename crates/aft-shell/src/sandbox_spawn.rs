@@ -2051,8 +2051,8 @@ fn build_native_profile(
                         }
                     }
                 }
-            } else {
-                // Non-worker native shells still cannot read repository hooks.
+            } else if !cfg!(target_os = "linux") || !git_policy.read_roots.is_empty() {
+                // On Linux a missing .git must not split the checkout read grant.
                 shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }

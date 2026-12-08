@@ -8,6 +8,230 @@ use crate::config::Config;
 use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
 
+fn approved_tier(doc: serde_json::Value) -> ConfigTier {
+    ConfigTier {
+        tier: "user".into(),
+        source: "approved settings".into(),
+        doc: doc.to_string(),
+    }
+}
+
+fn stack_context(
+    app: Arc<crate::context::App>,
+    root: &Path,
+    settings: &crate::subc_config::ApprovedUser,
+) -> AppContext {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+
+    let connection = root.join("connection.json");
+    app.set_subc_connection_file(connection.clone());
+    let tier = settings.snapshot();
+    let tiers = std::slice::from_ref(&tier);
+    let resolved = resolve_config_for_mode(tiers, None, ConfigMode::Subc(Some(&connection)));
+    assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+    let mut config = resolved.config;
+    config.project_root = Some(root.to_path_buf());
+    let mut sources = ConfigSources::from_configure(None, root, tiers, &config);
+    sources.approved_user = Some(settings.clone());
+    let ctx = AppContext::from_app(app, config);
+    *ctx.config_live().sources.lock() = Some(sources);
+    ctx
+}
+
+#[test]
+fn vault_references_do_not_block_managed_index_switches() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut doc = json!({
+        "semantic": {"api_key": "{vault:embed}"},
+        "search": {"rerank": {"api_key": "{vault:rerank}"}},
+        "indexes": {"trigram": true, "semantic": true, "callgraph": true},
+    });
+    let settings = crate::subc_config::ApprovedUser::new(approved_tier(doc.clone()));
+    let ctx = stack_context(
+        crate::context::App::default_shared(),
+        temp.path(),
+        &settings,
+    );
+    assert!(managed_index_update(&ctx, &settings).is_none());
+
+    for switch in ["trigram", "semantic", "callgraph"] {
+        doc["indexes"][switch] = json!(false);
+        settings.replace(approved_tier(doc.clone()));
+        let next = managed_index_update(&ctx, &settings).expect("index change must schedule work");
+        assert_eq!(next.trigram, switch != "trigram");
+        assert_eq!(next.semantic, switch != "semantic");
+        assert_eq!(next.callgraph, switch != "callgraph");
+        doc["indexes"][switch] = json!(true);
+    }
+}
+
+#[test]
+fn vault_key_reaches_parent_folder_query_on_live_reload() {
+    use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    use crate::parent_search::Plane;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    struct Vault;
+    impl VaultSource for Vault {
+        fn read_key<'a>(&'a self, id: &'a str) -> VaultFuture<'a, VaultCredential> {
+            Box::pin(async move { VaultCredential::from_payload(id.as_bytes(), 1) })
+        }
+
+        fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let provider = std::thread::spawn(move || {
+        for (key, body) in [
+            ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
+            ("second", r#"{"data":[{"embedding":[0.0,1.0]}]}"#),
+            ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
+        ] {
+            let deadline = Instant::now() + WAIT * 2;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "provider request never arrived");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("provider accept failed: {error}"),
+                }
+            };
+            // On Windows, accepted sockets can inherit the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut authorized = false;
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    authorized |= name.eq_ignore_ascii_case("authorization")
+                        && value.trim() == format!("Bearer {key}");
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            assert!(authorized, "provider did not receive the expected key");
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(root.join("child/.git")).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut doc = json!({"semantic": {
+        "backend": "openai_compatible",
+        "base_url": format!("http://{address}/v1"),
+        "model": "test-model",
+        "api_key": "{vault:first}",
+    }});
+    let settings = crate::subc_config::ApprovedUser::new(approved_tier(doc.clone()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = crate::context::App::default_shared();
+    app.install_provider_vault(ProviderVault::new(
+        Arc::new(Vault),
+        runtime.handle().clone(),
+    ));
+    let ctx = stack_context(app, &root, &settings);
+    let planes = crate::parent_search::RequestedPlanes {
+        semantic: true,
+        trigram: false,
+        callgraph: false,
+    };
+    assert!(crate::parent_search::prepare(&root, planes));
+    assert!(crate::parent_search::activate(
+        &ctx,
+        &root,
+        storage.path(),
+        &ctx.config_unpinned().semantic,
+    ));
+    let session = crate::parent_search::session_for(&ctx).unwrap();
+    assert!(ctx.data_checkout().is_none());
+    let (previous, previous_key) = session.embedding_for_query();
+    // The parent can finish its first load pass while still waiting for the Vault key.
+    let deadline = Instant::now() + WAIT;
+    let previous_model = loop {
+        match previous.semantic() {
+            Plane::Ready(model) => break model,
+            Plane::Gap(reason) => panic!("parent's meaning model failed to load: {reason}"),
+            Plane::Loading => {
+                assert!(
+                    Instant::now() < deadline,
+                    "parent's meaning model never loaded"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let mut in_flight = previous_model.model.lock().unwrap().take().unwrap();
+
+    doc["semantic"]["api_key"] = json!("{vault:second}");
+    settings.replace(approved_tier(doc));
+    let outcome = reload_daemon_settings(&ctx, &settings);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"semantic.api_key")),
+        "{outcome:?}"
+    );
+    let (embedding, embedding_key) = session.embedding_for_query();
+    let semantic = embedding.semantic();
+    let model = semantic.ready().expect("parent's meaning model is ready");
+    // A warm reload can prepare the query model before the replacement key arrives.
+    let embedding_key = embedding_key.expect("parent query holds the replacement Vault key");
+    let deadline = Instant::now() + WAIT;
+    while embedding_key.current().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement Vault key never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let vector = model
+        .model
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .embed_query_cached(
+            "query after key change",
+            crate::semantic_index::QueryBudget::from_config(&embedding.config),
+        )
+        .expect("parent query must use the replacement credential");
+    assert_eq!(vector, [0.0, 1.0]);
+    let vector = in_flight
+        .embed_query_cached(
+            "query admitted before key change",
+            crate::semantic_index::QueryBudget::from_config(&previous.config),
+        )
+        .expect("an in-flight parent query keeps its original credential");
+    assert_eq!(vector, [1.0, 0.0]);
+    drop(previous_key);
+    provider.join().unwrap();
+    crate::parent_search::deactivate(&root);
+}
+
 #[test]
 fn remote_switch_and_project_refusal_apply_live_but_demand_waits_for_reconnect() {
     let mut published = Config::default();
