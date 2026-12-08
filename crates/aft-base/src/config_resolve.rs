@@ -5606,7 +5606,8 @@ mod tests {
             "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
         }"#,
         );
-        let for_maintenance = resolve_config_for_maintenance(std::slice::from_ref(&reference), None);
+        let for_maintenance =
+            resolve_config_for_maintenance(std::slice::from_ref(&reference), None);
         assert!(for_maintenance.errors.is_empty());
         assert!(for_maintenance.config.semantic.api_key.is_some());
         assert_eq!(resolve_config(&[reference]).errors, [
