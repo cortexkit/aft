@@ -11399,12 +11399,12 @@ mod grant_path_tests {
             })
         }
 
-        fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+        pub(super) fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
             *gate.0.lock().unwrap() = true;
             gate.1.notify_all();
         }
 
-        fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
+        pub(super) fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
             let (open, _) = gate
                 .1
                 .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(30), |open| {

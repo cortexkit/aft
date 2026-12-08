@@ -272,6 +272,119 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
 }
 
 #[tokio::test]
+async fn program_bash_startup_deadline_display_finishes_after_consent() {
+    assert_program_bash_startup_deadline_display(true).await;
+}
+
+#[tokio::test]
+async fn program_bash_startup_deadline_display_starts_and_finishes_without_a_hold() {
+    assert_program_bash_startup_deadline_display(false).await;
+}
+
+async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
+    use cortexkit_role_tool_display::DisplayKind;
+    use subc_protocol::tool_call::{CallOrigin, ToolCallRequest};
+
+    fn gated_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
+        let response = if request.params["sandbox"] == "host" {
+            escalation_dispatch(request, ctx)
+        } else {
+            shell_dispatch(request, ctx)
+        };
+        assert!(
+            response.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED
+                || response.success && response.data["task_id"].is_string(),
+            "startup fixture did not register a shell: {response:?}"
+        );
+        bash::ProgramReplyWindowForTest::hold_startup_response(&response);
+        response
+    }
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    crate::subc::lower_hooks::register();
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        config.bash_permissions = false;
+        config.experimental_bash_background = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:approved-startup-display");
+    let corr = 9131;
+    let call_key = format!("program-{corr}");
+    let key = tool_provider::LedgerEdge::key(&run, &call_key);
+    let (command, release) = gated_command(&run.project_root);
+    // A background shell can finish after the program's startup deadline.
+    let mut args = json!({"command":command,"timeout":30_000,"background":true});
+    if needs_approval {
+        args["sandbox"] = json!("host");
+    }
+    let pin = crate::subc::tool_views::SHIPPED
+        .keys()
+        .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
+        .unwrap()
+        .clone();
+    let mut call = ToolCallRequest::new("bash", args.clone());
+    call.call_key = Some(call_key);
+    call.origin = Some(
+        CallOrigin::new(
+            Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            },
+            "approved-startup-display",
+        )
+        .with_schema_pin(pin),
+    );
+    let mut display = rich_ui::display::RoutedTestSink::capture(&key, &run, &call);
+    let window = bash::ProgramReplyWindowForTest::new();
+    let mut replies = window
+        .scope(f.send_tool(&run, "bash", args, corr, gated_dispatch))
+        .await;
+    if needs_approval {
+        held(&mut replies).await;
+        let record = display.next_summary(DisplayKind::Record).await;
+        assert_eq!(record["phase"], "held", "{record}");
+        controlled.answer(&controlled.request(0).await, "allow_once");
+    }
+    // Fire the startup deadline after the shell is committed but
+    // before its normal startup response can win the race.
+    let task = tokio::time::timeout(
+        Duration::from_secs(10),
+        window.expire_startup_after_registration(),
+    )
+    .await
+    .expect("the shell reached the startup response gate");
+    let _kill = KillTask(
+        f.ctx.bash_background().clone(),
+        task.clone(),
+        run.session.clone(),
+    );
+    let result = if needs_approval {
+        late(&f, &run, corr).await
+    } else {
+        receive_tool_reply(replies).await
+    };
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&task)),
+        "{result}"
+    );
+    if !needs_approval {
+        let record = display.next_summary(DisplayKind::Record).await;
+        assert_eq!(record["phase"], "background_started", "{record}");
+        assert_eq!(record["taskId"], task);
+    }
+
+    drop(window);
+    std::fs::write(release, "go").unwrap();
+    let completion = display.next_summary(DisplayKind::Completion).await;
+    assert_eq!(completion["phase"], "background_finished", "{completion}");
+    assert_eq!(completion["taskId"], task);
+    assert_eq!(completion["exitCode"], 0);
+}
+
+#[tokio::test]
 async fn program_running_hold_survives_drain_and_finishes_once_for_head_and_worker() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     for worker in [false, true] {
