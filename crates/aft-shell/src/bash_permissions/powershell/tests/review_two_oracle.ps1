@@ -14,7 +14,8 @@ function Read-CommandName($source) {
 
 # Use printf as an argv observer; do not invoke the launchers with code-bearing arguments.
 $PSNativeCommandArgumentPassing = 'Standard'
-Assert-Observation '[first][second]' (/usr/bin/printf '[%s]' --% first second) 'stop parsing'
+$stopped = /usr/bin/printf '[%s]' --% first second
+Assert-Observation '[first][second]' $stopped 'stop parsing'
 $value = 'status'
 Assert-Observation '[color.ui=never][status]' (/usr/bin/printf '[%s]' 'color.ui=never' $value) 'native argv'
 
