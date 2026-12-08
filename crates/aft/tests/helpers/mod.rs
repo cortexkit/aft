@@ -799,7 +799,29 @@ impl AftProcess {
             Ok(StdoutEvent::Json(value)) => self.reply_body(value),
             Ok(StdoutEvent::Eof) => {
                 self.stdout_eof = true;
-                panic!("expected {context} but got EOF from aft");
+                // Stdout can close before the exit status and final stderr arrive.
+                // Keep the wait bounded because EOF does not prove the child exited.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let child_status = loop {
+                    let status = self.child.try_wait();
+                    let stderr_drained = self
+                        .stderr_capture_thread
+                        .as_ref()
+                        .is_none_or(|thread| thread.is_finished());
+                    match status {
+                        Ok(Some(status)) if stderr_drained || Instant::now() >= deadline => {
+                            break format!("exited with status {status}");
+                        }
+                        Ok(None) if Instant::now() >= deadline => break "still running".into(),
+                        Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+                        Err(error) => break format!("try_wait error: {error}"),
+                    }
+                };
+                let stderr_tail = self.read_stderr_tail();
+                panic!(
+                    "expected {context} but got EOF from aft (child {child_status})\n\
+                     ↳ stderr tail (last {STDERR_TAIL_LINES} lines):\n{stderr_tail}"
+                );
             }
             Ok(StdoutEvent::IoError(error)) => panic!("read from stdout: {error}"),
             Ok(StdoutEvent::ParseError { line, error }) => {
@@ -1811,6 +1833,29 @@ mod exit_timeout_forensics_tests {
             );
         }
         assert!(aft.shutdown().success());
+    }
+
+    #[test]
+    fn response_eof_reports_exit_status_and_stderr_tail() {
+        let mut aft = AftProcess::spawn();
+        let pong = aft.send(r#"{"id":"forensics-ping","command":"ping"}"#);
+        assert_eq!(pong["success"], true);
+        drop(aft.child.stdin.take());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+            aft.read_json_line_timeout(DEFAULT_RESPONSE_TIMEOUT, "response line");
+        }));
+        let message = panic_message_string(&panic.expect_err("missing response must panic"));
+        let status = aft.child.try_wait().unwrap().expect("child has exited");
+        assert!(status.success(), "{status}");
+        assert!(
+            message.contains("expected response line but got EOF"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("exited with status {status}")),
+            "{message}"
+        );
+        assert!(message.contains("stdin closed, shutting down"), "{message}");
     }
 
     #[test]
