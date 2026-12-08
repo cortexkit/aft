@@ -2437,6 +2437,22 @@ pub fn note_tool_call_trace(
             detail.push_str(" edit_phases=");
             detail.push_str(edit_phases);
         }
+        use std::fmt::Write as _;
+        let _ = write!(
+            detail,
+            " pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
+            duration_millis_f64(phases.pre_dispatch),
+            duration_millis_f64(phases.pre_dispatch_other),
+        );
+        if !phases.pre_dispatch_stages.is_empty() {
+            detail.push_str(" pre_dispatch_stages_ms=");
+            for (index, (stage, elapsed)) in phases.pre_dispatch_stages.iter().enumerate() {
+                if index != 0 {
+                    detail.push(',');
+                }
+                let _ = write!(detail, "{stage}:{:.3}", duration_millis_f64(*elapsed));
+            }
+        }
         let queue_detail = phases
             .queue_observation
             .map_or_else(String::new, |observation| format!(" {observation}"));
@@ -3598,6 +3614,9 @@ pub mod tests {
 
     fn slow_phases() -> ToolCallPhaseDurations {
         ToolCallPhaseDurations {
+            pre_dispatch: Duration::ZERO,
+            pre_dispatch_other: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             cpu: crate::tool_progress::ToolCallPhaseCpu::default(),
             queue: Duration::ZERO,
             queue_observation: None,

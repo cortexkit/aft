@@ -405,7 +405,7 @@ impl RunScopes {
     /// agent's existing catalog and policy; runs add lifetime controls only.
     pub(super) fn defer(
         &self,
-        decoded: DecodedFrame,
+        mut decoded: DecodedFrame,
         identity: &RouteIdentity,
         ready: &mpsc::UnboundedSender<Ready>,
     ) -> Result<(), DecodedFrame> {
@@ -482,6 +482,7 @@ impl RunScopes {
             return Err(decoded);
         }
         let name = name.to_owned();
+        decoded.phase_trace.begin_pre_dispatch_wait("run_scope");
         self.waits.start(
             decoded,
             &name,

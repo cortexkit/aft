@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cortexkit_role_tool_provider::catalog::{CapabilityGuide, CatalogTool};
+use cortexkit_role_tool_provider::catalog::{CapabilityGuide, CatalogTool, GuideSection};
 
 use super::{render_tool_reference_names, ToolReference};
 use crate::tool_gate::canonical_tool_name;
@@ -10,6 +10,13 @@ pub(super) const MAX_GUIDE_BYTES: usize = 4096;
 // Every listed tool must be served, even when a follow-up sentence refers to
 // it only implicitly. Backticked tool names are rendered as in descriptions.
 type Sentence = (&'static [&'static str], &'static str);
+
+const EDIT_CAPABILITY: &str = "code.edit/v1";
+const DIAGNOSTICS_CAPABILITY: &str = "code.diagnostics/v1";
+const AFTER_EDITS: Sentence = (
+    &["aft_inspect"],
+    "After a batch of edits, check for errors with `aft_inspect`.",
+);
 
 const DEFINED: &[(&str, &[Sentence])] = &[
     (
@@ -41,7 +48,7 @@ const DEFINED: &[(&str, &[Sentence])] = &[
         ],
     ),
     (
-        "code.edit/v1",
+        EDIT_CAPABILITY,
         &[
             (&["edit"], "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol."),
             (&["write"], "`write` creates or replaces a whole file."),
@@ -50,11 +57,10 @@ const DEFINED: &[(&str, &[Sentence])] = &[
             (&["aft_delete", "aft_move"], "`aft_delete` and `aft_move` delete or move files and folders."),
             (&[], "Every change is backed up."),
             (&["aft_safety"], "`aft_safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files."),
-            (&["aft_inspect"], "After a batch of edits, check for errors with `aft_inspect`."),
         ],
     ),
     (
-        "code.diagnostics/v1",
+        DIAGNOSTICS_CAPABILITY,
         &[
             (&["aft_inspect"], "`aft_inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates."),
             (&["aft_inspect"], "It waits for current analysis."),
@@ -133,7 +139,17 @@ pub(super) fn for_tools(
             .filter_map(|sentence| render_sentence(sentence, tools, hashline_enabled))
             .collect::<Vec<_>>()
             .join(" ");
-        (!text.is_empty()).then(|| CapabilityGuide::new(text))
+        if text.is_empty() {
+            return None;
+        }
+        let mut guide = CapabilityGuide::new(text);
+        if tag == EDIT_CAPABILITY {
+            if let Some(text) = render_sentence(&AFTER_EDITS, tools, hashline_enabled) {
+                guide = guide
+                    .with_section(GuideSection::new(vec![DIAGNOSTICS_CAPABILITY.into()], text));
+            }
+        }
+        Some(guide)
     };
     DEFINED
         .iter()
@@ -194,7 +210,7 @@ mod tests {
     use cortexkit_role_tool_provider::{capability::groups, catalog::check_capability_guides};
     use serde_json::{json, Value};
 
-    use super::{canonical_tool_name, for_tools, CatalogTool, MAX_GUIDE_BYTES};
+    use super::{canonical_tool_name, for_tools, CapabilityGuide, CatalogTool, MAX_GUIDE_BYTES};
     use crate::subc::tool_provider::{catalog, catalog_for_session_with, HeadSettings};
 
     const SEARCH: &str = "`aft_search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`.";
@@ -211,12 +227,12 @@ mod tests {
                 tool.name = canonical_tool_name(&tool.name).unwrap().into();
             }
         }
-        let guides = serde_json::to_value(for_tools(&tools, false)).unwrap();
+        let guides = for_tools(&tools, false);
         let expected = [
             ("code.search/v1", "`aft_search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`. Use `grep` when you need every matching line. Don't search code through the shell (grep, rg, find): that path is unindexed and unranked."),
             ("code.read/v1", READ),
             ("code.outline/v1", "`aft_outline` lists the symbols of a file or folder with their line ranges, or the headings of a web page. `aft_zoom` returns named symbols or sections in one batch: `batch: [{target, symbols}]`. Outline for structure, then zoom into the symbols you need, instead of reading whole files."),
-            ("code.edit/v1", "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol. `write` creates or replaces a whole file. `patch` applies a patch to several files. `ast_grep_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first. `aft_delete` and `aft_move` delete or move files and folders. Every change is backed up. `aft_safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files. After a batch of edits, check for errors with `aft_inspect`."),
+            ("code.edit/v1", "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol. `write` creates or replaces a whole file. `patch` applies a patch to several files. `ast_grep_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first. `aft_delete` and `aft_move` delete or move files and folders. Every change is backed up. `aft_safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files.\n\nAfter a batch of edits, check for errors with `aft_inspect`."),
             ("code.diagnostics/v1", "`aft_inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates. It waits for current analysis. FRESH means the report is current. PARTIAL names what is missing. Treat dead code as a hint, not proof."),
             ("code.callgraph/v1", "`aft_callgraph` answers how code connects: callers, what a change would break, call trees, how execution reaches a function, and how a value flows. Use it instead of chains of searches and reads."),
             ("code.files/v1", "`glob` finds files by path pattern, such as `**/*.rs`. Use `!` entries to exclude paths. Results are sorted by modification time."),
@@ -224,9 +240,9 @@ mod tests {
             ("aft:code.ast_grep/v1", "`ast_grep_search` finds code by syntax-tree pattern. `$VAR` matches one node and `$$$` matches many. Patterns must be complete code fragments."),
             ("aft:git.conflicts/v1", "`aft_conflicts` shows every merge conflict in the repository, with line numbers and context, in one call."),
         ];
-        assert_eq!(guides.as_object().unwrap().len(), expected.len());
+        assert_eq!(guides.len(), expected.len());
         for (tag, approved) in expected {
-            let guide = guides[tag]["guide"].as_str().unwrap();
+            let guide = guides[tag].compose(|_| true);
             assert_eq!(guide, approved, "{tag}");
             assert!(
                 (1..=MAX_GUIDE_BYTES).contains(&guide.len()),
@@ -256,7 +272,8 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         for guide in reply["capability_guides"].as_object().unwrap().values() {
-            let text = guide["guide"].as_str().unwrap();
+            let guide: CapabilityGuide = serde_json::from_value(guide.clone()).unwrap();
+            let text = guide.compose(|_| true);
             for name in text.split('`').skip(1).step_by(2) {
                 if canonical_tool_name(name).is_some() {
                     assert!(names.contains(name), "unserved {name} in {text}");
@@ -284,6 +301,36 @@ mod tests {
         let bash_status =
             catalog(json!({"params": {"tools": ["bash_status"]}}), &[], false).unwrap();
         assert!(bash_status.get("capability_guides").is_none());
+    }
+
+    #[test]
+    fn editing_guide_includes_inspect_only_with_diagnostics_selected() {
+        let render = |tools: &[&str]| -> CapabilityGuide {
+            let reply = catalog(
+                json!({"params": {
+                    "model": {"provider": "example", "model": "gpt-5.5"},
+                    "tools": tools,
+                }}),
+                &[],
+                false,
+            )
+            .unwrap();
+            assert_only_served_references(&reply);
+            serde_json::from_value(reply["capability_guides"]["code.edit/v1"].clone()).unwrap()
+        };
+        let base = "`patch` applies a patch to several files. Every change is backed up.";
+        let with_inspect = render(&["patch", "aft_inspect"]);
+        assert_eq!(with_inspect.sections.len(), 1);
+        assert_eq!(with_inspect.sections[0].requires, ["code.diagnostics/v1"]);
+        assert_eq!(
+            with_inspect.compose(|id| id == "code.diagnostics/v1"),
+            format!("{base}\n\nAfter a batch of edits, check for errors with `aft_inspect`.")
+        );
+        assert_eq!(with_inspect.compose(|_| false), base);
+
+        let without_inspect = render(&["patch"]);
+        assert!(without_inspect.sections.is_empty());
+        assert_eq!(without_inspect.compose(|_| true), base);
     }
 
     #[test]

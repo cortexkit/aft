@@ -26,7 +26,7 @@ fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     }
     // The name can be replaced after the metadata check; use a nonblocking
     // open and check the opened handle before consuming any bytes.
-    crate::bounded_io::open_content_file(path)
+    crate::bounded_io::open_observed_content_file(path)
 }
 
 pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {

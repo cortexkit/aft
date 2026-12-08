@@ -371,6 +371,15 @@ impl SpawnReceipt {
             .snapshot(std::time::Instant::now())
     }
 
+    /// Sample completed Git policy work without delaying the response writer.
+    #[doc(hidden)]
+    pub fn try_git_policy_elapsed(&self) -> Option<Duration> {
+        let steps = self.startup_steps.try_lock().ok()?;
+        let step = BashStartupStep::GitPolicy;
+        (steps.seen & (1 << step.index()) != 0 && steps.current != step)
+            .then(|| steps.completed[step.index()])
+    }
+
     #[cfg(feature = "test-timing-hooks")]
     #[doc(hidden)]
     pub fn startup_clock_for_test(&self) -> Option<StartupClockForTest> {

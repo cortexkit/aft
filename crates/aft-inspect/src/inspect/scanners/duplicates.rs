@@ -304,6 +304,18 @@ fn scan_file(job: &InspectJob, path: &Path) -> Result<Option<FileScan>, String> 
         Err(error) => return Err(format!("read failed for {}: {error}", path.display())),
     };
     let line_count = source_line_count(&source);
+    // The file may have changed since the first hash. A family record must
+    // identify the bytes that actually produced its fragments.
+    let parsed_hash = crate::cache_freshness::hash_bytes(source.as_bytes());
+    let freshness = if parsed_hash == freshness.content_hash {
+        freshness
+    } else {
+        crate::cache_freshness::FileFreshness {
+            mtime: std::time::UNIX_EPOCH,
+            size: source.len() as u64,
+            content_hash: parsed_hash,
+        }
+    };
     let expected_duplicate = source.contains(EXPECTED_DUPLICATE_MARKER);
     let generated =
         crate::inspect::generated::is_generated_file_from_source(&job.project_root, path, &source);
