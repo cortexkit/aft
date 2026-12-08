@@ -250,7 +250,7 @@ mod tests {
         let custom = temp.path().join("custom");
         let local = home.join("missing-local-data");
         let cargo = home.join("missing-cargo-home");
-        let env = |key| match key {
+        let env = |key: &str| match key {
             "npm_config_cache" => Some(custom.clone().into()),
             "LOCALAPPDATA" => Some(local.clone().into()),
             "CARGO_HOME" => Some(cargo.clone().into()),
