@@ -960,7 +960,9 @@ async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
         root.join("project/.cortexkit/aft.jsonc"),
         serde_json::to_vec(&json!({
             "indexes":{"callgraph":false,"trigram":false,"semantic":false},
-            "bash":{"rewrite":true}
+            // With no sandbox, AFT may answer `cat` with its own read tool;
+            // turn rewrites off so both commands reach the shell.
+            "bash":{"rewrite":false}
         }))
         .unwrap(),
     )
