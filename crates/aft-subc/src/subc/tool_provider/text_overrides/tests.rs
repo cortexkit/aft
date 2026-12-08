@@ -43,6 +43,72 @@ fn tool<'a>(reply: &'a Value, name: &str) -> &'a Value {
         .unwrap()
 }
 
+fn assert_invalid_override(result: Result<Value, ErrorBody>) {
+    let error = result.err().expect("catalog accepted an invalid override");
+    assert_eq!(error.code, "invalid_request");
+    let detail = error.detail.unwrap();
+    assert_eq!(detail["field"], "params.text_override");
+    assert_eq!(detail["reason"], OVERRIDE_INVALID);
+}
+
+#[test]
+fn guide_override_file_bounds_are_inclusive_and_count_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (text, valid) in [
+        ("x".to_owned(), true),
+        ("é".repeat(2048), true),
+        (String::new(), false),
+        (format!("{}x", "é".repeat(2048)), false),
+    ] {
+        let file = json!({"v":1,"guides":{"code.read/v1":text}}).to_string();
+        let overrides = configured(dir.path(), &[("bench", &file)]);
+        let result = fetch(
+            json!({"params":{"tools":["read"],"text_override":"bench"}}),
+            &overrides,
+        );
+        if valid {
+            let reply = result.unwrap();
+            assert_eq!(reply["capability_guides"]["code.read/v1"]["guide"], text);
+        } else {
+            assert_invalid_override(result);
+        }
+        assert_eq!(overrides.status().unwrap()[0]["valid"], valid);
+    }
+}
+
+#[test]
+fn guide_override_render_refuses_empty_text_after_removing_hidden_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let overrides = configured(
+        dir.path(),
+        &[(
+            "bench",
+            r#"{"v":1,"tools":{"bash":{"hidden":true}},"guides":{"code.read/v1":"Use `bash`."}}"#,
+        )],
+    );
+    assert_eq!(overrides.status().unwrap()[0]["valid"], true);
+    assert_invalid_override(fetch(
+        json!({"preset":"worker","params":{"tools":["read"],"text_override":"bench"}}),
+        &overrides,
+    ));
+}
+
+#[test]
+fn guide_override_render_refuses_text_that_grows_with_runner_tool_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "Use `search`. ";
+    let text = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
+    let file = json!({"v":1,"guides":{"code.search/v1":text}}).to_string();
+    let overrides = configured(dir.path(), &[("bench", &file)]);
+    let mut request =
+        json!({"preset":"head","params":{"tools":["search"],"text_override":"bench"}});
+    let legacy = fetch(request.clone(), &overrides).unwrap();
+    assert_eq!(legacy["capability_guides"]["code.search/v1"]["guide"], text);
+    request["params"]["model"] = json!({"provider":"example","model":"gpt-5.5"});
+    request["params"]["tools"] = json!(["aft_search"]);
+    assert_invalid_override(fetch(request, &overrides));
+}
+
 #[test]
 fn replacement_hiding_and_response_isolation() {
     let dir = tempfile::tempdir().unwrap();

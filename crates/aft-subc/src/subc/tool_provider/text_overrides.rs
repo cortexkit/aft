@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use cortexkit_role_tool_provider::{OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
+use cortexkit_role_tool_provider::{catalog::CapabilityGuide, OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
 
-use super::{catalog_guides, guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
+use super::catalog_guides::{self, MAX_GUIDE_BYTES};
+use super::{guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
 use crate::config_live::ConfigFileWatch;
 
 #[cfg(test)]
@@ -28,7 +29,7 @@ pub(super) struct Text {
     #[serde(default, deserialize_with = "unique_map")]
     pub(super) system_text: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "unique_map")]
-    pub(super) guides: BTreeMap<String, String>,
+    guides: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,10 +141,11 @@ impl Text {
                 return Err(format!("unknown system-text section {id:?}"));
             }
         }
-        for id in self.guides.keys() {
+        for (id, guide) in &self.guides {
             if !catalog_guides::known_id(id) {
                 return Err(format!("unknown capability guide {id:?}"));
             }
+            validate_guide_length(id, guide)?;
         }
         Ok(())
     }
@@ -170,6 +172,16 @@ impl Text {
             }
         }
     }
+}
+
+fn validate_guide_length(id: &str, guide: &str) -> Result<(), String> {
+    let bytes = guide.len();
+    if !(1..=MAX_GUIDE_BYTES).contains(&bytes) {
+        return Err(format!(
+            "capability guide {id:?} must contain 1–{MAX_GUIDE_BYTES} bytes (got {bytes})"
+        ));
+    }
+    Ok(())
 }
 
 fn replace_parameters(
@@ -237,6 +249,28 @@ pub(in crate::subc) struct Selection {
     pub(super) text: Arc<Text>,
 }
 
+impl Selection {
+    pub(super) fn replace_guides(
+        &self,
+        guides: &mut BTreeMap<String, CapabilityGuide>,
+        served: &[String],
+    ) -> Result<(), ErrorBody> {
+        for (id, guide) in guides {
+            if let Some(replacement) = self.text.guides.get(id) {
+                let rendered = super::resolve_tool_references(replacement, served);
+                validate_guide_length(id, &rendered).map_err(|reason| {
+                    invalid_override(
+                        &self.name,
+                        format!("after resolving tool references, {reason}"),
+                    )
+                })?;
+                guide.guide = rendered;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     let first = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let mut bytes = name.bytes();
@@ -248,6 +282,13 @@ fn valid_name(name: &str) -> bool {
 fn refusal(reason: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::new("invalid_request", message)
         .with_detail(json!({"field": "params.text_override", "reason": reason}))
+}
+
+fn invalid_override(name: &str, reason: impl std::fmt::Display) -> ErrorBody {
+    refusal(
+        OVERRIDE_INVALID,
+        format!("catalog text override {name:?} is invalid: {reason}"),
+    )
 }
 
 pub(super) fn request_name(value: &Value) -> Result<&str, ErrorBody> {
@@ -367,12 +408,10 @@ impl Registry {
                     format!("no catalog text override {name:?} is available"),
                 )
             })?;
-        let text = entry.text.as_ref().map_err(|reason| {
-            refusal(
-                OVERRIDE_INVALID,
-                format!("catalog text override {name:?} is invalid: {reason}"),
-            )
-        })?;
+        let text = entry
+            .text
+            .as_ref()
+            .map_err(|reason| invalid_override(name, reason))?;
         Ok(Some(Selection {
             name: name.into(),
             digest: entry

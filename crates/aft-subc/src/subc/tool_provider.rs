@@ -1295,7 +1295,7 @@ fn render_catalog(
         offers,
         worker_wait_max_ms,
         options,
-        text_override.map(|selected| selected.text.as_ref()),
+        text_override,
     )?;
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
     if let Some(selected) = text_override {
@@ -1326,10 +1326,11 @@ fn render_catalog_answer(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
-    text_override: Option<&text_overrides::Text>,
+    selection: Option<&text_overrides::Selection>,
 ) -> Result<(CatalogAnswer, Option<RegistrationRequest>), ErrorBody> {
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
+    let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
     let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session(
         preset,
@@ -1518,12 +1519,8 @@ fn render_catalog_answer(
     let served_names = text_override.map(|_| tool_names(&answer.tools));
     if selects_tools {
         let mut guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
-        if let (Some(text_override), Some(served)) = (text_override, &served_names) {
-            for (id, guide) in &mut guides {
-                if let Some(replacement) = text_override.guides.get(id) {
-                    guide.guide = resolve_tool_references(replacement, served);
-                }
-            }
+        if let (Some(selected), Some(served)) = (selection, &served_names) {
+            selected.replace_guides(&mut guides, served)?;
         }
         answer = answer.with_capability_guides(guides);
     }

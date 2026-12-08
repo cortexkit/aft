@@ -5,6 +5,8 @@ use cortexkit_role_tool_provider::catalog::{CapabilityGuide, CatalogTool};
 use super::{render_tool_reference_names, ToolReference};
 use crate::tool_gate::canonical_tool_name;
 
+pub(super) const MAX_GUIDE_BYTES: usize = 4096;
+
 // Every listed tool must be served, even when a follow-up sentence refers to
 // it only implicitly. Backticked tool names are rendered as in descriptions.
 type Sentence = (&'static [&'static str], &'static str);
@@ -192,7 +194,7 @@ mod tests {
     use cortexkit_role_tool_provider::{capability::groups, catalog::check_capability_guides};
     use serde_json::{json, Value};
 
-    use super::{canonical_tool_name, for_tools, CatalogTool};
+    use super::{canonical_tool_name, for_tools, CatalogTool, MAX_GUIDE_BYTES};
     use crate::subc::tool_provider::{catalog, catalog_for_session_with, HeadSettings};
 
     const SEARCH: &str = "`aft_search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`.";
@@ -227,7 +229,7 @@ mod tests {
             let guide = guides[tag]["guide"].as_str().unwrap();
             assert_eq!(guide, approved, "{tag}");
             assert!(
-                (1..=4096).contains(&guide.len()),
+                (1..=MAX_GUIDE_BYTES).contains(&guide.len()),
                 "{tag}: {} bytes",
                 guide.len()
             );
