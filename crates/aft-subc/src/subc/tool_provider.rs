@@ -4152,7 +4152,8 @@ impl LedgerEdge {
                         outgoing.held_reply = true;
                         let mut calls = edge.calls.lock().unwrap();
                         if let Some(call) = calls.get(&(route, corr)) {
-                            super::rich_ui::display::reply(
+                            publish_call_display(
+                                outgoing.bash_display_handoff.take(),
                                 &call.key,
                                 true,
                                 false,
@@ -4205,7 +4206,8 @@ impl LedgerEdge {
                     continue;
                 }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
-                super::rich_ui::display::reply(
+                publish_call_display(
+                    outgoing.bash_display_handoff.take(),
                     &call.key,
                     false,
                     outgoing.header.ty == FrameType::Error || display_result["isError"] == true,
@@ -4377,6 +4379,20 @@ impl LedgerEdge {
             }
         });
         (sender, task)
+    }
+}
+
+fn publish_call_display(
+    handoff: Option<super::bash::DisplayHandoff>,
+    key: &crate::db::call_ledger::Key,
+    held: bool,
+    error: bool,
+    reason: Option<&str>,
+) {
+    if let Some(handoff) = handoff {
+        handoff.publish(key.clone(), held, error, reason.map(str::to_owned));
+    } else {
+        super::rich_ui::display::reply(key, held, error, reason);
     }
 }
 
