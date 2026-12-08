@@ -72,7 +72,7 @@ fn subc_standing_managed_user_view_builds_and_retires_without_a_bind() {
         "subc_standing_managed_user_view_builds_and_retires_without_a_bind",
         Duration::from_secs(60),
         |input| async move {
-            let root = input.root1.clone();
+            let root = input.callgraph_root.clone();
             let db = input.user_config_path.with_file_name("aft.db");
             let effective = standing_user_config(&root);
             let FakeDaemonSession {
@@ -122,6 +122,31 @@ fn subc_standing_managed_user_view_builds_and_retires_without_a_bind() {
             )
             .await;
 
+            wait_for_standing_retirement(&db, &root, &executor).await;
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn subc_standing_legacy_user_file_builds_and_retires_without_a_bind() {
+    super::run_subc_bridge_production_test(
+        "subc_standing_legacy_user_file_builds_and_retires_without_a_bind",
+        Duration::from_secs(60),
+        |input| async move {
+            let root = input.callgraph_root.clone();
+            let user_path = input.user_config_path.clone();
+            let db = user_path.with_file_name("aft.db");
+            std::fs::write(&user_path, standing_user_config(&root).to_string()).unwrap();
+            let FakeDaemonSession {
+                mut stream,
+                executor,
+                ..
+            } = super::open_fake_daemon_session(input).await;
+            wait_for_standing_pass(&db, &root).await;
+
+            std::fs::remove_file(user_path).unwrap();
             wait_for_standing_retirement(&db, &root, &executor).await;
             send_connection_goodbye(&mut stream).await;
         },

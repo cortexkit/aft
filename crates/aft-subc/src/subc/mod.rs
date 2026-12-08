@@ -4550,8 +4550,9 @@ async fn run_module_loop_with_task_scopes(
     } else {
         None
     };
-    let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
+    let _legacy_settings = startup_ctx.as_ref().filter(|_| !gated).map(|ctx| {
+        settings::LegacySettings::watch(user_config_path.as_deref(), ctx, &executor, &control)
+    });
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -4605,21 +4606,18 @@ async fn run_module_loop_with_task_scopes(
     let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
     let shutdown = Arc::new(Notify::new());
-    // Drain-tick deadline is tracked manually and checked at the TOP of every
-    // loop turn rather than as an Interval select arm: the select below is
-    // `biased` (bind completions first), and biased polling means a saturated
-    // higher arm (sustained lossy push traffic keeps lossy_rx always-ready)
-    // would starve every arm below it, including a timer arm — leaving
-    // backpressured reliable frames parked in the retry buffer past their
-    // delivery deadline. The pre-turn check cannot be starved by arm order;
-    // the sleep_until arm below only exists to wake an otherwise-idle loop.
+    // Check the drain deadline before each turn: a saturated arm in the biased
+    // select could starve a timer and leave backpressured reliable frames in
+    // the retry buffer past their delivery deadline.
+    // The sleep_until arm only wakes an otherwise-idle loop.
     let mut next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
     let mut next_maintenance_at = next_drain_at;
     let mut root_presence = RootPresenceProbe::new();
     let mut orphaned_children = maintenance_probes::OrphanedChildrenProbe::new();
     let standing_actor = Arc::new(
         standing::StandingActor::new(Arc::clone(&shared_app), Arc::clone(&executor))
-            .with_startup_storage_dir(storage_dir),
+            .with_startup_storage_dir(storage_dir)
+            .with_process_context(startup_ctx.clone()),
     );
     #[cfg(test)]
     let standing_actor = standing_actor_override.unwrap_or(standing_actor);

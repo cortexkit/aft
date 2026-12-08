@@ -231,6 +231,7 @@ pub(super) struct StandingActor {
     /// The configuration startup reconciliation reads: defaults, plus the
     /// daemon's storage directory when one was given.
     startup_config: Config,
+    process_context: Option<Arc<AppContext>>,
     observed_config: Mutex<Config>,
     reconciliation_failures: Mutex<ReconciliationFailureLog>,
     reconciliation_backoff: Mutex<ReconciliationBackoff>,
@@ -268,6 +269,7 @@ impl StandingActor {
             handoff_required: AtomicBool::new(false),
             startup: std::sync::Once::new(),
             startup_config: config.clone(),
+            process_context: None,
             observed_config: Mutex::new(config),
             reconciliation_failures: Mutex::new(ReconciliationFailureLog::default()),
             reconciliation_backoff: Mutex::new(ReconciliationBackoff::default()),
@@ -289,6 +291,11 @@ impl StandingActor {
         self
     }
 
+    pub(super) fn with_process_context(mut self, context: Option<Arc<AppContext>>) -> Self {
+        self.process_context = context;
+        self
+    }
+
     /// Reconcile the initial empty snapshot off the frame loop. A first bind can
     /// reach this actor before its worker, so every reconciliation boundary must
     /// ensure startup has run without later replacing a bound snapshot.
@@ -305,27 +312,41 @@ impl StandingActor {
         });
     }
 
-    /// Observe the current configuration only at a subc boundary. Session actor
-    /// contexts provide validated user-tier snapshots; unbound contexts created
-    /// by this actor have no harness marker and cannot preserve a retired config.
-    pub(super) fn observe_config_snapshot(&self) {
+    /// Prefer the resolved snapshot from a bound session. Without one, use the
+    /// process context, which receives only user settings, never project tiers.
+    fn observe_config_snapshot(&self) {
         let owned = self.owned_actors.lock().clone();
         let snapshot = self
             .executor
             .actor_entries()
             .into_iter()
-            .filter(|(root_id, ctx)| {
+            .filter_map(|(root_id, ctx)| {
+                let config = ctx.config();
+                if self.process_context.is_some()
+                    && (config.harness.is_none() || ctx.try_subc_unbound_quiesced() == Some(true))
+                {
+                    // Pending binds and retained actors from ended sessions
+                    // must not mask newer process settings.
+                    return None;
+                }
                 // A root this actor created has no harness marker. If RouteBind
                 // later reuses it, configure restores the marker and its new
                 // snapshot participates instead of being hidden by old ownership.
-                !owned.values().any(|(owned_root, owned_here)| {
-                    *owned_here && owned_root == root_id && ctx.config().harness.is_none()
-                })
+                let unbound_standing_actor = config.harness.is_none()
+                    && owned
+                        .values()
+                        .any(|(owned_root, owned_here)| *owned_here && *owned_root == root_id);
+                (!unbound_standing_actor).then_some((root_id, config))
             })
             .min_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()))
-            .map(|(_, ctx)| ctx.config().as_ref().clone());
+            .map(|(_, config)| config)
+            .or_else(|| {
+                self.process_context
+                    .as_ref()
+                    .map(|ctx| ctx.config_unpinned())
+            });
         if let Some(snapshot) = snapshot {
-            *self.observed_config.lock() = snapshot;
+            *self.observed_config.lock() = snapshot.as_ref().clone();
         }
     }
 
@@ -2055,6 +2076,34 @@ mod tests {
             !fixture.standing_actor_registered(),
             "a removed standing root kept the actor maintenance created for it"
         );
+    }
+
+    #[test]
+    fn standing_uses_bound_snapshot_until_the_last_session_unbinds() {
+        let mut fixture = OwnedActorFixture::new();
+        let process = Arc::new(AppContext::from_app(
+            fixture.session.app(),
+            Config {
+                storage_dir: Some(fixture.session.storage_dir()),
+                ..Config::default()
+            },
+        ));
+        fixture.actor = fixture.actor.with_process_context(Some(process));
+        fixture
+            .session
+            .set_harness(crate::harness::Harness::Opencode);
+        fixture.session.mark_subc_bound();
+
+        fixture.actor.tick();
+        assert!(
+            fixture.standing_actor_registered(),
+            "the bound user list takes precedence"
+        );
+
+        fixture.session.mark_subc_unbound();
+        fixture.actor.tick();
+        assert!(fixture.actor.roots.entries().is_empty());
+        assert!(!fixture.standing_actor_registered());
     }
 
     /// A standing entry over a small Rust crate, reconciled but with no
