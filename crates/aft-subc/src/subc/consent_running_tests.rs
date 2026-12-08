@@ -57,6 +57,25 @@ fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 #[tokio::test]
 async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
+    codemode_scanner_escape("answered", Some("run_once"), false, None).await;
+}
+
+#[tokio::test]
+async fn sandbox_escape_codemode_head_never_runs_after_withdrawal_or_expiry() {
+    use aft_engine::sandbox_spawn::sandbox_escape::{EXPIRED_CODE, WITHDRAWN_CODE};
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    codemode_scanner_escape("withdrawn", None, false, Some(WITHDRAWN_CODE)).await;
+    codemode_scanner_escape("expired", None, false, Some(EXPIRED_CODE)).await;
+    codemode_scanner_escape("answered", Some("run_once"), true, Some(WITHDRAWN_CODE)).await;
+}
+
+async fn codemode_scanner_escape(
+    state: &str,
+    choice: Option<&str>,
+    end_run: bool,
+    error_code: Option<&str>,
+) {
     let f = fixture(FakeCingulate::up());
     f.ctx.update_config(|config| {
         config.sandbox.profile.head = crate::config::SandboxMode::Strict;
@@ -90,24 +109,24 @@ async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
     assert_eq!(card["kind"], "sandbox_escape", "{card}");
     assert_eq!(card["sandbox_escape"]["command"], command);
     assert!(!marker.exists());
-    f.fake.answer(
-        card["sandbox_escape"]["call_key"].as_str().unwrap(),
-        json!({
-            "kind": "sandbox_escape",
-            "state": "answered",
-            "sandbox_escape": card["sandbox_escape"],
-            "answered_choice_id": "run_once",
-        }),
-    );
-    controlled.changed.notify_waiters();
-
-    let result = tokio::select! {
-        request = controlled.request(2) => panic!("unexpected ask after Run once: {request}"),
-        result = late(&f, &run, corr) => result,
-    };
-    assert_ne!(result["isError"], true, "{result}");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
-    assert_eq!(f.fake.calls("consent.request"), [scanner, card]);
+    let card_key = card["sandbox_escape"]["call_key"].as_str().unwrap();
+    let scope_key = access_grants::scope_key(&run);
+    let db = f.ctx.db().unwrap();
+    {
+        let conn = db.lock().unwrap();
+        let rows = asks::for_scope(&conn, &scope_key).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].call_key.as_deref(), Some(card_key));
+        assert!(matches!(
+            rows[0].approved.as_slice(),
+            [Permission::Shell { .. }]
+        ));
+        let key = tool_provider::LedgerEdge::key(&run, &format!("program-{corr}"));
+        assert_eq!(
+            ledger::get(&conn, &key).unwrap().unwrap().state,
+            ledger::State::Prepared
+        );
+    }
     assert_eq!(
         *controlled.scopes.lock().unwrap(),
         [
@@ -115,6 +134,35 @@ async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
             selector(f.head.scope.as_ref().unwrap()),
         ],
     );
+    if end_run {
+        run.run_scope.get().unwrap().end_for_test();
+    }
+    f.fake.answer(
+        card_key,
+        json!({
+            "kind": "sandbox_escape",
+            "state": state,
+            "sandbox_escape": card["sandbox_escape"],
+            "answered_choice_id": choice,
+        }),
+    );
+    controlled.changed.notify_waiters();
+
+    if let Some(code) = error_code {
+        let result = late(&f, &run, corr).await;
+        assert_eq!(result["errorCode"], code, "{result}");
+        assert!(!marker.exists(), "{result}");
+    } else {
+        let result = tokio::select! {
+            request = controlled.request(2) => panic!("unexpected ask after Run once: {request}"),
+            result = late(&f, &run, corr) => result,
+        };
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+        assert_eq!(f.fake.calls("consent.request"), [scanner, card]);
+    }
+    let conn = db.lock().unwrap();
+    assert!(asks::for_scope(&conn, &scope_key).unwrap().is_empty());
 }
 
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {

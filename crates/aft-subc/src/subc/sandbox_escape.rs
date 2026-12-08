@@ -310,9 +310,11 @@ pub(super) fn prepare(
 ) -> rusqlite::Result<Prep> {
     let consent = consent_identity(identity).expect("sandbox escape preflight requires a head");
     let stamp = head_stamp(consent).expect("a head identity has a head stamp");
+    // Send the escape approval card under the head's scope, but store the
+    // request under the caller's ask key so it keeps the approved scanner grants.
     let key = AskKey {
-        scope: access_grants::scope_key(consent),
-        args_hash: args_hash(consent, tool, arguments),
+        scope: access_grants::scope_key(identity),
+        args_hash: args_hash(identity, tool, arguments),
     };
     let selector = selector(stamp);
     if let Some(record) = asks::get(conn, &key)? {
