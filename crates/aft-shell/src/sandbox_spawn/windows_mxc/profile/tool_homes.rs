@@ -1,3 +1,4 @@
+use aft_base::pinned_dir::PinnedDir;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -108,7 +109,22 @@ pub(super) fn approved(home: &Path, getenv: impl Fn(&str) -> Option<OsString>) -
     TOOLS
         .iter()
         .map(|tool| resolve_one(tool, home, &getenv))
-        .filter(|path| path.is_dir() && !home.starts_with(path))
+        .filter_map(|cache| {
+            let path = cache.path();
+            if home.starts_with(&path) {
+                return None;
+            }
+            // Direct overrides can name any directory. Keep existing grants,
+            // but only create the fixed cache suffixes, never an override itself.
+            if !path.is_dir()
+                && (cache.suffix.is_empty()
+                    || PinnedDir::ensure_owned_descendant(&cache.parent, Path::new(cache.suffix))
+                        .is_err())
+            {
+                return None;
+            }
+            Some(path)
+        })
         .collect()
 }
 
@@ -144,16 +160,30 @@ fn absolute(value: Option<OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
+struct ToolCache {
+    parent: PathBuf,
+    suffix: &'static str,
+}
+
+impl ToolCache {
+    fn path(&self) -> PathBuf {
+        if self.suffix.is_empty() {
+            self.parent.clone()
+        } else {
+            self.parent.join(self.suffix)
+        }
+    }
+}
+
 fn resolve_one(
     tool: &ToolHome,
     home: &Path,
     getenv: &impl Fn(&str) -> Option<OsString>,
-) -> PathBuf {
-    if let Some(path) = absolute(getenv(tool.key)) {
-        return if tool.suffix.is_empty() {
-            path
-        } else {
-            path.join(tool.suffix)
+) -> ToolCache {
+    if let Some(parent) = absolute(getenv(tool.key)) {
+        return ToolCache {
+            parent,
+            suffix: tool.suffix,
         };
     }
     let parent = (!tool.fallback_key.is_empty())
@@ -175,7 +205,10 @@ fn resolve_one(
                 .find(|(key, _)| *key == tool.fallback_key)
                 .map_or_else(|| home.to_path_buf(), |(_, path)| home.join(path))
         });
-    parent.join(tool.fallback_suffix)
+    ToolCache {
+        parent,
+        suffix: tool.fallback_suffix,
+    }
 }
 
 #[cfg(test)]
@@ -197,7 +230,9 @@ mod tests {
         ];
         assert!(expected.iter().all(|path| !path.exists()));
 
-        let caches = approved(&home, |key| (key == "LOCALAPPDATA").then(|| local.clone().into()));
+        let caches = approved(&home, |key| {
+            (key == "LOCALAPPDATA").then(|| local.clone().into())
+        });
         for path in expected {
             assert!(path.is_dir(), "cache was not created: {}", path.display());
             assert!(caches.contains(&path));
@@ -205,6 +240,62 @@ mod tests {
         for parent in [local.clone(), local.join("pnpm"), home.join(".cargo")] {
             assert!(!caches.contains(&parent));
         }
+    }
+
+    #[test]
+    fn mxc_tool_homes_do_not_create_direct_overrides_or_missing_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("account");
+        std::fs::create_dir(&home).unwrap();
+        let custom = temp.path().join("custom");
+        let local = home.join("missing-local-data");
+        let cargo = home.join("missing-cargo-home");
+        let env = |key| match key {
+            "npm_config_cache" => Some(custom.clone().into()),
+            "LOCALAPPDATA" => Some(local.clone().into()),
+            "CARGO_HOME" => Some(cargo.clone().into()),
+            _ => None,
+        };
+
+        let caches = approved(&home, env);
+        assert!(!caches.contains(&custom));
+        assert!(!custom.exists());
+        assert!(!local.exists());
+        assert!(!cargo.exists());
+
+        std::fs::create_dir(&custom).unwrap();
+        assert!(approved(&home, env).contains(&custom));
+    }
+
+    #[test]
+    fn mxc_tool_homes_skip_blocked_and_redirected_cache_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("account");
+        let local = home.join("local-data");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(local.join("pip"), b"not a directory").unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(local.join("pnpm"))
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let caches = approved(&home, |key| {
+            (key == "LOCALAPPDATA").then(|| local.clone().into())
+        });
+        assert!(caches.contains(&local.join("npm-cache")));
+        assert!(!caches.contains(&local.join("pip/Cache")));
+        assert!(!caches.contains(&local.join("pnpm/store")));
+        assert!(!elsewhere.join("store").exists());
     }
 
     #[test]
@@ -230,7 +321,7 @@ mod tests {
         assert_eq!(TOOLS.len(), defaults.len());
         for (i, (tool, default)) in TOOLS.iter().zip(defaults).enumerate() {
             assert_eq!(
-                resolve_one(tool, home, &|_| None),
+                resolve_one(tool, home, &|_| None).path(),
                 home.join(default),
                 "{}",
                 tool.key
@@ -241,7 +332,7 @@ mod tests {
                 _ => custom.to_path_buf(),
             };
             assert_eq!(
-                resolve_one(tool, home, &|key| (key == tool.key).then(|| custom.into())),
+                resolve_one(tool, home, &|key| (key == tool.key).then(|| custom.into())).path(),
                 expected,
                 "{}",
                 tool.key

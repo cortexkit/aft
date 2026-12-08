@@ -1130,8 +1130,20 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("lsp.worker_rust_analyzers", lsp_user_worker_rust_analyzers);
     live!("backup.max_file_size", backup.max_file_size);
     // Sandbox: every spawn reads the snapshot its request pinned.
-    live!("sandbox.profile.worker", sandbox.profile.worker);
-    live!("sandbox.profile.head", sandbox.profile.head);
+    macro_rules! sandbox_role {
+        ($role:ident) => {
+            if published.sandbox.profile.$role != candidate.sandbox.profile.$role
+                || published.sandbox.profile_explicit.$role
+                    != candidate.sandbox.profile_explicit.$role
+            {
+                next.sandbox.profile.$role = candidate.sandbox.profile.$role;
+                next.sandbox.profile_explicit.$role = candidate.sandbox.profile_explicit.$role;
+                applied.push(concat!("sandbox.profile.", stringify!($role)));
+            }
+        };
+    }
+    sandbox_role!(worker);
+    sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
     // Bash runtime.
