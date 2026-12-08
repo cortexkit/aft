@@ -1071,6 +1071,28 @@ pub struct WalkCompletion {
     pub incomplete: bool,
     pub time_limit: bool,
 }
+
+#[derive(Debug)]
+struct WalkDeadlineElapsed;
+
+impl std::fmt::Display for WalkDeadlineElapsed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("walk deadline elapsed")
+    }
+}
+
+impl std::error::Error for WalkDeadlineElapsed {}
+
+fn walk_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, WalkDeadlineElapsed)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn walk_deadline_error_for_test() -> io::Error {
+    walk_deadline_error()
+}
+
 impl<T> WalkProgress<T> {
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
@@ -1172,7 +1194,12 @@ pub fn run_walk<T: Clone + Send + 'static>(
     });
     stopped.store(true, Ordering::Release);
     let failed = failure.is_some();
-    let time_limit = Instant::now() >= deadline;
+    let time_limit = Instant::now() >= deadline
+        || result.as_ref().is_err_and(|error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<WalkDeadlineElapsed>())
+        });
     let partial = result.is_err() || failed || time_limit;
     let named_gap = failure
         .as_ref()
@@ -1891,10 +1918,7 @@ fn run_with_timeout<T: Send + 'static>(
                 }
                 drop(activity);
                 if walk_deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "walk deadline elapsed",
-                    ));
+                    return Err(walk_deadline_error());
                 }
                 let hint = if cfg!(target_os = "macos") {
                     "; on macOS, check ck-aft access in Privacy & Security, then retry"
