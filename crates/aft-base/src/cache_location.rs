@@ -2230,7 +2230,7 @@ pub(crate) fn clean_old_resolved(
 ) -> CleanupReport {
     let mut report = CleanupReport::default();
     let work = (|| -> io::Result<()> {
-        let result = crate::config_resolve::resolve_config(tiers);
+        let result = crate::config_resolve::resolve_config_for_maintenance(tiers, None);
         if !result.errors.is_empty() {
             return Err(io::Error::other(format!(
                 "invalid user config: {:?}",
@@ -2302,7 +2302,7 @@ pub fn clean_old_for_test(
     storage: &Path,
     confirm: impl FnMut(&[CleanupCandidate]) -> bool,
 ) -> CleanupReport {
-    let parent = crate::config_resolve::resolve_config(tiers)
+    let parent = crate::config_resolve::resolve_config_for_maintenance(tiers, None)
         .config
         .cache_dir;
     let _volume = parent
@@ -2349,7 +2349,7 @@ pub fn reclaim_configured_inactive_caches(
     tiers: &[crate::config_resolve::ConfigTier],
     storage: &Path,
 ) -> CleanupReport {
-    let result = crate::config_resolve::resolve_config(tiers);
+    let result = crate::config_resolve::resolve_config_for_maintenance(tiers, None);
     if !result.errors.is_empty() {
         return CleanupReport {
             error: Some(format!("cache cleanup refused: {:?}", result.errors)),
@@ -3074,7 +3074,7 @@ mod prune_legacy {
         storage_dir: &PinnedDir,
         report: &mut PruneLegacyReport,
     ) -> io::Result<Option<PinnedDir>> {
-        let resolved = crate::config_resolve::resolve_config(tiers);
+        let resolved = crate::config_resolve::resolve_config_for_maintenance(tiers, None);
         if !resolved.errors.is_empty() {
             report.notes.push(
                 "Your AFT config has errors, so a cache folder set by storage.cache_dir was not checked."
@@ -4071,7 +4071,11 @@ pub mod prune_legacy_tests {
         let tiers = [crate::config_resolve::ConfigTier {
             tier: "user".into(),
             source: "test".into(),
-            doc: serde_json::json!({"storage": {"cache_dir": parent}}).to_string(),
+            doc: serde_json::json!({
+                "storage": {"cache_dir": parent},
+                "semantic": {"api_key": "{vault:apikey:embed}"}
+            })
+            .to_string(),
         }];
         let report = run_with_tiers(&tiers, &fixture.storage, true);
         assert_eq!(report.roots, vec![fixture.storage.clone()]);

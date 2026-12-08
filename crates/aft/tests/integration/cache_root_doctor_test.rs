@@ -503,7 +503,11 @@ fn cache_root_doctor_body_child() {
     fs::create_dir_all(user.parent().unwrap()).unwrap();
     fs::write(
         user,
-        serde_json::json!({"storage":{"cache_dir":external[1].0}}).to_string(),
+        serde_json::json!({
+            "storage": {"cache_dir": external[1].0},
+            "semantic": {"api_key": "{vault:apikey:embed}"}
+        })
+        .to_string(),
     )
     .unwrap();
     let run = |args: &[&str]| {

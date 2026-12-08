@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::config::Config;
-use crate::config_resolve::{resolve_config_for_setup, ConfigTier};
+use crate::config_resolve::{resolve_config_for_maintenance, ConfigTier};
 use crate::feature_config;
 use crate::harness::Harness;
 use crate::jsonc::strip_jsonc;
@@ -697,7 +697,7 @@ pub fn derive_plan(
         });
     }
     let runtime_harness = harness.map(SetupHarness::runtime_harness);
-    let resolved = resolve_config_for_setup(&tiers, runtime_harness.as_ref());
+    let resolved = resolve_config_for_maintenance(&tiers, runtime_harness.as_ref());
     if !resolved.errors.is_empty() {
         return Err(resolved.errors);
     }

@@ -1043,10 +1043,13 @@ pub fn resolve_config_for_mode(
     resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness, mode)
 }
 
-/// A setup plan can edit configuration for either runtime without starting a
-/// provider. Validate the reference syntax and tier, but not the runtime mode.
+/// Setup and cache maintenance do not use providers and can run for either
+/// runtime. Validate credential reference syntax and tier, but not runtime mode.
 #[doc(hidden)]
-pub fn resolve_config_for_setup(tiers: &[ConfigTier], harness: Option<&Harness>) -> ResolveResult {
+pub fn resolve_config_for_maintenance(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+) -> ResolveResult {
     let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
     resolve_parsed_config(
         tiers.iter().zip(&documents),
@@ -5603,9 +5606,9 @@ mod tests {
             "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
         }"#,
         );
-        let for_setup = resolve_config_for_setup(std::slice::from_ref(&reference), None);
-        assert!(for_setup.errors.is_empty());
-        assert!(for_setup.config.semantic.api_key.is_some());
+        let for_maintenance = resolve_config_for_maintenance(std::slice::from_ref(&reference), None);
+        assert!(for_maintenance.errors.is_empty());
+        assert!(for_maintenance.config.semantic.api_key.is_some());
         assert_eq!(resolve_config(&[reference]).errors, [
             "semantic.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
             "search.rerank.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
