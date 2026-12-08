@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod mounts;
@@ -54,8 +54,8 @@ fn launch_with_probe(
     if let Some(reason) = probe().map_err(SandboxLaunchError::unavailable)? {
         let mounts = profile.linux_mounts.as_ref().expect("local mount policy");
         for_blocked_mount_layer(&profile, mounts, reason);
-        let profile = fallback_profile(profile)?;
-        super::apply_sandbox(&profile)?;
+        let (profile, listing_dirs) = fallback_profile(profile)?;
+        super::apply_linux_sandbox(&profile, &listing_dirs)?;
         return exec_target(&args.command);
     }
     exec_bwrap(args, profile)
@@ -103,9 +103,12 @@ fn probe_at(path: &Path) -> Result<Option<Fallback>, String> {
     ))
 }
 
-fn fallback_profile(mut profile: SandboxProfile) -> Result<SandboxProfile, SandboxLaunchError> {
-    if let Some(mounts) = profile.linux_mounts.take() {
-        profile.write_deny.extend(mounts.fallback_write_deny);
+fn fallback_profile(
+    mut profile: SandboxProfile,
+) -> Result<(SandboxProfile, Vec<PathBuf>), SandboxLaunchError> {
+    let mut mounts = profile.linux_mounts.take();
+    if let Some(mounts) = &mut mounts {
+        profile.write_deny.append(&mut mounts.fallback_write_deny);
     }
     if matches!(
         profile.mode,
@@ -116,9 +119,48 @@ fn fallback_profile(mut profile: SandboxProfile) -> Result<SandboxProfile, Sandb
         // shells from head shells.
         profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
     }
-    profile
+    let profile = profile
         .canonicalize_for_launch()
-        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))
+        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    let listing_dirs = hook_listing_roots(&profile, mounts.as_ref());
+    Ok((profile, listing_dirs))
+}
+
+fn hook_listing_roots(profile: &SandboxProfile, mounts: Option<&LinuxMountPolicy>) -> Vec<PathBuf> {
+    let Some(mounts) = mounts else {
+        return Vec::new();
+    };
+    if profile.mode != SandboxMode::Strict || profile.worker_jail {
+        return Vec::new();
+    }
+    // Landlock READ_DIR is recursive. Allow listing only when the default
+    // hooks directory is the sole read exclusion that overlaps the checkout.
+    profile
+        .writable_roots
+        .iter()
+        .filter(|root| {
+            let hooks = root.join(".git/hooks");
+            let overlaps = |path: &PathBuf| super::paths_overlap(root, path);
+            profile.data_policy.read_allow.contains(root)
+                && mounts.read_masks.contains(&hooks)
+                && profile.read_deny.contains(&hooks)
+                && !profile
+                    .read_deny
+                    .iter()
+                    .chain(&mounts.read_masks)
+                    .any(|path| *path != hooks && overlaps(path))
+                && !profile.data_policy.deny.iter().any(overlaps)
+                && !mounts.credential_masks.iter().any(overlaps)
+                && !profile.deny_prefixes.iter().any(|prefix| {
+                    prefix.starts_with(root)
+                        || root
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(prefix.as_os_str().as_encoded_bytes())
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, reason: Fallback) {
@@ -150,6 +192,8 @@ fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, 
 struct InnerProfile {
     profile: SandboxProfile,
     unenforced: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    listing_dirs: Vec<PathBuf>,
 }
 
 impl InnerProfile {
@@ -182,6 +226,7 @@ fn prepare_inner(mut profile: SandboxProfile, snapshot: &Snapshot) -> InnerProfi
             .find_map(|ancestor| snapshot.mounts.get(ancestor))
             .is_some_and(|mount| !matches!(mount, Mount::Guard | Mount::WriteException))
     };
+    let listing_dirs = hook_listing_roots(&profile, profile.linux_mounts.as_ref());
     profile.linux_mounts = None;
     profile.write_deny_nested.retain(|path| !protected(path));
     profile.socket_deny.retain(|path| !protected(path));
@@ -210,6 +255,7 @@ fn prepare_inner(mut profile: SandboxProfile, snapshot: &Snapshot) -> InnerProfi
     InnerProfile {
         profile,
         unenforced,
+        listing_dirs,
     }
 }
 
@@ -350,7 +396,7 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
     let inner: InnerProfile =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
-    let applied = landlock_backend::apply(profile).map_err(|error| {
+    let applied = landlock_backend::apply(profile, &inner.listing_dirs).map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
     })?;
     verify_worker_gh_fence(profile)?;
