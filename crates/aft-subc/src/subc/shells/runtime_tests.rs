@@ -11,6 +11,8 @@ fn output_log(frame: &Frame) -> OperationLog {
         caller: "desktop",
         channel: frame.header.channel,
         started: Instant::now(),
+        startup: StartupTiming::default(),
+        first_frame_sent: false,
     }
 }
 
@@ -84,6 +86,11 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
             }
             service.dispatch(&tx, &metrics, &request(4), &identity, &json!({"method":"shells.output","params":{"task_id":"secret-command\nsecond-line","ansi":"invalid"}})).await.unwrap();
             assert_eq!(receive(&mut frames).await.unwrap().unwrap().header.ty, FrameType::Error);
+            let refresh = service.refresh_gate.lock().await;
+            service.dispatch(&tx, &metrics, &request(5), &identity, &json!({"method":"shells.watch"})).await.unwrap();
+            assert!(service.cancel(route_key(41, 1), 5).await);
+            assert_eq!(receive(&mut frames).await.unwrap().unwrap().header.ty, FrameType::StreamEnd);
+            drop(refresh);
             service.drain().await;
             service.stop();
             task_id
@@ -93,11 +100,12 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
         .into_iter()
         .filter(|line| line.starts_with("INFO shells/v1 "))
         .collect();
-    assert_eq!(lines.len(), 6, "one line per event: {lines:?}");
+    assert_eq!(lines.len(), 7, "one line per event: {lines:?}");
     let normalized: Vec<_> = lines
         .iter()
         .map(|line| {
             line.split_whitespace()
+                .filter(|field| !field.starts_with("startup_ms="))
                 .map(|field| {
                     if let Some(value) = field.strip_prefix("elapsed_ms=") {
                         value.parse::<u128>().unwrap();
@@ -129,13 +137,14 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
         normalized[1],
         "INFO shells/v1 open: op=shells.watch caller=phone channel=41 elapsed_ms=<ms>"
     );
-    assert_eq!(normalized[2], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms>");
+    assert_eq!(normalized[2], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms> first_frame_sent=true");
     assert_eq!(normalized[3], format!("INFO shells/v1 open: op=shells.output caller=phone channel=41 elapsed_ms=<ms> task_id={task_id:?}"));
-    assert_eq!(normalized[4], "INFO shells/v1 end: op=shells.output caller=phone channel=41 reason=task_finished elapsed_ms=<ms>");
+    assert_eq!(normalized[4], "INFO shells/v1 end: op=shells.output caller=phone channel=41 reason=task_finished elapsed_ms=<ms> first_frame_sent=true");
     assert_eq!(
         normalized[5],
         "INFO shells/v1 refusal: op=shells.output code=invalid_params"
     );
+    assert_eq!(normalized[6], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms> first_frame_sent=false");
     for line in &lines {
         assert!(
             !line.contains('\n') && !line.contains('\r'),
@@ -941,7 +950,7 @@ async fn shells_v1_output_real_files_default_backfill_exact_resume_and_end_recor
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap()
@@ -1001,7 +1010,7 @@ async fn shells_v1_output_real_files_default_backfill_exact_resume_and_end_recor
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap();
@@ -1326,7 +1335,7 @@ async fn shells_v1_output_pty_screen_uses_masked_renderer_and_cursor() {
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap();
