@@ -1,7 +1,0 @@
-{
-  "slice_class": "non_ranking",
-  "targeted_mechanism": "none",
-  "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Shared project-control write protection and Linux command cleanup do not change search routing, candidates, scoring, or rendering."
-}
