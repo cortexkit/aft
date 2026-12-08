@@ -23,36 +23,104 @@ impl BgTaskRegistry {
                 state.metadata.status != BgTaskStatus::FateUnknown,
             )
         };
-        let stopped = fate_known
-            && pgid.is_some_and(|pgid| {
-                live_process_group_members(pgid).is_ok_and(|listing| listing.is_clean())
-            })
-            && (!scoped
-                || self
-                    .inner
-                    .task_scopes
-                    .get(&task.task_id)
-                    .is_some_and(|scope| !scope.has_members()));
+        let stopped = fate_known && self.project_control_task_stopped(&task.task_id, pgid, scoped);
         let capture = slot.take().expect("rollback slot checked under lock");
-        if let Some(note) = capture.finish(stopped) {
-            let mut db = DeferredDbWrites::new(self, task);
-            if let Ok(mut state) = task.lock_state() {
-                let text = state
-                    .metadata
-                    .execution_note
-                    .get_or_insert_with(String::new);
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&note);
-                if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                    crate::slog_warn!(
-                        "failed to persist project control rollback for {}: {error}",
-                        task.task_id
-                    );
-                }
+        let note = capture.finish(&task.paths, &task.project_root, stopped);
+        let mut db = DeferredDbWrites::new(self, task);
+        if let Ok(mut state) = task.lock_state() {
+            state.metadata.control_rollback = None;
+            append_rollback_note(&mut state.metadata, note);
+            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                crate::slog_warn!(
+                    "failed to persist project control rollback for {}: {error}",
+                    task.task_id
+                );
+                return;
             }
+        } else {
+            return;
         }
+        drop(db);
+        super::super::control_rollback::DurableCapture::remove_files(&task.paths);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn project_control_task_stopped(&self, task_id: &str, pgid: Option<i32>, scoped: bool) -> bool {
+        pgid.is_some_and(|pgid| {
+            live_process_group_members(pgid).is_ok_and(|listing| listing.is_clean())
+        }) && (!scoped
+            || self
+                .inner
+                .task_scopes
+                .get(task_id)
+                .is_some_and(|scope| !scope.has_members()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_replayed_project_controls(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+    ) -> Result<(), String> {
+        let Some(saved) = metadata.control_rollback.take() else {
+            return Ok(());
+        };
+        if metadata.pgid.is_some() || metadata.status == BgTaskStatus::FateUnknown {
+            let project = canonicalized_path(
+                metadata
+                    .project_root
+                    .as_deref()
+                    .unwrap_or(&metadata.workdir),
+            );
+            let stopped = metadata.status != BgTaskStatus::FateUnknown
+                && self.project_control_task_stopped(
+                    &metadata.task_id,
+                    metadata.pgid,
+                    metadata.task_scope_runtime_ms.is_some(),
+                );
+            let note = saved.restore(paths, &project).finish(stopped);
+            append_rollback_note(metadata, note);
+        }
+        self.persist_task(paths, metadata)
+            .map_err(|error| error.to_string())?;
+        super::super::control_rollback::DurableCapture::remove_files(paths);
+        Ok(())
+    }
+
+    pub(super) fn enqueue_replay_completion_if_needed(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+        binding_session_id: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if metadata.status.is_terminal() {
+            self.settle_replayed_project_controls(metadata, paths)?;
+        }
+        if metadata.status.is_terminal()
+            && !metadata.completion_delivered
+            && metadata.launching_identity.is_none()
+            && self.should_retire_foreign_delivery(&metadata.session_id, binding_session_id)
+        {
+            metadata.completion_delivered = true;
+            self.persist_task(paths, metadata).map_err(|error| {
+                format!(
+                    "failed to retire orphaned background completion {}: {error}",
+                    metadata.task_id
+                )
+            })?;
+            let _ = self.remove_pending_completion(&metadata.task_id);
+            self.ack_persisted_watches_for_task(&metadata.session_id, &metadata.task_id, true);
+            crate::slog_info!(
+                "retired orphaned background completion: task_id={} originating_session={}",
+                metadata.task_id,
+                metadata.session_id
+            );
+            return Ok(());
+        }
+
+        self.enqueue_completion_if_needed(metadata, Some(paths), false);
+        Ok(())
     }
 
     pub(super) fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
@@ -106,5 +174,16 @@ impl BgTaskRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .uncaptured_terminal = Some(reply);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn append_rollback_note(metadata: &mut PersistedTask, note: Option<String>) {
+    if let Some(note) = note {
+        let text = metadata.execution_note.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&note);
     }
 }

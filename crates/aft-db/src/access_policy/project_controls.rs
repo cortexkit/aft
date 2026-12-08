@@ -155,8 +155,14 @@ impl LinkWalk<'_> {
             match path.symlink_metadata() {
                 Ok(meta) if meta.is_symlink() => {
                     path.extend(parts);
-                    let target = aft_base::policy_path::try_policy_path(&path)?;
-                    if overlaps(self.identity, &target, self.tree) {
+                    let resolved = aft_base::policy_path::resolve_read_path(&path)?;
+                    let target = aft_base::path_identity::normalize_path(&resolved.target);
+                    if overlaps(self.identity, &target, self.tree)
+                        || resolved
+                            .links
+                            .iter()
+                            .any(|link| overlaps(self.identity, link, self.tree))
+                    {
                         return Ok(true);
                     }
                     if !self.roots.iter().any(|root| starts_with(&target, root)) {

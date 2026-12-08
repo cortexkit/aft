@@ -4923,6 +4923,13 @@ impl BgTaskRegistry {
         metadata.memory_policy = memory_monitor
             .as_ref()
             .map(|monitor| monitor.policy.clone());
+        #[cfg(target_os = "linux")]
+        let project_controls = super::control_rollback::Capture::for_plan(
+            &spawn_plan,
+            &canonical_project_root,
+            &task_layout.dirs.control,
+            &mut metadata,
+        );
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -4931,12 +4938,6 @@ impl BgTaskRegistry {
         let mut io_handles =
             TaskIoHandles::create(&task_layout, BgMode::Pipes, capture_pipeline_status)
                 .map_err(|error| format!("failed to pre-open task output handles: {error}"))?;
-        #[cfg(target_os = "linux")]
-        let project_controls = super::control_rollback::Capture::for_plan(
-            &spawn_plan,
-            &canonical_project_root,
-            &task_layout.dirs.control,
-        );
         // Commit point: the starting record and every control/output file
         // exist; the process is created next. A refused receipt deletes the
         // record, and the database row is mirrored only after the commit, so
@@ -5474,6 +5475,13 @@ impl BgTaskRegistry {
         metadata.memory_policy = memory_monitor
             .as_ref()
             .map(|monitor| monitor.policy.clone());
+        #[cfg(target_os = "linux")]
+        let project_controls = super::control_rollback::Capture::for_plan(
+            &spawn_plan,
+            &canonical_project_root,
+            &task_layout.dirs.control,
+            &mut metadata,
+        );
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -5481,13 +5489,6 @@ impl BgTaskRegistry {
         let mut io_handles = TaskIoHandles::create(&task_layout, BgMode::Pty, false)
             .map_err(|error| format!("failed to pre-open PTY output handles: {error}"))?;
         write_unenforced_sandbox_warning(&spawn_plan, &io_handles, TaskArtifact::Pty)?;
-        #[cfg(target_os = "linux")]
-        let project_controls = super::control_rollback::Capture::for_plan(
-            &spawn_plan,
-            &canonical_project_root,
-            &task_layout.dirs.control,
-        );
-
         // Commit point; see `spawn_with_shell`.
         if let Err(error) = super::commit_spawn_receipt(&task_id) {
             let _ = delete_resolved_task(&task_layout);
@@ -6607,38 +6608,6 @@ impl BgTaskRegistry {
                 return Err(format!("failed to update completion delivery: {error}"));
             }
         }
-        Ok(())
-    }
-
-    fn enqueue_replay_completion_if_needed(
-        &self,
-        metadata: &mut PersistedTask,
-        paths: &TaskPaths,
-        binding_session_id: &str,
-    ) -> Result<(), String> {
-        if metadata.status.is_terminal()
-            && !metadata.completion_delivered
-            && metadata.launching_identity.is_none()
-            && self.should_retire_foreign_delivery(&metadata.session_id, binding_session_id)
-        {
-            metadata.completion_delivered = true;
-            self.persist_task(paths, metadata).map_err(|error| {
-                format!(
-                    "failed to retire orphaned background completion {}: {error}",
-                    metadata.task_id
-                )
-            })?;
-            let _ = self.remove_pending_completion(&metadata.task_id);
-            self.ack_persisted_watches_for_task(&metadata.session_id, &metadata.task_id, true);
-            crate::slog_info!(
-                "retired orphaned background completion: task_id={} originating_session={}",
-                metadata.task_id,
-                metadata.session_id
-            );
-            return Ok(());
-        }
-
-        self.enqueue_completion_if_needed(metadata, Some(paths), false);
         Ok(())
     }
 
@@ -12400,7 +12369,12 @@ impl BgTaskRegistry {
             provider_preflight: Mutex::new(None),
             changed_files,
             #[cfg(target_os = "linux")]
-            control_rollback: Mutex::new(None),
+            control_rollback: Mutex::new(
+                metadata
+                    .control_rollback
+                    .clone()
+                    .map(super::control_rollback::PendingCapture::Recovered),
+            ),
             completion_secrets: Mutex::new(
                 metadata
                     .has_safe_completion_redaction_after_restart()

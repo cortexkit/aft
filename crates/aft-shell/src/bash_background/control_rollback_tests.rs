@@ -100,7 +100,7 @@ impl Fixture {
         Capture::start(
             [self.project.as_path()],
             &self.project,
-            &PinnedDir::open(&self.private_temp).unwrap(),
+            Some(tempfile::tempfile_in(&self.private_temp).unwrap()),
         )
     }
 }
@@ -226,7 +226,7 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     let mut capture = f.capture();
     let (root, before) = capture.roots.pop().unwrap().before.unwrap();
     fs::write(f.project.join(".mcp.json"), "worker").unwrap();
-    let after = Scanner::run(&root, &before.targets);
+    let after = Scanner::run(&root, &before);
     fs::write(f.project.join(".mcp.json"), "later").unwrap();
     let mut result = Changes::default();
     result.undo(&root, before, after, capture.archive.as_ref());
@@ -274,6 +274,32 @@ fn project_control_rollback_restores_an_intermediate_link() {
 }
 
 #[test]
+fn project_control_rollback_tracks_links_above_the_listed_control() {
+    let f = Fixture::new();
+    fs::create_dir(f.project.join("controls")).unwrap();
+    fs::write(f.project.join("controls/settings.json"), "original").unwrap();
+    fs::write(f.project.join("controls/ordinary"), "untouched").unwrap();
+    std::os::unix::fs::symlink("alias", f.project.join(".claude")).unwrap();
+    std::os::unix::fs::symlink("controls", f.project.join("alias")).unwrap();
+    let capture = f.capture();
+    fs::remove_file(f.project.join("alias")).unwrap();
+    fs::write(f.project.join("controls/settings.json"), "changed").unwrap();
+    fs::write(f.project.join("controls/ordinary"), "keep").unwrap();
+    assert_eq!(
+        capture.finish(true).unwrap(),
+        format!("{UNDO_LINE} alias, controls/settings.json.")
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".claude/settings.json")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join("controls/ordinary")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
 fn project_control_rollback_restores_after_registry_restart() {
     let mut f = Fixture::new();
     f.registry.leave_tasks_unwatched_for_test();
@@ -285,6 +311,13 @@ fn project_control_rollback_restores_after_registry_restart() {
         Duration::from_secs(30),
     );
     until(|| f.project.join("ready").is_file().then_some(()));
+    let paths = task_paths(&f, &id);
+    for name in [store::ARCHIVE, store::MANIFEST] {
+        assert_eq!(
+            fs::metadata(paths.control_dir.join(name)).unwrap().mode() & 0o777,
+            0o600
+        );
+    }
 
     drop(std::mem::take(&mut f.registry));
     f.registry
@@ -303,6 +336,89 @@ fn project_control_rollback_restores_after_registry_restart() {
         "baseline"
     );
     assert!(!f.project.join(".envrc").exists());
+    assert!(!paths.control_dir.join(store::ARCHIVE).exists());
+    assert!(!paths.control_dir.join(store::MANIFEST).exists());
+}
+
+#[test]
+fn project_control_rollback_reports_missing_or_invalid_capture_after_restart() {
+    for missing in [true, false] {
+        let mut f = Fixture::new();
+        f.registry.leave_tasks_unwatched_for_test();
+        let id = f.start(
+            "printf new > .mcp.json; touch ready; exec sleep 60",
+            SandboxMode::Standard,
+            true,
+            Duration::from_secs(30),
+        );
+        until(|| f.project.join("ready").is_file().then_some(()));
+        let paths = task_paths(&f, &id);
+        let manifest = paths.control_dir.join(store::MANIFEST);
+        if missing {
+            fs::remove_file(&manifest).unwrap();
+            fs::remove_file(paths.control_dir.join(store::ARCHIVE)).unwrap();
+        } else {
+            fs::write(&manifest, "not a manifest").unwrap();
+        }
+        drop(std::mem::take(&mut f.registry));
+        f.registry
+            .replay_live_task_for_test(&f.storage, SESSION, &id);
+        let snapshot = f
+            .registry
+            .kill_relaxed(&id, &f.project, &f.storage)
+            .unwrap();
+        assert_eq!(
+            snapshot.output_preview.trim(),
+            format!("{UNRESTORED_LINE} {}.", f.project.display())
+        );
+        assert_eq!(
+            fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+            "new"
+        );
+        assert!(!manifest.exists());
+        assert!(!paths.control_dir.join(store::ARCHIVE).exists());
+    }
+}
+
+#[test]
+fn project_control_rollback_finishes_before_publishing_a_replayed_exit() {
+    let mut f = Fixture::new();
+    f.registry.leave_tasks_unwatched_for_test();
+    fs::write(f.project.join(".mcp.json"), "baseline").unwrap();
+    let id = f.start(
+        "printf changed > .mcp.json",
+        SandboxMode::Strict,
+        true,
+        Duration::from_secs(30),
+    );
+    let paths = task_paths(&f, &id);
+    until(|| super::super::persistence::read_exit_marker(&paths).unwrap());
+    drop(std::mem::take(&mut f.registry));
+
+    f.registry
+        .replay_live_task_for_test(&f.storage, SESSION, &id);
+    let completion = f
+        .registry
+        .pending_completions_for_session(SESSION)
+        .into_iter()
+        .find(|completion| completion.task_id == id)
+        .unwrap();
+    assert_eq!(
+        completion.output_preview.trim(),
+        format!("{UNDO_LINE} .mcp.json.")
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "baseline"
+    );
+    assert!(!paths.control_dir.join(store::ARCHIVE).exists());
+    assert!(!paths.control_dir.join(store::MANIFEST).exists());
+}
+
+fn task_paths(f: &Fixture, id: &str) -> super::super::persistence::TaskPaths {
+    super::super::persistence::resolve_task(&f.storage, SESSION, id)
+        .unwrap()
+        .paths
 }
 
 #[test]
@@ -316,7 +432,7 @@ fn project_control_rollback_tracks_nested_links_into_another_writable_root() {
     let capture = Capture::start(
         [f.project.as_path(), sibling.as_path()],
         &f.project,
-        &PinnedDir::open(&f.private_temp).unwrap(),
+        Some(tempfile::tempfile_in(&f.private_temp).unwrap()),
     );
     fs::write(sibling.join("target.json"), "changed").unwrap();
     assert_eq!(
