@@ -11,10 +11,15 @@ fn gap_language(path: &[u8], reason: &str) -> Option<&'static str> {
         .then_some(language)
 }
 
-pub(super) fn todo_parse_gap(reason: &str) -> PathTodos {
-    if reason == crate::data_layer::grammar::INVALID_UTF8_REASON {
+pub(super) fn todo_parse_gap(path: &[u8], reason: &str) -> PathTodos {
+    if reason == crate::data_layer::grammar::INVALID_UTF8_REASON
+        || (gap_language(path, reason) == Some("systemverilog")
+            && crate::data_layer::vectors::native_path(path)
+                .is_some_and(|path| crate::parser::downloaded::ambiguous_hdl_path(&path)))
+    {
         // The TODO count never reads non-UTF-8 input. A call-graph gap does
-        // not make its TODO count incomplete.
+        // not make its TODO count incomplete. Nor does an unconfirmed HDL
+        // candidate before its grammar loads; the ready event retries it.
         PathTodos::Unrecorded
     } else {
         PathTodos::Unextracted
