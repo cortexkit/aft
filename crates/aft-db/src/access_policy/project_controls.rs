@@ -100,7 +100,14 @@ pub(super) fn protects_write(
     identity: &Path,
     tree: bool,
 ) -> io::Result<bool> {
-    if roots
+    // A catalog subtree grant can name an existing file. It can still be a
+    // control's link target, but it does not contain its own control paths.
+    let checkouts = roots
+        .iter()
+        .copied()
+        .filter(|root| !fs::metadata(root).is_ok_and(|meta| !meta.is_dir()))
+        .collect::<Vec<_>>();
+    if checkouts
         .iter()
         .flat_map(|root| listed_paths(root))
         .any(|control| overlaps(spelled, &control, tree) || overlaps(identity, &control, tree))
@@ -110,7 +117,7 @@ pub(super) fn protects_write(
     if !roots.iter().any(|root| overlaps(identity, root, tree)) {
         return Ok(false);
     }
-    for root in roots {
+    for root in checkouts {
         let mut walk = LinkWalk {
             roots,
             identity,
@@ -269,6 +276,22 @@ mod tests {
         let pointer = root.join(".git");
         std::fs::write(&pointer, "gitdir: ../git\n").unwrap();
         assert!(protects(&root, &pointer, &pointer, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_controls_file_grant_can_be_a_target_but_not_a_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        let file = base.join("ordinary.txt");
+        fs::write(&file, "content").unwrap();
+        let roots = [root.as_path(), file.as_path()];
+
+        assert!(!protects_write(&roots, &file, &file, true).unwrap());
+        std::os::unix::fs::symlink(&file, root.join(".mcp.json")).unwrap();
+        assert!(protects_write(&roots, &file, &file, true).unwrap());
     }
 
     #[test]
