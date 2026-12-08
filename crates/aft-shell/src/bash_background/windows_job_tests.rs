@@ -58,6 +58,17 @@ impl Drop for Process {
 }
 
 fn spawn(registry: &BgTaskRegistry, dir: &Path, command: &str, pty: bool) -> String {
+    spawn_with_memory(registry, dir, command, pty, None, HashMap::new()).unwrap()
+}
+
+fn spawn_with_memory(
+    registry: &BgTaskRegistry,
+    dir: &Path,
+    command: &str,
+    pty: bool,
+    memory_mib: Option<u64>,
+    env: HashMap<String, String>,
+) -> Result<String, String> {
     let shell = super::super::BashShell::Bash;
     let shell_path = super::super::resolve_shell_path(pty, shell).unwrap();
     let timeout = super::super::HardKill::After(Duration::from_secs(60));
@@ -69,9 +80,9 @@ fn spawn(registry: &BgTaskRegistry, dir: &Path, command: &str, pty: bool) -> Str
             shell_path,
             SESSION.into(),
             dir.into(),
-            HashMap::new(),
+            env,
             timeout,
-            None,
+            memory_mib,
             dir.join("tasks"),
             4,
             false,
@@ -88,9 +99,9 @@ fn spawn(registry: &BgTaskRegistry, dir: &Path, command: &str, pty: bool) -> Str
             shell_path,
             SESSION.into(),
             dir.into(),
-            HashMap::new(),
+            env,
             timeout,
-            None,
+            memory_mib,
             dir.join("tasks"),
             4,
             false,
@@ -98,7 +109,6 @@ fn spawn(registry: &BgTaskRegistry, dir: &Path, command: &str, pty: bool) -> Str
             None,
         )
     }
-    .unwrap()
 }
 
 fn wait_pid(path: &Path) -> u32 {
@@ -208,4 +218,70 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
     assert_eq!(root.wait(2_000), WAIT_OBJECT_0);
     // Also let any child missed by taskkill stop without waiting for the watchdog.
     std::fs::write(dir.path().join("release"), b"").unwrap();
+}
+
+#[test]
+fn windows_job_starter_fallback_refuses_capped_and_runs_uncapped_git_bash() {
+    for pty in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let capped_marker = dir.path().join("capped-ran");
+        let marker = dir.path().join("ran");
+        // The cmd waiter cannot preserve an explicitly empty PROMPT. Direct Bash can.
+        let env = HashMap::from([("PROMPT".into(), String::new())]);
+        let result = spawn_with_memory(
+            &registry,
+            dir.path(),
+            "printf ready > capped-ran",
+            pty,
+            Some(256),
+            env.clone(),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.",
+            "pty={pty}"
+        );
+
+        let id = spawn_with_memory(&registry, dir.path(), "printf ready > ran", pty, None, env)
+            .expect("uncapped task should start without the waiter");
+        assert!(registry.task(&id).unwrap().windows_job.is_none());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while std::fs::read(&marker).as_deref().ok() != Some(b"ready") {
+            assert!(
+                Instant::now() < deadline,
+                "uncapped payload did not run (pty={pty})"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!capped_marker.exists(), "capped payload ran (pty={pty})");
+    }
+}
+
+#[test]
+fn windows_job_assignment_refusal_does_not_release_capped_command() {
+    use super::super::memory_limit::windows::REFUSE_ASSIGNMENT;
+    for pty in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        REFUSE_ASSIGNMENT.with(|refuse| refuse.set(true));
+        let result = spawn_with_memory(
+            &registry,
+            dir.path(),
+            "printf ready > ran",
+            pty,
+            Some(256),
+            HashMap::new(),
+        );
+        REFUSE_ASSIGNMENT.with(|refuse| refuse.set(false));
+        assert_eq!(
+            result.unwrap_err(),
+            "The command did not run: AFT can't apply the memory limit here, because Windows refused to set up the process group that enforces it.",
+            "pty={pty}"
+        );
+        assert!(
+            !dir.path().join("ran").exists(),
+            "capped payload ran (pty={pty})"
+        );
+    }
 }
