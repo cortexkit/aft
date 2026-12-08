@@ -21,6 +21,7 @@ pub(crate) mod test_trace;
 const JOB_QUERY: u32 = 0x0004;
 const JOB_TERMINATE: u32 = 0x0008;
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
+const JOB_REFUSAL: &str = "The command did not run: AFT can't apply the memory limit here, because Windows refused to set up the process group that enforces it.";
 
 #[derive(Debug)]
 pub(in crate::bash_background) struct Job {
@@ -32,12 +33,14 @@ pub(in crate::bash_background) struct Job {
 }
 
 impl Job {
-    pub fn prepare(mib: Option<u64>, task_id: &str) -> Option<Arc<Self>> {
-        match Self::new(mib.filter(|&mib| mib != 0), task_id) {
-            Ok(job) => Some(Arc::new(job)),
+    pub fn prepare(mib: Option<u64>, task_id: &str) -> Result<Option<Arc<Self>>, String> {
+        let mib = mib.filter(|&mib| mib != 0);
+        match Self::new(mib, task_id) {
+            Ok(job) => Ok(Some(Arc::new(job))),
+            Err(error) if mib.is_some() => Err(refuse_job(task_id, &error)),
             Err(error) => {
                 warn_fallback(task_id, &error);
-                None
+                Ok(None)
             }
         }
     }
@@ -129,10 +132,21 @@ impl Job {
         self.handle.as_raw_handle()
     }
 
-    pub fn attach_pending(job: &mut Option<Arc<Self>>, task_id: &str, pid: u32) {
-        if let Some(error) = job.as_ref().and_then(|job| job.attach(pid).err()) {
-            without_job(job, task_id, &error);
+    pub fn attach_pending(
+        job: &mut Option<Arc<Self>>,
+        task_id: &str,
+        pid: u32,
+    ) -> Result<(), String> {
+        if let Some(pending) = job.as_ref() {
+            if let Err(error) = pending.attach(pid) {
+                if pending.limit.is_some() {
+                    return Err(refuse_job(task_id, &error));
+                }
+                *job = None;
+                warn_fallback(task_id, &error);
+            }
         }
+        Ok(())
     }
 
     fn attach(&self, pid: u32) -> Result<(), String> {
@@ -322,14 +336,24 @@ pub(in crate::bash_background) fn warn_fallback(task_id: &str, error: &str) {
     crate::slog_warn!("Windows bash task {task_id} will use taskkill without a Job Object or job memory cap: {error}");
 }
 
+fn refuse_job(task_id: &str, error: &str) -> String {
+    crate::slog_warn!("Windows bash task {task_id} cannot enforce its memory limit: {error}");
+    JOB_REFUSAL.into()
+}
+
 pub(in crate::bash_background) fn without_job(
     job: &mut Option<Arc<Job>>,
     task_id: &str,
     error: &str,
-) {
+    refusal: &str,
+) -> Result<(), String> {
+    if job.as_ref().is_some_and(|job| job.limit.is_some()) {
+        return Err(refusal.into());
+    }
     if job.take().is_some() {
         warn_fallback(task_id, error);
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -8,6 +8,13 @@ use std::path::Path;
 
 use super::persistence::TaskPaths;
 
+const POSIX_STARTER_REFUSAL: &str = "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.";
+#[cfg(windows)]
+pub(super) const POWERSHELL_STARTER_REFUSAL: &str = "The command did not run: AFT can't start PowerShell with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.";
+#[cfg(windows)]
+pub(super) const POWERSHELL_STARTER_UNAVAILABLE: &str =
+    "PowerShell's cmd.exe starter cannot carry the invocation";
+
 pub(crate) struct Launch {
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -133,18 +140,32 @@ pub(crate) fn wrap(
     )
 }
 
+#[derive(Debug)]
+struct PosixStarterError(Option<std::io::Error>);
+
+impl PosixStarterError {
+    fn refusal(&self) -> String {
+        self.message(POSIX_STARTER_REFUSAL)
+    }
+
+    fn message(&self, prefix: &str) -> String {
+        match &self.0 {
+            Some(error) => format!("{prefix} {error}"),
+            None => prefix.into(),
+        }
+    }
+}
+
 /// A contained POSIX shell cannot start directly: a Git Bash redirector can
 /// create the real shell before AFT attaches the redirector to the job.
-pub(crate) fn require_gated_posix(
+fn require_gated_posix(
     program: &OsStr,
     wrapper: &Path,
     paths: &TaskPaths,
     workdir: &Path,
     environment: &HashMap<String, String>,
     pty: bool,
-) -> Result<Launch, String> {
-    let refusal =
-        "Git Bash's cmd.exe starter is missing or cannot carry the working folder or arguments";
+) -> Result<Launch, PosixStarterError> {
     wrap_invocation(
         program,
         [String::new(), String::new(), wrapper.display().to_string()],
@@ -157,8 +178,35 @@ pub(crate) fn require_gated_posix(
             record_exit: false,
         },
     )
-    .map_err(|error| format!("{refusal} {error}"))?
-    .ok_or_else(|| refusal.into())
+    .map_err(|error| PosixStarterError(Some(error)))?
+    .ok_or(PosixStarterError(None))
+}
+
+#[cfg(windows)]
+pub(super) fn posix_for_job(
+    program: &OsStr,
+    wrapper: &Path,
+    paths: &TaskPaths,
+    workdir: &Path,
+    environment: &HashMap<String, String>,
+    pty: bool,
+    job: &mut Option<std::sync::Arc<super::memory_limit::windows::Job>>,
+) -> Result<Option<Launch>, String> {
+    if job.is_none() {
+        return Ok(None);
+    }
+    match require_gated_posix(program, wrapper, paths, workdir, environment, pty) {
+        Ok(waiter) => Ok(Some(waiter)),
+        Err(error) => {
+            super::memory_limit::windows::without_job(
+                job,
+                &paths.task_id,
+                &error.message("Git Bash's cmd.exe starter is missing or cannot carry the working folder or arguments"),
+                &error.refusal(),
+            )?;
+            Ok(None)
+        }
+    }
 }
 
 fn wrap_invocation(
@@ -346,7 +394,7 @@ mod tests {
         );
         let refusal = result.err().expect("capped launch must fail closed");
         assert_eq!(
-            refusal,
+            refusal.refusal(),
             "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments."
         );
     }

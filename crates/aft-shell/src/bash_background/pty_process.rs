@@ -252,7 +252,8 @@ pub(super) fn spawn_pty_for_command(
         let candidates = crate::windows_shell::bash_tool_candidates(shell_kind);
         let attempt = crate::windows_shell::spawn_pty_candidates(&candidates, |shell| {
             use super::memory_limit::windows::without_job;
-            use crate::windows_shell::WindowsShell;
+            use super::windows_waiter;
+            use crate::windows_shell::{PtyAttemptError, WindowsShell};
             let wrapper_path = windows_wrapper_path(paths, shell);
 
             let mut wrapper_env;
@@ -275,23 +276,19 @@ pub(super) fn spawn_pty_for_command(
                 .map(OsString::from)
                 .collect();
             let powershell = matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell);
-            let waiter = if job.is_some() && matches!(shell, WindowsShell::Posix(_)) {
-                match super::windows_waiter::require_gated_posix(
+            let waiter = if matches!(shell, WindowsShell::Posix(_)) {
+                windows_waiter::posix_for_job(
                     std::ffi::OsStr::new(shell.binary().as_ref()),
                     &wrapper_path,
                     paths,
                     workdir,
                     env,
                     true,
-                ) {
-                    Ok(waiter) => Some(waiter),
-                    Err(error) => {
-                        without_job(job, task_id, &error);
-                        None
-                    }
-                }
+                    job,
+                )
+                .map_err(PtyAttemptError::Refused)?
             } else if powershell {
-                super::windows_waiter::wrap(
+                windows_waiter::wrap(
                     std::ffi::OsStr::new(shell.binary().as_ref()),
                     &args,
                     paths,
@@ -300,9 +297,7 @@ pub(super) fn spawn_pty_for_command(
                     true,
                     job.is_some() || defer_bootstrap,
                 )
-                .map_err(|error| {
-                    crate::windows_shell::PtyAttemptError::Wrapper(error.to_string())
-                })?
+                .map_err(|error| PtyAttemptError::Wrapper(error.to_string()))?
             } else {
                 None
             };
@@ -310,8 +305,10 @@ pub(super) fn spawn_pty_for_command(
                 without_job(
                     job,
                     task_id,
-                    "PowerShell's cmd.exe starter cannot carry the invocation",
-                );
+                    windows_waiter::POWERSHELL_STARTER_UNAVAILABLE,
+                    windows_waiter::POWERSHELL_STARTER_REFUSAL,
+                )
+                .map_err(PtyAttemptError::Refused)?;
             }
             let launch_gated = job.is_some() || defer_bootstrap;
             let memory_file_gate = powershell && waiter.is_none();
@@ -327,9 +324,7 @@ pub(super) fn spawn_pty_for_command(
                 shell.write_wrapper(user_command, &paths.exit, &wrapper_path)
             };
             wrapper.map_err(|error| {
-                crate::windows_shell::PtyAttemptError::Wrapper(format!(
-                    "write wrapper {wrapper_path:?}: {error}"
-                ))
+                PtyAttemptError::Wrapper(format!("write wrapper {wrapper_path:?}: {error}"))
             })?;
             let (program, args, waiter_environment) = match waiter {
                 Some(waiter) => (waiter.program, waiter.args, Some(waiter.environment)),
@@ -366,7 +361,6 @@ pub(super) fn spawn_pty_for_command(
                 memory_file_gate,
                 memory_cmd_waiter,
             )
-            .map_err(crate::windows_shell::PtyAttemptError::Spawn)
         });
         match attempt {
             Ok((runtime, _)) => Ok(runtime),
@@ -397,6 +391,11 @@ fn windows_wrapper_path(
     paths.dir.join(format!("{stem}.{extension}"))
 }
 
+#[cfg(windows)]
+use crate::windows_shell::PtyAttemptError as PtySpawnError;
+#[cfg(unix)]
+type PtySpawnError = String;
+
 #[allow(clippy::too_many_arguments)]
 fn try_spawn_pty(
     #[cfg_attr(windows, allow(unused_variables))] registry: &super::registry::BgTaskRegistry,
@@ -425,7 +424,7 @@ fn try_spawn_pty(
     #[cfg(windows)] launch_gated: bool,
     #[cfg(windows)] memory_file_gate: bool,
     #[cfg(windows)] memory_cmd_waiter: bool,
-) -> Result<PtyRuntime, String> {
+) -> Result<PtyRuntime, PtySpawnError> {
     let (command, profile_handle) = crate::sandbox_spawn::pty_command_for_plan(
         spawn_plan,
         program,
@@ -577,8 +576,9 @@ fn try_spawn_pty(
     }
     #[cfg(windows)]
     if launch_gated {
-        let pid = child_pid.ok_or("gated Windows PTY has no PID")?;
-        super::memory_limit::windows::Job::attach_pending(job, task_id, pid);
+        let pid = child_pid.ok_or_else(|| "gated Windows PTY has no PID".to_string())?;
+        super::memory_limit::windows::Job::attach_pending(job, task_id, pid)
+            .map_err(PtySpawnError::Refused)?;
         publish_job(job.is_some(), pid)?;
     }
     let killer = child.child.as_ref().unwrap().clone_killer();
@@ -655,7 +655,7 @@ fn try_spawn_pty(
             // Stop the child before dropping the writer: its closing newline
             // could otherwise complete the release line.
             child.kill_and_reap(|| drop((writer, input, reader)));
-            return Err(error);
+            return Err(error.into());
         }
     }
 

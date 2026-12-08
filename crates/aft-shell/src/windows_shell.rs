@@ -605,6 +605,13 @@ pub(crate) fn spawn_piped_candidates<C>(
 pub(crate) enum PtyAttemptError {
     Wrapper(String),
     Spawn(String),
+    Refused(String),
+}
+
+impl From<String> for PtyAttemptError {
+    fn from(error: String) -> Self {
+        Self::Spawn(error)
+    }
 }
 
 pub(crate) fn spawn_pty_candidates<C>(
@@ -614,6 +621,7 @@ pub(crate) fn spawn_pty_candidates<C>(
     spawn_candidates(candidates, |shell| match spawn(shell) {
         Ok(child) => Ok(child),
         Err(PtyAttemptError::Wrapper(error)) => Err(Attempt::Next(error)),
+        Err(PtyAttemptError::Refused(error)) => Err(Attempt::Stop(error)),
         Err(PtyAttemptError::Spawn(error)) => {
             let message = format!("{shell:?}: {error}");
             // portable-pty reports Windows launch failures as text. Preserve

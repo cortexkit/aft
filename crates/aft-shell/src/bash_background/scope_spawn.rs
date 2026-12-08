@@ -248,6 +248,7 @@ fn detached_shell_command_for(
     workdir: &Path,
     environment: &HashMap<String, String>,
 ) -> Result<(Command, Option<(String, String)>), String> {
+    use super::super::windows_waiter;
     use crate::windows_shell::WindowsShell;
     // User command text stays in a private file. Only generated loader text
     // and paths are transported to the shell and its exit-status waiter.
@@ -296,27 +297,23 @@ fn detached_shell_command_for(
     }
 
     let mut waiter_environment = None;
-    if job.is_some() && matches!(shell, WindowsShell::Posix(_)) {
-        match super::super::windows_waiter::require_gated_posix(
+    if matches!(shell, WindowsShell::Posix(_)) {
+        if let Some(waiter) = windows_waiter::posix_for_job(
             cmd.get_program(),
             &wrapper_path,
             paths,
             workdir,
             environment,
             false,
-        ) {
-            Ok(waiter) => {
-                cmd = Command::new(waiter.program);
-                cmd.args(waiter.args);
-                waiter_environment = Some(waiter.environment);
-            }
-            Err(error) => {
-                super::super::memory_limit::windows::without_job(job, &paths.task_id, &error)
-            }
+            job,
+        )? {
+            cmd = Command::new(waiter.program);
+            cmd.args(waiter.args);
+            waiter_environment = Some(waiter.environment);
         }
     } else if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
         let args = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
-        if let Some(waiter) = super::super::windows_waiter::wrap(
+        if let Some(waiter) = windows_waiter::wrap(
             cmd.get_program(),
             &args,
             paths,
@@ -334,8 +331,9 @@ fn detached_shell_command_for(
             super::super::memory_limit::windows::without_job(
                 job,
                 &paths.task_id,
-                "PowerShell's cmd.exe starter cannot carry the invocation",
-            );
+                windows_waiter::POWERSHELL_STARTER_UNAVAILABLE,
+                windows_waiter::POWERSHELL_STARTER_REFUSAL,
+            )?;
             shell
                 .write_direct_wrapper(command, exit_path, &wrapper_path, false)
                 .map_err(|error| format!("failed to write direct PowerShell wrapper: {error}"))?;

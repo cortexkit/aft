@@ -134,7 +134,7 @@ impl BgTaskRegistry {
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
-        let mut windows_job = Job::prepare(memory_limit_mib, &task_id);
+        let mut windows_job = Job::prepare(memory_limit_mib, &task_id)?;
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -184,15 +184,16 @@ impl BgTaskRegistry {
         child.declare_agent();
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
-            Job::attach_pending(&mut windows_job, &task_id, child_pid);
-            if let Err(error) = self
-                .persist_windows_launch(
-                    &mut metadata,
-                    &paths,
-                    windows_job.is_some(),
-                    child_pid,
-                    memory_limit_mib,
-                )
+            if let Err(error) = Job::attach_pending(&mut windows_job, &task_id, child_pid)
+                .and_then(|()| {
+                    self.persist_windows_launch(
+                        &mut metadata,
+                        &paths,
+                        windows_job.is_some(),
+                        child_pid,
+                        memory_limit_mib,
+                    )
+                })
                 .and_then(|()| {
                     stdin
                         .write_all(b"aft-memory-ready\n")

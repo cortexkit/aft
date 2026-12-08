@@ -5507,7 +5507,7 @@ impl BgTaskRegistry {
         }
         #[cfg(windows)]
         let mut windows_job =
-            super::memory_limit::windows::Job::prepare(memory_limit_mib, &task_id);
+            super::memory_limit::windows::Job::prepare(memory_limit_mib, &task_id)?;
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
