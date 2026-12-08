@@ -91,5 +91,57 @@ foreach ($test in @(
 $guest = Join-Path $PWD "target/$target/debug/mxc-test-guest.exe"
 rustup run $toolchain rustc --edition 2021 --target $target crates/aft/tests/fixtures/windows_mxc_guest.rs -o $guest
 $env:AFT_TEST_WINDOWS_MXC_GUEST = $guest
-rustup run $toolchain cargo test --locked --offline --target $target --features test-hooks -p agent-file-tools --test integration -j 2 -- windows_mxc --test-threads=1
+
+function Write-MxcCrashEvents([datetime]$since) {
+    $filter = @{LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $since}
+    try {
+        $events = Get-WinEvent -FilterHashtable $filter -ErrorAction Stop
+    } catch {
+        Write-Host "MXC crash event query: $($_.FullyQualifiedErrorId)"
+        return
+    }
+    $found = $false
+    foreach ($event in $events) {
+        $fields = @{}
+        foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) {
+            $fields[$field.Name] = $field.'#text'
+        }
+        if ($fields.AppName -notin @('bash.exe', 'aft.exe', 'aft-mxc-launch.exe')) {
+            continue
+        }
+        $found = $true
+        # Report the faulting binary and offset without printing paths or full event text.
+        $module = [IO.Path]::GetFileName($fields.ModuleName)
+        Write-Host "MXC crash event: time=$($event.TimeCreated.ToString('o')) application=$($fields.AppName) module=$module version=$($fields.ModuleVersion) exception=$($fields.ExceptionCode) offset=$($fields.FaultingOffset)"
+    }
+    if (-not $found) {
+        Write-Host 'No Windows Application Error events for Git Bash or the MXC launcher.'
+    }
+}
+
+$testArgs = @('--locked', '--offline', '--target', $target, '--features', 'test-hooks', '-p', 'agent-file-tools', '--test', 'integration', '-j', '2', '--')
+$since = Get-Date
+$PSNativeCommandUseErrorActionPreference = $false
+try {
+    rustup run $toolchain cargo test @testArgs windows_mxc --test-threads=1
+    $suiteExit = $LASTEXITCODE
+    $failures = 0
+    # Keep every sample even if the integration suite or an earlier sample failed.
+    for ($i = 1; $i -le 10; $i++) {
+        Write-Host "MXC Git Bash sample $i/10"
+        rustup run $toolchain cargo test @testArgs windows_mxc::windows_mxc_git_bash_uses_the_portable_git_installation --exact --test-threads=1
+        if ($LASTEXITCODE -ne 0) {
+            $failures++
+        }
+    }
+} finally {
+    $PSNativeCommandUseErrorActionPreference = $true
+}
+Write-Host "MXC Git Bash samples failed: $failures/10; integration suite exit: $suiteExit"
+if ($suiteExit -ne 0 -or $failures -ne 0) {
+    # Windows may record a process crash shortly after the test runner sees the exit.
+    Start-Sleep -Seconds 3
+    Write-MxcCrashEvents $since
+    throw 'Windows MXC integration verification failed.'
+}
 rustup run $toolchain cargo test --locked --offline --target $target -p aft-shell -p aft-tools --lib -j 2 -- mxc_
