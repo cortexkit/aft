@@ -42,6 +42,33 @@ impl ProgramReplyWindowForTest {
     }
 }
 
+/// The grants an approved rerun carries. A first-party head without a run
+/// owner answers the shell scanner's asks itself and retries with those
+/// grants in its own arguments; they are kept beside the approved grants so
+/// the rerun still passes the scanner. An escape grant comes only from the
+/// person's approval card, so the head's own `esc_` entries are dropped.
+/// Every other caller reruns with the approved grants alone.
+pub(super) fn rerun_grants(
+    approved: Vec<String>,
+    args: &serde_json::Map<String, Value>,
+    head: bool,
+) -> Vec<String> {
+    let mut grants = approved;
+    if head {
+        let own: Vec<String> = args
+            .get("permissions_granted")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|grant| !grant.starts_with("esc_") && !grants.iter().any(|g| g == grant))
+            .map(str::to_owned)
+            .collect();
+        grants.extend(own);
+    }
+    grants
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     identity: RouteIdentity,
@@ -107,10 +134,9 @@ pub(super) fn submit(
         active: Arc::default(),
         connection_cancel: cancel.connection.clone(),
         drain: cancel.drain.clone(),
-        ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-            carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-            call_key: key.clone(),
-        }),
+        ledger_key: call_key
+            .as_deref()
+            .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
     tokio::spawn(async move {
@@ -241,7 +267,13 @@ pub(super) fn submit(
             }
             return;
         };
-        let needs_permission = first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED;
+        let needs_permission = matches!(
+            first.0.data["code"].as_str(),
+            Some(
+                crate::protocol::ERROR_PERMISSION_REQUIRED
+                    | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+            )
+        );
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
