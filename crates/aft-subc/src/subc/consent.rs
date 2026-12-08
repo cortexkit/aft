@@ -1706,6 +1706,22 @@ where
                 };
                 match requested_permission(call, &response) {
                     Some(next) => {
+                        if call.identity.run_owner.is_some()
+                            && matches!(approved, Permission::Shell { .. })
+                            && sandbox_escape::is_escape(&next)
+                        {
+                            // The ledger recorded the scanner-approved dispatch as
+                            // started (DispatchStarted), but it asked for escape
+                            // approval without launching a shell. Put the call back
+                            // in Prepared so it can accept the next approval or
+                            // be withdrawn if the run ends while waiting.
+                            if let Err(error) = persist_permission_hold(call).await {
+                                if let Some(claim) = holder.take() {
+                                    claim.clear().await;
+                                }
+                                return Some((unavailable_answer(call, &next, &error), None));
+                            }
+                        }
                         // A new outside path has its own unanswered question.
                         flight.group.settled.store(false, Ordering::SeqCst);
                         grant = next;
