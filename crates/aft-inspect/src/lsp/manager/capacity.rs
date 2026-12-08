@@ -1,6 +1,45 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+const CAPACITY_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub(in crate::lsp) struct ServerCapacitySlot {
+    key: ServerKey,
+    retiring: AtomicBool,
+}
+
+impl ServerCapacity {
+    fn should_warn(&mut self, key: &ServerKey, now: Instant) -> bool {
+        let recent = |at| now.saturating_duration_since(at) < CAPACITY_WARN_INTERVAL;
+        if self.last_warning.get(key).copied().is_some_and(recent) {
+            return false;
+        }
+        // Expire old keys so closed worker roots do not accumulate in the daemon.
+        self.last_warning.retain(|_, at| recent(*at));
+        self.last_warning.insert(key.clone(), now);
+        true
+    }
+}
+
+fn warn_at_capacity(key: &ServerKey, limit: usize, local_full: bool, mut holders: Vec<ServerKey>) {
+    holders.sort_unstable_by(server_key_sort);
+    let holders = holders
+        .iter()
+        .map(|holder| {
+            let root = holder.root.file_name().unwrap_or(holder.root.as_os_str());
+            format!("{}:{}", holder.kind.id_str(), root.to_string_lossy())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scope = if local_full { "project" } else { "process" };
+    slog_warn!(
+        "language server limit reached (lsp.max_servers={limit}); deferred {} root={} scope={scope}; slot holders: [{holders}]",
+        key.kind.id_str(),
+        key.root.display(),
+    );
+}
+
 impl LspManager {
     /// The same eligibility as idle reaping, without an age threshold.
     fn oldest_idle_client(&self) -> Option<(Instant, ServerKey)> {
@@ -29,6 +68,7 @@ impl LspManager {
     /// if possible and return a transient refusal until a child exits.
     pub(super) fn make_server_capacity(
         &mut self,
+        key: &ServerKey,
         max_servers: usize,
         process_limit: usize,
     ) -> Result<Arc<ServerCapacitySlot>, StartFailure> {
@@ -49,24 +89,50 @@ impl LspManager {
             } else {
                 process_limit
             };
-            // Both limit paths must detect a client already shutting down
-            // before starting another shutdown, even across project roots.
-            if capacity.slots.iter().any(|slot| {
-                slot.upgrade()
-                    .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
-            }) {
-                return Err(Self::capacity_failure(limit));
+            let holders = capacity
+                .should_warn(key, self.retry_clock.now())
+                .then(|| self.capacity_holders(&capacity, local_full));
+            self.retire_client_for_admission(&capacity, local_full);
+            drop(capacity);
+            if let Some(holders) = holders {
+                warn_at_capacity(key, limit, local_full, holders);
             }
-            if local_full {
-                if let Some((_, key)) = self.oldest_idle_client() {
-                    let client = self.detach_idle_client(&key);
-                    Self::spawn_idle_lsp_reap(vec![(key, client)]);
-                }
-                return Err(Self::capacity_failure(limit));
-            }
-            let mut oldest = self
-                .oldest_idle_client()
-                .map(|(time, key)| (time, key, None));
+            return Err(Self::capacity_failure(limit));
+        }
+        let slot = Arc::new(ServerCapacitySlot {
+            key: key.clone(),
+            retiring: AtomicBool::new(false),
+        });
+        capacity.slots.push(Arc::downgrade(&slot));
+        Ok(slot)
+    }
+
+    fn capacity_holders(&self, capacity: &ServerCapacity, local_full: bool) -> Vec<ServerKey> {
+        let live_slots =
+            |slot: &Weak<ServerCapacitySlot>| slot.upgrade().map(|slot| slot.key.clone());
+        if local_full {
+            self.capacity_slots
+                .keys()
+                .cloned()
+                .chain(self.retiring_capacity_slots.iter().filter_map(live_slots))
+                .collect()
+        } else {
+            capacity.slots.iter().filter_map(live_slots).collect()
+        }
+    }
+
+    fn retire_client_for_admission(&mut self, capacity: &ServerCapacity, local_full: bool) {
+        // Both limits check for a shutdown already in flight, even across roots.
+        if capacity.slots.iter().any(|slot| {
+            slot.upgrade()
+                .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
+        }) {
+            return;
+        }
+        let mut oldest = self
+            .oldest_idle_client()
+            .map(|(time, key)| (time, key, None));
+        if !local_full {
             // Never wait for another root while holding this root's lock. Two
             // concurrent starts may refuse capacity, but cannot deadlock.
             for owner in &capacity.managers {
@@ -87,24 +153,22 @@ impl LspManager {
                     }
                 }
             }
-            let (time, key, owner) = oldest.ok_or_else(|| Self::capacity_failure(process_limit))?;
-            let client = if let Some(owner) = owner {
-                let mut manager = owner
-                    .try_lock()
-                    .ok_or_else(|| Self::capacity_failure(process_limit))?;
-                if manager.oldest_idle_client().as_ref() != Some(&(time, key.clone())) {
-                    return Err(Self::capacity_failure(process_limit));
-                }
-                manager.detach_idle_client(&key)
-            } else {
-                self.detach_idle_client(&key)
-            };
-            Self::spawn_idle_lsp_reap(vec![(key, client)]);
-            return Err(Self::capacity_failure(process_limit));
         }
-        let slot = Arc::new(ServerCapacitySlot::default());
-        capacity.slots.push(Arc::downgrade(&slot));
-        Ok(slot)
+        let Some((time, key, owner)) = oldest else {
+            return;
+        };
+        let client = if let Some(owner) = owner {
+            let Some(mut manager) = owner.try_lock() else {
+                return;
+            };
+            if manager.oldest_idle_client().as_ref() != Some(&(time, key.clone())) {
+                return;
+            }
+            manager.detach_idle_client(&key)
+        } else {
+            self.detach_idle_client(&key)
+        };
+        Self::spawn_idle_lsp_reap(vec![(key, client)]);
     }
 
     pub(super) fn retire_capacity_slots(&mut self, key: Option<&ServerKey>) {

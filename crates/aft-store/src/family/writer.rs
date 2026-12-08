@@ -1357,6 +1357,8 @@ impl<'f> WriteSession<'f> {
         }
         keep_states.extend(self.staged_states.keys().copied());
 
+        super::inspect_facts::reclaim(self.family, &layout, &keep_states);
+
         for path in read_dir(&layout.segments_dir())? {
             let keep =
                 segment_id_of(&path).is_some_and(|id| keep_segments.contains(&SegmentId::new(id)));
