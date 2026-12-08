@@ -85,8 +85,9 @@ at their existing `aft_engine::` paths:
   rewrites, `bash_changed_files.rs` connects shell changes to file watchers, and
   `data_layer/` connects index exactness checks to the context.
 - Runtime features: `parent_search/` coordinates child repositories,
-  `page_collect/` builds page snapshots, and `secret/` connects secret handling
-  to the project runtime.
+  `page_collect/` builds page snapshots, `secret/` connects secret handling
+  to the project runtime, and `lsp_install/` runs the language server install
+  coordinator.
 
 The engine tests composed area behavior. Dependency-direction and source-input
 checks live in `crates/aft-engine/checks/`. Upper-crate tests reach engine
@@ -101,7 +102,8 @@ Area implementations and their unit tests live below the engine, in:
 |---|---|
 | `crates/aft-edit/src/` | `edit/`, `format.rs`, `patch/`, `hashline/`, `backup/`, `checkpoint.rs` and `agent_data/` for session data; `imports/` re-exports the parser and keeps edit-side tests |
 | `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/` and `synapse_embed/` for embeddings; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
-| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for alerts |
+| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for accepted diagnostic snapshots |
+| `crates/aft-lsp-install/src/` | `tables.rs` and `relevance.rs` for server discovery, `version.rs` for release selection, `cache_paths.rs` and `digest.rs` for installed artifacts |
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs` and the broker client in `gh_shim_worker_broker.rs` |
 | `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from the base crate |
 
@@ -140,6 +142,7 @@ tests use the `.test.ts` suffix.
 - **Bash rewrite rule:** `crates/aft-shell/src/bash_rewrite/rules.rs` (implements `RewriteRule`), with its decision class in `crates/aft-shell/src/bash_rewrite/catalog.rs`; context dispatch lives in `crates/aft-engine/src/bash_rewrite/dispatch.rs`.
 - **Inspect scanner:** add it under `crates/aft-inspect/src/inspect/scanners/` and register it in `crates/aft-inspect/src/inspect/scanners/mod.rs`.
 - **LSP behavior:** `crates/aft-inspect/src/lsp/`.
+- **Language server installer (supported servers, versions, verification):** `crates/aft-lsp-install/src/`; scheduling and publication in `crates/aft-engine/src/lsp_install/`.
 - **Patch parsing or matching:** `crates/aft-edit/src/patch/`.
 - **Hashline apply or repair rule:** `crates/aft-edit/src/hashline/apply/`. Reference input/output fixtures live in `crates/aft-edit/src/hashline/oracle/`.
 - **Sandbox rules:** `crates/aft-db/src/sandbox_profile.rs` (profile), `crates/aft-shell/src/sandbox_spawn.rs` (spawn policy), `crates/aft-tools/src/cli/sandbox_launch/` (Seatbelt and Landlock backends).
@@ -147,7 +150,7 @@ tests use the `.test.ts` suffix.
 - **Session trust for a new runner or reserved module:** the exact (module, harness) pair in `HARNESS_SCOPED_FIRST_PARTY_MODULES` (`crates/aft-subc/src/subc/mod.rs`).
 - **Agent child environment, git hooks:** `crates/aft-shell/src/agent_child_env.rs`.
 - **`gh` shim routing:** `crates/aft-github/src/gh_shim.rs`. GitHub read rendering: `crates/aft-github/src/github_read/`.
-- **Alerts:** `crates/aft-inspect/src/alert_state.rs` (ingest), `crates/aft-tools/src/alert_render.rs` (reminder text), `crates/aft-base/src/alert_records.rs` (SQLite records).
+- **Alerts:** `crates/aft-base/src/alert_records.rs` (SQLite records); accepted diagnostic snapshots in `crates/aft-inspect/src/alert_state.rs`.
 - **List truncation surface:** add it under `crates/aft-base/src/list_surfaces/` and register it in `crates/aft-base/src/list_surfaces.rs`.
 - **Semantic embedding backend:** `crates/aft-index/src/semantic_index.rs`, `crates/aft-index/src/synapse_embed.rs`, and the backend config in `crates/aft-base/src/config.rs`.
 - **Index store format (a section, record or lifecycle rule):** `crates/aft-store/src/`. How AFT builds, refreshes or reads it: `crates/aft-index/src/data_layer/` and `crates/aft-inspect/src/inspect/data_sources.rs`; command read adapters: `crates/aft-tools/src/commands/data_callgraph.rs` and `crates/aft-tools/src/commands/data_search.rs`.

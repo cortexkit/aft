@@ -1,9 +1,10 @@
 use aft::config::Config;
-use aft::context::AppContext;
-use aft::parser::TreeSitterProvider;
+use aft::context::{App, AppContext};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -44,6 +45,71 @@ fn certify_typescript(ctx: &AppContext, file: &Path) -> Value {
     response
 }
 
+fn seed_typescript_cache(cache: &Path, bin: &Path) -> [PathBuf; 2] {
+    let modules = bin.parent().expect("npm .bin has no node_modules parent");
+    [
+        ("typescript", "tsserver"),
+        ("typescript-language-server", "typescript-language-server"),
+    ]
+    .map(|(package, tool)| {
+        let package_dir = cache.join("lsp-packages").join(package);
+        let destination = package_dir.join("node_modules/.bin");
+        std::fs::create_dir_all(&destination).unwrap();
+        let name = if cfg!(windows) {
+            format!("{tool}.cmd")
+        } else {
+            tool.into()
+        };
+        let target = destination.join(&name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(bin.join(&name).canonicalize().unwrap(), &target).unwrap();
+            symlink(
+                modules.join(package).canonicalize().unwrap(),
+                destination.parent().unwrap().join(package),
+            )
+            .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // npm's cmd shim expects packages one level above .bin.
+            fn copy_tree(source: &Path, target: &Path) {
+                std::fs::create_dir_all(target).unwrap();
+                for entry in std::fs::read_dir(source).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = target.join(entry.file_name());
+                    if entry.path().is_dir() {
+                        copy_tree(&entry.path(), &path);
+                    } else {
+                        std::fs::copy(entry.path(), path).unwrap();
+                    }
+                }
+            }
+            std::fs::copy(bin.join(&name), &target).unwrap();
+            for entry in std::fs::read_dir(modules).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != ".bin" && entry.path().is_dir() {
+                    copy_tree(
+                        &entry.path(),
+                        &destination.parent().unwrap().join(entry.file_name()),
+                    );
+                }
+            }
+        }
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(modules.join(package).join("package.json")).unwrap(),
+        )
+        .unwrap();
+        crate::test_helpers::lsp_cache::record_npm_install(
+            &package_dir,
+            &target,
+            manifest["version"].as_str().unwrap(),
+        );
+        destination
+    })
+}
+
 #[test]
 fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
     // Opt into real-server coverage with an externally installed npm bin directory.
@@ -60,10 +126,6 @@ fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
         eprintln!("SKIP fresh_git_worktree_produces_typescript_diagnostics_without_installing: node unavailable");
         return;
     }
-    assert!(
-        bin.join("typescript-language-server").is_file(),
-        "server missing from explicit test bin directory"
-    );
     crate::test_helpers::disable_in_process_file_watcher();
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
@@ -98,8 +160,24 @@ fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
         .map(|e| e.unwrap().file_name())
         .collect();
     let storage = temp.path().join("storage");
-    let ctx = AppContext::new(
-        Box::new(TreeSitterProvider::new()),
+    let cache = temp.path().join("cache");
+    let expected_folders = seed_typescript_cache(&cache, &bin);
+    aft_base::platform_tls::install_default_provider();
+    let app = Arc::new(
+        App::new_with_lsp_installer_for_test(aft_engine::LspInstallerInputs {
+            // The disable hook leaves the client unused; only cache validation runs.
+            client: Default::default(),
+            registry: "https://npm-fixture.invalid".parse().unwrap(),
+            npm_candidates: Vec::new(),
+            cache_root: cache,
+            github_token: None,
+            lease_window: Duration::from_secs(60),
+            clock: Arc::new(|| std::time::SystemTime::now().into()),
+        })
+        .unwrap(),
+    );
+    let ctx = AppContext::from_app(
+        Arc::clone(&app),
         Config {
             storage_dir: Some(storage.clone()),
             ..Config::default()
@@ -108,16 +186,26 @@ fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
     .with_test_checkpoint_store();
     let configure = serde_json::from_value(json!({
         "id": "configure-worktree", "command": "configure", "harness": "opencode",
-        "project_root": fresh, "storage_dir": storage, "lsp_paths_extra": [bin],
+        "project_root": fresh, "storage_dir": storage,
         "config": crate::test_helpers::user_config(json!({
             "indexes": {"trigram": false, "semantic": false, "callgraph": false},
-            "lsp": {"disabled": ["biome", "oxlint"]},
+            "lsp": {"auto_install": false, "disabled": ["biome", "oxlint"]},
         })),
     }))
     .unwrap();
     let configured =
         serde_json::to_value(aft::commands::configure::handle_configure(&configure, &ctx)).unwrap();
     assert_eq!(configured["success"], true, "{configured:#}");
+    let state = app.installer_state();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot().folders != expected_folders {
+        assert!(
+            Instant::now() < deadline,
+            "cache was not published: {:?}",
+            state.snapshot().folders
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     ctx.update_config(|config| config.inspect.diagnostics_timeout_ms = 15_000);
     let config = ctx.config().clone();
 
@@ -173,7 +261,7 @@ fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
     assert!(
         notes
             .iter()
-            .any(|n| n.contains("not the project's pinned TypeScript")),
+            .any(|n| n.contains("AFT cache fallback; not the project's pinned TypeScript")),
         "{notes:?}"
     );
     ctx.lsp().shutdown_all();

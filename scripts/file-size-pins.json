@@ -12,15 +12,15 @@
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/mod.rs": {
-    "lines": 11896,
+    "lines": 11889,
     "reason": "Split daemon orchestration by area pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
-    "lines": 10262,
+    "lines": 10009,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/lsp/manager.rs": {
-    "lines": 9279,
+    "lines": 9233,
     "reason": "Split language-server lifecycle and requests pending; AFT crate split lane."
   },
   "crates/aft-shell/src/sandbox_spawn.rs": {
@@ -48,7 +48,7 @@
     "reason": "Split consent tests by policy scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/inspect_command_test.rs": {
-    "lines": 7517,
+    "lines": 7512,
     "reason": "Split inspect integration tests by diagnostic area pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/inspect/scanners/dead_code.rs": {
@@ -78,9 +78,5 @@
   "crates/aft-tools/src/commands/inspect.rs": {
     "lines": 5207,
     "reason": "Split inspect command assembly by area pending; AFT crate split lane."
-  },
-  "crates/aft-subc/src/subc/health.rs": {
-    "lines": 5024,
-    "reason": "Split daemon health monitoring responsibilities pending; AFT crate split lane."
   }
 }

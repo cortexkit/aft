@@ -36,7 +36,7 @@ fn annotate_children(node: &mut Value, path: &str) -> Option<Level> {
             } else {
                 format!("{path}.{name}")
             };
-            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) {
+            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || child["x-ck-hidden"] == true {
                 return None;
             }
             let approved = approved_level(&path);

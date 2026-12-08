@@ -9,6 +9,10 @@ rust-version.workspace = true
 exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
 autotests = false
 
+[[test]]
+name = "lsp_install_acceptance"
+required-features = ["test-support"]
+
 [lints.rust]
 # The ignored navigation profile is enabled explicitly for manual measurements.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
@@ -37,6 +41,7 @@ aft-edit = { path = "../aft-edit", version = "0.71.0" }
 aft-github = { path = "../aft-github", version = "0.71.0" }
 aft-index = { path = "../aft-index", version = "0.71.0" }
 aft-inspect = { path = "../aft-inspect", version = "0.71.0" }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.71.0" }
 aft-parse = { path = "../aft-parse", version = "0.71.0" }
 aft-shell = { path = "../aft-shell", version = "0.71.0" }
 aft-store = { path = "../aft-store", version = "0.71.0" }
@@ -144,6 +149,7 @@ rayon = "1"
 # Use rustls-platform-verifier for per-connection OS trust checks instead of
 # enumerating native roots while every reqwest client is built.
 reqwest.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The connector layer reqwest accepts is a tower layer; the URL fetcher wraps
 # connection setup with one to tell a stalled connect from a silent server.
 # Both crates are already in the tree through reqwest.
@@ -172,7 +178,7 @@ markup5ever_rcdom = "0.38"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-provider = "=0.15.31"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
@@ -187,7 +193,7 @@ subc-protocol = "=0.39.3"
 subc-control = "=0.47.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"
-subc-config = "=0.1.21"
+subc-config = "=0.1.23"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
@@ -232,12 +238,13 @@ aft-edit = { path = "../aft-edit", version = "0.71.0", features = ["test-support
 aft-github = { path = "../aft-github", version = "0.71.0", features = ["test-support"] }
 aft-index = { path = "../aft-index", version = "0.71.0", features = ["test-support"] }
 aft-inspect = { path = "../aft-inspect", version = "0.71.0", features = ["test-support"] }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.71.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.71.0", features = ["test-support"] }
 aft-shell = { path = "../aft-shell", version = "0.71.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.31"
-cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.35"
+cortexkit-role-tool-provider = { version = "=0.15.31", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 async-trait = "0.1"

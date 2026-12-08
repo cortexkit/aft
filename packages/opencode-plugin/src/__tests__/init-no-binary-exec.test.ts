@@ -67,7 +67,6 @@ describe.skipIf(posixOnly)("OpenCode plugin init never executes the aft binary",
       resolveStorageRoot: () => join(root, "storage"),
       buildConfigureParams: (_directory, state) => ({ ...state }),
       ensureOnnxRuntime: async () => null,
-      startLspAutoInstall: () => null,
       ...overrides,
     };
   }
@@ -76,7 +75,6 @@ describe.skipIf(posixOnly)("OpenCode plugin init never executes the aft binary",
     return prepareBridgeEnvironment(
       {
         configRoot: root,
-        lspDirectory: root,
         config,
         pluginVersion: VERSION,
         notify: () => {},
