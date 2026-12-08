@@ -1,0 +1,158 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{scan_in_launch_shell, windows_launch_syntax, ExecutableNames, WindowsShell};
+use crate::bash_permissions::{
+    indirect::ShellSyntax, scan::scan_with_syntax, PermissionAsk, PermissionKind,
+};
+
+fn fixture() -> (tempfile::TempDir, PathBuf) {
+    let scratch = std::env::current_dir().unwrap().join("target");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let project = fixture.path().canonicalize().unwrap().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(project.join("../outside")).unwrap();
+    (fixture, project)
+}
+
+fn powershell_asks(
+    source: &str,
+    project: &Path,
+    shell: WindowsShell,
+    exempt: Option<&dyn Fn(&Path) -> bool>,
+) -> Vec<PermissionAsk> {
+    scan_in_launch_shell(
+        source,
+        project,
+        project,
+        exempt,
+        windows_launch_syntax(&[shell]),
+        ExecutableNames::WINDOWS,
+        None,
+    )
+}
+
+fn assert_parity(project: &Path, cases: &[(&str, &str)]) {
+    for (source, bash) in cases {
+        let expected = scan_with_syntax(bash, project, project, None, ShellSyntax::Bash);
+        let expected = expected
+            .iter()
+            .find(|ask| ask.kind == PermissionKind::ExternalDirectory)
+            .unwrap_or_else(|| panic!("Bash fixture should name an external path: {expected:?}"));
+        for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+            let actual = powershell_asks(source, project, shell, None);
+            let [path, command] = actual.as_slice() else {
+                panic!("{source}: expected an external ask and a command ask, got {actual:?}");
+            };
+            assert_eq!(path.kind, PermissionKind::ExternalDirectory, "{source}");
+            assert_eq!(path.targets, expected.targets, "{source}");
+            assert_eq!(path.patterns, expected.patterns, "{source}");
+            assert_eq!(path.always, expected.always, "{source}");
+            assert_eq!(command.kind, PermissionKind::Bash, "{source}");
+            assert!(!command.unreadable, "{source}: {actual:?}");
+            assert_eq!(&command.patterns[0], source);
+        }
+    }
+}
+
+#[test]
+fn native_file_operands_ask_like_bash() {
+    let (_fixture, project) = fixture();
+    assert_parity(
+        &project,
+        &[
+            ("touch ../outside/x.txt", "touch ../outside/x.txt"),
+            ("chmod 777 ../outside/x.txt", "chmod 777 ../outside/x.txt"),
+            (
+                "./RM.exe -f '-option/../../outside/skip.txt' ../outside/x.txt",
+                "rm -f -option/../../outside/skip.txt ../outside/x.txt",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn reader_cmdlet_operands_ask_like_bash_cat() {
+    let (_fixture, project) = fixture();
+    assert_parity(
+        &project,
+        &[
+            (
+                "Get-Content ../outside/secret.txt",
+                "cat ../outside/secret.txt",
+            ),
+            (
+                "Select-String -Path ../outside/secret.txt SECRET",
+                "cat ../outside/secret.txt",
+            ),
+            (
+                "Get-Item ../outside/secret.txt",
+                "cat ../outside/secret.txt",
+            ),
+            ("Get-ChildItem ../outside", "cat ../outside"),
+            (
+                "Test-Path ../outside/secret.txt",
+                "cat ../outside/secret.txt",
+            ),
+            (
+                "Resolve-Path ../outside/secret.txt",
+                "cat ../outside/secret.txt",
+            ),
+            (
+                "Select-String -LiteralPath ../outside/secret.txt SECRET",
+                "cat ../outside/secret.txt",
+            ),
+            ("cat ../outside/secret.txt", "cat ../outside/secret.txt"),
+            ("type ../outside/secret.txt", "cat ../outside/secret.txt"),
+            ("gc ../outside/secret.txt", "cat ../outside/secret.txt"),
+            ("ls ../outside", "cat ../outside"),
+            ("dir ../outside", "cat ../outside"),
+            ("gci ../outside", "cat ../outside"),
+        ],
+    );
+}
+
+#[test]
+fn read_exemption_does_not_cover_writes_or_other_files() {
+    let (_fixture, project) = fixture();
+    let outside = project.parent().unwrap().join("outside");
+    let owned = outside.join("owned.txt");
+    let other = outside.join("other.txt");
+    let literal = outside.join("[item].txt");
+    let exempt = |path: &Path| path == owned;
+    let cases = [
+        ("Get-Content ../outside/owned.txt", None),
+        ("./cat.exe ../outside/owned.txt", None),
+        ("Get-Item ../outside/other.txt", Some(&other)),
+        (
+            "Select-String -LiteralPath '../outside/[item].txt' SECRET",
+            Some(&literal),
+        ),
+        ("touch ../outside/owned.txt", Some(&owned)),
+        (
+            "Get-Content ../outside/owned.txt > ../outside/owned.txt",
+            Some(&owned),
+        ),
+    ];
+    for (source, expected) in cases {
+        let asks = powershell_asks(source, &project, WindowsShell::Pwsh, Some(&exempt));
+        let paths: Vec<_> = asks
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .map(|grant| &grant.path)
+            .collect();
+        assert_eq!(
+            paths,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{source}: {asks:?}"
+        );
+        assert!(
+            asks.iter()
+                .any(|ask| ask.kind == PermissionKind::Bash && !ask.unreadable),
+            "{source}: {asks:?}"
+        );
+    }
+}

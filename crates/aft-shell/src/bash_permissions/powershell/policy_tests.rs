@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::{paths, scan};
+mod external_paths;
 mod review_three;
 mod review_two;
 use crate::{
