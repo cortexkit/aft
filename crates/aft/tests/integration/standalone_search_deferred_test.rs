@@ -1379,24 +1379,79 @@ fn warming_rust_inspect_response(
             thread::sleep(Duration::from_millis(10));
         }
     }
-    let started = Instant::now();
-    let response = aft.send_with_timeout(
-        &json!({
-            "id": "partial-inspect", "command": "inspect", "scope": "crates"
-        })
-        .to_string(),
-        Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5),
-    );
-    eprintln!(
-        "partial inspect elapsed={:?} response={response:#}",
-        started.elapsed()
-    );
-    let elapsed = started.elapsed();
+    let response_timeout = Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5);
+    let check_watchdog = Instant::now() + Duration::from_secs(60);
+    let pause = Duration::from_millis(50);
+    let mut attempt = 0;
+    let (response, elapsed) = loop {
+        attempt += 1;
+        let started = Instant::now();
+        let response = aft.send_with_timeout(
+            &json!({
+                "id": format!("partial-inspect-{attempt}"), "command": "inspect", "scope": "crates"
+            })
+            .to_string(),
+            response_timeout,
+        );
+        let elapsed = started.elapsed();
+        eprintln!("partial inspect attempt={attempt} elapsed={elapsed:?} response={response:#}");
+        // The fake Cargo marker only says the child ran. Inspect must accept
+        // the check result before its counts can appear alongside warming LSP.
+        if rust_env.get("AFT_FAKE_CARGO_CHECK").is_none() || !warming_check_pending(&response) {
+            break (response, elapsed);
+        }
+        assert!(
+            check_watchdog.saturating_duration_since(Instant::now()) >= response_timeout + pause,
+            "inspect did not report the completed Cargo check: {response:#}"
+        );
+        thread::sleep(pause);
+    };
     if rust_env.get("AFT_FAKE_CARGO_CHECK").is_some() {
         assert_eq!(fs::read_to_string(check_marker).unwrap(), "checked\n");
     }
     assert!(aft.shutdown().success());
     (response, elapsed)
+}
+
+fn warming_check_pending(response: &Value) -> bool {
+    if response["success"] != true || response["complete"] != false {
+        return false;
+    }
+    let Some(gaps) = response["gaps"].as_array() else {
+        return false;
+    };
+    // The request deadline can publish a fallback before the analysis worker
+    // has returned any results, even if the Cargo child already ran.
+    let budget_gap = |gap: &Value| {
+        gap["kind"] == "analysis_incomplete"
+            && gap["reason"] == "analysis did not finish within its wait budget"
+    };
+    if gaps.iter().any(budget_gap)
+        && gaps.iter().all(|gap| {
+            budget_gap(gap)
+                || (gap["kind"] == "scope_inventory_pending"
+                    && gap["reason"] == "directory files not yet counted")
+        })
+    {
+        return true;
+    }
+
+    let check_pending = |gap: &Value| {
+        gap["kind"] == "checking_producer"
+            && gap["producer"] == "rust"
+            && matches!(
+                gap["reason"].as_str(),
+                Some("cargo check running for aft_inspect; retry" | "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect")
+            )
+    };
+    gaps.iter().any(check_pending)
+        && gaps.iter().all(|gap| {
+            gap["categories"] == json!(["diagnostics"])
+                && (check_pending(gap)
+                    || (gap["kind"] == "uncovered_file"
+                        && gap["file"] == "crates/lib.rs"
+                        && gap["cause"]["producer"] == "rust"))
+        })
 }
 
 #[test]
