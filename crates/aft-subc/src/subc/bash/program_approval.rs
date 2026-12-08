@@ -337,6 +337,7 @@ pub(super) fn submit(
                     request_id: request_id.clone(),
                     result: None,
                     held_frame: None,
+                    display_handoff: None,
                     fatal: false,
                     settles_hold: false,
                 },

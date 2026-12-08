@@ -14,7 +14,9 @@ pub(super) use program_approval::{
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
 use retained_handoff::background_handoff_frame;
-pub(super) use retained_handoff::{background_handoff_result, person_detach_message};
+pub(super) use retained_handoff::{
+    background_handoff_result, person_detach_message, DisplayHandoff,
+};
 
 use super::*;
 mod handoff;
@@ -83,6 +85,7 @@ pub(super) struct BashDeferredCompletion {
     request_id: String,
     result: Option<ToolCallResult>,
     held_frame: Option<WriterFrame>,
+    display_handoff: Option<DisplayHandoff>,
     fatal: bool,
     /// True for the completion that removes the held request and decrements its
     /// root and route wait counts. A panic observed after a deadline reply sets
@@ -1056,7 +1059,12 @@ async fn running_hold_frame(
     })
     .await;
     match persisted {
-        Ok(Ok(publish)) => Ok(publish.then(|| WriterFrame::held(frame, RUNNING, false))),
+        Ok(Ok(publish)) => Ok(publish.then(|| {
+            let mut frame = WriterFrame::held(frame, RUNNING, false);
+            frame.bash_display_handoff =
+                Some(DisplayHandoff::running(&target.registry, &target.task_id));
+            frame
+        })),
         error => {
             let registry = target.registry.clone();
             let task = target.task_id.clone();
@@ -1284,6 +1292,9 @@ pub(super) async fn answer_yielded_bash_call(
                 metrics
                     .held_bash_calls
                     .remember_restart_hold(target.clone());
+                let mut frame = frame;
+                frame.bash_display_handoff =
+                    Some(DisplayHandoff::running(&target.registry, &target.task_id));
                 frame
             }
             error => {
@@ -3118,7 +3129,7 @@ pub(super) fn submit_deferred_bash(
                             crate::slog_warn!("bash startup reply deadline channel={} corr={corr} elapsed_ms={} admitted={} code={} steps={}", route.channel, received_at.elapsed().as_millis(), admitted.load(Ordering::Relaxed), response.data.get("code").and_then(Value::as_str).unwrap_or("promoted"), startup_steps.format_steps());
                         });
                         let result = (!cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task()).then(|| bash_result_from_response(response, &format_context));
-                        send_bash_deferred_completion(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task.clone(), request_id.clone(), result, false).await;
+                        send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task.clone(), request_id.clone(), result, spawn_ctx.bash_background()).await;
                         answered_startup = true;
                         (&mut spawn_future).await
                     }
@@ -3255,7 +3266,7 @@ pub(super) fn submit_deferred_bash(
                         .bash_watch_available
                         .unwrap_or(worker_session),
                 );
-                send_bash_deferred_completion(
+                send_bash_fast_handoff(
                     &completion_tx,
                     &task_metrics,
                     route,
@@ -3267,7 +3278,7 @@ pub(super) fn submit_deferred_bash(
                     claim
                         .try_claim_for_wait_task()
                         .then(|| bash_result_from_response(response, &format_context)),
-                    false,
+                    spawn_ctx.bash_background(),
                 )
                 .await;
                 answered_startup = true;
@@ -3485,7 +3496,7 @@ pub(super) fn submit_deferred_bash(
                                 detach_held_bash_in_background(deadline_target, false);
                                 let _ = send_counted_channel(&completion_tx, &task_metrics.bash_deferred_queued, BashDeferredCompletion {
                                     route, corr, flags, ver, root: root_for_task, request_id,
-                                    result: None, held_frame, fatal: false, settles_hold: true,
+                                     result: None, held_frame, display_handoff: None, fatal: false, settles_hold: true,
                                 }).await;
                                 return;
                             }
@@ -3498,7 +3509,7 @@ pub(super) fn submit_deferred_bash(
                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
                             detach_held_bash_in_background(deadline_target, false);
-                            send_bash_deferred_completion(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), false).await;
+                             send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), spawn_ctx.bash_background()).await;
                         }
                     }
                 }
@@ -4793,6 +4804,7 @@ async fn send_ready_bash_result(
                 fatal: true,
                 settles_hold: false,
                 held_frame: None,
+                display_handoff: None,
             },
         )
         .await;
@@ -4826,6 +4838,43 @@ async fn send_bash_deferred_completion(
             fatal,
             settles_hold: true,
             held_frame: None,
+            display_handoff: None,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bash_fast_handoff(
+    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+    metrics: &DispatchPathMetrics,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    ver: u8,
+    root: ProjectRootId,
+    request_id: String,
+    result: Option<ToolCallResult>,
+    registry: &crate::bash_background::BgTaskRegistry,
+) {
+    let display_handoff = result
+        .as_ref()
+        .and_then(|result| DisplayHandoff::for_reply(registry, &result.response));
+    let _ = send_counted_channel(
+        completion_tx,
+        &metrics.bash_deferred_queued,
+        BashDeferredCompletion {
+            route,
+            corr,
+            flags,
+            ver,
+            root,
+            request_id,
+            result,
+            display_handoff,
+            held_frame: None,
+            fatal: false,
+            settles_hold: true,
         },
     )
     .await;
@@ -4865,7 +4914,7 @@ pub(super) async fn handle_bash_deferred_completion(
     }
     if let Some(result) = done.result {
         if let Some(identity) = routes.get(&route_id) {
-            let frame = build_tool_response_frame(
+            let mut frame = build_tool_response_frame(
                 done.ver,
                 done.route,
                 done.corr,
@@ -4873,6 +4922,7 @@ pub(super) async fn handle_bash_deferred_completion(
                 &result,
                 identity.reply_policy(),
             )?;
+            frame.bash_display_handoff = done.display_handoff;
             send_reliable_writer_frame(tx, metrics, frame, "deferred bash response").await?;
         } else {
             metrics.drop_shell_reply(done.route, done.corr, "unbound");
@@ -4919,6 +4969,7 @@ pub(super) fn bash_denied_untrusted_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4948,6 +4999,7 @@ pub(super) fn bash_authorization_failed_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4975,6 +5027,7 @@ pub(super) fn bash_module_draining_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -5001,6 +5054,7 @@ pub(super) fn bash_withdrawn_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 

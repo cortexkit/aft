@@ -1223,12 +1223,12 @@ fn bash_reply_in(registry: &Captures, display: &mut TaskDisplay, body: BashBodie
     };
     capture.began.get_or_insert_with(Instant::now);
     end_person_wait(&mut capture);
-    if capture.bash.is_none() {
+    if capture.bash.is_none() || (deferred && !capture.deferred) {
         capture.bash = Some(body);
     }
-    capture.deferred = deferred;
+    capture.deferred |= deferred;
     display.reply_produced = true;
-    display.deferred = deferred;
+    display.deferred = capture.deferred;
     display.held_ms = capture.held_ms;
     if let Some(began) = capture.began.take() {
         capture.processing_ms = capture
