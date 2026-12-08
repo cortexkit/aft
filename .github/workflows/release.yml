@@ -33,6 +33,35 @@ env:
   # Tags restore the main baseline without creating tag-private compiler caches.
   SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
+  # GitHub can start a scheduled run hours after its cron time. Check once
+  # before either build queues for the shared Mac mini, which the fleet needs
+  # outside its quiet hours.
+  # For tags and manual runs, pass without checking the clock. Skipping the
+  # window job itself could propagate through the builds to their consumers.
+  mac-mini-window:
+    name: Check Mac mini rehearsal window
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      allowed: ${{ steps.window.outputs.allowed }}
+    steps:
+      - name: Check UTC quiet hours
+        id: window
+        shell: bash
+        run: |
+          allowed=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            started_at=$(date -u +%H:%M)
+            hour=${started_at%%:*}
+            if (( 10#$hour < 1 || 10#$hour >= 6 )); then
+              allowed=false
+              printf 'Mac mini builds skipped: scheduled run started at %sZ, outside 01:00-06:00 UTC. %s\n' "$started_at" \
+                'macOS E2E and the full packaging rehearsal (crates.io dry run, crate size checks, Linux glibc audit, npm dry run, and candidate publication checks) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          printf 'allowed=%s\n' "$allowed" >> "$GITHUB_OUTPUT"
+
   narli-window:
     name: Check narli rehearsal window
     runs-on: ubuntu-latest
@@ -209,6 +238,8 @@ jobs:
   # ---------------------------------------------------------------------------
   build-darwin-arm64:
     name: Build macOS ARM64
+    needs: mac-mini-window
+    if: needs.mac-mini-window.outputs.allowed == 'true'
     # The macOS release jobs run on CortexKit's own Mac mini (Apple M6, 12
     # cores, 16 GB, one job at a time, checkouts kept warm between jobs).
     # GitHub's free 7 GB runner swaps on the shipped-profile library compile,
@@ -256,6 +287,8 @@ jobs:
 
   build-darwin-x64:
     name: Build macOS x64
+    needs: mac-mini-window
+    if: needs.mac-mini-window.outputs.allowed == 'true'
     # Same runner and limit as the ARM64 build; see the note there.
     runs-on: [self-hosted, mac-mini]
     # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
@@ -1092,6 +1125,8 @@ jobs:
 
   # Consume the same built/tested bytes as npm publishing, but never use registry
   # credentials or upload externally. The main-CI gate is only for tag releases.
+  # A complete candidate requires all six binaries, so let skipped Mac mini
+  # builds skip the packaging rehearsal rather than run incomplete checks.
   rehearse-publish:
     name: Rehearse crates.io and npm packaging
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
