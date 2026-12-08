@@ -4,6 +4,7 @@ use super::{asks, assert_unreadable, WindowsShell};
 fn stop_parsing_region_is_unreadable() {
     assert_unreadable(&[
         "git --% status --short",
+        "git --%",
         "argvcmd --% first second",
         "git --% status; git status",
         "git status --% | git status",
@@ -14,6 +15,7 @@ fn stop_parsing_region_is_unreadable() {
 fn native_launcher_options_and_dynamic_arguments_are_unreadable() {
     assert_unreadable(&[
         "git -c 'fixture.unknown=value' status",
+        "git -c 'alias.fixture=!<invalid-fixture>' status",
         "git -c core.fsmonitor=fixture-nonexistent status",
         "git -c core.pager=fixture-nonexistent -p log",
         "$a = 'status'; git $a --short",
@@ -26,7 +28,26 @@ fn native_launcher_options_and_dynamic_arguments_are_unreadable() {
         "npx fixture-nonexistent",
         "env git status",
         "xargs git status",
+        "nix-shell --version",
+        "fixture-native $variable",
     ]);
+}
+
+#[test]
+fn literal_argv_and_modeled_cmdlet_arguments_remain_readable() {
+    let root = tempfile::tempdir().unwrap();
+    for source in [
+        "git -c 'color.ui=never' status",
+        "git.exe status --short",
+        "Get-Content $file",
+        "Write-Output '--%' '' '$Host'",
+    ] {
+        let actual = asks(source, root.path(), WindowsShell::Pwsh);
+        assert!(
+            matches!(actual.as_slice(), [ask] if !ask.unreadable),
+            "{source}: {actual:?}"
+        );
+    }
 }
 
 #[test]
@@ -63,6 +84,7 @@ fn unmodeled_preference_and_variable_cmdlet_writes_are_unreadable() {
         "sv PSDefaultParameterValues @{}; git status",
         "nv PSDefaultParameterValues @{}; git status",
         "set PSDefaultParameterValues @{}; git status",
+        "@{} | Tee-Object -Variable PSDefaultParameterValues; git status",
         "$PSModuleAutoloadingPreference = 'None'; git status",
     ]);
 }
@@ -95,6 +117,7 @@ fn unmodeled_type_conversions_and_constructors_are_unreadable() {
         "[IO.StreamWriter]'./fixture.txt' | Out-Null; git status",
         "$w = [IO.StreamWriter]'./fixture.txt'; git status",
         "'./fixture.txt' -as [IO.StreamWriter] | Out-Null; git status",
+        "'fixture' -as $type | Out-Null; git status",
         "Write-Output ([IO.StreamWriter]'./fixture.txt').BaseStream.Length",
         "New-Object IO.StreamWriter './fixture.txt' | Out-Null",
         "new-object -TypeName IO.StreamWriter './fixture.txt'",
@@ -152,11 +175,13 @@ fn unmodeled_loaders_and_process_launchers_are_unreadable() {
         "Invoke-WmiMethod -Class FixtureClass -Name FixtureMethod",
         "icim -ClassName FixtureClass -MethodName FixtureMethod",
         "Add-PSSnapin x",
-        "asnp x",
         "Update-TypeData -AppendPath ./t.ps1xml",
         "Update-FormatData -AppendPath ./t.ps1xml",
         "pwsh-preview -c {}",
         "dotnet './fixture.dll' -c {}",
         "conhost.exe cmd /c rem fixture",
     ]);
+    let root = tempfile::tempdir().unwrap();
+    let actual = asks("asnp x", root.path(), WindowsShell::Powershell);
+    assert!(matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]));
 }

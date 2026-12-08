@@ -4,6 +4,7 @@
 mod aliases;
 mod effects;
 mod lex;
+mod native;
 mod paths;
 pub(super) mod policy;
 #[cfg(test)]
@@ -277,6 +278,7 @@ impl State {
         context: &mut ScanContext,
     ) -> Result<(), Opaque> {
         self.finish_word(input, end)?;
+        context.unreadable_effects |= self.stop_parsing;
         let plain = !self.expression && self.clause == Clause::None;
         if self.expression && !context.unreadable_effects {
             context.unreadable_effects = self
@@ -367,6 +369,8 @@ fn scan_list(
             s.word_start = at;
         }
         if s.stop_parsing {
+            // The token is consumed by PowerShell, not passed in native argv.
+            context.unreadable_effects = true;
             let stop = lex::stop_parsing(input, at, skipped);
             let (start, end) = input.trim(at, stop);
             if start < end {
@@ -380,6 +384,9 @@ fn scan_list(
             continue;
         }
         if let Some(q) = quote {
+            if q == '"' && c == '$' {
+                context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+            }
             let mut next_quote = at + 1;
             while skipped.contains(&next_quote) {
                 next_quote += 1;
@@ -419,6 +426,9 @@ fn scan_list(
                 s.word.push(input.unit(at));
             }
             continue;
+        }
+        if in_expression && at_boundary && c == '-' && effects::type_operator(input, at) {
+            context.unreadable_effects = true;
         }
         if matches!(c, '\'' | '"') {
             if !s.started && s.words.is_empty() && !s.invocation {
@@ -673,6 +683,9 @@ fn scan_list(
             s.indexable = Indexable::Closed;
             continue;
         }
+        if c == '$' {
+            context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+        }
         if c == '$' && next == '{' {
             index = lex::braced_variable(input, at, skipped)?;
             if !s.started && s.words.is_empty() && !s.invocation && block != Block::Switch {
@@ -716,6 +729,11 @@ fn scan_list(
             let open_char = input.at(opener);
             let dynamic_member_opener = s.after_member_operator();
             let prior_indexable = s.indexable != Indexable::No;
+            if open_char == '[' && !prior_indexable {
+                // Brackets in a type position can invoke .NET conversion or
+                // instantiate an attribute. Looking inside for commands is not enough.
+                context.unreadable_effects = true;
+            }
             let method = s.member_chain_start.filter(|_| {
                 c == '('
                     && opener == at

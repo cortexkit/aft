@@ -223,6 +223,20 @@ pub(super) fn inspect(
     result
 }
 
+/// Inspect argv that another shell has already parsed. The caller supplies the
+/// executable's normalized basename and passes only known literal arguments.
+pub(super) fn inspect_argv(name: &str, args: &[String], names: ExecutableNames) -> Delegation {
+    let mut result = Delegation {
+        environment_ignores_case: names.environment_ignores_case(),
+        ..Delegation::default()
+    };
+    if let Some(name) = launcher_name(name) {
+        let args: Vec<_> = args.iter().map(|arg| Word::from_literal(arg)).collect();
+        result.unreadable |= inspect_launcher(name, &args, &mut result, false).is_err();
+    }
+    result
+}
+
 fn inspect_launcher(
     name: &str,
     mut args: Words<'_>,

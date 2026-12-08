@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{policy::is_static_word, Command};
+use super::{effects, policy::is_static_word, Command};
 use crate::bash_permissions::path_resolution;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,9 +28,14 @@ fn shape(head: &str) -> Option<Shape> {
     })
 }
 
+pub(super) fn has_command_model(head: &str) -> bool {
+    shape(head).is_some()
+}
+
 pub(super) fn changes_directory(head: &str) -> bool {
     matches!(shape(head), Some(Shape::Location | Shape::PopLocation))
         || head.eq_ignore_ascii_case("cd..")
+        || head.eq_ignore_ascii_case("cd~")
         || head.eq_ignore_ascii_case("cd\\")
         || matches!(head.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
 }
@@ -202,6 +207,12 @@ fn bind_operand<'a>(args: &mut Operands<'a>, flag: &str, mut operand: Operand<'a
         }
         "destination" | "newname" | "name" => &mut args.destination,
         "variable" => {
+            if !is_static_word(operand.raw)
+                || operand.word.contains(':')
+                || effects::is_binding_preference(operand.word)
+            {
+                return None;
+            }
             args.variable = true;
             return Some(());
         }

@@ -99,6 +99,37 @@ fn oracle_binary() -> Option<PathBuf> {
         .or_else(|| which::which("pwsh").ok())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn review_two_runtime_oracle() {
+    let Some(pwsh) = oracle_binary() else {
+        eprintln!("skipped PowerShell permission runtime oracle: pwsh not found");
+        return;
+    };
+    let output = std::process::Command::new(pwsh)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("review_two_oracle.ps1"),
+        ])
+        .output()
+        .expect("start PowerShell permission runtime oracle");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let proof = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    assert!(
+        proof.contains("11 PowerShell permission observations"),
+        "{proof}"
+    );
+    println!("{}", proof.trim());
+}
+
 #[test]
 fn opencode_runtime_oracle() {
     #[derive(Deserialize)]

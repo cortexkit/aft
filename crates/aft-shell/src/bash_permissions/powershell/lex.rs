@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::LazyLock};
 
 use regex::Regex;
 
-use super::{scan_list, spend, Block, Opaque, ScanContext, ScannedCommand};
+use super::{effects, scan_list, spend, Block, Opaque, ScanContext, ScannedCommand};
 
 // JavaScript's source positions, length bound and work budget count UTF-16 code units.
 pub(super) struct Source<'a> {
@@ -53,7 +53,7 @@ impl<'a> Source<'a> {
         String::from_utf16_lossy(self.units(start, end))
     }
 
-    fn suffix(&self, at: usize) -> &str {
+    pub(super) fn suffix(&self, at: usize) -> &str {
         self.byte_offsets
             .get(at)
             .copied()
@@ -460,6 +460,9 @@ pub(super) fn here_string(
                 at = escape(input, index, false, skipped)?.end;
                 line_start = false;
                 continue;
+            }
+            if c == '$' {
+                context.unreadable_effects |= effects::unreadable_access(input.suffix(at));
             }
             if c == '$' && next == '{' {
                 at = braced_variable(input, index, skipped)?;

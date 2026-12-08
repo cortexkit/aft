@@ -1,6 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
-use super::{aliases, paths, scan_with_effects, Command};
+use super::{aliases, native, paths, scan_with_effects, Command};
 use crate::bash_permissions::{
     arity,
     scan::{parse_failed_ask, push_ask, push_external_path, resolve_existing},
@@ -48,8 +48,14 @@ pub(in crate::bash_permissions) fn permission_asks(
     for (command, canonical) in commands.iter().zip(names) {
         let literal_block = command.invocation && is_block(&command.raw_words[0]);
         if command.method
-            || (!literal_block
-                && (unknown_head(command) || runs_unreadable_code(command, canonical)))
+            || if literal_block {
+                // Block arguments can become command arguments inside the body.
+                command.words.len() != 1
+            } else {
+                unknown_head(command)
+                    || runs_unreadable_code(command, canonical)
+                    || native::unreadable(command, canonical, legacy)
+            }
         {
             return vec![parse_failed_ask(true)];
         }
@@ -76,7 +82,7 @@ pub(in crate::bash_permissions) fn permission_asks(
     asks
 }
 
-fn basename(head: &str) -> &str {
+pub(super) fn basename(head: &str) -> &str {
     if head.eq_ignore_ascii_case("cd\\") {
         return head;
     }
@@ -87,12 +93,26 @@ fn powershell_name(head: &str) -> &str {
     basename(head).trim_end_matches([' ', '.'])
 }
 
-fn program(head: &str) -> String {
+pub(super) fn program(head: &str) -> String {
     let head = powershell_name(head).to_ascii_lowercase();
-    if let Some(head) = head
-        .strip_suffix(".exe")
-        .or_else(|| head.strip_suffix(".com"))
-    {
+    if let Some((head, _)) = head.rsplit_once('.').filter(|(_, ext)| {
+        matches!(
+            *ext,
+            "exe"
+                | "com"
+                | "bat"
+                | "cmd"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "msc"
+                | "cpl"
+                | "ps1"
+        )
+    }) {
         head.to_owned()
     } else {
         head
@@ -134,6 +154,7 @@ fn shell_name(name: &str) -> bool {
     matches!(
         program(name).as_str(),
         "pwsh"
+            | "pwsh-preview"
             | "powershell"
             | "powershell_ise"
             | "cmd"
@@ -153,10 +174,44 @@ fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
         "invoke-expression" | "add-type" | "invoke-history" | "invoke-item" | "import-module" => {
             true
         }
+        "invoke-cimmethod" | "invoke-wmimethod" | "add-pssnapin" | "update-typedata"
+        | "update-formatdata" | "dotnet" | "conhost" | "new-object" => true,
+        // Variable cmdlets can bind names through wildcards or argument expansion.
+        "set-variable" | "new-variable" | "clear-variable" | "remove-variable" => true,
+        // The write targets of these commands are not part of the path model.
+        "start-transcript"
+        | "compress-archive"
+        | "expand-archive"
+        | "export-alias"
+        | "export-formatdata"
+        | "invoke-webrequest"
+        | "invoke-restmethod"
+        | "new-modulemanifest"
+        | "save-module"
+        | "save-help"
+        | "new-itemproperty"
+        | "set-itemproperty"
+        | "clear-itemproperty"
+        | "copy-itemproperty"
+        | "move-itemproperty"
+        | "remove-itemproperty"
+        | "rename-itemproperty"
+        | "set-acl" => true,
         "set-alias" | "new-alias" | "import-alias" | "new-psdrive" | "remove-psdrive" => {
             !args.is_empty()
         }
-        "pwsh" | "powershell" => !literal_child_shell(&command.words[1..], args),
+        "pwsh" | "powershell" => {
+            let basename = powershell_name(canonical).to_ascii_lowercase();
+            !matches!(
+                basename.as_str(),
+                "pwsh"
+                    | "pwsh.exe"
+                    | "pwsh.com"
+                    | "powershell"
+                    | "powershell.exe"
+                    | "powershell.com"
+            ) || !literal_child_shell(&command.words[1..], args)
+        }
         "invoke-command" | "start-job" | "start-threadjob" => !literal_job(args),
         "foreach-object" => !literal_foreach(args),
         // The target or the selected verb can dispatch through a file association.

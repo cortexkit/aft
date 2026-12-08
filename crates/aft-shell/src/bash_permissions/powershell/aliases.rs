@@ -51,6 +51,7 @@ const WIN7_ALIASES: &[(&str, &[&str])] = &[
     ("Import-Alias", &["ipal"]),
     ("Import-Csv", &["ipcsv"]),
     ("Import-Module", &["ipmo"]),
+    ("Invoke-CimMethod", &["icim"]),
     ("Invoke-Command", &["icm"]),
     ("Invoke-Expression", &["iex"]),
     ("Invoke-History", &["ihy", "r"]),
@@ -110,13 +111,16 @@ const WIN7_ALIASES: &[(&str, &[&str])] = &[
 // Windows PowerShell also defines these legacy aliases. Its WebRequest
 // aliases are documented at https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/invoke-webrequest?view=powershell-5.1#aliases.
 const LEGACY_ALIASES: &[(&str, &[&str])] = &[
+    ("Add-PSSnapin", &["asnp"]),
     ("Export-PSSession", &["epsn"]),
+    ("Get-PSSnapin", &["gsnp"]),
     ("Get-WmiObject", &["gwmi"]),
     ("Import-PSSession", &["ipsn"]),
     ("Invoke-WebRequest", &["curl", "wget"]),
     ("Invoke-WmiMethod", &["iwmi"]),
     ("New-PSSessionConfigurationFile", &["npssc"]),
     ("powershell_ise.exe", &["ise"]),
+    ("Remove-PSSnapin", &["rsnp"]),
     ("Remove-WmiObject", &["rwmi"]),
     ("Resume-Job", &["rujb"]),
     ("Set-Content", &["sc"]),
