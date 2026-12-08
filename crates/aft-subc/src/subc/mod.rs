@@ -16437,7 +16437,7 @@ mod tests {
                         41,
                         1,
                         2,
-                        br#"{"name":"read","arguments":{"filePath":"lib.rs"}}"#.to_vec(),
+                        br#"{"name":"read","arguments":{"path":"lib.rs"}}"#.to_vec(),
                     )
                     .unwrap();
                     heap_module_future(|| async {
