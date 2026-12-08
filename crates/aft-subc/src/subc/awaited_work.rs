@@ -690,20 +690,82 @@ pub(super) struct Candidate {
     label: String,
 }
 
+#[derive(Clone)]
+pub(super) struct Promotion {
+    candidate: Candidate,
+    prepared: Arc<std::sync::OnceLock<bool>>,
+}
+
+impl Promotion {
+    pub(super) fn for_call(
+        scope: Option<&ScopeStamp>,
+        session: &str,
+        args: &Value,
+    ) -> Option<Self> {
+        if explicit_background(args) {
+            return None;
+        }
+        Some(Self {
+            candidate: Candidate::for_worker(scope, session, args)?,
+            prepared: Arc::new(std::sync::OnceLock::new()),
+        })
+    }
+
+    // The promotion job prepares before it moves the command to the background
+    // so an exit cannot send a legacy completion in the meantime. If the reply
+    // timer beats that job, it prepares the same task before returning its ID.
+    pub(super) fn prepare(&self, registry: &BgTaskRegistry, key: &str) {
+        self.prepared.get_or_init(|| {
+            registry.prepare_awaited_promotion(
+                key,
+                &self.candidate.scope.identity.session,
+                self.candidate.service.clone(),
+            )
+        });
+    }
+
+    // Only the path returning a promoted task ID may send the orchestrator's
+    // Open request. If promotion fails or the module loop answers for cancellation
+    // or shutdown, clear any prepared state without asking for an awaited item.
+    pub(super) async fn before_reply(&self, registry: &BgTaskRegistry, key: &str, promotes: bool) {
+        if self.prepared.get().is_none() {
+            let (promotion, registry, key) = (self.clone(), registry.clone(), key.to_owned());
+            let _ = tokio::task::spawn_blocking(move || {
+                if promotes {
+                    promotion.prepare(&registry, &key);
+                } else {
+                    promotion.prepared.get_or_init(|| false);
+                }
+            })
+            .await;
+        }
+        if self.prepared.get() == Some(&true) {
+            self.candidate.open(registry, key, promotes).await;
+        }
+    }
+}
+
+fn explicit_background(args: &Value) -> bool {
+    ["background", "pty"].iter().any(|key| {
+        args.get(*key)
+            .and_then(crate::subc_translate::model_boolean)
+            == Some(true)
+    })
+}
+
 impl Candidate {
     pub(super) fn for_call(
         scope: Option<&ScopeStamp>,
         session: &str,
         args: &Value,
     ) -> Option<Self> {
+        explicit_background(args)
+            .then(|| Self::for_worker(scope, session, args))
+            .flatten()
+    }
+
+    fn for_worker(scope: Option<&ScopeStamp>, session: &str, args: &Value) -> Option<Self> {
         let scope = scope.filter(|scope| scope.kind == ScopeKind::Worker)?;
-        if !["background", "pty"].iter().any(|key| {
-            args.get(*key)
-                .and_then(crate::subc_translate::model_boolean)
-                == Some(true)
-        }) {
-            return None;
-        }
         let service = current_service()?;
         service.wire()?;
         let label = args

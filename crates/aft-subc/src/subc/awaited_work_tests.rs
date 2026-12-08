@@ -533,9 +533,21 @@ mod bash_background {
 
     async fn worker_promotion(wait: bool, answer: Answer) {
         let f = promotion_fixture();
+        let (legacy, mut legacy_rx) = mpsc::unbounded_channel();
+        f.ctx
+            .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+                if matches!(frame, PushFrame::BashCompleted(_)) {
+                    let _ = legacy.send(frame);
+                }
+            }))));
         let (service, fake, mut calls) = fake(answer, Vec::new());
         let mut rx = f.start_with_args(Some(service.clone()), true, json!({"wait":wait}));
-        let (Request::Open(open), Some(scope)) = call(&mut calls).await else {
+        let opened = tokio::select! {
+            biased;
+            _ = rx.recv() => panic!("promotion reply overtook open"),
+            request = call(&mut calls) => request,
+        };
+        let (Request::Open(open), Some(scope)) = opened else {
             panic!("missing scoped open at promotion");
         };
         assert_eq!(scope.scope.scope_epoch, Some(71));
@@ -547,7 +559,12 @@ mod bash_background {
                 f.dir.path().join("release").display()
             )
         );
-        assert!(rx.try_recv().is_err(), "promotion reply overtook open");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "promotion reply overtook the open acknowledgement"
+        );
         fake.allow_open.notify_one();
         let promotion = reply(&mut rx).await;
         let response = promotion.response_for_test();
@@ -567,21 +584,12 @@ mod bash_background {
             };
             assert_eq!(finish.key, open.key);
             assert_eq!(finish.outcome, Outcome::Done);
+            assert!(legacy_rx.try_recv().is_err());
         } else {
-            assert!(tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if f.ctx
-                        .bash_background()
-                        .observed_status(&open.key, "shell-session", 0)
-                        .is_some_and(|task| task.info.status.is_terminal())
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .is_ok());
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), legacy_rx.recv()).await,
+                Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == open.key
+            ));
             assert!(!f.ctx.bash_background().knows_awaited_work(&open.key));
         }
         no_more(&mut calls).await;
