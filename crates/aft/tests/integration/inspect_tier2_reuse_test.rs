@@ -828,6 +828,10 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
                 "user.email=test@example.com",
                 "-c",
                 "commit.gpgsign=false",
+                // Family facts are keyed by file bytes. Keep Git from
+                // checking out the LF sources with CRLF in the sibling.
+                "-c",
+                "core.autocrlf=false",
             ])
             .args(args)
             .output()
@@ -899,6 +903,12 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
         b.to_str().unwrap(),
         "HEAD",
     ]);
+    for relative in ["src/first.ts", "src/second.ts"] {
+        assert!(
+            fs::read(a.join(relative)).unwrap() == fs::read(b.join(relative)).unwrap(),
+            "sibling checkout changed the source bytes of {relative}"
+        );
+    }
     let b_mgr = InspectManager::new();
     let b_ctx = bind(&b_mgr, &b, &storage);
     let a_checkout = a_ctx.data_checkout().unwrap();
@@ -914,7 +924,7 @@ fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
             run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
         assert!(
             reused.scanned_files.is_empty(),
-            "sibling B {category}: {:?}",
+            "sibling B rescanned files for {category}: {:?}",
             reused.scanned_files
         );
         let (cold, _) =
