@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "The warming-analyzer inspect test retries only whole-request deadline or Cargo-pending replies. No search ranking changes."
+  "note": "The warming-analyzer inspect test retries only whole-request deadline replies (including those with uncovered files after inventory) or Cargo-pending replies. Completed Rust check fixtures use a longer test-only fingerprint deadline. No search ranking changes."
 }

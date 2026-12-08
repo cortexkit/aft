@@ -1420,8 +1420,9 @@ fn warming_check_pending(response: &Value) -> bool {
     let Some(gaps) = response["gaps"].as_array() else {
         return false;
     };
-    // The request deadline can publish a fallback before the analysis worker
-    // has returned any results, even if the Cargo child already ran.
+    // The request deadline can publish a fallback even if the Cargo child
+    // already ran. Once the files are counted, the fallback lists them as
+    // uncovered without attributing the gaps to a diagnostics producer.
     let budget_gap = |gap: &Value| {
         gap["kind"] == "analysis_incomplete"
             && gap["reason"] == "analysis did not finish within its wait budget"
@@ -1431,6 +1432,10 @@ fn warming_check_pending(response: &Value) -> bool {
             budget_gap(gap)
                 || (gap["kind"] == "scope_inventory_pending"
                     && gap["reason"] == "directory files not yet counted")
+                || (gap["kind"] == "uncovered_file"
+                    && gap["reason"]
+                        == "no diagnostics for the current file content arrived in time; retry aft_inspect"
+                    && gap.get("cause").is_none())
         })
     {
         return true;
@@ -1452,6 +1457,35 @@ fn warming_check_pending(response: &Value) -> bool {
                         && gap["file"] == "crates/lib.rs"
                         && gap["cause"]["producer"] == "rust"))
         })
+}
+
+#[test]
+fn standalone_inspect_warming_retry_accepts_deadline_gaps_after_inventory() {
+    let budget = json!({
+        "kind": "analysis_incomplete",
+        "reason": "analysis did not finish within its wait budget",
+        "categories": ["diagnostics"]
+    });
+    let uncovered = json!({
+        "kind": "uncovered_file",
+        "file": "crates/lib.rs",
+        "reason": "no diagnostics for the current file content arrived in time; retry aft_inspect",
+        "categories": ["diagnostics"]
+    });
+    let mut response = json!({"success": true, "complete": false, "gaps": [budget, uncovered]});
+    assert!(warming_check_pending(&response), "{response:#}");
+
+    for (field, value) in [
+        ("kind", json!("failed_producer")),
+        ("reason", json!("workspace analysis is warming")),
+        ("cause", json!({"producer": "rust"})),
+    ] {
+        let mut unrelated = response.clone();
+        unrelated["gaps"][1][field] = value;
+        assert!(!warming_check_pending(&unrelated), "{unrelated:#}");
+    }
+    response["gaps"].as_array_mut().unwrap().remove(0);
+    assert!(!warming_check_pending(&response), "{response:#}");
 }
 
 #[test]
