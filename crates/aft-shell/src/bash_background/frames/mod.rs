@@ -66,10 +66,7 @@ pub(crate) fn bash_bodies(
         record["taskId"] = json!(metadata.task_id);
     }
     let person_stopped =
-        terminal && super::registry::person_stop_label(metadata.status_reason.as_deref()).is_some();
-    if person_stopped {
-        record["stoppedBy"] = json!("person");
-    }
+        super::registry::person_stop_label(metadata.status_reason.as_deref()).is_some();
     if metadata.status == BgTaskStatus::FateUnknown
         || (metadata.status == BgTaskStatus::Killed
             && ((!metadata.group_kill_sent && !person_stopped)

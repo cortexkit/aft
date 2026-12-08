@@ -633,7 +633,6 @@ async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
     );
     let record = crate::bash_background::frames::bash_bodies(&saved, None, None).facts;
     assert_eq!(record["endReason"], "killed");
-    assert_eq!(record["stoppedBy"], "person");
 }
 
 #[tokio::test]
