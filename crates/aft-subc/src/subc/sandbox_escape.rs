@@ -321,6 +321,7 @@ pub(super) fn prepare(
             record.request.clone(),
             record.pending.clone(),
         ) {
+            let grant = refreshed_grant(conn, &key, &call_key, &request, grant, permission)?;
             return Ok(Prep::Ask(Prepared {
                 key,
                 call_key,
@@ -385,6 +386,39 @@ pub(super) fn prepare(
         selector,
         grant: permission.clone(),
     }))
+}
+
+/// Choose the escape grant a retry of a still-open card carries.
+///
+/// The one-shot host grant lives only in the memory of the AFT process that
+/// minted it, while the open card is saved in aft.db. After a restart the saved
+/// grant no longer exists, so an approved card would rerun with a grant the host
+/// refuses. The retry has just minted a fresh grant for the same command, so the
+/// saved card takes that grant instead. The card's identity is its call key and
+/// the displayed fields, never the grant id, so the person still sees one card.
+/// Only a grant whose card would read exactly like the saved one replaces it:
+/// if the shell, level or any other displayed field changed, the person never
+/// saw the new grant's command, and the saved grant stays.
+fn refreshed_grant(
+    conn: &rusqlite::Connection,
+    key: &AskKey,
+    call_key: &str,
+    request: &Value,
+    saved: Permission,
+    fresh: &Permission,
+) -> rusqlite::Result<Permission> {
+    if !is_escape(&saved)
+        || !is_escape(fresh)
+        || saved == *fresh
+        || request_params(call_key, fresh) != *request
+    {
+        return Ok(saved);
+    }
+    Ok(if asks::refresh_pending(conn, key, call_key, fresh)? {
+        fresh.clone()
+    } else {
+        saved
+    })
 }
 
 // The post-wait execution/report step needs the call key that preparation may
