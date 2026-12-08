@@ -138,6 +138,37 @@ mod tests {
     use crate::ids::FamilyId;
 
     #[test]
+    fn reclaim_removes_only_abandoned_inspect_fact_temps() {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "true"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        assert!(child.wait().unwrap().success());
+
+        let temp = tempfile::tempdir().unwrap();
+        let family =
+            Family::open(temp.path(), FamilyId::from_digest(Digest128::of(b"family"))).unwrap();
+        let bucket = family.inspect_facts().0.join("ab");
+        fs::create_dir_all(&bucket).unwrap();
+        let abandoned = bucket.join(format!(".{dead_pid}-0.tmp"));
+        let active = bucket.join(format!(".{}-0.tmp", std::process::id()));
+        fs::write(&abandoned, b"partial record").unwrap();
+        fs::write(&active, b"partial record").unwrap();
+
+        let mut writer = family.try_write().unwrap().unwrap();
+        writer.reclaim().unwrap();
+        assert!(!abandoned.exists(), "dead writer's temporary file survived");
+        assert_eq!(fs::read(active).unwrap(), b"partial record");
+    }
+
+    #[test]
     fn inspect_facts_follow_the_checkout_reclamation_horizon_and_tolerate_damage() {
         let temp = tempfile::tempdir().unwrap();
         let family =
