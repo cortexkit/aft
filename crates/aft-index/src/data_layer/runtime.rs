@@ -2898,8 +2898,7 @@ impl DataCheckout {
 pub(crate) type StatusListener = Arc<dyn Fn() + Send + Sync>;
 
 impl DataCheckout {
-    /// Sets a test checkout's meaning configuration and requests a fill.
-    #[cfg(feature = "test-support")]
+    /// Applies a live meaning configuration and requests a fill if needed.
     #[doc(hidden)]
     pub fn configure_meaning(&self, config: Option<&crate::config::SemanticBackendConfig>) {
         self.work.meaning.configure(config);
