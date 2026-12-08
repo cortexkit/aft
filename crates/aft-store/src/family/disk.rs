@@ -24,12 +24,21 @@ pub struct DiskUsage {
     pub bytes: u64,
     pub examined: usize,
     pub stop: Option<DiskUsageStop>,
+    /// When the first slice contributing to this count started.
+    pub started_at: Instant,
     reuse: Option<ReuseKey>,
 }
 
 /// A pending disk walk. Use one per sampler and only for the same family.
 #[derive(Debug, Default)]
 pub struct DiskUsageContinuation(Option<WalkProgress>);
+
+impl DiskUsageContinuation {
+    /// When the pending walk started, if there is work to resume.
+    pub fn started_at(&self) -> Option<Instant> {
+        self.0.as_ref().map(|progress| progress.started_at)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReuseKey {
@@ -87,20 +96,23 @@ pub fn measure_disk_usage(
         family,
         previous,
         entry_cap,
+        Instant::now(),
         deadline,
         &mut DiskUsageContinuation::default(),
     )
 }
 
 /// Measure at most one slice of a walk, retaining its cursor if the walk
-/// runs out of time or entries. A new publication or changed directory
-/// stamps invalidates the cursor before another slice uses it.
+/// runs out of time or entries. A new publication or a change to the
+/// directories' modification times invalidates the cursor. `started_at`
+/// is the current slice's start; a resumed count keeps its original start.
 #[must_use]
 pub fn measure_disk_usage_slice(
     dir: &Path,
     family: FamilyId,
     previous: Option<DiskUsage>,
     entry_cap: usize,
+    started_at: Instant,
     deadline: Instant,
     continuation: &mut DiskUsageContinuation,
 ) -> Option<DiskUsage> {
@@ -110,8 +122,7 @@ pub fn measure_disk_usage_slice(
         &layout,
         family,
         previous,
-        entry_cap,
-        deadline,
+        Scan::new(entry_cap, started_at, deadline),
         stamps,
         continuation,
     )
@@ -121,17 +132,10 @@ fn measure_with_stamps(
     layout: &Layout,
     family: FamilyId,
     previous: Option<DiskUsage>,
-    entry_cap: usize,
-    deadline: Instant,
+    mut scan: Scan,
     stamps: Option<DirectoryStamps>,
     continuation: &mut DiskUsageContinuation,
 ) -> Option<DiskUsage> {
-    let mut scan = Scan {
-        bytes: 0,
-        examined: 0,
-        entry_cap,
-        deadline,
-    };
     let root = match scan.read_root(layout) {
         Ok(root) => root,
         Err(stop) => return Some(scan.finish(Some(stop), None)),
@@ -159,6 +163,7 @@ fn measure_with_stamps(
         scan.entry_cap = (scan.entry_cap - scan.examined).saturating_add(progress.examined);
         scan.examined = progress.examined;
         scan.bytes = progress.bytes;
+        scan.started_at = progress.started_at;
         (progress.walk, Some(progress.key))
     } else {
         if key.is_some() && previous.is_some_and(|old| old.reuse == key) {
@@ -186,6 +191,7 @@ fn measure_with_stamps(
             key,
             bytes: scan.bytes,
             examined: scan.examined,
+            started_at: scan.started_at,
         });
     }
     Some(scan.finish(stop, key))
@@ -195,6 +201,7 @@ struct Scan {
     bytes: u64,
     examined: usize,
     entry_cap: usize,
+    started_at: Instant,
     deadline: Instant,
 }
 
@@ -209,6 +216,7 @@ struct WalkProgress {
     key: ReuseKey,
     bytes: u64,
     examined: usize,
+    started_at: Instant,
 }
 
 #[derive(Debug)]
@@ -290,6 +298,16 @@ impl Walk {
 }
 
 impl Scan {
+    fn new(entry_cap: usize, started_at: Instant, deadline: Instant) -> Self {
+        Self {
+            bytes: 0,
+            examined: 0,
+            entry_cap,
+            started_at,
+            deadline,
+        }
+    }
+
     fn finish(self, stop: Option<DiskUsageStop>, reuse: Option<ReuseKey>) -> DiskUsage {
         // A fresh time budget or a retry after an I/O failure may finish even
         // when the directory stamps don't change.
@@ -301,6 +319,7 @@ impl Scan {
             bytes: self.bytes,
             examined: self.examined,
             stop,
+            started_at: self.started_at,
             reuse,
         }
     }
@@ -436,6 +455,7 @@ mod tests {
     use super::*;
     use crate::family::{Family, Publication};
     use crate::ids::Digest128;
+    use std::time::Duration;
 
     #[test]
     fn disk_usage_detects_a_new_generation_even_with_identical_directory_stamps() {
@@ -446,14 +466,14 @@ mod tests {
         let first = writer.publish(&Publication::default()).unwrap().generation;
         let layout = Layout::new(dir.path());
         let stamps = DirectoryStamps::read(&layout).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
         let sample = |previous, cap| {
             measure_with_stamps(
                 &layout,
                 id,
                 previous,
-                cap,
-                deadline,
+                Scan::new(cap, start, deadline),
                 Some(stamps),
                 &mut Default::default(),
             )
@@ -486,14 +506,14 @@ mod tests {
         let path = layout.manifest(generation);
         fs::write(&path, b"incomplete").unwrap();
         let stamps = DirectoryStamps::read(&layout).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
         let sample = |previous| {
             measure_with_stamps(
                 &layout,
                 id,
                 previous,
-                256,
-                deadline,
+                Scan::new(256, start, deadline),
                 Some(stamps),
                 &mut Default::default(),
             )
@@ -521,12 +541,8 @@ mod tests {
         let id = FamilyId::from_digest(Digest128::of(b"disk usage test"));
         let layout = Layout::new(dir.path());
         fs::write(layout.dir.join("scratch"), b"scratch bytes").unwrap();
-        let mut scan = Scan {
-            bytes: 0,
-            examined: 0,
-            entry_cap: 16,
-            deadline: Instant::now() + std::time::Duration::from_secs(60),
-        };
+        let start = Instant::now();
+        let mut scan = Scan::new(16, start, start + Duration::from_secs(60));
         let root = scan.read_root(&layout).unwrap();
         let reuse = ReuseKey {
             generation: Generation::EMPTY,
@@ -543,7 +559,7 @@ mod tests {
         assert_eq!(stop, Some(DiskUsageStop::Deadline));
         let previous = scan.finish(stop, Some(reuse));
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let next = measure_disk_usage(dir.path(), id, Some(previous), 16, deadline)
             .expect("an unchanged directory can still finish on a fresh deadline");
         assert_eq!(next.stop, None);
@@ -559,28 +575,39 @@ mod tests {
         for n in 1..=12 {
             fs::write(tmp.join(n.to_string()), vec![0; n]).unwrap();
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let deadline = start + Duration::from_secs(60);
         let mut cursor = DiskUsageContinuation::default();
-        let mut slice = |previous, deadline| {
-            measure_disk_usage_slice(dir.path(), family, previous, 5, deadline, &mut cursor)
+        let mut slice = |previous, started_at, deadline| {
+            measure_disk_usage_slice(
+                dir.path(),
+                family,
+                previous,
+                5,
+                started_at,
+                deadline,
+                &mut cursor,
+            )
         };
-        let first = slice(None, deadline).unwrap();
+        let first = slice(None, start, deadline).unwrap();
         assert_eq!(first.stop, Some(DiskUsageStop::EntryCap));
         assert_eq!(first.examined, 5);
-        let expired = slice(Some(first), Instant::now()).unwrap();
+        let expired = slice(Some(first), later, Instant::now()).unwrap();
         assert_eq!(expired.stop, Some(DiskUsageStop::Deadline));
 
-        let second = slice(Some(expired), deadline).unwrap();
+        let second = slice(Some(expired), later, deadline).unwrap();
         assert_eq!(second.stop, Some(DiskUsageStop::EntryCap));
         assert_eq!(second.examined, 9);
-        let third = slice(Some(second), deadline).unwrap();
+        let third = slice(Some(second), later, deadline).unwrap();
         assert_eq!(third.stop, Some(DiskUsageStop::EntryCap));
         assert_eq!(third.examined, 13);
-        let complete = slice(Some(third), deadline).unwrap();
+        let complete = slice(Some(third), later, deadline).unwrap();
         assert_eq!(complete.stop, None);
         assert_eq!(complete.examined, 13);
         assert_eq!(complete.bytes, 78);
-        assert!(slice(Some(complete), deadline).is_none());
+        assert_eq!(complete.started_at, start);
+        assert!(slice(Some(complete), later, deadline).is_none());
     }
 
     #[test]
@@ -606,20 +633,20 @@ mod tests {
         };
         write_manifest(1);
         let stamps = DirectoryStamps::read(&layout);
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
         let mut cursor = DiskUsageContinuation::default();
-        let mut slice = |previous, cap| {
+        let mut slice = |previous, cap, started_at| {
             measure_with_stamps(
                 &layout,
                 family,
                 previous,
-                cap,
-                deadline,
+                Scan::new(cap, started_at, deadline),
                 stamps,
                 &mut cursor,
             )
         };
-        let first = slice(None, 4).unwrap();
+        let first = slice(None, 4, start).unwrap();
         assert_eq!(first.stop, Some(DiskUsageStop::EntryCap));
 
         fs::remove_file(layout.manifest(Generation::new(1))).unwrap();
@@ -627,8 +654,10 @@ mod tests {
         for n in 0..5 {
             fs::write(layout.tmp_dir().join(n.to_string()), b"updated").unwrap();
         }
-        let complete = slice(Some(first), 8).unwrap();
+        let restart = start + Duration::from_secs(1);
+        let complete = slice(Some(first), 8, restart).unwrap();
         assert_eq!(complete.stop, None);
         assert_eq!(complete.bytes, manifest_bytes + 35);
+        assert_eq!(complete.started_at, restart);
     }
 }
