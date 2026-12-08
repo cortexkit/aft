@@ -255,6 +255,46 @@ mod tests {
     }
 
     #[test]
+    fn shells_v1_stop_requires_a_trusted_desktop() {
+        let request = serde_json::json!({"op":"shells.stop","task_id":"bash-0123456789abcdef"});
+        assert!(is_request(&request));
+        assert!(admit(&desktop(), &request).is_ok());
+
+        for harness in ["fed-phone:person", "fed-sim:person", "fed-app:person"] {
+            let identity = ManagementIdentity {
+                principal: Some(Principal::Reserved {
+                    module_id: "callosum".into(),
+                }),
+                harness: Some(harness.into()),
+                admission: ManagementAdmission::ShellsOnly,
+                ..Default::default()
+            };
+            assert_eq!(admit(&identity, &request).err().unwrap().code, "shells_read_only");
+        }
+        for identity in [
+            ManagementIdentity { operator_app: None, ..desktop() },
+            ManagementIdentity {
+                scope: Some(ScopeStamp::new(Principal::Direct, "test", 1, ScopeKind::Head)),
+                ..desktop()
+            },
+        ] {
+            assert_eq!(admit(&identity, &request).err().unwrap().code, "operator_carrier_required");
+        }
+    }
+
+    #[test]
+    fn shells_v1_stop_rejects_missing_or_malformed_task_ids() {
+        for request in [
+            serde_json::json!({"op":"shells.stop"}),
+            serde_json::json!({"op":"shells.stop","task_id":1}),
+            serde_json::json!({"op":"shells.stop","task_id":""}),
+            serde_json::json!({"op":"shells.stop","task_id":"01a25742-68e8-724d-9b62-5cb86baf859f"}),
+        ] {
+            assert_eq!(admit(&desktop(), &request).err().unwrap().code, "invalid_request");
+        }
+    }
+
+    #[test]
     fn shells_v1_rejects_malformed_parameters_before_registry_access() {
         for (method, params) in [
             ("shells.list", serde_json::json!({"agent_ids":7})),
