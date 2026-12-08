@@ -25341,6 +25341,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_piped_background_stdin_reaches_eof() {
+        // Let Git Bash's cat and Windows PowerShell read the inherited stdin
+        // directly, without redirecting it inside the command.
+        let command = concat!(
+            "command -p cat && powershell.exe -NoProfile -NonInteractive -Command ",
+            r#""[Console]::WriteLine([Console]::In.Read())""#,
+        );
+        let (registry, _dir, task_id) = spawn_windows_registry_command(command);
+        let task = registry.task_for_session(&task_id, "session").unwrap();
+        let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(10));
+        assert_eq!(marker.as_deref().map(str::trim), Some("0"));
+        let stdout = registry
+            .read_artifact(&task_id, "session", TaskArtifact::Stdout)
+            .unwrap();
+        assert_eq!(String::from_utf8(stdout).unwrap().trim(), "-1");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         use crate::sandbox_spawn::environment_tests::{
             assert_stripped_environment_with_path_check, request_environment,
