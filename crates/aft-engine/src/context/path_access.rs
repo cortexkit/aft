@@ -1,13 +1,27 @@
 use std::path::{Path, PathBuf};
 
-use crate::access_policy::{self, AccessDecision, AccessOperation, AccessPolicy, OutsideRoots};
+use crate::access_policy::{
+    self, AccessDecision, AccessDenial, AccessOperation, AccessPolicy, OutsideRoots,
+};
 use crate::policy_path::{
     canonicalize_with_link_budget, is_link_loop, resolve_read_path, try_policy_path,
     ReadPathResolution,
 };
 use crate::protocol::Response;
 
-pub(super) const PROJECT_CONTROL_CODE: &str = "access_project_control";
+const PROJECT_CONTROL_CODE: &str = "access_project_control";
+
+pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
+    match denial {
+        AccessDenial::Floor => "denied_floor",
+        AccessDenial::ProjectControl => PROJECT_CONTROL_CODE,
+        AccessDenial::ProjectControlUnverified(..) => "path_access_denied",
+        AccessDenial::OutsideRoots => "outside_roots_denied",
+        AccessDenial::ReadOnly => "access_read_only",
+        AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
+        AccessDenial::ScopeGrants(_) => "scope_grants_denied",
+    }
+}
 
 pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     let Some(scope) = access_policy::current_scope() else {

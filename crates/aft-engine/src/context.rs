@@ -9400,15 +9400,7 @@ impl AppContext {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
                 crate::access_policy::current_ask_route()
             {
-                let reason = match denial {
-                    AccessDenial::Floor => "denied_floor",
-                    AccessDenial::ProjectControl => path_access::PROJECT_CONTROL_CODE,
-                    AccessDenial::OutsideRoots => "outside_roots_denied",
-                    AccessDenial::ReadOnly => "access_read_only",
-                    AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
-                    AccessDenial::ScopeGrants(_) => "scope_grants_denied",
-                };
-                scope.log_retry_refusal(operation, &identity, reason);
+                scope.log_retry_refusal(operation, &identity, path_access::refusal_reason(denial));
             }
         }
         if decision == AccessDecision::Deny(AccessDenial::Floor)
@@ -9484,6 +9476,13 @@ impl AppContext {
             )),
             AccessDecision::Deny(AccessDenial::ProjectControl) => {
                 Err(path_access::project_control_refusal(self, req_id, original))
+            }
+            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
+                Err(crate::bounded_io::access_error(
+                    req_id,
+                    original,
+                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+                ))
             }
             AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
                 let root = self

@@ -6,10 +6,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File, Metadata, Permissions},
     io::{self, Read, Write},
-    os::unix::{
-        fs::{FileExt, MetadataExt, PermissionsExt},
-        io::AsRawFd,
-    },
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 

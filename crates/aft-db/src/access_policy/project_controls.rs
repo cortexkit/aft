@@ -1,6 +1,10 @@
 //! Names consumed outside the worker sandbox by Git, editors, agents or shells.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::config::SandboxMode;
 
@@ -88,32 +92,119 @@ fn overlaps(path: &Path, control: &Path, tree: bool) -> bool {
     starts_with(path, control) || (tree && starts_with(control, path))
 }
 
-/// Match a location as spelled and as resolved. Resolve the listed names too:
-/// writing directly to a symlink target still changes what the editor reads.
-pub fn protects_write(root: &Path, spelled: &Path, identity: &Path, tree: bool) -> bool {
-    listed_paths(root).any(|control| {
-        overlaps(spelled, &control, tree)
-            || overlaps(identity, &control, tree)
-            || canonical_link_target(root, &control).is_some_and(|target| {
-                starts_with(&target, root) && overlaps(identity, &target, tree)
-            })
-    })
-}
-
-fn canonical_link_target(root: &Path, control: &Path) -> Option<PathBuf> {
-    let mut entry = root.to_path_buf();
-    for part in control.strip_prefix(root).ok()?.components() {
-        entry.push(part);
-        if entry.symlink_metadata().ok()?.is_symlink() {
-            return aft_base::policy_path::try_policy_path(control).ok();
+/// A control can be reached through a link, or be a link itself. Only inspect
+/// existing control directories, and never descend into an ungranted target.
+pub(super) fn protects_write(
+    roots: &[&Path],
+    spelled: &Path,
+    identity: &Path,
+    tree: bool,
+) -> io::Result<bool> {
+    if roots
+        .iter()
+        .flat_map(|root| listed_paths(root))
+        .any(|control| overlaps(spelled, &control, tree) || overlaps(identity, &control, tree))
+    {
+        return Ok(true);
+    }
+    if !roots.iter().any(|root| overlaps(identity, root, tree)) {
+        return Ok(false);
+    }
+    for root in roots {
+        let mut walk = LinkWalk {
+            roots,
+            identity,
+            tree,
+            visited: HashSet::new(),
+            remaining: MAX_CONTROL_ENTRIES,
+        };
+        for control in listed_paths(root) {
+            if walk.inspect(
+                root,
+                control.strip_prefix(root).expect("control under root"),
+                0,
+            )? {
+                return Ok(true);
+            }
         }
     }
-    None
+    Ok(false)
+}
+
+struct LinkWalk<'a> {
+    roots: &'a [&'a Path],
+    identity: &'a Path,
+    tree: bool,
+    visited: HashSet<PathBuf>,
+    remaining: usize,
+}
+
+impl LinkWalk<'_> {
+    fn inspect(&mut self, parent: &Path, relative: &Path, depth: usize) -> io::Result<bool> {
+        if depth > MAX_CONTROL_DEPTH {
+            return Err(io::ErrorKind::ArgumentListTooLong.into());
+        }
+        let mut path = parent.to_path_buf();
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            self.remaining = self
+                .remaining
+                .checked_sub(1)
+                .ok_or(io::ErrorKind::ArgumentListTooLong)?;
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => {
+                    path.extend(parts);
+                    let target = aft_base::policy_path::try_policy_path(&path)?;
+                    if overlaps(self.identity, &target, self.tree) {
+                        return Ok(true);
+                    }
+                    if !self.roots.iter().any(|root| starts_with(&target, root)) {
+                        return Ok(false);
+                    }
+                    return self.descend(&target, depth + 1);
+                }
+                Ok(meta) if !meta.is_dir() => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        self.descend(&path, depth)
+    }
+
+    fn descend(&mut self, path: &Path, depth: usize) -> io::Result<bool> {
+        if !self.visited.insert(path.to_owned()) {
+            return Ok(false);
+        }
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if self.inspect(path, Path::new(&entry?.file_name()), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn protects(root: &Path, spelled: &Path, identity: &Path, tree: bool) -> bool {
+        protects_write(&[root], spelled, identity, tree).unwrap()
+    }
 
     #[test]
     fn project_controls_match_names_not_prefixes() {
@@ -129,7 +220,7 @@ mod tests {
             ".gitmodules",
         ] {
             assert!(
-                protects_write(root, &root.join(path), &root.join(path), false),
+                protects(root, &root.join(path), &root.join(path), false),
                 "{path}"
             );
         }
@@ -141,17 +232,17 @@ mod tests {
             ".cortexkit/aft/tasks.rs",
         ] {
             assert!(
-                !protects_write(root, &root.join(path), &root.join(path), false),
+                !protects(root, &root.join(path), &root.join(path), false),
                 "{path}"
             );
         }
         let path = root.join(".VsCode/tasks.json");
         assert_eq!(
-            protects_write(root, &path, &path, false),
+            protects(root, &path, &path, false),
             cfg!(any(target_os = "macos", windows))
         );
         let path = root.join(".claude");
-        assert!(protects_write(root, &path, &path, true));
+        assert!(protects(root, &path, &path, true));
     }
 
     #[cfg(unix)]
@@ -162,10 +253,26 @@ mod tests {
         let control = root.join(".mcp.json");
         let target = root.join("ordinary.txt");
         std::os::unix::fs::symlink("ordinary.txt", &control).unwrap();
-        assert!(protects_write(&root, &control, &target, false));
-        assert!(protects_write(&root, &target, &target, false));
+        assert!(protects(&root, &control, &target, false));
+        assert!(protects(&root, &target, &target, false));
+        fs::create_dir(root.join(".vscode")).unwrap();
+        let nested = root.join(".vscode/tasks.json");
+        let nested_target = root.join("embedded.json");
+        std::os::unix::fs::symlink("../embedded.json", &nested).unwrap();
+        assert!(protects(&root, &nested_target, &nested_target, false));
         let pointer = root.join(".git");
         std::fs::write(&pointer, "gitdir: ../git\n").unwrap();
-        assert!(protects_write(&root, &pointer, &pointer, false));
+        assert!(protects(&root, &pointer, &pointer, false));
+    }
+
+    #[test]
+    fn project_controls_do_not_admit_a_write_after_an_incomplete_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deep = (0..=MAX_CONTROL_DEPTH).fold(root.join(".vscode"), |path, _| path.join("dir"));
+        fs::create_dir_all(deep).unwrap();
+        let ordinary = root.join("ordinary.txt");
+        let error = protects_write(&[root], &ordinary, &ordinary, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
     }
 }

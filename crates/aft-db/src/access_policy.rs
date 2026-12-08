@@ -403,6 +403,7 @@ pub enum AccessDecision {
 pub enum AccessDenial {
     Floor,
     ProjectControl,
+    ProjectControlUnverified(std::io::ErrorKind, Option<i32>),
     OutsideRoots,
     ReadOnly,
     UnsafeTemp(temp::TempDenial),
@@ -1260,13 +1261,21 @@ impl AccessPolicy {
             let grants = self.grants.iter().filter(|grant| {
                 grant.operation == AccessOperation::Write && grant.kind == GrantKind::Subtree
             });
-            if self
+            let roots = self
                 .roots
                 .iter()
                 .chain(grants.map(|grant| &grant.path))
-                .any(|root| project_controls::protects_write(root, spelled, identity, tree))
-            {
-                return AccessDecision::Deny(AccessDenial::ProjectControl);
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            match project_controls::protects_write(&roots, spelled, identity, tree) {
+                Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
+                Err(error) => {
+                    return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
+                        error.kind(),
+                        error.raw_os_error(),
+                    ))
+                }
+                Ok(false) => {}
             }
         }
         decision
