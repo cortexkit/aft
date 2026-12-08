@@ -591,18 +591,7 @@ async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
     let registry = registry();
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     let task = registry.task(&task_id).unwrap();
-    wait_for("runner starts the job", || {
-        task.state
-            .lock()
-            .unwrap()
-            .metadata
-            .remote
-            .as_ref()?
-            .started
-            .as_ref()
-            .map(|_| ())
-    })
-    .await;
+    wait_for_job(&task, true).await;
 
     let reader = registry.shell_reader(&task_id).unwrap();
     let stop = tokio::task::spawn_blocking(move || reader.stop_by_person());

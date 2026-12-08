@@ -700,7 +700,7 @@ pub(super) async fn daemon_with_route_restart(
                          "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
                              if matches!(script, Script::AcceptedCancelWithGatedProof) {
-                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(1, 123, 1))).unwrap()));
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
                              }
                          }
                          "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
@@ -708,11 +708,12 @@ pub(super) async fn daemon_with_route_restart(
                              let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
                                  reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
                              });
-                             let outcome = if matches!(script, Script::AcceptedCancelWithGatedProof) {
+                             let started = matches!(script, Script::AcceptedCancelWithGatedProof);
+                             let outcome = if started {
                                  assert!(cancelled);
                                  Outcome::Cancelled
                              } else { Outcome::Exit { code: 7 } };
-                             let terminal = TerminalRecord::new(id(), outcome, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
+                             let terminal = TerminalRecord::new(id(), outcome, u64::from(output.is_some() || started), 0, 0).with_ran(Ran::Remote);
                              let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
                              let end = reply(FrameType::StreamEnd, Value::Null);
                              let writer = writer.clone();
