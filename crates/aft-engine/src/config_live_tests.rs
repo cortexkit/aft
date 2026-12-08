@@ -260,6 +260,28 @@ fn remote_switch_and_project_refusal_apply_live_but_demand_waits_for_reconnect()
 }
 
 #[test]
+fn sandbox_profile_explicit_default_publishes_on_live_reload() {
+    let implicit = Config::default();
+    assert_eq!(
+        implicit.sandbox.profile.worker,
+        crate::config::SandboxMode::Standard
+    );
+    let mut explicit = implicit.clone();
+    explicit.sandbox.profile_explicit.worker = true;
+
+    let added = apply_live_config(&implicit, &explicit, &implicit);
+    assert!(added.should_publish(&implicit));
+    assert_eq!(added.applied, ["sandbox.profile.worker"]);
+    assert_eq!(added.next.sandbox, explicit.sandbox);
+
+    let removed = apply_live_config(&added.next, &implicit, &implicit);
+    assert!(removed.should_publish(&added.next));
+    assert_eq!(removed.applied, ["sandbox.profile.worker"]);
+    assert_eq!(removed.next.sandbox, implicit.sandbox);
+    assert!(!apply_live_config(&explicit, &explicit, &implicit).should_publish(&explicit));
+}
+
+#[test]
 fn shell_env_provider_changes_apply_to_the_next_call() {
     let published = Config::default();
     let mut candidate = published.clone();
