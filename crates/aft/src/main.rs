@@ -347,6 +347,22 @@ fn run_entry() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// Runs the `aft cache <subcommand>` group without starting the application.
+///
+/// `Invocation::parse` already consumes `aft cache <subcommand>`, so each
+/// subcommand skips the three leading words (binary, `cache`, subcommand).
+/// Bare `aft cache` never reaches here (early exit prints its help first);
+/// it prints the group help again as a backstop.
+fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
+    match path {
+        "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        _ => {
+            cli::help::print_usage("cache");
+            0
+        }
+    }
+}
+
 fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -553,9 +569,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     }
 
     // Cache maintenance runs before logging and the application start.
-    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(cli::prune_legacy::run(args));
+    if invocation.path() == "cache" || invocation.path().starts_with("cache ") {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        std::process::exit(run_cache_command(invocation.path(), argv));
     }
 
     // Keep the lease outside every context and module-loop lifetime. It is
@@ -5053,5 +5069,37 @@ mod policy_environment_startup_tests {
                 "worker policy must be registered before {call}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_command_tests {
+    use super::run_cache_command;
+    use std::ffi::OsString;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cache_clean_old_help_skips_the_consumed_subcommand_word() {
+        // `aft cache clean-old --help` arrives as ["aft", "cache",
+        // "clean-old", "--help"]; clean_old only accepts ["--help"], so the
+        // dispatcher must drop the three leading words. Passing them through
+        // fails with "Unexpected argument: clean-old" (exit 2).
+        assert_eq!(
+            run_cache_command(
+                "cache clean-old",
+                argv(&["aft", "cache", "clean-old", "--help"])
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn bare_cache_prints_the_group_help() {
+        // Bare `aft cache` is answered by early exit before dispatch; the
+        // dispatcher keeps the same output as a backstop.
+        assert_eq!(run_cache_command("cache", argv(&["aft", "cache"])), 0);
     }
 }

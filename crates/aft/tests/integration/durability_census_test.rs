@@ -204,6 +204,37 @@ impl Census {
         self.offset = std::fs::read(&self.trace).map(|b| b.len()).unwrap_or(0);
     }
 
+    /// Waits until the trace since the last mark holds a drive flush of each
+    /// named store's WAL (a `(store, file suffix)` pair, as the startup check
+    /// below counts them), or `timeout` passes. Startup creates these WALs from
+    /// background work whose timing depends on the machine, so on a slow
+    /// runner a fixed sleep can end the window before the inspect cache is
+    /// written and its flush is counted in the wrong phase.
+    fn wait_for_wal_flushes(&self, wals: &[(&str, &str)], timeout: Duration) {
+        let roots = [
+            ("storage", self.storage.as_str()),
+            ("cache", self.cache.as_str()),
+        ];
+        let deadline = Instant::now() + timeout;
+        loop {
+            let bytes = std::fs::read(&self.trace).unwrap_or_default();
+            let slice =
+                String::from_utf8_lossy(&bytes[self.offset.min(bytes.len())..]).into_owned();
+            let events = parse_trace(&slice);
+            let flushed = |(store, suffix): &(&str, &str)| {
+                events.iter().any(|event| {
+                    event.op == "F_FULLFSYNC"
+                        && event.path.ends_with(*suffix)
+                        && store_of(&event.path, &roots, &self.project) == *store
+                })
+            };
+            if wals.iter().all(flushed) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     fn record(&mut self, label: &str, elapsed: Duration) {
         let bytes = std::fs::read(&self.trace).unwrap_or_default();
         let slice = String::from_utf8_lossy(&bytes[self.offset.min(bytes.len())..]).into_owned();
@@ -645,6 +676,13 @@ fn run_scenario(trace: bool, verify_counts: bool, macos_full_sync: bool) -> Stri
         json!({ "id": "census-grep", "session_id": SESSION, "command": "grep", "pattern": "function_1", "path": project }),
     );
     std::thread::sleep(Duration::from_secs(4));
+    census.wait_for_wal_flushes(
+        &[
+            ("storage: aft.db-wal", "/aft.db-wal"),
+            ("storage: inspect", ".sqlite-wal"),
+        ],
+        Duration::from_secs(60),
+    );
     census.record("configure + startup (index build and cache write)", elapsed);
 
     // Idle window: background activity the per-operation slices also contain.
