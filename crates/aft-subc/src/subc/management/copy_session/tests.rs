@@ -102,13 +102,16 @@ impl Fixture {
         store.record_post_mutation_states();
     }
 
-    fn block_target_checkpoint(&self) -> PathBuf {
-        // A file where the checkpoint directory should be blocks publication after undo.
-        let blocker = self
-            .storage
+    fn target_checkpoint_path(&self) -> PathBuf {
+        self.storage
             .join("runner/checkpoints")
             .join(hash_session("new-chat"))
-            .join("save");
+            .join("save")
+    }
+
+    fn block_target_checkpoint(&self) -> PathBuf {
+        // A file where the checkpoint directory should be blocks publication after undo.
+        let blocker = self.target_checkpoint_path();
         fs::create_dir_all(blocker.parent().unwrap()).unwrap();
         fs::write(&blocker, b"block publication").unwrap();
         blocker
@@ -397,13 +400,29 @@ fn copy_session_pending_retry_repairs_missing_undo_post_state() {
         .map(|item| item.unwrap().path())
         .find(|path| path.join("meta.json").is_file())
         .expect("the interrupted copy published undo metadata");
-    assert!(!stack.join("post-state.json").exists());
+    let post_state = stack.join("post-state.json");
+    assert!(!post_state.exists());
+
+    // A present sidecar with an absent row or a conflicting postimage is not
+    // the same as a copy that stopped before publishing a sidecar at all.
+    let meta: Value = serde_json::from_slice(&fs::read(stack.join("meta.json")).unwrap()).unwrap();
+    let id = meta["entries"][0]["backup_id"].as_str().unwrap();
+    for annotation in [json!({}), json!({ (id): "absent" })] {
+        let bytes = serde_json::to_vec(&annotation).unwrap();
+        fs::write(&post_state, &bytes).unwrap();
+        assert_eq!(
+            f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+            "target_not_empty"
+        );
+        assert_eq!(fs::read(&post_state).unwrap(), bytes);
+    }
+    fs::remove_file(&post_state).unwrap();
 
     assert_eq!(
         f.send(Some(&prefrontal()), req.clone()).unwrap(),
         json!({"done":{"undo_files":1,"undo_entries":1,"checkpoints":1,"dropped":{},"already_done":false}})
     );
-    assert!(stack.join("post-state.json").is_file());
+    assert!(post_state.is_file());
     assert_eq!(
         f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
         true
@@ -412,6 +431,41 @@ fn copy_session_pending_retry_repairs_missing_undo_post_state() {
         .restore_latest("new-chat", &file)
         .unwrap();
     assert_eq!(fs::read(file).unwrap(), b"undo baseline");
+}
+
+#[test]
+#[cfg(unix)]
+fn copy_session_pending_retry_does_not_replace_published_checkpoint_blobs() {
+    use aft_base::durability::{self, EventKind};
+
+    let f = Fixture::new();
+    let first = f.registry.project.join("first.txt");
+    let second = f.registry.project.join("second.txt");
+    fs::write(&first, b"first checkpoint file").unwrap();
+    fs::write(&second, b"second checkpoint file").unwrap();
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![first, second])
+        .unwrap();
+    let checkpoint = f.target_checkpoint_path();
+    let req = request("pending", "pi", "broca");
+
+    durability::FAIL_DIRECTORY_SYNC.with(|fail| fail.replace(Some(checkpoint.clone())));
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    assert!(checkpoint.join("meta.json").is_file());
+    durability::take();
+
+    assert_eq!(
+        f.send(Some(&prefrontal()), req).unwrap(),
+        json!({"done":{"undo_files":0,"undo_entries":0,"checkpoints":1,"dropped":{},"already_done":false}})
+    );
+    let events = durability::take();
+    assert!(events.contains(&(EventKind::DirectorySync, checkpoint.clone())));
+    assert!(!events.iter().any(|(kind, path)| {
+        *kind == EventKind::AtomicReplace && path.starts_with(&checkpoint)
+    }));
 }
 
 #[test]

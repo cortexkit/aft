@@ -211,6 +211,7 @@ impl BackupStore {
         for key in keys {
             self.ensure_stack_hydrated_locked(session, &key)
                 .map_err(|error| error.to_string())?;
+            let mut post_state_file_missing = None;
             for entry in self
                 .entries
                 .get(session)
@@ -224,6 +225,11 @@ impl BackupStore {
                 let same_postimage = match (&entry.post_state, &guard.expected) {
                     (Some(PathFingerprint::Absent), ExpectedState::Absent) => true,
                     (Some(PathFingerprint::Content(a)), ExpectedState::File(b)) => a == b,
+                    // The pending copy receipt hashes the undo record and its
+                    // expected postimage. A match lets the installer recreate
+                    // the missing annotation without reading the working file.
+                    (None, _) => *post_state_file_missing
+                        .get_or_insert_with(|| self.post_state_file_is_missing(session, &key)),
                     _ => false,
                 };
                 if !same_postimage || entry.hardlink_detached {
@@ -442,9 +448,20 @@ impl BackupStore {
             // The fence excludes new leases, even for stacks not on disk yet.
             Vec::new()
         };
+        let durability = if fence.is_some() {
+            PostStateDurability::Required
+        } else {
+            PostStateDurability::BestEffort
+        };
         for (path, stack) in &stacks {
-            self.write_snapshot_to_disk_locked(session, path, stack)
-                .map_err(|error| error.to_string())?;
+            self.write_snapshot_to_disk_locked_with_db_plan(
+                session,
+                path,
+                stack,
+                DbMirrorPlan::Full,
+                durability,
+            )
+            .map_err(|error| error.to_string())?;
         }
         self.entries.insert(session.to_string(), stacks);
         self.touch_session(session);

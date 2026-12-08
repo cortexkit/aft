@@ -285,13 +285,14 @@ impl CheckpointStore {
         let _lock = self
             .acquire_mutation_lock()
             .map_err(|error| error.to_string())?;
-        self.install_portable_checkpoints_locked(session, groups)
+        self.install_portable_checkpoints_locked(session, groups, false)
     }
 
     pub(crate) fn install_portable_checkpoints_locked(
         &mut self,
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
+        preserve_verified: bool,
     ) -> Result<(), String> {
         let mut imported = HashMap::new();
         for (group, paths) in groups {
@@ -349,6 +350,21 @@ impl CheckpointStore {
             return Err("checkpoint count limit".into());
         }
         for checkpoint in imported.values() {
+            if preserve_verified
+                && self
+                    .checkpoints
+                    .get(session)
+                    .is_some_and(|held| held.contains_key(&checkpoint.name))
+            {
+                // A restarted store can reuse blob names. Keep the verified
+                // metadata and all of the blobs it references untouched.
+                // The last attempt may have renamed the metadata but stopped
+                // before making the directory entry durable.
+                if let Some(dir) = self.durable_session_dir(session) {
+                    fsync_dir(&dir.join(&checkpoint.name)).map_err(|error| error.to_string())?;
+                }
+                continue;
+            }
             self.persist_checkpoint_locked(session, checkpoint)
                 .map_err(|error| error.to_string())?;
         }

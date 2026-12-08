@@ -160,8 +160,14 @@ impl CopyStores<'_> {
             projection,
             Some(&self.undo_fence),
         )?;
-        self.target_checkpoints
-            .install_portable_checkpoints_locked(&self.to.session, projection)
+        // The copy receipt records which checkpoints, bytes, and restore guards
+        // belong to this request. The target check verified any already published
+        // checkpoints against that plan without releasing the checkpoint fence.
+        self.target_checkpoints.install_portable_checkpoints_locked(
+            &self.to.session,
+            projection,
+            true,
+        )
     }
 }
 
