@@ -2,8 +2,7 @@ use super::super::memory_limit::windows::Job;
 use super::verified_kill::{join_kill_warnings, replay_process, taskkill_outcome_note, ReplayKill};
 use super::*;
 
-pub(super) const UNCONFIRMED: &str =
-    "Task outcome is unknown: Windows Job Object kill could not be confirmed";
+pub(super) const UNCONFIRMED: &str = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
 
 pub(super) fn verified_root(metadata: &PersistedTask) -> Option<u32> {
     match replay_process(metadata, |saved| {
