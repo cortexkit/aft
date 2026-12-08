@@ -3895,31 +3895,46 @@ mod tests {
 
     #[test]
     fn a_fill_compacts_small_edits_without_rewriting_the_base_segment() {
+        const BASE_FILES: usize = 512;
         let store = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
-        let base: String = (0..1024)
-            .map(|i| format!("pub fn base_{i}(x: usize) -> usize {{ x + {i} }}\n"))
-            .collect();
-        write(&root, "src/base.rs", &base);
+        for i in 0..BASE_FILES {
+            extra_file(&root, i, &format!("value + {}", i % 97));
+        }
         let checkout = bind(store.path(), &root);
-        let mut plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100)
+        let mut plane = VectorPlane::new(Arc::clone(&checkout), producer(), BASE_FILES + MERGE_AT)
             .with_merge_grace(Duration::ZERO);
         plane.merge.merge_at = usize::MAX;
         let mut recorder = Recorder::default();
-        assert_eq!(fill(&plane, &mut recorder, 1).segments_published, 1);
+        assert_eq!(
+            fill(&plane, &mut recorder, BASE_FILES).segments_published,
+            1
+        );
         let initial = plane.load().unwrap();
         let base_segment = *initial.open.keys().next().unwrap();
         drop(initial);
 
         let mut paths = Vec::new();
-        for i in 0..MERGE_AT {
-            extra_file(&root, i, &format!("value + {i}"));
+        for i in BASE_FILES..BASE_FILES + MERGE_AT {
+            extra_file(&root, i, &format!("value + {}", i % 97));
             paths.push(format!("src/extra{i}.rs").into_bytes());
         }
         checkout.record_paths(&paths).unwrap();
         checkout.refresh_callgraph().unwrap();
         assert_eq!(fill(&plane, &mut recorder, 1).segments_published, MERGE_AT);
+        let loaded = plane.load().unwrap();
+        let manifest = loaded._snapshot.as_ref().unwrap().manifest();
+        let segment_bytes = |id| manifest.segment(id).unwrap().len;
+        let edits_bytes: u64 = loaded
+            .open
+            .keys()
+            .copied()
+            .filter(|&id| id != base_segment)
+            .map(segment_bytes)
+            .sum();
+        assert!(segment_bytes(base_segment) > MERGE_SIZE_RATIO * edits_bytes);
+        drop(loaded);
         let before = answers(&plane, &checkout);
         assert!(before.iter().any(|rows| !rows.is_empty()));
 
