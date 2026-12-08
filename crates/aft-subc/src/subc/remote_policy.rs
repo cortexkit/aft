@@ -642,7 +642,8 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     }
     #[cfg(test)]
     ctx.run_after_policy_memory_miss_hook_for_test();
-    let (Some(key), Some(db)) = (key(identity, Some("worker")), ctx.db()) else {
+    use super::persistence::timing;
+    let (Some(key), Some(db)) = (key(identity, Some("worker")), timing::slot(|| ctx.db())) else {
         // A busy handle slot can hide an empty, never-configured store from
         // the memory probe. Recheck after waiting for the slot off the loop.
         return if ctx.database_runtime_unconfigured() {
@@ -657,7 +658,7 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     for _ in 0..3 {
         let generation = ctx.policy_confinement_generation();
         ctx.note_policy_confinement_read();
-        let conn = db.lock().map_err(|_| policy_unavailable())?;
+        let conn = timing::connection(|| db.lock()).map_err(|_| policy_unavailable())?;
         let confined = store::confined(&conn, &key).map_err(|_| policy_unavailable())?;
         drop(conn);
         #[cfg(test)]
