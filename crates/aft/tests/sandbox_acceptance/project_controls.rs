@@ -1,9 +1,55 @@
 use super::{launch::Shell, path_arg, LEVELS};
 use aft_base::config::SandboxMode;
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::symlink, path::Path};
 
 const ORIGINAL: &str = "{\"original\":true}\n";
 const UPDATED: &str = "{}\n";
+
+pub(super) fn check_links(root: &Path) {
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        for (alias, target, link) in [
+            (".vscode/tasks.json", "editable.json", "../editable.json"),
+            (".mcp.json", "config/mcp.json", "config/mcp.json"),
+        ] {
+            let base = root.join(format!("{mode}-{alias}").replace('/', "-"));
+            let project = base.join("project");
+            let alias = project.join(alias);
+            let target = project.join(target);
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, ORIGINAL).unwrap();
+            symlink(link, &alias).unwrap();
+
+            let shell = Shell::new(&base, true);
+            let ordinary = project.join("ordinary-file");
+            let script = format!(
+                "printf 'ordinary\\n' > {ordinary} || exit 7\n\
+                 if (printf '{{}}\\n' > {target}) 2>/dev/null; \
+                 then echo TARGET_WRITABLE; else echo TARGET_READ_ONLY; fi",
+                ordinary = path_arg(&ordinary),
+                target = path_arg(&target),
+            );
+            #[cfg(target_os = "linux")]
+            if alias.ends_with(".mcp.json") {
+                // A bind mount at the target leaves the top-level link replaceable.
+                shell.check_refusal(mode, &script, &format!(
+                    "the sandbox can't protect {} because it is a symbolic link; replace it with a real file or folder",
+                    alias.display()
+                ));
+                assert!(!ordinary.exists(), "a refused command ran");
+                assert_eq!(fs::read_to_string(&target).unwrap(), ORIGINAL);
+                continue;
+            }
+            let run = shell.run(mode, &script, false);
+            assert!(
+                run.lines().any(|line| line == "TARGET_READ_ONLY"),
+                "{mode} {alias:?}: {run}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), ORIGINAL);
+            assert_eq!(fs::read_to_string(ordinary).unwrap(), "ordinary\n");
+        }
+    }
+}
 
 pub(super) fn check(root: &Path, worker: bool, expect_fallback: bool) {
     for mode in LEVELS {

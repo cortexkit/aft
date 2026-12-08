@@ -344,6 +344,9 @@ pub(super) fn build_relaxed_profile(
         linux_mounts: None,
         worker_gh_fence,
     };
+    if jailed {
+        super::checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
+    }
     protect_worker_credential_services(&mut profile, home)?;
     Ok(profile)
 }

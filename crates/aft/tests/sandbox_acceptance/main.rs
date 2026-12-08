@@ -100,6 +100,16 @@ fn role_matrix_project_controls_worker() {
     });
 }
 
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_control_links() {
+    isolated(
+        "role_matrix_project_control_links",
+        false,
+        project_controls::check_links,
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "run only where the stock bubblewrap namespace probe fails"]
