@@ -613,6 +613,10 @@ impl Drop for Client {
     }
 }
 
+fn child_connect_error<E: std::fmt::Display>(stage: &str) -> impl FnOnce(E) -> Value + '_ {
+    move |error| json!({"error": true, "stage": stage, "detail": error.to_string()})
+}
+
 #[rustfmt::skip]
 test_support_visibility! {
 #[cfg_attr(test, test)]
@@ -704,38 +708,43 @@ fn client_child() {
                     return Ok(String::from_utf8_lossy(&output.stdout).lines().find_map(child_reply).ok_or(())?);
                 }
                 if value["op"] == "connect" {
-                    let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
-                    let authority = value["authority"].as_str().map(str::to_owned).unwrap_or_else(|| std::env::var("AFT_UPSTREAM").unwrap());
-                    let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(|_| ())?;
-                    let token = if value["wrong_token"] == true { "wrong-token" } else { proxy.username() };
-                    let host = value["connect_host"].as_str().unwrap_or(&authority);
-                    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
-                    socket.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n").as_bytes()).await.map_err(|_| ())?;
-                    let mut header = Vec::new();
-                    while !header.ends_with(b"\r\n\r\n") { header.push(socket.read_u8().await.map_err(|_| ())?); }
-                    if !header.starts_with(b"HTTP/1.1 200") { return Err(()); }
-                    let mut roots = rustls::RootCertStore::empty();
-                    for name in ["AFT_PROXY_CA", "AFT_UPSTREAM_CA"] {
-                        if value["trust_upstream_only"] == true && name == "AFT_PROXY_CA" { continue; }
-                        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(std::env::var(name).unwrap().as_bytes()) { roots.add(cert.unwrap()).unwrap(); }
-                    }
-                    let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-                    let h2 = value["h2"] == true;
-                    config.alpn_protocols = if value["negotiate"] == true { vec![b"h2".to_vec(), b"http/1.1".to_vec()] } else { vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }] };
-                    let host = authority.rsplit_once(':').unwrap().0.trim_start_matches('[').trim_end_matches(']').to_owned();
-                    let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(rustls::pki_types::ServerName::try_from(host).unwrap(), socket).await.map_err(|_| ())?;
-                    if value["raw"] == true { raw_sockets.push(tls); return Ok(json!({"ok":true})); }
-                    let alpn = tls.get_ref().1.alpn_protocol().map(|protocol| String::from_utf8_lossy(protocol).into_owned());
-                    let h2 = alpn.as_deref() == Some("h2");
-                    if h2 {
-                        let (sender, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.map_err(|_| ())?;
-                        let task = tokio::spawn(async move { let _ = connection.await; });
-                        senders.push(Sender::H2(sender, task));
-                    } else {
-                        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(|_| ())?;
-                        tokio::spawn(async move { let _ = connection.with_upgrades().await; }); senders.push(Sender::H1(sender));
-                    }
-                    return Ok(json!({"ok":true,"alpn":alpn}));
+                    let reply = async {
+                        let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
+                        let authority = value["authority"].as_str().map(str::to_owned).unwrap_or_else(|| std::env::var("AFT_UPSTREAM").unwrap());
+                        let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(child_connect_error("TCP connect"))?;
+                        let token = if value["wrong_token"] == true { "wrong-token" } else { proxy.username() };
+                        let host = value["connect_host"].as_str().unwrap_or(&authority);
+                        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+                        socket.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n").as_bytes()).await.map_err(child_connect_error("write CONNECT"))?;
+                        let mut header = Vec::new();
+                        while !header.ends_with(b"\r\n\r\n") { header.push(socket.read_u8().await.map_err(child_connect_error("read CONNECT response"))?); }
+                        if !header.starts_with(b"HTTP/1.1 200") {
+                            return Err(child_connect_error("CONNECT status")(String::from_utf8_lossy(&header).lines().next().unwrap_or_default()));
+                        }
+                        let mut roots = rustls::RootCertStore::empty();
+                        for name in ["AFT_PROXY_CA", "AFT_UPSTREAM_CA"] {
+                            if value["trust_upstream_only"] == true && name == "AFT_PROXY_CA" { continue; }
+                            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(std::env::var(name).unwrap().as_bytes()) { roots.add(cert.unwrap()).unwrap(); }
+                        }
+                        let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+                        let h2 = value["h2"] == true;
+                        config.alpn_protocols = if value["negotiate"] == true { vec![b"h2".to_vec(), b"http/1.1".to_vec()] } else { vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }] };
+                        let host = authority.rsplit_once(':').unwrap().0.trim_start_matches('[').trim_end_matches(']').to_owned();
+                        let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(rustls::pki_types::ServerName::try_from(host).unwrap(), socket).await.map_err(child_connect_error("TLS handshake"))?;
+                        if value["raw"] == true { raw_sockets.push(tls); return Ok(json!({"ok":true})); }
+                        let alpn = tls.get_ref().1.alpn_protocol().map(|protocol| String::from_utf8_lossy(protocol).into_owned());
+                        let h2 = alpn.as_deref() == Some("h2");
+                        if h2 {
+                            let (sender, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.map_err(child_connect_error("HTTP/2 handshake"))?;
+                            let task = tokio::spawn(async move { let _ = connection.await; });
+                            senders.push(Sender::H2(sender, task));
+                        } else {
+                            let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(child_connect_error("HTTP/1 handshake"))?;
+                            tokio::spawn(async move { let _ = connection.with_upgrades().await; }); senders.push(Sender::H1(sender));
+                        }
+                        Ok(json!({"ok":true,"alpn":alpn}))
+                    }.await;
+                    return Ok(reply.unwrap_or_else(|error| error));
                 }
                 let index = value["connection"].as_u64().map(|v| v as usize).unwrap_or(senders.len().saturating_sub(1));
                 let sender = senders.get_mut(index).ok_or(())?;
@@ -806,7 +815,12 @@ fn client_child() {
                 let bytes = collected.to_bytes();
                 Ok(json!({"status":status,"headers":headers,"body":String::from_utf8_lossy(&bytes),"bytes":base64::engine::general_purpose::STANDARD.encode(&bytes),"trailers":trailers}))
             }).await;
-            println!("{}", result.ok().and_then(Result::ok).unwrap_or(json!({"error":true})));
+            let reply = match result {
+                Ok(Ok(reply)) => reply,
+                Err(error) if value["op"] == "connect" => child_connect_error("connect command timeout")(error),
+                _ => json!({"error":true}),
+            };
+            println!("{reply}");
             std::io::stdout().flush().unwrap();
         }
     });
@@ -1807,10 +1821,10 @@ async fn proxy_requires_armed_session_token_and_canonical_connect_authority() {
     let mut client = Client::spawn(&proxy, &server);
     assert_eq!(client.command(json!({"op":"connect"}))["error"], true);
     proxy.arm_command(client.process.id()).unwrap();
-    assert_eq!(
-        client.command(json!({"op":"connect","wrong_token":true}))["error"],
-        true
-    );
+    let rejected = client.command(json!({"op":"connect","wrong_token":true}));
+    assert_eq!(rejected["error"], true, "{rejected}");
+    assert_eq!(rejected["stage"], "CONNECT status", "{rejected}");
+    assert_eq!(rejected["detail"], "HTTP/1.1 403 Forbidden", "{rejected}");
     assert_eq!(
         client.command(json!({"op":"connect","connect_host":"other.invalid"}))["error"],
         true
