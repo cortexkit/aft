@@ -144,3 +144,39 @@ fn shared_rust_analyzer_policy_head_inspect_reconciles_queued_promotion() {
     assert!(!policy.head_promotion_pending());
     assert_eq!(ctx.lsp().server_count(), 1, "{head:#}");
 }
+
+#[test]
+fn shared_rust_analyzer_policy_head_inspect_waits_for_retiring_worker() {
+    let _guard = rust_worker_policy_test_guard();
+    let (_temp, root, _) = single_crate_fixture("retiring-worker");
+    let ctx = configured_context(&root);
+    ctx.update_config(|config| config.lsp_max_servers = 1);
+    configure_fake_rust_lsp(&ctx);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_FLYCHECK", "100");
+        lsp.set_extra_env("AFT_FAKE_LSP_EXIT_DELAY_MS", "900");
+    }
+    let worker = inspect_tool_call(
+        &ctx,
+        json!({
+            "id": "worker-before-retirement", "command": "inspect", "worker_session": true,
+            "scope": "src/lib.rs", "sections": "diagnostics",
+        }),
+    );
+    assert_eq!(ctx.lsp().server_count(), 1, "{worker:#}");
+    assert!(ctx.lsp().rust_cargo_disabled_for_worker());
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_EXIT_DELAY_MS", "0");
+
+    let head = scoped_diagnostics_inspect(&ctx, "head-after-retirement", "src/lib.rs");
+    assert_eq!(head["inspect_terminal"], "fresh", "{head:#}");
+    assert!(uncovered_files(&head).is_empty(), "{head:#}");
+    assert!(
+        diagnostic_sources_for(&head, "src/lib.rs")
+            .contains(&("rustc".to_string(), "fake compile error".to_string())),
+        "{head:#}"
+    );
+    assert_eq!(ctx.lsp().server_count(), 1);
+    assert!(!ctx.lsp().rust_cargo_disabled_for_worker());
+}
