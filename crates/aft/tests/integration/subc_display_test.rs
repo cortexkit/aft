@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use cortexkit_role_tool_display::{validate_write, DisplayKind, DisplayLimits, DisplayWrite};
+use cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE;
 use serde_json::{json, Value};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
@@ -22,6 +23,7 @@ use super::subc_detach_test::{
 // The remote-enabled bash digest from the pre-description catalog at df341f683a.
 const OLD_BASH_PIN: &str =
     "tp2:bash:019128a28f9f2724d2c086f93a1c74222b294ad95fee8b255fa799b257397a4f:1";
+const RUNNER_RESTART: &str = "runner_restart";
 
 async fn respond(stream: &mut TcpStream, request: &Frame, value: Value) {
     send_frame(
@@ -182,7 +184,7 @@ async fn fake_display(
     }
 }
 
-async fn run_display_case(switch: Option<&str>, yield_reason: Option<&str>) {
+async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let conn = tempfile::tempdir().unwrap();
@@ -292,8 +294,15 @@ async fn run_display_case(switch: Option<&str>, yield_reason: Option<&str>) {
         .unwrap(),
     )
     .await;
-    if let Some(reason) = yield_reason {
-        assert_yielded_bash_display(&mut stream, &mut writes, project.path(), reason).await;
+    if let Some((reason, exit_immediately)) = yielded {
+        assert_yielded_bash_display(
+            &mut stream,
+            &mut writes,
+            project.path(),
+            reason,
+            exit_immediately,
+        )
+        .await;
         daemon.abort();
         let _ = daemon.await;
         return;
@@ -423,6 +432,7 @@ async fn assert_yielded_bash_display(
     writes: &mut tokio::sync::mpsc::UnboundedReceiver<DisplayWrite>,
     root: &std::path::Path,
     reason: &str,
+    exit_immediately: bool,
 ) {
     const CALL_KEY: &str = "display-yield:original-bash";
     let runner = Principal::Reserved {
@@ -484,7 +494,10 @@ async fn assert_yielded_bash_display(
     .expect("bash did not start");
 
     let reply = yield_bash(stream, reason, CALL_KEY).await;
-    let task = if reason == "runner_restart" {
+    if exit_immediately {
+        std::fs::write(&release, "").unwrap();
+    }
+    let task = if reason == RUNNER_RESTART {
         assert_eq!(reply["held"]["yielded"], true, "{reply}");
         &reply["held"]["detail"]["task_id"]
     } else {
@@ -505,17 +518,19 @@ async fn assert_yielded_bash_display(
     assert_eq!(record.schema_pin, OLD_BASH_PIN);
     assert_eq!(
         record.body["phase"], "background_started",
-        "{}",
+        "{:?}",
         record.body
     );
-    assert_eq!(&record.body["taskId"], task, "{}", record.body);
+    assert_eq!(record.body.get("taskId"), Some(task), "{:?}", record.body);
     assert!(record.body.get("exitCode").is_none());
 
-    std::fs::write(&release, "").unwrap();
+    if !exit_immediately {
+        std::fs::write(&release, "").unwrap();
+    }
     let completion = wait_for_display(writes, CALL_KEY, DisplayKind::Completion).await;
     assert_eq!(
         completion.body["phase"], "background_finished",
-        "{}",
+        "{:?}",
         completion.body
     );
     assert_eq!(&completion.body["taskId"], task);
@@ -572,7 +587,12 @@ async fn wait_for_display(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let write = writes.recv().await.expect("fake display alive");
-            if write.kind == kind && write.call_key == call_key {
+            if write.call_key == call_key && write.kind != DisplayKind::Detail {
+                assert_eq!(
+                    write.kind, kind,
+                    "out of order display write: {:?}",
+                    write.body
+                );
                 return write;
             }
         }
@@ -598,10 +618,15 @@ async fn display_explicit_opt_out_counts_real_runner_calls() {
 
 #[tokio::test]
 async fn display_yielded_bash_records_background_start_and_finish() {
-    run_display_case(None, Some("person_message")).await;
+    run_display_case(None, Some((PERSON_MESSAGE, false))).await;
 }
 
 #[tokio::test]
 async fn display_yielded_bash_records_running_hold_and_finish_on_runner_restart() {
-    run_display_case(None, Some("runner_restart")).await;
+    run_display_case(None, Some((RUNNER_RESTART, false))).await;
+}
+
+#[tokio::test]
+async fn display_yielded_bash_that_exits_immediately_still_publishes_launch_first() {
+    run_display_case(None, Some((PERSON_MESSAGE, true))).await;
 }
