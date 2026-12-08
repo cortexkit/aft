@@ -48,7 +48,10 @@ impl ProgramReplyWindowForTest {
     }
 
     pub(in crate::subc) fn hold_startup_response(response: &Response) {
-        if let Some(task) = response.data["task_id"].as_str().filter(|_| response.success) {
+        if let Some(task) = response.data["task_id"]
+            .as_str()
+            .filter(|_| response.success)
+        {
             let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
             *timing.task_id.lock().unwrap() = Some(task.to_owned());
             timing.committed.notify_one();
