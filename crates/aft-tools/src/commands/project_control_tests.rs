@@ -263,14 +263,18 @@ fn project_control_file_tools_refuse_targets_linked_from_outside_directories() {
             );
             assert!(!root.join("moved.json").exists());
         }
+        let content = format!("{mode}\n");
         let reply = super::write::handle_write(
-            &req("write", json!({"file": "unlinked.txt", "content": "new\n"})),
+            &req(
+                "write",
+                json!({"file": "unlinked.txt", "content": &content}),
+            ),
             &ctx,
         );
         assert!(reply.success, "{mode}: {reply:?}");
         assert_eq!(
             fs::read_to_string(root.join("unlinked.txt")).unwrap(),
-            "new\n"
+            content
         );
     }
 }
