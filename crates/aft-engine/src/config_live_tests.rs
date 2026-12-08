@@ -281,6 +281,114 @@ fn sandbox_profile_explicit_default_publishes_on_live_reload() {
     assert!(!apply_live_config(&explicit, &explicit, &implicit).should_publish(&explicit));
 }
 
+const EXPLICIT_WORKER_STANDARD: &str = r#"{"sandbox":{"profile":{"worker":"standard"}}}"#;
+const WORKER_SANDBOX_KEY: &str = "sandbox.profile.worker";
+
+fn sandbox_profile_context(
+    root: &Path,
+    user: &str,
+    project: &str,
+) -> (AppContext, PathBuf, PathBuf) {
+    let user_path = root.join("user.jsonc");
+    let project_path = project_config_path(root);
+    std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+    let tiers = [
+        ("user", &user_path, user),
+        ("project", &project_path, project),
+    ]
+    .map(|(tier, path, text)| {
+        std::fs::write(path, text).unwrap();
+        ConfigTier {
+            tier: tier.into(),
+            source: path.display().to_string(),
+            doc: text.into(),
+        }
+    });
+    let resolved = crate::config_resolve::resolve_config(&tiers);
+    assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+    let mut config = resolved.config;
+    config.project_root = Some(root.to_path_buf());
+    let sources = ConfigSources::from_configure(Some(user_path.clone()), root, &tiers, &config);
+    let ctx = AppContext::new(Box::new(TreeSitterProvider::new()), config);
+    *ctx.config_live().sources.lock() = Some(sources);
+    (ctx, user_path, project_path)
+}
+
+fn reload_worker_sandbox(ctx: &AppContext, applied_keys: &[&str], held_keys: &[&str]) {
+    let outcome = reload_config_now(ctx);
+    let ReloadOutcome::Reloaded { applied, held, .. } = outcome else {
+        panic!("expected a reload, got {outcome:?}");
+    };
+    assert_eq!(held, held_keys);
+    assert_eq!(applied, applied_keys);
+}
+
+fn assert_worker_sandbox(ctx: &AppContext, explicit: bool, mode: crate::config::SandboxMode) {
+    use crate::config::SandboxMode;
+    use crate::sandbox_spawn::{effective_sandbox_mode, with_worker_jail, AuthenticatedPrincipal};
+
+    assert_eq!(ctx.config().sandbox.profile.worker, SandboxMode::Standard);
+    assert_eq!(ctx.config().sandbox.profile_explicit.worker, explicit);
+    assert_eq!(
+        with_worker_jail(true, || effective_sandbox_mode(
+            ctx,
+            &AuthenticatedPrincipal::FirstParty
+        )),
+        mode
+    );
+}
+
+#[test]
+fn project_cannot_remove_explicit_worker_default_when_sandbox_is_unavailable() {
+    use crate::config::SandboxMode;
+    use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project_path) = sandbox_profile_context(dir.path(), "{}", "{}");
+    with_implicit_profile_availability_for_test(false, || {
+        assert_worker_sandbox(&ctx, false, SandboxMode::Off);
+
+        std::fs::write(&project_path, EXPLICIT_WORKER_STANDARD).unwrap();
+        reload_worker_sandbox(&ctx, &[WORKER_SANDBOX_KEY], &[]);
+        assert_worker_sandbox(&ctx, true, SandboxMode::Standard);
+
+        std::fs::write(&project_path, "{}").unwrap();
+        reload_worker_sandbox(&ctx, &[], &[WORKER_SANDBOX_KEY]);
+        assert_worker_sandbox(&ctx, true, SandboxMode::Standard);
+    });
+}
+
+#[test]
+fn project_can_remove_explicit_worker_default_when_sandbox_is_available() {
+    use crate::config::SandboxMode;
+    use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project_path) =
+        sandbox_profile_context(dir.path(), "{}", EXPLICIT_WORKER_STANDARD);
+    with_implicit_profile_availability_for_test(true, || {
+        assert_worker_sandbox(&ctx, true, SandboxMode::Standard);
+        std::fs::write(&project_path, "{}").unwrap();
+        reload_worker_sandbox(&ctx, &[WORKER_SANDBOX_KEY], &[]);
+        assert_worker_sandbox(&ctx, false, SandboxMode::Standard);
+    });
+}
+
+#[test]
+fn user_can_remove_their_explicit_worker_default_when_sandbox_is_unavailable() {
+    use crate::config::SandboxMode;
+    use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, user_path, _) = sandbox_profile_context(dir.path(), EXPLICIT_WORKER_STANDARD, "{}");
+    with_implicit_profile_availability_for_test(false, || {
+        assert_worker_sandbox(&ctx, true, SandboxMode::Standard);
+        std::fs::write(&user_path, "{}").unwrap();
+        reload_worker_sandbox(&ctx, &[WORKER_SANDBOX_KEY], &[]);
+        assert_worker_sandbox(&ctx, false, SandboxMode::Off);
+    });
+}
+
 #[test]
 fn shell_env_provider_changes_apply_to_the_next_call() {
     let published = Config::default();

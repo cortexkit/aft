@@ -114,6 +114,11 @@ use credential_floor::{
     add_relaxed_cargo_credential_denies, credential_floor_paths, relaxed_credential_paths,
 };
 mod launcher_image;
+mod level_policy;
+#[cfg(any(test, feature = "test-support"))]
+pub use level_policy::with_implicit_profile_availability_for_test;
+pub use level_policy::{effective_profile_mode, effective_sandbox_mode};
+
 #[cfg(unix)]
 mod linux_mount_policy;
 #[cfg(unix)]
@@ -917,29 +922,6 @@ pub fn with_worker_jail<R>(jailed: bool, run: impl FnOnce() -> R) -> R {
 
 pub fn worker_jail_active() -> bool {
     WORKER_JAIL.with(std::cell::Cell::get)
-}
-
-pub fn effective_sandbox_mode(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-) -> SandboxMode {
-    if principal_requires_strict(principal) {
-        return SandboxMode::Strict;
-    }
-    let sandbox = &ctx.config().sandbox;
-    let mode = if worker_jail_active() {
-        sandbox.profile.worker
-    } else {
-        sandbox.profile.head
-    };
-    #[cfg(windows)]
-    if !windows_mxc::explicit(sandbox)
-        && mode != SandboxMode::Off
-        && !windows_mxc::support().available()
-    {
-        return SandboxMode::Off;
-    }
-    mode
 }
 
 pub fn principal_requires_strict(principal: &AuthenticatedPrincipal) -> bool {

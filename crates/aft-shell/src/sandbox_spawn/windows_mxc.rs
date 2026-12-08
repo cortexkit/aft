@@ -95,15 +95,6 @@ pub fn with_test_support<R>(support: Support, run: impl FnOnce() -> R) -> R {
     run()
 }
 
-pub(super) fn explicit(sandbox: &crate::config::SandboxConfig) -> bool {
-    let defaults = crate::config::SandboxRoles::default();
-    if super::worker_jail_active() {
-        sandbox.profile_explicit.worker || sandbox.profile.worker != defaults.worker
-    } else {
-        sandbox.profile_explicit.head || sandbox.profile.head != defaults.head
-    }
-}
-
 pub(super) fn admit(mode: SandboxMode) -> Result<(), SpawnPlan> {
     if mode == SandboxMode::Off {
         Err(SpawnPlan::Unsandboxed)
