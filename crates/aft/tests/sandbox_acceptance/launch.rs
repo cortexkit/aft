@@ -92,7 +92,18 @@ impl Shell {
         transcript
     }
 
-    fn run_task(&self, mode: SandboxMode, script: &str, check_call_socket: bool) -> String {
+    #[cfg(target_os = "linux")]
+    pub(super) fn deny_read(&self, path: PathBuf) {
+        self.ctx
+            .update_config(|config| config.sandbox.read_deny.push(path));
+    }
+
+    pub(super) fn run_task(
+        &self,
+        mode: SandboxMode,
+        script: &str,
+        check_call_socket: bool,
+    ) -> String {
         // A distinct level on the other role makes a wrong selection observable.
         let other = if mode == SandboxMode::Off {
             SandboxMode::Standard
