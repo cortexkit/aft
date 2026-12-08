@@ -534,6 +534,37 @@ fn measured_gc_lap(registry: &BgTaskRegistry, storage: &Path, label: &str) -> (u
 
 #[cfg(unix)]
 #[test]
+#[ignore = "measurement; compare idle GC with actual bundle deletion"]
+fn shell_cpu_persisted_gc_measurement() {
+    for tasks in [16, 128, 512] {
+        for delivered in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let registry = BgTaskRegistry::default();
+            for _ in 0..tasks {
+                fixture(storage.path(), "history", delivered, 2);
+            }
+            let pass = |label| {
+                work_counts::reset();
+                let wall = Instant::now();
+                let cpu = cleanup_phase_timing::cleanup_cpu_ns();
+                let removed = registry.maybe_gc_persisted(storage.path()).unwrap();
+                let cpu = cleanup_phase_timing::cleanup_cpu_ns() - cpu;
+                let work = work_counts::get();
+                eprintln!("SHELL_CPU gc tasks={tasks} delivered={delivered} phase={label} removed={removed} cpu_us/pass={:.2} wall_us/pass={:.2} work={work:?}", cpu as f64 / 1e3, wall.elapsed().as_secs_f64() * 1e6);
+                removed
+            };
+            let removed = pass("cold");
+            assert_eq!(removed > 0, delivered);
+            if !delivered {
+                gc_until_lap(&registry, storage.path(), 1);
+                assert_eq!(pass("warm"), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn watchdog_cost_persisted_gc_session_churn_does_not_reopen_terminal_history() {
     const SESSIONS: usize = 50;
     const FINISHED: usize = 2_000;

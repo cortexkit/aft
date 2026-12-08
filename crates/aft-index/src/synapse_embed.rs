@@ -3109,6 +3109,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measurement; print JSON embedding decode costs across page sizes"]
+    fn shell_cpu_embedding_page_measurement() {
+        use std::{hint::black_box, time::Instant};
+        const DIMS: usize = 768;
+        const CALLS: u32 = 20;
+
+        let vector: Vec<_> = (0..DIMS)
+            .map(|column| (column as f32 * 0.317).sin() / 20.0)
+            .collect();
+        for count in [1, 8, 24] {
+            let items: Vec<_> = (0..count)
+                .map(|index| item(&format!("item:{index}"), "fixture text"))
+                .collect();
+            let vectors: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "content_sha256": item.content_sha256,
+                        "vector": vector,
+                    })
+                })
+                .collect();
+            let page = serde_json::to_vec(&json!({
+                "fingerprint": "fp-a", "table_epoch": 7, "vectors": vectors,
+            }))
+            .unwrap();
+            assert_eq!(
+                parse_embedding_page(&page, &items).unwrap().vectors.len(),
+                count
+            );
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                black_box(parse_embedding_page(&page, &items).unwrap());
+            }
+            eprintln!(
+                "SHELL_CPU embedding_page rows={count} dims={DIMS} bytes={} wall_us/page={:.2}",
+                page.len(),
+                start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
+            );
+        }
+    }
+
+    #[test]
     fn fingerprint_equivalence_class_accepts_aliases() {
         let mut identity = SynapseIdentity {
             fingerprint: "fp-current".to_string(),
