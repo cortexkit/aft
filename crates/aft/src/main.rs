@@ -349,7 +349,7 @@ fn run_entry() -> std::process::ExitCode {
 
 /// Runs the `aft cache <subcommand>` group without starting the application.
 ///
-/// The native parser already consumes `aft cache <subcommand>`, so each
+/// `Invocation::parse` already consumes `aft cache <subcommand>`, so each
 /// subcommand skips the three leading words (binary, `cache`, subcommand).
 /// Bare `aft cache` never reaches here (early exit prints its help first);
 /// it prints the group help again as a backstop.
