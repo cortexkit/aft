@@ -60,7 +60,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub use disk::{DiskUsage, DiskUsageStop, measure_disk_usage};
+pub use disk::{
+    DiskUsage, DiskUsageContinuation, DiskUsageStop, measure_disk_usage, measure_disk_usage_slice,
+};
 pub use inspect_facts::InspectFacts;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
