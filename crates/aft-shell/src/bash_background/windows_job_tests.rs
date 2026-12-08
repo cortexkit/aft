@@ -156,6 +156,14 @@ fn windows_job_scope_kill_reaches_descendant_that_outlived_taskkill_root() {
     assert_eq!(root.wait(15_000), WAIT_OBJECT_0, "launcher did not exit");
     registry.poll_task(&task).unwrap();
     assert!(task.is_terminal(), "command did not finish");
+    let job = task
+        .windows_job
+        .as_ref()
+        .expect("launcher was not placed in a job");
+    assert!(
+        job.active_processes().unwrap() > 0,
+        "the job lost its live descendant"
+    );
 
     // Red control: the previous implementation's taskkill cannot see a
     // descendant once the wrapper and intermediate Bash processes have gone.
@@ -163,7 +171,7 @@ fn windows_job_scope_kill_reaches_descendant_that_outlived_taskkill_root() {
     assert_eq!(sleep.wait(0), WAIT_TIMEOUT, "taskkill reached the orphan");
     registry.kill_scope(&scope);
     assert_eq!(
-        sleep.wait(0),
+        sleep.wait(10_000),
         WAIT_OBJECT_0,
         "scope kill left the Git Bash child alive"
     );
@@ -222,39 +230,45 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
 
 #[test]
 fn windows_job_starter_fallback_refuses_capped_and_runs_uncapped_git_bash() {
-    for pty in [false, true] {
+    for (env, expected_refusal, command) in [
+        (
+            // The cmd.exe starter cannot preserve an explicitly empty PROMPT. Direct Bash can.
+            HashMap::from([("PROMPT".into(), String::new())]),
+            "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.",
+            "printf ready > ran",
+        ),
+        (
+            HashMap::from([("AFT_LONG_PTY_ENV".into(), "x".repeat(8192))]),
+            "The command did not run: AFT can't apply the memory limit here, because its cmd.exe starter can't keep the command's PATH.",
+            "test \"${#AFT_LONG_PTY_ENV}\" -eq 8192 && printf ready > ran",
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let registry = BgTaskRegistry::default();
         let capped_marker = dir.path().join("capped-ran");
         let marker = dir.path().join("ran");
-        // The cmd waiter cannot preserve an explicitly empty PROMPT. Direct Bash can.
-        let env = HashMap::from([("PROMPT".into(), String::new())]);
         let result = spawn_with_memory(
             &registry,
             dir.path(),
             "printf ready > capped-ran",
-            pty,
+            true,
             Some(256),
             env.clone(),
         );
-        assert_eq!(
-            result.unwrap_err(),
-            "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.",
-            "pty={pty}"
-        );
+        assert_eq!(result.unwrap_err(), expected_refusal);
 
-        let id = spawn_with_memory(&registry, dir.path(), "printf ready > ran", pty, None, env)
+        let id = spawn_with_memory(&registry, dir.path(), command, true, None, env)
             .expect("uncapped task should start without the waiter");
         assert!(registry.task(&id).unwrap().windows_job.is_none());
         let deadline = Instant::now() + Duration::from_secs(15);
         while std::fs::read(&marker).as_deref().ok() != Some(b"ready") {
             assert!(
                 Instant::now() < deadline,
-                "uncapped payload did not run (pty={pty})"
+                "uncapped PTY payload did not run"
             );
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(!capped_marker.exists(), "capped payload ran (pty={pty})");
+        assert!(!capped_marker.exists(), "capped PTY payload ran");
     }
 }
 

@@ -811,7 +811,7 @@ fn memory_limit_pty_job_kill_finishes_before_conpty_eof() {
         assert!(
             std::fs::read_to_string(trace_path.with_extension("kill"))
                 .unwrap()
-                .contains("ok=true"),
+                .contains("job_kill_result Ok(())"),
             "Job Object termination was not successful"
         );
         if !keep_marker {

@@ -4,6 +4,67 @@ use super::super::{
 };
 use super::*;
 
+fn resume_suspended_child(pid: u32) -> Result<(), String> {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    // Command returns the process handle, not the primary thread handle.
+    // Before the new process has run any code it still has only that thread.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "snapshot suspended Windows thread: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+                    0,
+                    entry.th32ThreadID,
+                );
+                if thread.is_null() {
+                    return Err(format!(
+                        "open suspended Windows thread: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                let thread = OwnedHandle::from_raw_handle(thread);
+                if GetProcessIdOfThread(thread.as_raw_handle()) != pid {
+                    return Err("suspended Windows thread no longer belongs to the task".into());
+                }
+                return match ResumeThread(thread.as_raw_handle()) {
+                    1 => Ok(()),
+                    u32::MAX => Err(format!(
+                        "resume suspended Windows thread: {}",
+                        io::Error::last_os_error()
+                    )),
+                    count => Err(format!("unexpected Windows thread suspend count: {count}")),
+                };
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    Err("suspended Windows task thread not found".into())
+}
+
 impl BgTaskRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -161,7 +222,7 @@ impl BgTaskRegistry {
             &env,
             &mut io_handles,
             false,
-            &mut windows_job,
+            windows_job.is_some(),
             None,
         ) {
             Ok(child) => child,
@@ -182,8 +243,7 @@ impl BgTaskRegistry {
 
         let child_pid = child.id();
         child.declare_agent();
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
+        if windows_job.is_some() {
             if let Err(error) = Job::attach_pending(&mut windows_job, &task_id, child_pid)
                 .and_then(|()| {
                     self.persist_windows_launch(
@@ -194,11 +254,7 @@ impl BgTaskRegistry {
                         memory_limit_mib,
                     )
                 })
-                .and_then(|()| {
-                    stdin
-                        .write_all(b"aft-memory-ready\n")
-                        .map_err(|error| error.to_string())
-                })
+                .and_then(|()| resume_suspended_child(child_pid))
             {
                 log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
                 if let Some(job) = &windows_job {

@@ -20,7 +20,7 @@ pub(super) fn spawn_detached_child(
     io_handles: &mut TaskIoHandles,
     capture_pipeline_status: bool,
     #[cfg(unix)] memory_gated: bool,
-    #[cfg(windows)] job: &mut Option<Arc<super::super::memory_limit::windows::Job>>,
+    #[cfg(windows)] suspend: bool,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
 ) -> Result<Child, String> {
@@ -139,9 +139,11 @@ pub(super) fn spawn_detached_child(
         const FLAG_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const FLAG_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         const FLAG_CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let with_breakaway =
-            FLAG_CREATE_NO_WINDOW | FLAG_CREATE_NEW_PROCESS_GROUP | FLAG_CREATE_BREAKAWAY_FROM_JOB;
-        let without_breakaway = FLAG_CREATE_NO_WINDOW | FLAG_CREATE_NEW_PROCESS_GROUP;
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+        let without_breakaway = FLAG_CREATE_NO_WINDOW
+            | FLAG_CREATE_NEW_PROCESS_GROUP
+            | if suspend { CREATE_SUSPENDED } else { 0 };
+        let with_breakaway = without_breakaway | FLAG_CREATE_BREAKAWAY_FROM_JOB;
         use crate::windows_shell::{CandidateFailure, PipedAttemptError};
         let attempt =
             crate::windows_shell::spawn_piped_candidates(&candidates, |shell, breakaway| {
@@ -158,30 +160,14 @@ pub(super) fn spawn_detached_child(
                 let stderr = io_handles.clone_file(TaskArtifact::Stderr).map_err(|e| {
                     PipedAttemptError::Setup(format!("failed to clone stderr capture handle: {e}"))
                 })?;
-                let (mut cmd, waiter_environment) = detached_shell_command_for(
-                    shell.clone(),
-                    command,
-                    &paths.exit,
-                    paths,
-                    flags,
-                    job,
-                    workdir,
-                    env,
-                )
-                .map_err(PipedAttemptError::Setup)?;
+                let mut cmd = detached_shell_command_for(shell.clone(), command, paths, flags)
+                    .map_err(PipedAttemptError::Setup)?;
                 cmd.current_dir(workdir)
-                    .stdin(if job.is_some() {
-                        Stdio::piped()
-                    } else {
-                        Stdio::null()
-                    })
+                    .stdin(Stdio::null())
                     .stdout(Stdio::from(stdout))
                     .stderr(Stdio::from(stderr));
                 crate::agent_child_env::apply_to_command(&mut cmd, env);
                 crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut cmd, env);
-                if let Some((key, value)) = waiter_environment {
-                    cmd.env(key, value);
-                }
                 if let Some((key, value)) = shell.wrapper_environment(command) {
                     cmd.env(key, value);
                 }
@@ -241,17 +227,12 @@ pub(super) fn spawn_detached_child(
 fn detached_shell_command_for(
     shell: crate::windows_shell::WindowsShell,
     command: &str,
-    exit_path: &Path,
     paths: &TaskPaths,
     creation_flags: u32,
-    job: &mut Option<Arc<super::super::memory_limit::windows::Job>>,
-    workdir: &Path,
-    environment: &HashMap<String, String>,
-) -> Result<(Command, Option<(String, String)>), String> {
-    use super::super::windows_waiter;
+) -> Result<Command, String> {
     use crate::windows_shell::WindowsShell;
-    // User command text stays in a private file. Only generated loader text
-    // and paths are transported to the shell and its exit-status waiter.
+    // The command line carries only the private wrapper path and generated
+    // loader arguments, not the user command text.
     let wrapper_ext = match shell {
         WindowsShell::Pwsh | WindowsShell::Powershell => "ps1",
         WindowsShell::Cmd => "bat",
@@ -266,13 +247,12 @@ fn detached_shell_command_for(
             .unwrap_or("wrapper"),
         wrapper_ext
     ));
-    let wrapper_body = if job.is_some() && matches!(shell, WindowsShell::Cmd) {
-        shell.memory_gated_wrapper_bytes(command, exit_path)
+    let write = if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
+        shell.write_direct_wrapper(command, &paths.exit, &wrapper_path, false)
     } else {
-        shell.wrapper_script_bytes(command, exit_path)
+        shell.write_wrapper(command, &paths.exit, &wrapper_path)
     };
-    crate::private_storage::write(&wrapper_path, wrapper_body)
-        .map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
+    write.map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
 
     let mut cmd = Command::new(shell.binary().as_ref());
     match shell {
@@ -296,55 +276,11 @@ fn detached_shell_command_for(
         }
     }
 
-    let mut waiter_environment = None;
-    if matches!(shell, WindowsShell::Posix(_)) {
-        if let Some(waiter) = windows_waiter::posix_for_job(
-            cmd.get_program(),
-            &wrapper_path,
-            paths,
-            workdir,
-            environment,
-            false,
-            job,
-        )? {
-            cmd = Command::new(waiter.program);
-            cmd.args(waiter.args);
-            waiter_environment = Some(waiter.environment);
-        }
-    } else if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
-        let args = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
-        if let Some(waiter) = windows_waiter::wrap(
-            cmd.get_program(),
-            &args,
-            paths,
-            workdir,
-            environment,
-            false,
-            job.is_some(),
-        )
-        .map_err(|error| format!("failed to prepare PowerShell waiter: {error}"))?
-        {
-            cmd = Command::new(waiter.program);
-            cmd.args(waiter.args);
-            waiter_environment = Some(waiter.environment);
-        } else {
-            super::super::memory_limit::windows::without_job(
-                job,
-                &paths.task_id,
-                windows_waiter::POWERSHELL_STARTER_UNAVAILABLE,
-                windows_waiter::POWERSHELL_STARTER_REFUSAL,
-            )?;
-            shell
-                .write_direct_wrapper(command, exit_path, &wrapper_path, false)
-                .map_err(|error| format!("failed to write direct PowerShell wrapper: {error}"))?;
-        }
-    }
-
     // Win32 process creation flags. Caller selects whether to include
     // CREATE_BREAKAWAY_FROM_JOB — see `detached_shell_command_for` callers
     // for the breakaway-fallback strategy.
     cmd.creation_flags(creation_flags);
-    Ok((cmd, waiter_environment))
+    Ok(cmd)
 }
 
 #[cfg(windows)]
@@ -392,7 +328,7 @@ impl BgTaskRegistry {
             .filter(|&mib| assigned && mib != 0)
             .map(super::super::memory_limit::Monitor::windows_policy);
         // A restart needs the job and child identity even if AFT exits just
-        // after sending the gate token.
+        // after releasing the command.
         self.persist_task(paths, metadata)
             .map_err(|error| error.to_string())
     }

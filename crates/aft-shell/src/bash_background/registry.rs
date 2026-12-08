@@ -7,13 +7,13 @@ use crate::bash_background::{runner_notice_scheduler, TaskIdentityAuth};
 #[cfg(unix)]
 use crate::posix_spawn::Child;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::OsString;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{fs, io::Write};
 
 #[cfg(unix)]
 use std::sync::OnceLock;

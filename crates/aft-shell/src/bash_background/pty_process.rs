@@ -276,9 +276,34 @@ pub(super) fn spawn_pty_for_command(
                 .map(OsString::from)
                 .collect();
             let powershell = matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell);
-            let waiter = if matches!(shell, WindowsShell::Posix(_)) {
+            let posix = matches!(shell, WindowsShell::Posix(_));
+            let program = shell.binary();
+            let overlong_environment = if powershell || (posix && job.is_some()) {
+                let (payload, _) = crate::sandbox_spawn::pty_command_for_plan(
+                    spawn_plan,
+                    std::ffi::OsStr::new(program.as_ref()),
+                    &args,
+                    &paths.json,
+                    workdir,
+                    env,
+                )
+                .map_err(PtyAttemptError::Spawn)?;
+                windows_waiter::exceeds_environment_limit(&payload)
+            } else {
+                false
+            };
+            let waiter = if overlong_environment {
+                without_job(
+                    job,
+                    task_id,
+                    "cmd.exe's starter cannot keep an oversized child environment variable",
+                    windows_waiter::STARTER_PATH_REFUSAL,
+                )
+                .map_err(PtyAttemptError::Refused)?;
+                None
+            } else if posix {
                 windows_waiter::posix_for_job(
-                    std::ffi::OsStr::new(shell.binary().as_ref()),
+                    std::ffi::OsStr::new(program.as_ref()),
                     &wrapper_path,
                     paths,
                     workdir,
@@ -289,7 +314,7 @@ pub(super) fn spawn_pty_for_command(
                 .map_err(PtyAttemptError::Refused)?
             } else if powershell {
                 windows_waiter::wrap(
-                    std::ffi::OsStr::new(shell.binary().as_ref()),
+                    std::ffi::OsStr::new(program.as_ref()),
                     &args,
                     paths,
                     workdir,
@@ -395,6 +420,8 @@ fn windows_wrapper_path(
 use crate::windows_shell::PtyAttemptError as PtySpawnError;
 #[cfg(unix)]
 type PtySpawnError = String;
+#[cfg(windows)]
+const CMD_PTY_READY_TOKEN: &str = "aft-memory-ready";
 
 #[allow(clippy::too_many_arguments)]
 fn try_spawn_pty(
@@ -627,7 +654,7 @@ fn try_spawn_pty(
             Vec::new()
         } else if memory_cmd_waiter {
             // cmd's console SET /P gate needs an Enter key, not a literal LF.
-            b"aft-memory-ready\r".to_vec()
+            format!("{CMD_PTY_READY_TOKEN}\r").into_bytes()
         } else {
             b"aft-memory-ready\n".to_vec()
         };
@@ -678,8 +705,9 @@ fn try_spawn_pty(
     // The terminal echoes the gate's release token; the reader drops it.
     #[cfg(unix)]
     let release_echo_token = launch_token.map(str::to_owned);
-    #[cfg(not(unix))]
-    let release_echo_token = None;
+    #[cfg(windows)]
+    let release_echo_token =
+        (launch_gated && memory_cmd_waiter).then(|| CMD_PTY_READY_TOKEN.into());
     spawn_reader(
         reader,
         spill,
@@ -894,15 +922,16 @@ pub(crate) fn spawn_reader(
     reader_eof: Arc<AtomicBool>,
     coordinator: Arc<CompletionCoordinator>,
     input: Option<Arc<super::pty_input::PtyInput>>,
-    // The token a gated Unix launch writes to release its start gate. The
-    // terminal echoes it near the start of the output, where it is removed.
+    // The token written to release the gate on the terminal. The capture
+    // omits its echo and, for the Windows cmd gate, its console startup.
     release_echo_token: Option<String>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let mut release_echo =
         release_echo_token.map(|token| super::pty_launch_gate::ReleaseEchoFilter::new(&token));
-    #[cfg(not(unix))]
-    let _ = release_echo_token;
+    #[cfg(windows)]
+    let mut release_echo =
+        release_echo_token.map(|token| super::windows_pty_startup::StartupFilter::new(&token));
     super::worker_thread::spawn(super::worker_thread::Worker::PtyReader, move || {
         let result = (|| -> io::Result<()> {
             let mut buf = [0_u8; 8192];
@@ -917,7 +946,6 @@ pub(crate) fn spawn_reader(
                     Ok(0) => {
                         // Bytes held back as a possible release echo are
                         // output after all.
-                        #[cfg(unix)]
                         if let Some(held) = release_echo.as_mut().map(|echo| echo.finish()) {
                             if capture_error.is_none() && !held.is_empty() {
                                 if let Err(error) =
@@ -930,13 +958,10 @@ pub(crate) fn spawn_reader(
                         break;
                     }
                     Ok(n) => {
-                        #[cfg(unix)]
                         let captured = match release_echo.as_mut() {
                             Some(echo) => echo.filter(&buf[..n]),
                             None => std::borrow::Cow::Borrowed(&buf[..n]),
                         };
-                        #[cfg(not(unix))]
-                        let captured = &buf[..n];
                         #[cfg(test)]
                         if capture_error.is_none()
                             && pty_fault_injected_for_test(

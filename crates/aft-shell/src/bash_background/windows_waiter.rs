@@ -14,6 +14,18 @@ pub(super) const POWERSHELL_STARTER_REFUSAL: &str = "The command did not run: AF
 #[cfg(windows)]
 pub(super) const POWERSHELL_STARTER_UNAVAILABLE: &str =
     "PowerShell's cmd.exe starter cannot carry the invocation";
+#[cfg(windows)]
+pub(super) const STARTER_PATH_REFUSAL: &str = "The command did not run: AFT can't apply the memory limit here, because its cmd.exe starter can't keep the command's PATH.";
+
+const CMD_MAX_STRING: usize = 8_191;
+
+#[cfg(windows)]
+pub(super) fn exceeds_environment_limit(command: &portable_pty::CommandBuilder) -> bool {
+    // cmd drops oversized inherited environment entries, including PATH.
+    command.iter_full_env_as_str().any(|(key, value)| {
+        key.encode_utf16().count() + 1 + value.encode_utf16().count() > CMD_MAX_STRING
+    })
+}
 
 pub(crate) struct Launch {
     pub program: OsString,
@@ -284,7 +296,11 @@ fn wrap_invocation(
     let line = parts.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
     // A required POSIX gate must refuse before cmd can truncate its command line.
     // Leave the PowerShell waiter's existing transport and fallback unchanged.
-    let limit = if options.record_exit { 32_760 } else { 8_191 };
+    let limit = if options.record_exit {
+        32_760
+    } else {
+        CMD_MAX_STRING
+    };
     if line.encode_utf16().count() + key.len() >= limit {
         return Ok(None);
     }
