@@ -29,7 +29,43 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and verify the native backend
-        run: ./scripts/windows-mxc-backend.ps1
+        id: verify
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "started_at=$([datetime]::UtcNow.ToString('o'))" -Encoding utf8
+          ./scripts/windows-mxc-backend.ps1
         env:
           RUSTFLAGS: '-A deprecated'
           MXC_TELEMETRY_COMPONENT_PATH: ''
+      - name: Report Windows MXC crash events
+        if: ${{ failure() && steps.verify.outcome == 'failure' && steps.verify.outputs.started_at != '' }}
+        continue-on-error: true
+        env:
+          MXC_STARTED_AT: ${{ steps.verify.outputs.started_at }}
+        run: |
+          # Windows can write a crash event shortly after the test runner sees the exit.
+          Start-Sleep -Seconds 3
+          $since = [datetimeoffset]::Parse($env:MXC_STARTED_AT).LocalDateTime
+          $filter = @{LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $since}
+          try {
+              $events = Get-WinEvent -FilterHashtable $filter -ErrorAction Stop
+          } catch {
+              Write-Host "MXC crash event query: $($_.FullyQualifiedErrorId)"
+              return
+          }
+          $found = $false
+          foreach ($event in $events) {
+              $fields = @{}
+              foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) {
+                  $fields[$field.Name] = $field.'#text'
+              }
+              if ($fields.AppName -notin @('bash.exe', 'aft.exe', 'aft-mxc-launch.exe')) {
+                  continue
+              }
+              $found = $true
+              # Do not log full event text or paths, which can include user data.
+              $module = [IO.Path]::GetFileName($fields.ModuleName)
+              Write-Host "MXC crash event: process=$($fields.AppName) module=$module offset=$($fields.FaultingOffset) exception=$($fields.ExceptionCode)"
+          }
+          if (-not $found) {
+              Write-Host 'No Windows Application Error events for Git Bash or the MXC launcher.'
+          }
