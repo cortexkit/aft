@@ -1047,6 +1047,7 @@ const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DISK_MAX_SAMPLE_AGE: Duration = Duration::from_secs(10 * 60);
 const DISK_ENTRY_CAP: usize = 4096;
 const DISK_WALK_BUDGET: Duration = Duration::from_millis(50);
+const DISK_PARTIAL_WARN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 fn complete_disk_bytes(usage: aft_store::family::DiskUsage) -> Option<u64> {
     usage.stop.is_none().then_some(usage.bytes)
@@ -1055,6 +1056,7 @@ fn complete_disk_bytes(usage: aft_store::family::DiskUsage) -> Option<u64> {
 #[derive(Debug, Default)]
 struct DiskSample {
     last_walk: Option<DiskWalk>,
+    continuation: aft_store::family::DiskUsageContinuation,
     completed: Option<Instant>,
     started: Option<Instant>,
     running: bool,
@@ -1066,6 +1068,39 @@ struct DiskSample {
 struct DiskWalk {
     usage: aft_store::family::DiskUsage,
     reuse_until: Instant,
+}
+
+#[derive(Default)]
+struct DiskPartialWarnings {
+    last: Option<Instant>,
+    pending: u64,
+}
+
+impl DiskPartialWarnings {
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.pending = self.pending.saturating_add(1);
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < DISK_PARTIAL_WARN_INTERVAL)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+fn disk_partial_warning_count(family: aft_store::ids::FamilyId) -> Option<u64> {
+    // Keep the rate limit when a family closes and reopens within the process.
+    static WARNINGS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<aft_store::ids::FamilyId, DiskPartialWarnings>>,
+    > = std::sync::LazyLock::new(Default::default);
+    WARNINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(family)
+        .or_default()
+        .record(Instant::now())
 }
 
 /// Physical bytes are a timestamped measurement, not a generation invariant:
@@ -1166,6 +1201,7 @@ impl DiskMeasurement {
                 .last_walk
                 .filter(|walk| now < walk.reuse_until)
                 .map(|walk| walk.usage);
+            let mut continuation = std::mem::take(&mut sample.continuation);
             if std::thread::Builder::new()
                 .name("aft-status-disk".into())
                 .spawn(move || {
@@ -1177,12 +1213,13 @@ impl DiskMeasurement {
                             held = changed.wait(held).unwrap();
                         }
                     }
-                    let usage = own.measure(&dir, previous);
+                    let usage = own.measure(&dir, previous, &mut continuation);
                     {
                         let mut sample = own
                             .sample
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sample.continuation = continuation;
                         if let Some(usage) = usage {
                             sample.last_walk = Some(DiskWalk {
                                 usage,
@@ -1230,22 +1267,27 @@ impl DiskMeasurement {
         &self,
         dir: &Path,
         previous: Option<aft_store::family::DiskUsage>,
+        continuation: &mut aft_store::family::DiskUsageContinuation,
     ) -> Option<aft_store::family::DiskUsage> {
         let budget = DISK_WALK_BUDGET;
         #[cfg(any(test, feature = "test-support"))]
         let budget = self.walk_budget_for_test.get().copied().unwrap_or(budget);
-        let usage = aft_store::family::measure_disk_usage(
+        let usage = aft_store::family::measure_disk_usage_slice(
             dir,
             self.family,
             previous,
             DISK_ENTRY_CAP,
             Instant::now() + budget,
+            continuation,
         )?;
         #[cfg(any(test, feature = "test-support"))]
         STATUS_DISK_WALKS.with(|count| count.set(count.get() + 1));
-        if let Some(reason) = usage.stop {
+        if let Some((reason, partial_samples)) = usage
+            .stop
+            .and_then(|reason| disk_partial_warning_count(self.family).map(|count| (reason, count)))
+        {
             log::warn!(
-                "index store disk sample partial: family={} path={} bytes={} examined={} reason={reason:?}",
+                "index store disk sample partial: family={} path={} bytes={} examined={} reason={reason:?} partial_samples={partial_samples}",
                 self.family,
                 dir.display(),
                 usage.bytes,
@@ -1683,7 +1725,7 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
             let bytes = report
                 .disk_measurement
                 .as_ref()
-                .and_then(|measurement| measurement.measure(dir, None))
+                .and_then(|measurement| measurement.measure(dir, None, &mut Default::default()))
                 .and_then(complete_disk_bytes);
             disk.insert("data_store_bytes".into(), json!(bytes));
         }
@@ -2511,6 +2553,52 @@ mod status_disk_tests {
 
     pub(super) fn family_id() -> FamilyId {
         FamilyId::from_digest(Digest128::of(b"status test family"))
+    }
+
+    #[test]
+    fn status_disk_partial_warning_counts_samples_between_hourly_lines() {
+        let mut warnings = DiskPartialWarnings::default();
+        let now = Instant::now();
+        assert_eq!(warnings.record(now), Some(1));
+        assert_eq!(warnings.record(now + Duration::from_secs(60)), None);
+        assert_eq!(
+            warnings.record(now + DISK_PARTIAL_WARN_INTERVAL - Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(warnings.record(now + DISK_PARTIAL_WARN_INTERVAL), Some(3));
+        assert_eq!(
+            warnings.record(now + 2 * DISK_PARTIAL_WARN_INTERVAL),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn status_disk_measurement_resumes_a_partial_walk_on_the_next_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        for n in 0..=DISK_ENTRY_CAP {
+            std::fs::write(tmp.join(n.to_string()), b"x").unwrap();
+        }
+        let measurement = DiskMeasurement::for_family(dir.path(), family_id());
+        measurement.set_walk_budget_for_test(Duration::from_secs(60));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener: super::super::runtime::StatusListener = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        measurement.on_change(&listener);
+
+        assert_eq!(measurement.observe(dir.path()), (None, true));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(measurement.observe(dir.path()), (None, true));
+
+        measurement.expire_for_test();
+        assert_eq!(measurement.observe(dir.path()), (None, true));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            measurement.observe(dir.path()),
+            (Some(DISK_ENTRY_CAP as u64 + 1), false)
+        );
     }
 
     #[test]
