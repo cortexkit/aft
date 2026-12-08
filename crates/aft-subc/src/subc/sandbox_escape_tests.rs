@@ -457,7 +457,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
         card = wait_for_request(&f.fake) => card,
         done = completed.recv() => panic!(
             "the approved retry ended before filing an escape card: {:?}",
-            done.as_ref().map(|done| done.response_for_test().clone())
+            done.as_ref().map(|done| done.response_for_test())
         ),
     };
     assert_eq!(card["sandbox_escape"]["command"], command);
