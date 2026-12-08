@@ -1621,7 +1621,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
 
     def test_watcher_has_extra_time_only_on_arm64(self) -> None:
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+                         "${{ inputs.windows_arm64_only && 30 || 25 }}")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())

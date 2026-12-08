@@ -2204,7 +2204,9 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 20 }}
+    # On x64 the gate itself takes about 18 minutes, and a main run then saves
+    # the Rust cache in a post step, which ran past a 20-minute limit.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 25 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
