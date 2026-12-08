@@ -168,6 +168,8 @@ pub mod zoom;
 #[cfg(test)]
 mod opened_floor_read_tests;
 #[cfg(test)]
+mod project_control_tests;
+#[cfg(test)]
 mod search_permission_tests;
 #[cfg(test)]
 mod storage_floor_tests;
