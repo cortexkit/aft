@@ -52,10 +52,12 @@ fn launch_with_probe(
         seal_failure_fd(fd).map_err(SandboxLaunchError::unavailable)?;
     }
     if let Some(reason) = probe().map_err(SandboxLaunchError::unavailable)? {
-        let mounts = profile.linux_mounts.as_ref().expect("local mount policy");
-        for_blocked_mount_layer(&profile, mounts, reason);
-        let (profile, listing_dirs) = fallback_profile(profile)?;
-        super::apply_linux_sandbox(&profile, &listing_dirs)?;
+        let (profile, listing_dirs) = fallback_profile(profile, reason)?;
+        super::apply_linux_sandbox(
+            &profile,
+            &listing_dirs,
+            fallback_exact_write_denies(&profile),
+        )?;
         return exec_target(&args.command);
     }
     exec_bwrap(args, profile)
@@ -105,6 +107,7 @@ fn probe_at(path: &Path) -> Result<Option<Fallback>, String> {
 
 fn fallback_profile(
     mut profile: SandboxProfile,
+    reason: Fallback,
 ) -> Result<(SandboxProfile, Vec<PathBuf>), SandboxLaunchError> {
     let mut mounts = profile.linux_mounts.take();
     if let Some(mounts) = &mut mounts {
@@ -122,8 +125,19 @@ fn fallback_profile(
     let profile = profile
         .canonicalize_for_launch()
         .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    if let Some(mounts) = &mounts {
+        for_blocked_mount_layer(&profile, mounts, reason);
+    }
     let listing_dirs = hook_listing_roots(&profile, mounts.as_ref());
     Ok((profile, listing_dirs))
+}
+
+fn fallback_exact_write_denies(profile: &SandboxProfile) -> &[PathBuf] {
+    if profile.mode == SandboxMode::Strict {
+        &profile.write_deny_nested
+    } else {
+        &[]
+    }
 }
 
 fn hook_listing_roots(profile: &SandboxProfile, mounts: Option<&LinuxMountPolicy>) -> Vec<PathBuf> {
@@ -168,7 +182,17 @@ fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, 
     for path in policy.credential_masks.iter().chain(&policy.read_masks) {
         unenforced.push(format!("mask:{}", path.display()));
     }
+    let exact_write_denies = fallback_exact_write_denies(profile);
+    let write_roots = profile.write_allow_roots();
     for path in policy.read_only.iter().chain(&policy.deferred_read_only) {
+        // Omitting an exact write rule protects the file only if no directory
+        // grant still allows writes to it.
+        if exact_write_denies.contains(path)
+            && profile.writable_files.contains(path)
+            && !write_roots.iter().any(|root| path.starts_with(root))
+        {
+            continue;
+        }
         unenforced.push(format!("read_only_bind:{}", path.display()));
     }
     for path in &profile.data_policy.deny {
@@ -396,7 +420,7 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
     let inner: InnerProfile =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
-    let applied = landlock_backend::apply(profile, &inner.listing_dirs).map_err(|error| {
+    let applied = landlock_backend::apply(profile, &inner.listing_dirs, &[]).map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
     })?;
     verify_worker_gh_fence(profile)?;

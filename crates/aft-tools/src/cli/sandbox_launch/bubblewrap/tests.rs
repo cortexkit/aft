@@ -119,8 +119,13 @@ fn bwrap_core_strict_fallback_restores_checkout_relative_kube_mandatory_deny() {
     let inner = prepare_inner(profile.clone(), &snapshot);
     assert_eq!(snapshot.mounts[&kube], Mount::EmptyFile);
     assert!(inner.profile.write_deny.is_empty());
-    let (fallback, listing_dirs) = fallback_profile(profile).unwrap();
-    let error = landlock_backend::apply(&fallback, &listing_dirs).unwrap_err();
+    let (fallback, listing_dirs) = fallback_profile(profile, Fallback::Missing).unwrap();
+    let error = landlock_backend::apply(
+        &fallback,
+        &listing_dirs,
+        fallback_exact_write_denies(&fallback),
+    )
+    .unwrap_err();
     assert!(
         error.contains("overlaps mandatory deny") && error.contains("kube/dev"),
         "{error}"

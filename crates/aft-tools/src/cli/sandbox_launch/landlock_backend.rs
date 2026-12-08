@@ -29,8 +29,9 @@ pub(super) struct AppliedLandlock {
 pub(super) fn apply(
     profile: &SandboxProfile,
     listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
 ) -> Result<AppliedLandlock, String> {
-    apply_with_write_policy(profile, None, listing_dirs)
+    apply_with_write_policy(profile, None, listing_dirs, exact_write_denies)
 }
 
 pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
@@ -42,13 +43,14 @@ pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, 
     }
     let mut restricted = profile.clone();
     restricted.writable_roots.clear();
-    apply_with_write_policy(&restricted, Some(folder), &[])
+    apply_with_write_policy(&restricted, Some(folder), &[], &[])
 }
 
 fn apply_with_write_policy(
     profile: &SandboxProfile,
     remote_folder: Option<&Path>,
     listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
 ) -> Result<AppliedLandlock, String> {
     // The Linux launcher currently uses Standard's Landlock policy for Credentials.
     if matches!(
@@ -130,6 +132,13 @@ fn apply_with_write_policy(
         .map(|folder| remote_writes::prepare(profile, folder))
         .transpose()?
         .unwrap_or_default();
+    // Landlock can omit individual file rules without changing directory grants.
+    // A file must also exist because each rule is tied to an opened path.
+    let writable_files = profile
+        .writable_files
+        .iter()
+        .filter(|file| !exact_write_denies.contains(file) && file.is_file())
+        .map(PathBuf::as_path);
     // Git and other standard tools open /dev/null read-write; granting only
     // file rights on this sink does not make any persistent path writable.
     apply_paths(
@@ -140,15 +149,7 @@ fn apply_with_write_policy(
         profile
             .write_allow_roots()
             .into_iter()
-            // Landlock grants rights on an opened file, so a writable file
-            // that does not exist yet stays unwritable here.
-            .chain(
-                profile
-                    .writable_files
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .filter(|file| file.is_file()),
-            )
+            .chain(writable_files)
             .chain([Path::new("/dev/null")]),
         SpecialReadGrants {
             session_files: &session_reads,
