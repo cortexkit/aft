@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub(in crate::subc) const CAPABILITY: &str = "shells/v1";
 pub(super) const PAGE_SIZE: usize = 50;
-pub(super) const RETENTION_MS: u64 = 30 * 60 * 1000;
+pub(super) const RETENTION_MS: u64 = 60 * 60 * 1000;
 pub(super) const DEFAULT_CHUNK_BYTES: usize = 16 * 1024;
 pub(super) const MAX_CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const BACKFILL_BYTES: u64 = 64 * 1024;
