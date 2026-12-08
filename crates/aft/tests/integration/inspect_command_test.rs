@@ -414,13 +414,8 @@ fn inspect_command_tier1_reuses_file_memo_for_unchanged_files() {
     write_file(&root, "src/lib.ts", "export function lib() { return 2; }\n");
     let ctx = configured_context(&root);
 
-    let first = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-tier1-cold",
-            "command": "inspect",
-        }),
-    );
+    let cold = json!({"id": "inspect-tier1-cold", "command": "inspect"});
+    let first = crate::helpers::inspect_until_metrics_complete(|| inspect(&ctx, cold.clone()));
     assert_eq!(first["success"], true, "inspect failed: {first:#}");
 
     aft::inspect::scanners::metrics::reset_file_read_count_for_debug(&root);
