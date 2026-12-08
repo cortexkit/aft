@@ -676,13 +676,16 @@ fn run_scenario(trace: bool, verify_counts: bool, macos_full_sync: bool) -> Stri
         json!({ "id": "census-grep", "session_id": SESSION, "command": "grep", "pattern": "function_1", "path": project }),
     );
     std::thread::sleep(Duration::from_secs(4));
-    census.wait_for_wal_flushes(
-        &[
-            ("storage: aft.db-wal", "/aft.db-wal"),
-            ("storage: inspect", ".sqlite-wal"),
-        ],
-        Duration::from_secs(60),
-    );
+    // Only a traced run can see the flushes it would wait for.
+    if trace {
+        census.wait_for_wal_flushes(
+            &[
+                ("storage: aft.db-wal", "/aft.db-wal"),
+                ("storage: inspect", ".sqlite-wal"),
+            ],
+            Duration::from_secs(60),
+        );
+    }
     census.record("configure + startup (index build and cache write)", elapsed);
 
     // Idle window: background activity the per-operation slices also contain.
