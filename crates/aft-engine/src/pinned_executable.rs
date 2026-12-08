@@ -48,8 +48,11 @@ mod tests {
         use crate::bash_background::{
             persistence, registry::BgTaskRegistry, BashShell, HardKill, TaskSlot,
         };
+        use crate::protocol::PushFrame;
         use crate::sandbox_spawn::SpawnPlan;
+        use aft_base::progress_sender::ProgressSender;
         use std::collections::HashMap;
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         const CHILD: &str = "AFT_TEST_PIN_TASK_CHILD";
@@ -87,7 +90,13 @@ mod tests {
         let pin = PINNED.get().unwrap();
         std::fs::create_dir(pin.directory.join("shims")).unwrap();
         std::os::unix::fs::symlink(&pin.executable, pin.directory.join("shims/gh")).unwrap();
-        let registry = BgTaskRegistry::default();
+        let (completed_tx, completed_rx) = crossbeam_channel::unbounded();
+        let on_progress: ProgressSender = Arc::new(Box::new(move |frame| {
+            if let PushFrame::BashCompleted(frame) = frame {
+                let _ = completed_tx.send(frame);
+            }
+        }));
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(on_progress))));
         struct Shutdown<'a>(&'a BgTaskRegistry);
         impl Drop for Shutdown<'_> {
             fn drop(&mut self) {
@@ -96,6 +105,7 @@ mod tests {
         }
         let _shutdown = Shutdown(&registry);
         let mut tasks = Vec::new();
+        let mut pty_listing_failure = None;
         for mode in ["background", "promoted", "pty", "host"] {
             let environment = HashMap::from([
                 (
@@ -194,7 +204,7 @@ mod tests {
                     None,
                     storage.clone(),
                     8,
-                    false,
+                    true,
                     false,
                     Some(storage.clone()),
                     24,
@@ -217,7 +227,7 @@ mod tests {
                     } else {
                         TaskSlot::Background { max: 8 }
                     },
-                    false,
+                    mode != "promoted",
                     false,
                     Some(storage.clone()),
                 )
@@ -228,6 +238,13 @@ mod tests {
             }
             let session = persistence::session_tasks_dir(&storage, "pin-lifetime");
             let task = persistence::resolve_task_layout(&session, &task_id).unwrap();
+            if mode == "pty" {
+                // Force the PTY to need the cleanup sweep rather than relying
+                // on a process-group listing to succeed at terminal publication.
+                let pgid = persistence::read_task_at(&task).unwrap().pgid.unwrap();
+                pty_listing_failure =
+                    Some(aft_base::process::group_listing_test::scoped_listing_failure(pgid));
+            }
             tasks.push((mode, task_id, task.paths.io_dir));
         }
         let wait_for_file = |name: &str| {
@@ -245,8 +262,27 @@ mod tests {
         pin.cleanup_at_exit();
         assert!(!pin.directory.exists());
         std::fs::write(storage.join("release"), b"go").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut exit_codes = HashMap::new();
+        for _ in &tasks {
+            let frame = completed_rx
+                .recv_deadline(deadline)
+                .expect("background tasks did not publish completion");
+            exit_codes.insert(frame.task_id, frame.exit_code);
+        }
+        for (mode, _, task_io) in &tasks {
+            if *mode == "pty" {
+                assert!(task_io.join(TASK_IMAGE_DIR).is_dir());
+            }
+        }
+        drop(pty_listing_failure);
+        // A terminal status poll does not retry image cleanup. Run the same
+        // sweep as the watchdog without waiting for its periodic tick.
+        registry.cleanup_finished(Duration::from_secs(24 * 60 * 60));
+
         for (mode, task_id, task_io) in tasks {
-            wait_for_file(&format!("status-{mode}"));
+            assert_eq!(exit_codes.remove(&task_id), Some(Some(0)), "{mode}");
             assert_eq!(
                 std::fs::read_to_string(storage.join(format!("status-{mode}"))).unwrap(),
                 "0:0",
@@ -277,17 +313,8 @@ mod tests {
                     .contains("1 test"),
                 "{mode} did not execute the retained hook binary"
             );
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while image.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "{mode} retained its startup image"
-                );
-                registry
-                    .status(&task_id, "pin-lifetime", None, None, 0)
-                    .unwrap();
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            assert!(!image.exists(), "{mode} retained its startup image");
+            assert!(task_io.is_dir(), "{mode} lost its task output directory");
         }
     }
 }
