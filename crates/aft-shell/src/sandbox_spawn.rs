@@ -8081,8 +8081,24 @@ mod policy_tests {
             .contains("host escalation"));
     }
 
+    fn with_default_worker_modes(run: impl Fn(SandboxMode)) {
+        #[cfg(not(windows))]
+        run(SandboxMode::Standard);
+        #[cfg(windows)]
+        for (support, mode) in [
+            (windows_mxc::Support::Available, SandboxMode::Standard),
+            (windows_mxc::Support::LauncherMissing, SandboxMode::Off),
+        ] {
+            windows_mxc::with_test_support(support, || run(mode));
+        }
+    }
+
     #[test]
     fn sandbox_profile_roles_and_unverified_routes_resolve_before_spawning() {
+        with_default_worker_modes(assert_sandbox_profile_roles_and_unverified_routes);
+    }
+
+    fn assert_sandbox_profile_roles_and_unverified_routes(default_worker: SandboxMode) {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path().to_path_buf());
         ctx.update_config(|config| config.sandbox = crate::config::SandboxConfig::default());
@@ -8093,7 +8109,7 @@ mod policy_tests {
         with_worker_jail(true, || {
             assert_eq!(
                 effective_sandbox_mode(&ctx, &AuthenticatedPrincipal::FirstParty),
-                SandboxMode::Standard
+                default_worker
             )
         });
         ctx.update_config(|config| config.sandbox.profile.worker = SandboxMode::Off);
@@ -8135,6 +8151,10 @@ mod policy_tests {
 
     #[test]
     fn trusted_direct_non_mcp_harness_preserves_role_profiles() {
+        with_default_worker_modes(assert_trusted_direct_role_profiles);
+    }
+
+    fn assert_trusted_direct_role_profiles(default_worker: SandboxMode) {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path().to_path_buf());
         ctx.update_config(|config| config.sandbox = crate::config::SandboxConfig::default());
@@ -8149,10 +8169,7 @@ mod policy_tests {
         };
         assert_eq!(effective_sandbox_mode(&ctx, &principal), SandboxMode::Off);
         with_worker_jail(true, || {
-            assert_eq!(
-                effective_sandbox_mode(&ctx, &principal),
-                SandboxMode::Standard
-            );
+            assert_eq!(effective_sandbox_mode(&ctx, &principal), default_worker);
         });
         ctx.update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
         assert_eq!(

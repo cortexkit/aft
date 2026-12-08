@@ -20,7 +20,7 @@ impl Fixture {
         // Server Windows runners cannot run the native suite. On the dedicated
         // workflow every test requires the real backend and no case may skip.
         let guest = PathBuf::from(std::env::var_os("AFT_TEST_WINDOWS_MXC_GUEST")?);
-        let binary = PathBuf::from(env!("CARGO_BIN_EXE_aft"));
+        let binary = crate::test_helpers::aft_binary::source_binary();
         let support = Command::new(&binary)
             .args(["sandbox-launch", "--support"])
             .output()

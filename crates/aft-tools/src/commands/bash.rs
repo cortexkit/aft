@@ -3614,7 +3614,7 @@ mod tests {
     fn unsupported_platform_refuses_before_rewrite_or_spawn() {
         use crate::sandbox_spawn::{
             clear_sandbox_spawn_test_seam, install_sandbox_spawn_test_seam,
-            sandbox_spawn_test_observations,
+            sandbox_spawn_test_observations, windows_mxc,
         };
 
         let project = tempfile::tempdir().unwrap();
@@ -3633,7 +3633,10 @@ mod tests {
             false,
         );
 
-        let response = handle(&request, &ctx);
+        let response =
+            windows_mxc::with_test_support(windows_mxc::Support::LauncherMissing, || {
+                handle(&request, &ctx)
+            });
         let observations = sandbox_spawn_test_observations(project.path());
         clear_sandbox_spawn_test_seam(project.path());
 
@@ -3641,7 +3644,7 @@ mod tests {
         assert_eq!(response.data["code"], "sandbox_unavailable");
         assert_eq!(
             response.data["message"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
         assert!(observations.is_empty(), "no child spawn may be resolved");
     }

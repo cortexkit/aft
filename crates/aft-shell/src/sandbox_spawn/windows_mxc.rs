@@ -69,7 +69,7 @@ impl Support {
 }
 
 pub fn support() -> Support {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(support) = TEST_SUPPORT.with(std::cell::Cell::get) {
         return support;
     }
@@ -77,13 +77,14 @@ pub fn support() -> Support {
     *SUPPORT.get_or_init(probe)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_SUPPORT: std::cell::Cell<Option<Support>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn with_test_support<R>(support: Support, run: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_test_support<R>(support: Support, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<Support>);
     impl Drop for Restore {
         fn drop(&mut self) {

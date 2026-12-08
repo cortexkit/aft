@@ -1694,11 +1694,11 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("sandbox_unavailable")
         );
-        assert!(response
-            .data
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|message| message.contains("sandbox.profile off")));
+        #[cfg(windows)]
+        let expected = "AFT couldn't start the Windows sandbox, so the command didn't run.";
+        #[cfg(not(windows))]
+        let expected = "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing";
+        assert_eq!(response.data["message"].as_str(), Some(expected));
     }
 
     #[test]

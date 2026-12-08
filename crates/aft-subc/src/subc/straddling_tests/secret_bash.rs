@@ -284,7 +284,12 @@ fn secret_bash_sandbox_raise_host_refuses_before_scope_or_execution() {
     req.params["params"]["sandbox"] = json!("host");
     let reply = with_vault(vault.clone(), || crate::commands::bash::handle(&req, &ctx));
     assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-    assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");
+    #[cfg(windows)]
+    let expected =
+        "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.";
+    #[cfg(not(windows))]
+    let expected = "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.";
+    assert_eq!(reply.data["message"], expected);
     assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
     assert!(!root.path().join("must-not-run").exists());
     assert!(!storage.path().join("tasks").exists());
