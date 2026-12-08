@@ -1006,11 +1006,11 @@ impl SynapseEmbeddingClient {
                 "deadline_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             }),
         );
-        let raw = self
+        let reply = self
             .runtime
             .block_on(self.state.call(QUERY_OPERATION, params, timeout))?;
-        capture_live_envelope(QUERY_OPERATION, &raw);
-        let parsed = parse_embedding_page(&raw, &[item.clone()])?;
+        capture_live_envelope(QUERY_OPERATION, &reply);
+        let parsed = parse_embedding_page(&reply, &[item.clone()])?;
         self.validate_page_identity(&parsed)?;
         let vector = parsed
             .vectors
@@ -1121,11 +1121,11 @@ impl SynapseEmbeddingClient {
         );
         let timeout = self.state.call_timeout;
         let deadline = Instant::now() + timeout;
-        let raw = self
+        let reply = self
             .runtime
             .block_on(self.state.call(BATCH_OPERATION, submit, timeout))?;
-        capture_live_envelope(BATCH_OPERATION, &raw);
-        let mut page = parse_embedding_page(&raw, items)?;
+        capture_live_envelope(BATCH_OPERATION, &reply);
+        let mut page = parse_embedding_page(&reply, items)?;
         self.validate_page_identity(&page)?;
         let Some(job_id) = page.job_id.clone() else {
             self.validate_vectors(&page.vectors)?;
@@ -1158,11 +1158,11 @@ impl SynapseEmbeddingClient {
                 &self.metadata.identity,
                 Value::Object(continuation),
             );
-            let raw = self
+            let reply = self
                 .runtime
                 .block_on(self.state.call(BATCH_OPERATION, poll, remaining))?;
-            capture_live_envelope(BATCH_OPERATION, &raw);
-            page = parse_embedding_page(&raw, items)?;
+            capture_live_envelope(BATCH_OPERATION, &reply);
+            page = parse_embedding_page(&reply, items)?;
             self.validate_page_identity(&page)?;
             vectors.extend(page.vectors.drain());
             next_chunk = page.next_chunk_id.clone();
@@ -1335,7 +1335,9 @@ impl SynapseState {
         pin: Option<&SynapseIdentity>,
     ) -> Result<(SynapseModelMetadata, Vec<u8>), SynapseEmbeddingError> {
         let timeout = self.call_timeout.min(Duration::from_secs(3));
-        let raw = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
+        let reply = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
+        let raw = serde_json::to_vec(&reply)
+            .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
         let mut models = parse_models_list(&raw)?;
         let selected = if let Some(pin) = pin {
             let model = models
@@ -1401,7 +1403,7 @@ impl SynapseState {
         operation: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Vec<u8>, SynapseEmbeddingError> {
+    ) -> Result<Value, SynapseEmbeddingError> {
         // Routing, request retries and backoff share the caller's one budget.
         // A per-attempt timeout alone would restart it after each failure.
         let mut timeout_counted = false;
@@ -1438,7 +1440,7 @@ impl SynapseState {
         operation: &str,
         params: Value,
         timeout_counted: &mut bool,
-    ) -> Result<Vec<u8>, SynapseEmbeddingError> {
+    ) -> Result<Value, SynapseEmbeddingError> {
         if self
             .circuit_open_until
             .is_some_and(|until| Instant::now() < until)
@@ -1592,16 +1594,18 @@ impl SynapseState {
     }
 }
 
-fn capture_live_envelope(operation: &str, raw: &[u8]) {
+fn capture_live_envelope(operation: &str, reply: &Value) {
     let Some(directory) = capture_directory_with(|name| std::env::var_os(name)) else {
         return;
     };
     let sequence = LIVE_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let operation = operation.replace('.', "-");
-    let _ = std::fs::write(
-        directory.join(format!("{operation}-{sequence}-live.json")),
-        raw,
-    );
+    if let Ok(raw) = serde_json::to_vec(reply) {
+        let _ = std::fs::write(
+            directory.join(format!("{operation}-{sequence}-live.json")),
+            raw,
+        );
+    }
 }
 
 fn capture_directory_with(
@@ -1639,17 +1643,22 @@ fn catalog_advertises_operations(
 }
 
 #[cfg(test)]
-fn decode_result_envelope(response: Vec<u8>) -> Result<Vec<u8>, SynapseEmbeddingError> {
+fn decode_result_envelope(response: Vec<u8>) -> Result<Value, SynapseEmbeddingError> {
     decode_result_envelope_for_request(response, None)
 }
 
 fn decode_result_envelope_for_request(
     response: Vec<u8>,
     request: Option<&Value>,
-) -> Result<Vec<u8>, SynapseEmbeddingError> {
-    let value: Value = serde_json::from_slice(&response)
+) -> Result<Value, SynapseEmbeddingError> {
+    let mut result: Value = serde_json::from_slice(&response)
         .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
-    let result = value.get("result").cloned().unwrap_or(value);
+    if let Some(inner) = result
+        .as_object_mut()
+        .and_then(|object| object.remove("result"))
+    {
+        result = inner;
+    }
     if let Some(error) = result.get("error") {
         let code = error
             .get("code")
@@ -1728,8 +1737,7 @@ fn decode_result_envelope_for_request(
             ))),
         };
     }
-    serde_json::to_vec(&result)
-        .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))
+    Ok(result)
 }
 
 /// Decode a reply of class `transient` into a pause that ends after its retry
@@ -1912,12 +1920,10 @@ struct ParsedEmbeddingPage {
 }
 
 fn parse_embedding_page(
-    raw: &[u8],
+    value: &Value,
     expected_items: &[BatchItem],
 ) -> Result<ParsedEmbeddingPage, SynapseEmbeddingError> {
-    let value: Value = serde_json::from_slice(raw)
-        .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
-    let envelope = value.get("result").unwrap_or(&value);
+    let envelope = value.get("result").unwrap_or(value);
     let fingerprint =
         string_field(envelope, &["fingerprint", "served_fingerprint"]).ok_or_else(|| {
             SynapseEmbeddingError::InvalidEnvelope("response has no fingerprint".to_string())
@@ -3098,7 +3104,8 @@ mod tests {
           "fingerprint":"fp-a","table_epoch":7,
           "vectors":[{"id":"item:0","content_sha256":"wrong","vector":[1.0]}]
         }"#;
-        let error = parse_embedding_page(raw, &[expected]).unwrap_err();
+        let reply = decode_result_envelope(raw.to_vec()).unwrap();
+        let error = parse_embedding_page(&reply, &[expected]).unwrap_err();
         assert!(matches!(
             error,
             SynapseEmbeddingError::ContentHashMismatch { .. }
@@ -3106,6 +3113,58 @@ mod tests {
         assert!(error
             .to_string()
             .contains("synapse_content_sha256_mismatch"));
+    }
+
+    #[test]
+    #[ignore = "measurement; print JSON embedding decode costs across page sizes"]
+    fn shell_cpu_embedding_page_measurement() {
+        use std::{hint::black_box, time::Instant};
+        const DIMS: usize = 768;
+        const CALLS: u32 = 20;
+
+        let vector: Vec<_> = (0..DIMS)
+            .map(|column| (column as f32 * 0.317).sin() / 20.0)
+            .collect();
+        for count in [1, 8, 24] {
+            let items: Vec<_> = (0..count)
+                .map(|index| item(&format!("item:{index}"), "fixture text"))
+                .collect();
+            let vectors: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "content_sha256": item.content_sha256,
+                        "vector": vector,
+                    })
+                })
+                .collect();
+            let page = serde_json::to_vec(&json!({"result": {
+                "fingerprint": "fp-a", "table_epoch": 7, "vectors": vectors,
+            }}))
+            .unwrap();
+            let previous = || {
+                let value: Value = serde_json::from_slice(&page.clone()).unwrap();
+                let result = value.get("result").cloned().unwrap_or(value);
+                serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap()
+            };
+            let current = || decode_result_envelope(page.clone()).unwrap();
+            let measure = |decode: &dyn Fn() -> Value| {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(parse_embedding_page(&decode(), &items).unwrap());
+                }
+                start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
+            };
+            let parsed = |value| parse_embedding_page(&value, &items).unwrap().vectors;
+            assert_eq!(parsed(current()).len(), count);
+            assert_eq!(parsed(previous()), parsed(current()));
+            eprintln!(
+                "SHELL_CPU embedding_page rows={count} dims={DIMS} bytes={} previous_wall_us/page={:.2} current_wall_us/page={:.2}",
+                page.len(),
+                measure(&previous), measure(&current),
+            );
+        }
     }
 
     #[test]
@@ -3126,12 +3185,18 @@ mod tests {
     fn pages_reassemble_by_chunk_and_item_id() {
         let expected = vec![item("item:0", "a"), item("item:1", "b")];
         let first = parse_embedding_page(
-            include_bytes!("../tests/fixtures/synapse/embed-batch-page-1.json"),
+            &decode_result_envelope(
+                include_bytes!("../tests/fixtures/synapse/embed-batch-page-1.json").to_vec(),
+            )
+            .unwrap(),
             &expected,
         )
         .unwrap();
         let second = parse_embedding_page(
-            include_bytes!("../tests/fixtures/synapse/embed-batch-page-2.json"),
+            &decode_result_envelope(
+                include_bytes!("../tests/fixtures/synapse/embed-batch-page-2.json").to_vec(),
+            )
+            .unwrap(),
             &expected,
         )
         .unwrap();

@@ -113,6 +113,12 @@ impl ProfileStepSnapshot {
 }
 
 fn select(step: Option<ProfileStep>) {
+    #[cfg(all(test, target_os = "macos"))]
+    MEASURED_STEPS.with_borrow_mut(|steps| {
+        if let Some(steps) = steps {
+            steps.select(step, Instant::now());
+        }
+    });
     CURRENT_SPAWN_RECEIPT.with(|slot| {
         if let Some(receipt) = slot.borrow().as_ref() {
             receipt.update_startup_steps(|steps, now| {
@@ -122,6 +128,25 @@ fn select(step: Option<ProfileStep>) {
             });
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn measure_profile_steps<T>(
+    run: impl FnOnce() -> T,
+) -> (T, Vec<(&'static str, Duration)>) {
+    MEASURED_STEPS.set(Some(ProfileSteps::default()));
+    let result = run();
+    let snapshot = MEASURED_STEPS.take().unwrap().snapshot(Instant::now());
+    let steps = STEPS
+        .iter()
+        .filter_map(|&(step, name)| Some((name, snapshot.elapsed[step as usize]?)))
+        .collect();
+    (result, steps)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static MEASURED_STEPS: std::cell::RefCell<Option<ProfileSteps>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn enter_profile_step(step: ProfileStep) {
