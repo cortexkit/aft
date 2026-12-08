@@ -127,6 +127,37 @@ fn bwrap_core_strict_fallback_restores_checkout_relative_kube_mandatory_deny() {
     );
 }
 
+#[test]
+fn bwrap_core_project_controls_bind_existing_targets_and_report_absent_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = fixture(&root, mode);
+        profile.worker_jail = true;
+        let project = &profile.writable_roots[0];
+        let config = project.join(".mcp.json");
+        let editor = project.join(".vscode");
+        seed(&config);
+        profile.data_policy.write_allow.push(project.clone());
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            read_only: vec![config.clone(), editor.clone()],
+            ..Default::default()
+        });
+        let snapshot = Snapshot::take(&profile, &executable).unwrap();
+        assert_eq!(snapshot.mounts[&config], Mount::ReadOnly);
+        assert!(!snapshot.mounts.contains_key(&editor));
+        assert_eq!(
+            snapshot.unenforced,
+            [format!(
+                "standard_control_target_absent_on_bwrap:{}",
+                editor.display()
+            )]
+        );
+        assert!(!editor.exists());
+    }
+}
+
 fn enforcing_launcher() -> Option<PathBuf> {
     let Some(path) = std::env::var_os("AFT_TEST_BWRAP_AFT") else {
         eprintln!(

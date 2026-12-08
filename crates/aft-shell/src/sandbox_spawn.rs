@@ -99,7 +99,7 @@ use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
@@ -1984,7 +1984,7 @@ fn build_native_profile(
         control_roots.dedup();
         for root in &control_roots {
             let git = resolve_git_policy(root)?;
-            write_deny_nested.extend(checkout_control_denies(root, &git)?);
+            write_deny_nested.extend(checkout_controls::shell_denies(root, &git, jailed)?);
         }
         // Only a worker jail denies the gh-shim canary; that deny is how the
         // shim tells AFT's worker jail from any other sandbox. A canary that

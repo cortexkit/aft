@@ -14,6 +14,55 @@ fn aft_controls(root: &Path) -> [PathBuf; 2] {
     ]
 }
 
+// These paths are consumed by editors, agents or shell tooling outside the
+// worker sandbox. Protect the names even if they do not exist yet so backends
+// with pathname denies also block creation.
+#[cfg(unix)]
+const PROJECT_EXECUTION_CONTROLS: &[&str] = &[
+    ".mcp.json",
+    ".vscode",
+    ".idea",
+    ".claude/commands",
+    ".claude/agents",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".cursor",
+    ".zed",
+    ".opencode",
+    "opencode.json",
+    "opencode.jsonc",
+    ".pi",
+    ".codex",
+    ".github/copilot-instructions.md",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".envrc",
+    ".zprofile",
+    ".gitconfig",
+    ".gitmodules",
+    ".ripgreprc",
+];
+
+#[cfg(unix)]
+pub(super) fn shell_denies(
+    root: &Path,
+    git: &super::GitPolicy,
+    worker: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut denies = checkout_control_denies(root, git)?;
+    if worker {
+        denies.extend(
+            PROJECT_EXECUTION_CONTROLS
+                .iter()
+                .map(|name| root.join(name)),
+        );
+    }
+    Ok(denies)
+}
+
 /// Build the same control-file denies for project and granted write roots,
 /// including a linked worktree's common Git directory. Backends that cannot
 /// enforce nested denies report those paths as unenforced.

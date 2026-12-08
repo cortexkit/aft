@@ -10,6 +10,7 @@ mod launch;
 mod macos;
 #[cfg(target_os = "linux")]
 mod proc_metadata;
+mod project_controls;
 mod socket;
 
 use aft_base::config::SandboxMode;
@@ -80,6 +81,31 @@ fn role_matrix_https_worker() {
 fn role_matrix_git_controls() {
     isolated("role_matrix_git_controls", false, |root| {
         linked_worktree_controls(root, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_controls_head() {
+    isolated("role_matrix_project_controls_head", false, |root| {
+        project_controls::check(root, false, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_controls_worker() {
+    isolated("role_matrix_project_controls_worker", false, |root| {
+        project_controls::check(root, true, false);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_project_controls() {
+    isolated("stock_landlock_fallback_project_controls", false, |root| {
+        project_controls::check(root, true, true);
     });
 }
 

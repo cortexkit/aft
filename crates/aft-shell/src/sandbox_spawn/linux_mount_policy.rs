@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use super::checkout_controls::shell_denies;
 use super::{
-    absolute_env_path, checkout_control_denies, git_worktree_paths, linked_git_file_grants,
-    linked_git_grants, profile_candidate_exists, profile_candidate_is_dir,
-    protect_worker_credential_services, resolve_git_policy, resolve_missing_repository_hooks,
-    worker_jail_active, GitPolicy, SandboxHost,
+    absolute_env_path, git_worktree_paths, linked_git_file_grants, linked_git_grants,
+    profile_candidate_exists, profile_candidate_is_dir, protect_worker_credential_services,
+    resolve_git_policy, resolve_missing_repository_hooks, worker_jail_active, GitPolicy,
+    SandboxHost,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{
@@ -119,7 +120,11 @@ pub(super) fn strict(
         .chain(control_roots)
         .collect::<std::collections::BTreeSet<_>>();
     for root in roots {
-        read_only.extend(checkout_control_denies(root, &resolve_git_policy(root)?)?);
+        read_only.extend(shell_denies(
+            root,
+            &resolve_git_policy(root)?,
+            worker_jail_active(),
+        )?);
     }
     profile.linux_mounts = Some(LinuxMountPolicy {
         read_masks: profile.read_deny.clone(),
@@ -236,7 +241,7 @@ pub(super) fn build_relaxed_profile(
     enter_profile_step(ProfileStep::CheckoutControls);
     let mut checkout_denies = vec![home.join("Work")];
     for (root, git) in control_roots.iter().zip(&control_git_policies) {
-        write_deny.extend(checkout_control_denies(root, git)?);
+        write_deny.extend(shell_denies(root, git, worker_jail_active())?);
         stores.read_allow.extend(git.read_roots.iter().cloned());
         stores.read_allow.extend(git.hooks.iter().cloned());
         stores
