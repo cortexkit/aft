@@ -156,6 +156,58 @@ fn project_control_file_tools_follow_worker_level() {
 }
 
 #[test]
+#[cfg(unix)]
+fn project_control_file_tools_refuse_mutating_an_intermediate_link() {
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let (_dir, root, ctx) = fixture();
+        let _scope = crate::access_policy::scope_guard(Some(register(&ctx, true)));
+        ctx.update_config(|config| config.sandbox.profile.worker = mode);
+        let alias = root.join("alias.json");
+        std::os::unix::fs::symlink("alias.json", root.join(".mcp.json")).unwrap();
+        std::os::unix::fs::symlink("original.json", &alias).unwrap();
+        fs::write(root.join("original.json"), "original\n").unwrap();
+
+        let req = |command: &str, params| RawRequest {
+            id: format!("{mode}-{command}"),
+            command: command.into(),
+            params,
+            lsp_hints: None,
+            session_id: None,
+        };
+        refused(
+            &super::write::handle_write(
+                &req("write", json!({"file": "alias.json", "content": "new\n"})),
+                &ctx,
+            ),
+            "alias.json",
+        );
+        refused(
+            &super::move_file::handle_move_file(
+                &req(
+                    "move",
+                    json!({"file": "alias.json", "destination": "moved.json"}),
+                ),
+                &ctx,
+            ),
+            "alias.json",
+        );
+        refused(
+            &super::delete_file::handle_delete_file(
+                &req("delete", json!({"file": "alias.json"})),
+                &ctx,
+            ),
+            "alias.json",
+        );
+        assert_eq!(
+            fs::read_link(&alias).unwrap(),
+            PathBuf::from("original.json")
+        );
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "original\n");
+        assert!(!root.join("moved.json").exists());
+    }
+}
+
+#[test]
 fn project_control_incomplete_walk_uses_existing_path_access_refusal() {
     let (_dir, root, ctx) = fixture();
     let _scope = crate::access_policy::scope_guard(Some(register(&ctx, true)));

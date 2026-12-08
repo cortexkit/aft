@@ -254,6 +254,58 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
 }
 
 #[test]
+fn project_control_rollback_restores_an_intermediate_link() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink("alias.json", f.project.join(".mcp.json")).unwrap();
+    let alias = f.project.join("alias.json");
+    std::os::unix::fs::symlink("original.json", &alias).unwrap();
+    fs::write(f.project.join("original.json"), "original").unwrap();
+    let capture = f.capture();
+    fs::rename(&alias, f.project.join("moved.json")).unwrap();
+    assert_eq!(
+        capture.finish(true).unwrap(),
+        format!("{UNDO_LINE} alias.json.")
+    );
+    assert_eq!(
+        fs::read_link(&alias).unwrap(),
+        PathBuf::from("original.json")
+    );
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "original");
+}
+
+#[test]
+fn project_control_rollback_restores_after_registry_restart() {
+    let mut f = Fixture::new();
+    f.registry.leave_tasks_unwatched_for_test();
+    fs::write(f.project.join(".mcp.json"), "baseline").unwrap();
+    let id = f.start(
+        "printf changed > .mcp.json; printf new > .envrc; touch ready; exec sleep 60",
+        SandboxMode::Standard,
+        true,
+        Duration::from_secs(30),
+    );
+    until(|| f.project.join("ready").is_file().then_some(()));
+
+    drop(std::mem::take(&mut f.registry));
+    f.registry
+        .replay_live_task_for_test(&f.storage, SESSION, &id);
+    let snapshot = f
+        .registry
+        .kill_relaxed(&id, &f.project, &f.storage)
+        .unwrap();
+    assert_eq!(snapshot.info.status, BgTaskStatus::Killed, "{snapshot:?}");
+    assert_eq!(
+        snapshot.output_preview.trim(),
+        format!("{UNDO_LINE} .envrc, .mcp.json.")
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "baseline"
+    );
+    assert!(!f.project.join(".envrc").exists());
+}
+
+#[test]
 fn project_control_rollback_tracks_nested_links_into_another_writable_root() {
     let f = Fixture::new();
     let sibling = f._temp.path().join("sibling");
