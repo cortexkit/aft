@@ -29,9 +29,11 @@ describe("Pi bash family registration", () => {
           throw new Error("registration must not start a bridge");
         },
       },
-      // The native sandbox is enabled so the `sandbox` parameter, offered
-      // only then, stays pinned with the rest of the full surface.
-      config: { sandbox: { profile: { head: "strict" } } },
+      // Pin the full surface, including `sandbox` and `escape_sandbox`.
+      config: {
+        sandbox: { profile: { head: "strict" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      },
       storageDir: "/tmp/test",
     } as unknown as PluginContext;
 

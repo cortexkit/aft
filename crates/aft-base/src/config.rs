@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
+pub mod persisted_sandbox;
+
 pub const DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS: u64 = 3_000;
 /// `auto`: on the production lane (Bionic / Qwen3-Embedding-0.6B) the model-card
 /// instruction on queries only left concept MRR and exact recall flat within noise,
@@ -632,7 +635,8 @@ impl Config {
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     Off,
-    Relaxed,
+    Credentials,
+    Standard,
     Strict,
 }
 
@@ -644,11 +648,18 @@ impl Default for SandboxMode {
 
 impl std::fmt::Display for SandboxMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.as_str())
+    }
+}
+
+impl SandboxMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Off => "off",
-            Self::Relaxed => "relaxed",
+            Self::Credentials => "credentials",
+            Self::Standard => "standard",
             Self::Strict => "strict",
-        })
+        }
     }
 }
 
@@ -662,7 +673,7 @@ pub struct SandboxRoles {
 impl Default for SandboxRoles {
     fn default() -> Self {
         Self {
-            worker: SandboxMode::Relaxed,
+            worker: SandboxMode::Standard,
             head: SandboxMode::Off,
         }
     }

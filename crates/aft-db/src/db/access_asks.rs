@@ -25,6 +25,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 #[serde(untagged)]
 pub enum Permission {
     File(AccessGrant),
+    /// A sandbox card carries the Shell fields too, so an older binary can
+    /// decode the row as an ordinary shell approval and ignore the extras.
+    SandboxEscape {
+        command: String,
+        cwd: std::path::PathBuf,
+        permissions: Vec<String>,
+        shell: std::path::PathBuf,
+        escapes_level: String,
+        background: bool,
+        reason: String,
+    },
     Shell {
         command: String,
         cwd: std::path::PathBuf,
@@ -36,7 +47,7 @@ impl Permission {
     pub fn file(&self) -> Option<&AccessGrant> {
         match self {
             Self::File(grant) => Some(grant),
-            Self::Shell { .. } => None,
+            Self::Shell { .. } | Self::SandboxEscape { .. } => None,
         }
     }
 }
@@ -220,6 +231,28 @@ pub fn open_permission(
         ],
     )?;
     Ok(())
+}
+
+/// Replace the capability of the open ask sent under `call_key` and leave the
+/// card itself unchanged: its call key, elicitation id, request and age stay.
+/// Returns false when no open ask under `call_key` remains.
+pub fn refresh_pending(
+    conn: &Connection,
+    key: &AskKey,
+    call_key: &str,
+    pending: &Permission,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE access_asks SET pending=?6 WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
+        params![
+            key.scope.owner,
+            key.scope.scope_ref,
+            key.scope.epoch.to_string(),
+            key.args_hash,
+            call_key,
+            encode(pending)
+        ],
+    )? == 1)
 }
 
 /// Remember the id Cingulate gave the open ask sent under `call_key`.
