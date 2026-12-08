@@ -1444,6 +1444,50 @@ fn pty_kill_stops_a_child_that_ignores_the_hangup() {
 /// reaches its status and its completion as well as the kill reply.
 #[test]
 fn live_kill_that_sent_nothing_records_fate_unknown() {
+    let (registry, _dir, task_id, killed) = kill_without_group_proof(|registry, task_id| {
+        registry.kill(task_id, SESSION).unwrap()
+    });
+    let note = super::verified_kill::NOTHING_SENT_NOTE;
+    assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
+    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
+    assert_eq!(status.info.status_reason.as_deref(), Some(note));
+    let completion = completion_for(&registry, &task_id);
+    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
+    assert_eq!(completion.status_reason.as_deref(), Some(note));
+}
+
+#[test]
+fn unconfirmed_local_person_stop_explains_why_the_command_may_still_run() {
+    let (registry, _dir, task_id, stopped) =
+        kill_without_group_proof(BgTaskRegistry::stop_by_person);
+    assert_eq!(stopped, Some(ShellStop::Unconfirmed));
+    let note = super::verified_kill::NOTHING_SENT_NOTE;
+    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
+    let completion = completion_for(&registry, &task_id);
+    let notice = crate::bash_background::notice_text::completion(
+        &serde_json::to_value(&completion).unwrap(),
+    );
+
+    assert_eq!(status.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(
+        status.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
+    assert!(
+        status.output_preview.lines().any(|line| line == note)
+            && notice.lines().any(|line| line.trim_start() == note),
+        "status preview: {:?}\nnotice: {notice}",
+        status.output_preview
+    );
+    assert!(notice.contains("[stopped by the person]"), "{notice}");
+    assert!(!notice.contains(STOPPED_BY_PERSON_REASON), "{notice}");
+}
+
+fn kill_without_group_proof<T: Send + 'static>(
+    stop: impl FnOnce(&BgTaskRegistry, &str) -> T + Send + 'static,
+) -> (BgTaskRegistry, tempfile::TempDir, String, T) {
     let registry = registry();
     let dir = tempfile::tempdir().unwrap();
     let task_id = spawn_for_kill(&registry, dir.path(), "touch ready; sleep 30");
@@ -1454,7 +1498,7 @@ fn live_kill_that_sent_nothing_records_fate_unknown() {
     let killer = {
         let registry = registry.clone();
         let task_id = task_id.clone();
-        std::thread::spawn(move || registry.kill(&task_id, SESSION))
+        std::thread::spawn(move || stop(&registry, &task_id))
     };
     kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
     // The wrapper dies and is reaped before any signal. Its shell and sleep
@@ -1464,18 +1508,12 @@ fn live_kill_that_sent_nothing_records_fate_unknown() {
         libc::waitpid(pgid, std::ptr::null_mut(), 0);
     }
     release_kill.send(()).unwrap();
-    let killed = killer.join().unwrap().unwrap();
-    let survived = !crate::bash_background::process::group_exited(pgid);
-
-    let note = super::verified_kill::NOTHING_SENT_NOTE;
-    assert!(survived, "the kill was expected to send nothing");
-    assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
-    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
-    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
-    assert_eq!(status.info.status_reason.as_deref(), Some(note));
-    let completion = completion_for(&registry, &task_id);
-    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
-    assert_eq!(completion.status_reason.as_deref(), Some(note));
+    let outcome = killer.join().unwrap();
+    assert!(
+        !crate::bash_background::process::group_exited(pgid),
+        "the kill was expected to send nothing"
+    );
+    (registry, dir, task_id, outcome)
 }
 
 /// Listing a process group can be slow (on macOS it reads every member's
