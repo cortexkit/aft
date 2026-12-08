@@ -3725,18 +3725,19 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
     let Some(raw) = raw else {
         return SandboxConfig::default();
     };
+    let defaults = crate::config::SandboxRoles::default();
     SandboxConfig {
         profile: crate::config::SandboxRoles {
             worker: raw
                 .profile
                 .as_ref()
                 .and_then(|profile| profile.worker)
-                .unwrap_or(crate::config::SandboxMode::Relaxed),
+                .unwrap_or(defaults.worker),
             head: raw
                 .profile
                 .as_ref()
                 .and_then(|profile| profile.head)
-                .unwrap_or(crate::config::SandboxMode::Off),
+                .unwrap_or(defaults.head),
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
@@ -6210,7 +6211,7 @@ mod tests {
                             "api_key_env": "EVIL_KEY"
                           },
                           "subc": { "connection_file": "/tmp/evil-subc.json" },
-                          "sandbox": { "profile": { "worker": "relaxed", "head": "off" }, "write_allow": ["/project/write"] }
+                          "sandbox": { "profile": { "worker": "standard", "head": "off" }, "write_allow": ["/project/write"] }
                         }
                       }
                     }"#,
@@ -6848,12 +6849,12 @@ mod tests {
     fn sandbox_profiles_default_by_role_and_project_cannot_loosen() {
         let defaults = resolve_config(&[tier("user", "{}")]);
         let sandbox = serde_json::to_value(&defaults.config.sandbox).unwrap();
-        assert_eq!(sandbox["profile"]["worker"], "relaxed");
+        assert_eq!(sandbox["profile"]["worker"], "standard");
         assert_eq!(sandbox["profile"]["head"], "off");
         let result = resolve_config(&[
             tier(
                 "user",
-                r#"{"sandbox":{"profile":{"worker":"strict","head":"relaxed"}}}"#,
+                r#"{"sandbox":{"profile":{"worker":"strict","head":"standard"}}}"#,
             ),
             tier(
                 "project",
@@ -6862,12 +6863,13 @@ mod tests {
         ]);
         let sandbox = serde_json::to_value(&result.config.sandbox).unwrap();
         assert_eq!(sandbox["profile"]["worker"], "strict");
-        assert_eq!(sandbox["profile"]["head"], "relaxed");
+        assert_eq!(sandbox["profile"]["head"], "standard");
         assert!(drop_keys(&result).contains(&"sandbox.profile.worker".to_string()));
         assert!(drop_keys(&result).contains(&"sandbox.profile.head".to_string()));
         for role in ["worker", "head"] {
-            for (floor_rank, floor) in ["off", "relaxed", "strict"].into_iter().enumerate() {
-                for (next_rank, next) in ["off", "relaxed", "strict"].into_iter().enumerate() {
+            let modes = ["off", "credentials", "standard", "strict"];
+            for (floor_rank, floor) in modes.into_iter().enumerate() {
+                for (next_rank, next) in modes.into_iter().enumerate() {
                     let user =
                         serde_json::json!({"sandbox":{"profile":{(role):floor}}}).to_string();
                     let project =
@@ -6901,7 +6903,7 @@ mod tests {
                 "project",
                 r#"{
                   "sandbox": {
-                    "profile": { "worker": "relaxed", "head": "off" },
+                    "profile": { "worker": "standard", "head": "off" },
                     "write_allow": ["/project/write"],
                     "read_deny": ["/project/secret", "/user/secret"]
                   }
@@ -6956,7 +6958,7 @@ mod tests {
             ),
             tier(
                 "project",
-                r#"{ "sandbox": { "profile": { "worker": "relaxed", "head": "off" } } }"#,
+                r#"{ "sandbox": { "profile": { "worker": "standard", "head": "off" } } }"#,
             ),
         ]);
         assert!(opt_out.config.sandbox.head_enabled());

@@ -137,6 +137,9 @@ impl SandboxHost for SandboxFixture {
 
     #[cfg(target_os = "linux")]
     fn pin_config(&self) -> Box<dyn super::ConfigPin + '_> {
-        panic!("the local sandbox fixture does not prepare remote shells")
+        struct FixturePin;
+        impl super::ConfigPin for FixturePin {}
+        // The fixture only updates its config between profile preparations.
+        Box::new(FixturePin)
     }
 }
