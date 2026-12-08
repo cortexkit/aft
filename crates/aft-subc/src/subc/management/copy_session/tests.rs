@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     fn undo(&self, harness: Harness) -> BackupStore {
-        let mut store = BackupStore::new();
+        let mut store = BackupStore::new_for_unit_test();
         store.set_storage_dir_for_harness(self.storage.clone(), harness, 0);
         store.set_portable_registry(self.registry.clone());
         store
@@ -94,9 +94,10 @@ impl Fixture {
     fn edit(&self, harness: Harness, session: &str, path: &Path) {
         let mut store = self.undo(harness);
         fs::write(path, b"undo baseline").unwrap();
-        store
+        assert!(store
             .snapshot_with_op(session, path, "edit", Some("edit-one"))
-            .unwrap();
+            .unwrap()
+            .is_some());
         fs::write(path, b"current").unwrap();
         store.record_post_mutation_states();
     }
@@ -250,8 +251,10 @@ fn copy_session_wire_vectors() {
     // Separate operations let the in-project edit survive the outside edit.
     fs::write(&outside, b"original").unwrap();
     let mut undo = drops.undo(Harness::Pi);
-    undo.snapshot_with_op("old-chat", &outside, "edit", Some("outside-edit"))
-        .unwrap();
+    assert!(undo
+        .snapshot_with_op("old-chat", &outside, "edit", Some("outside-edit"))
+        .unwrap()
+        .is_some());
     fs::write(&outside, b"edited").unwrap();
     undo.record_post_mutation_states();
     let req = request("drop", "pi", "pi");
