@@ -10,6 +10,8 @@ mod launch;
 mod macos;
 #[cfg(target_os = "linux")]
 mod proc_metadata;
+#[cfg(target_os = "linux")]
+mod root_listing;
 mod socket;
 
 use aft_base::config::SandboxMode;
