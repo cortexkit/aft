@@ -54,6 +54,7 @@ fn watchdog_cost_unchanged_undelivered_tasks_skip_saved_image_probes() {
         fixture(storage.path(), "history", false, 2);
     }
     assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
     work_counts::reset();
     assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
     let counts = work_counts::get();
@@ -62,6 +63,34 @@ fn watchdog_cost_unchanged_undelivered_tasks_skip_saved_image_probes() {
         counts.stats <= 2 * TASKS + 2,
         "warm GC repeated image path probes: {counts:?}"
     );
+}
+
+#[test]
+fn watchdog_cost_saved_image_probe_resumes_after_memo_expires() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let (_, paths) = fixture(storage.path(), "history", false, 2);
+    let now = SystemTime::now();
+    let sweep = |elapsed| {
+        assert_eq!(
+            registry
+                .gc_persisted_with_clock(storage.path(), || now + elapsed, true)
+                .unwrap(),
+            0
+        );
+    };
+    // The first pass establishes the terminal verdict; the second confirms
+    // absence after the verdict's metadata identity has been validated.
+    sweep(Duration::ZERO);
+    sweep(Duration::ZERO);
+    let image = paths.io_dir.join(crate::pinned_executable::TASK_IMAGE_DIR);
+    fs::create_dir(&image).unwrap();
+    fs::write(image.join("launcher"), b"orphaned image").unwrap();
+    sweep(Duration::from_secs(30));
+    assert!(image.is_dir());
+    sweep(Duration::from_secs(60 * 60));
+    assert!(!image.exists());
+    assert!(paths.json.is_file() && paths.stdout.is_file());
 }
 
 #[test]
@@ -616,6 +645,8 @@ fn shell_cpu_persisted_gc_measurement() {
             assert_eq!(removed > 0, delivered);
             if !delivered {
                 gc_until_lap(&registry, storage.path(), 1);
+                assert_eq!(pass("confirm-images"), 0);
+                gc_until_lap(&registry, storage.path(), 2);
                 assert_eq!(pass("warm"), 0);
             }
         }

@@ -13,6 +13,7 @@ pub(super) use crate::task_temp_reads::is_managed;
 use crate::task_temp_reads::MANAGED_TEMP_ROOT as ROOT;
 use crate::task_temp_reads::{provider_root, task_name};
 const SWEEP_BUDGET: usize = 128;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) fn root() -> &'static Path {
@@ -241,10 +242,17 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 #[derive(Default)]
 struct LaunchSweep {
     cursor: Option<ReadDir>,
+    next: Option<Instant>,
 }
 
 impl LaunchSweep {
-    fn run(&mut self, parent: &Parent, now: SystemTime, _tick: Instant) -> io::Result<usize> {
+    fn run(&mut self, parent: &Parent, now: SystemTime, tick: Instant) -> io::Result<usize> {
+        if self.next.is_some_and(|next| tick < next) {
+            return Ok(0);
+        }
+        // Scratch must be a day old before it can be stale. Rechecking active
+        // directories on every command adds launch work without freeing space.
+        self.next = tick.checked_add(SWEEP_INTERVAL);
         sweep_stale(parent, &mut self.cursor, now)
     }
 }

@@ -1008,6 +1008,8 @@ mod task_poll;
 mod task_row_mirror;
 #[cfg(test)]
 mod task_row_mirror_tests;
+#[path = "terminal_persist.rs"]
+mod terminal_persist;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -9438,24 +9440,26 @@ impl BgTaskRegistry {
                     if !examined.insert((session_dir.clone(), task_id.clone())) {
                         continue;
                     }
-                    image_cleanup.record(self.cleanup_saved_task_image(
-                        &session_dir,
-                        task_id,
-                        || undisturbed(self) && !live_in_db(self, task_id),
-                    ));
                     // Deadline selection uses the pass clock, but a task may
                     // have been acknowledged after that clock was sampled.
                     let examined_at = clock();
                     let write_generation = memo.write_generation(&session_dir);
-                    // A task judged not deletable on an earlier lap, whose
-                    // folders and metadata are unchanged since, is skipped
-                    // without opening anything (see `gc_memo`).
+                    // Reuse a keep verdict only while its filesystem evidence holds.
                     if memo.still_waiting(
                         &session_dir,
                         session_stamp.as_ref(),
                         task_id,
                         PERSISTED_GC_GRACE,
                         examined_at,
+                        || {
+                            let result =
+                                self.cleanup_saved_task_image(&session_dir, task_id, || {
+                                    undisturbed(self) && !live_in_db(self, task_id)
+                                });
+                            let absent = result.remaining == 0;
+                            image_cleanup.record(result);
+                            absent
+                        },
                     ) {
                         pass.unchanged += 1;
                         continue;
@@ -11362,30 +11366,6 @@ impl BgTaskRegistry {
         if let Ok(mut causes) = self.inner.completion_pass_cause.lock() {
             causes.entry(task_id.to_string()).or_insert(cause);
         }
-    }
-
-    pub(crate) fn retry_terminal_persist(&self, task: &BgTask) -> std::io::Result<()> {
-        self.cleanup_terminal_task_temp(task)?;
-        if !task.terminal_persist_dirty.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        #[cfg(test)]
-        TERMINAL_PERSIST_AFTER_DIRTY_CHECK.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook();
-            }
-        });
-        let mut db = DeferredDbWrites::new(self, task);
-        let state = task
-            .lock_state()
-            .unwrap_or_else(|poison| poison.into_inner());
-        // Another retry or scratch-cleanup write may have succeeded after
-        // the fast check above. Dirty state is changed under this same lock.
-        if task.terminal_persist_dirty.load(Ordering::SeqCst) && state.metadata.is_terminal() {
-            self.persist_task_locked(task, &state.metadata, &mut db)?;
-            task.terminal_persist_dirty.store(false, Ordering::SeqCst);
-        }
-        Ok(())
     }
 
     /// Settle a finished task's scratch directory without waiting for
