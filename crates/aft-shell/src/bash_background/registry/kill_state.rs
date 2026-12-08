@@ -39,6 +39,10 @@ pub(super) fn kill_outcome_reason(reason: Option<&str>, detail: String) -> Optio
     })
 }
 
+pub(super) fn saved_person_stop_reason(metadata: &PersistedTask) -> Option<String> {
+    person_stop_label(metadata.status_reason.as_deref()).map(|_| STOPPED_BY_PERSON_REASON.into())
+}
+
 /// Keep the reason for a confirmed stop even when writing its marker fails.
 pub(super) fn kill_marker_failure_reason(reason: Option<&str>, error: &str) -> String {
     let failure = format!("the exit marker could not be written: {error}");

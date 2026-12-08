@@ -1620,10 +1620,7 @@ pub(super) fn terminal_metadata_from_proof(metadata: &mut PersistedTask) -> Opti
         return None;
     }
     let (status, code, reason) = terminal_outcome(verdict, None);
-    let reason = remote_oom_kill(metadata)
-        .map(|oom| oom.message())
-        .or(reason);
-    let reason = source_cancel::with_output_limit_reason(metadata, &status, reason);
+    let reason = source_cancel::terminal_proof_reason(metadata, &status, reason);
     metadata.mark_terminal(status, code, reason);
     Some(())
 }

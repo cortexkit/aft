@@ -73,6 +73,14 @@ pub(super) fn terminal_note_reason(
     if kill_unconfirmed {
         return reason;
     }
+    with_output_limit_reason(metadata, status, reason)
+}
+
+fn with_output_limit_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    reason: Option<String>,
+) -> Option<String> {
     if !metadata
         .remote
         .as_ref()
@@ -84,6 +92,21 @@ pub(super) fn terminal_note_reason(
         (BgTaskStatus::Killed, _) | (_, None) => Some(OUTPUT_LIMIT_REASON.into()),
         (_, Some(reason)) => Some(format!("{reason}\n{OUTPUT_LIMIT_REASON}")),
     }
+}
+
+pub(super) fn terminal_proof_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    reason: Option<String>,
+) -> Option<String> {
+    let reason = remote_oom_kill(metadata)
+        .map(|oom| oom.message())
+        .or(reason);
+    terminal_status_reason(
+        metadata,
+        status,
+        with_output_limit_reason(metadata, status, reason),
+    )
 }
 
 pub(super) fn terminal_status_reason(

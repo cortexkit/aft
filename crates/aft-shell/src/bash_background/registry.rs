@@ -16165,7 +16165,7 @@ fn terminal_metadata_from_marker(
         ExitMarker::Killed => metadata.mark_terminal(
             BgTaskStatus::Killed,
             terminal_exit_code_for_status(&BgTaskStatus::Killed),
-            reason,
+            reason.or_else(|| kill_state::saved_person_stop_reason(&metadata)),
         ),
         ExitMarker::Unknown => metadata.mark_terminal(
             BgTaskStatus::FateUnknown,
