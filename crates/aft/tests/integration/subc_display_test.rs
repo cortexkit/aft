@@ -499,20 +499,19 @@ async fn assert_yielded_bash_display(
     }
     let task = if reason == RUNNER_RESTART {
         assert_eq!(reply["held"]["yielded"], true, "{reply}");
-        &reply["held"]["detail"]["task_id"]
+        reply["held"]["detail"]["task_id"].as_str().unwrap()
     } else {
+        let text = reply["content"][0]["text"].as_str().unwrap();
         assert!(
-            reply
-                .to_string()
-                .contains("Detached because a user message arrived."),
+            text.contains("Detached because a user message arrived."),
             "{reply}"
         );
-        &reply["structuredContent"]["task_id"]
+        text.strip_prefix("Foreground bash is running in background as ")
+            .and_then(|handoff| handoff.split_whitespace().next())
+            .expect("the handoff reply names the task")
+            .trim_end_matches('.')
     };
-    assert!(
-        task.as_str().is_some_and(|id| id.starts_with("bash-")),
-        "{reply}"
-    );
+    assert!(task.starts_with("bash-"), "{reply}");
     let record = wait_for_display(writes, CALL_KEY, DisplayKind::Record).await;
     assert_eq!(record.runner, runner);
     assert_eq!(record.schema_pin, OLD_BASH_PIN);
@@ -521,7 +520,12 @@ async fn assert_yielded_bash_display(
         "{:?}",
         record.body
     );
-    assert_eq!(record.body.get("taskId"), Some(task), "{:?}", record.body);
+    assert_eq!(
+        record.body.get("taskId").and_then(Value::as_str),
+        Some(task),
+        "{:?}",
+        record.body
+    );
     assert!(record.body.get("exitCode").is_none());
 
     if !exit_immediately {
@@ -533,7 +537,7 @@ async fn assert_yielded_bash_display(
         "{:?}",
         completion.body
     );
-    assert_eq!(&completion.body["taskId"], task);
+    assert_eq!(completion.body["taskId"], task);
     assert_eq!(completion.body["exitCode"], 0);
     assert_eq!(completion.body["outcome"], "success");
 }
