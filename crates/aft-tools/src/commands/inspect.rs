@@ -5221,9 +5221,10 @@ mod render_text_tests {
         use crate::inspect::{InspectJob, JobKey};
 
         let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("flows/board-tidy/1")).unwrap();
         let files = [
             ("broken.mjs", "return;\n".repeat(8)),
-            ("script.js", "return;\n".to_string()),
+            ("flows/board-tidy/1/script.js", "return;\n".to_string()),
             ("script.cjs", "return;\n".to_string()),
             ("large.rs", "// handwritten source\n".repeat(50_000)),
         ];
@@ -5292,11 +5293,12 @@ mod render_text_tests {
         attach_complexity_size_skips(&summary, &mut details, root.path(), 40, 0);
         let text = render_inspect_text(&summary, &details, None, &Sections::summary_only());
         assert_eq!(graph.errors.len(), 1);
-        for fact in graph.facts.iter().filter(|fact| {
-            fact.path
-                .extension()
-                .is_some_and(|ext| ext == "js" || ext == "cjs")
-        }) {
+        for path in ["flows/board-tidy/1/script.js", "script.cjs"] {
+            let fact = graph
+                .facts
+                .iter()
+                .find(|fact| fact.path.ends_with(path))
+                .unwrap();
             assert!(fact.parse_error.is_none());
             assert!(fact.exports.is_empty());
         }
