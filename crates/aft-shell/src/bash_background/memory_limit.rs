@@ -302,14 +302,6 @@ impl Monitor {
         }
     }
 
-    #[cfg(all(test, windows))]
-    pub fn prepare(mib: u64, task_id: &str) -> Result<Self, String> {
-        Ok(Self::for_windows_job(
-            mib,
-            std::sync::Arc::new(windows::Job::new(Some(mib), task_id)?),
-        ))
-    }
-
     #[cfg(unix)]
     pub fn attach(&mut self, pid: u32) -> Result<(), String> {
         #[cfg(target_os = "linux")]
