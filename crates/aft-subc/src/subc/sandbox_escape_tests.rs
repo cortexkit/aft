@@ -588,7 +588,18 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
         .expect("approved escape reply")
         .0;
     assert!(response.success, "{response:?}");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+    // Calling the bash handler directly only starts the task. Wait for the
+    // shell to exit before reading the marker.
+    let terminal = wait_task(&f, &identity, &response).await;
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
+    assert_eq!(
+        std::fs::read_to_string(&marker)
+            .as_deref()
+            .map_err(std::io::Error::kind),
+        Ok("x"),
+        "approved escape did not append to {}: {response:?}",
+        marker.display()
+    );
     assert_eq!(*reruns.lock().unwrap(), [vec![fresh_grant.clone()]]);
     assert_eq!(f.fake.calls("consent.request").len(), 1);
 
@@ -601,6 +612,10 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             bash_request(&identity, &format!("restart-escape-{id}"), params),
             &identity,
             &f.ctx,
+        );
+        assert_eq!(
+            response.data["code"], "sandbox_escalation_denied",
+            "the {id} grant was not refused at launch: {response:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap(),
@@ -947,13 +962,15 @@ fn bash_request(identity: &RouteIdentity, id: &str, params: Value) -> RawRequest
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn wait_task(
     f: &Fixture,
     identity: &RouteIdentity,
     response: &Response,
 ) -> crate::bash_background::registry::BgTaskSnapshot {
-    let task_id = response.data["task_id"].as_str().expect("task id");
+    let task_id = response.data["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a bash task id: {response:?}"));
     let project = f.ctx.config().project_root.clone();
     let storage = f.ctx.config().storage_dir.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -973,7 +990,7 @@ async fn wait_task(
         }
     })
     .await
-    .expect("bash task reached a terminal state")
+    .unwrap_or_else(|_| panic!("bash task did not reach a terminal state: {response:?}"))
 }
 
 #[cfg(unix)]
