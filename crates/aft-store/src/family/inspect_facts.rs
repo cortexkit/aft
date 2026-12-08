@@ -172,14 +172,14 @@ mod tests {
         .unwrap();
         let mut writer = family.try_write().unwrap().unwrap();
         let state_ref = writer.write_checkout_state(checkout, &state).unwrap();
-        writer
+        let _ = writer
             .publish(&Publication {
                 states: vec![state_ref],
                 ..Default::default()
             })
             .unwrap();
         let reader = family.snapshot().unwrap();
-        writer
+        let _ = writer
             .publish(&Publication {
                 retire_checkouts: vec![checkout],
                 ..Default::default()
