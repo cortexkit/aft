@@ -71,6 +71,10 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    use crate::parent_search::Plane;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
     struct Vault;
     impl VaultSource for Vault {
         fn read_key<'a>(&'a self, id: &'a str) -> VaultFuture<'a, VaultCredential> {
@@ -91,7 +95,7 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
             ("second", r#"{"data":[{"embedding":[0.0,1.0]}]}"#),
             ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
         ] {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + WAIT * 2;
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -102,6 +106,8 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
                     Err(error) => panic!("provider accept failed: {error}"),
                 }
             };
+            // On Windows, accepted sockets can inherit the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
@@ -163,18 +169,24 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         &ctx.config_unpinned().semantic,
     ));
     let session = crate::parent_search::session_for(&ctx).unwrap();
-    assert!(session.wait_rounds(1, Duration::from_secs(10)));
     assert!(ctx.data_checkout().is_none());
     let (previous, previous_key) = session.embedding_for_query();
-    let previous_plane = previous.semantic();
-    let mut in_flight = previous_plane
-        .ready()
-        .unwrap()
-        .model
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap();
+    // The parent can finish its first load pass while still waiting for the Vault key.
+    let deadline = Instant::now() + WAIT;
+    let previous_model = loop {
+        match previous.semantic() {
+            Plane::Ready(model) => break model,
+            Plane::Gap(reason) => panic!("parent's meaning model failed to load: {reason}"),
+            Plane::Loading => {
+                assert!(
+                    Instant::now() < deadline,
+                    "parent's meaning model never loaded"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let mut in_flight = previous_model.model.lock().unwrap().take().unwrap();
 
     doc["semantic"]["api_key"] = json!("{vault:second}");
     settings.replace(approved_tier(doc));
@@ -183,9 +195,19 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         matches!(&outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"semantic.api_key")),
         "{outcome:?}"
     );
-    let (embedding, _embedding_key) = session.embedding_for_query();
+    let (embedding, embedding_key) = session.embedding_for_query();
     let semantic = embedding.semantic();
     let model = semantic.ready().expect("parent's meaning model is ready");
+    // A warm reload can prepare the query model before the replacement key arrives.
+    let embedding_key = embedding_key.expect("parent query holds the replacement Vault key");
+    let deadline = Instant::now() + WAIT;
+    while embedding_key.current().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement Vault key never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let vector = model
         .model
         .lock()
