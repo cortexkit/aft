@@ -49,6 +49,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use crate::lsp_install::InstallCoordinator;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
@@ -775,7 +776,7 @@ impl RootHealthSnapshot {
 pub struct StatusEmitter {
     state: Arc<StatusEmitterState>,
     notify: mpsc::Sender<Weak<StatusEmitterState>>,
-    context: Mutex<Weak<AppContext>>,
+    context: Arc<Mutex<Weak<AppContext>>>,
     #[cfg(test)]
     pub(crate) snapshot_builds: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -845,6 +846,8 @@ struct HealthMemoryWalks {
 /// of reporting "pending" while it runs.
 #[derive(Default)]
 struct ProjectApplicabilityProgress {
+    /// Identifies the newest request so the worker can skip superseded walks.
+    requested: AtomicU64,
     /// The highest walk epoch that has finished, however it ended.
     settled: AtomicU64,
     gate: parking_lot::Mutex<ApplicabilityWalkGate>,
@@ -1296,7 +1299,7 @@ impl StatusEmitter {
                 emitting: AtomicBool::new(false),
             }),
             notify: status_debounce_sender(),
-            context: Mutex::new(Weak::new()),
+            context: Arc::default(),
             #[cfg(test)]
             snapshot_builds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1975,6 +1978,7 @@ pub struct App {
     open_routes: AtomicUsize,
     lsp_child_registry: crate::lsp::child_registry::LspChildRegistry,
     lsp_capacity: Arc<parking_lot::Mutex<crate::lsp::manager::ServerCapacity>>,
+    installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
     /// Weak actor references let status attribute process RSS across roots
@@ -1986,26 +1990,6 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self {
-            db: parking_lot::Mutex::new(None),
-            subc_connection_file: parking_lot::RwLock::new(None),
-            route_delivery_sessions: Arc::default(),
-            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
-            active_watchers: AtomicUsize::new(0),
-            active_actor_roots: AtomicUsize::new(0),
-            open_routes: AtomicUsize::new(0),
-            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
-            lsp_capacity: Arc::default(),
-            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
-            provider_factory,
-            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
-            project_folder_readers: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            test_storage: crate::test_storage::storage_for_context(),
-        }
-    }
-
     /// Create the shared process `App` handle required by the actor split.
     pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
         Arc::new(Self::new(provider_factory))
@@ -2040,10 +2024,6 @@ impl App {
         }
         crate::test_storage::assert_context(&config);
         config
-    }
-
-    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
-        self.lsp_child_registry.clone()
     }
 
     pub fn publish_lifecycle_census(
@@ -2523,15 +2503,8 @@ pub struct AppContext {
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
     lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
-    /// Advances with every configuration publication; a background
-    /// language-server applicability walk stores its result only while it
-    /// still matches (see `refresh_project_applicability`).
-    project_applicability_epoch: Arc<AtomicU64>,
-    /// The highest `project_applicability_epoch` value whose applicability
-    /// walk has finished, however it ended. When it has caught up with
-    /// `project_applicability_epoch`, no walk for the current configuration
-    /// is still running.
-    project_applicability_progress: Arc<ProjectApplicabilityProgress>,
+    project_applicability: Arc<lsp_applicability::ProjectApplicability>,
+    installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,
     /// The last walk of this root's semantic index, trigram index and symbol
     /// cache that the health rollup made for its memory estimate. A later
     /// rollup reuses it while those indexes' `memory_shape` counters are
@@ -2708,6 +2681,7 @@ impl Drop for ForceRestrictGuard<'_> {
 
 impl Drop for AppContext {
     fn drop(&mut self) {
+        drop(self.installer_applicability_observer.take());
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2813,6 +2787,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 }
 
 mod lsp_access;
+mod lsp_applicability;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
@@ -2938,11 +2913,10 @@ impl AppContext {
             .downcast_ref::<TreeSitterProvider>()
             .map(|provider| provider.symbol_cache())
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SymbolCache::new())));
-        let mut lsp_manager = LspManager::new();
+        let mut lsp_manager = LspManager::with_installer_state(app.installer_state());
         let lsp_pending_change_slot = lsp_manager.pending_change_slot();
         lsp_manager.set_server_capacity(Arc::clone(&app.lsp_capacity));
         lsp_manager.set_child_registry(app.lsp_child_registry());
-        lsp_manager.set_search_paths(config.lsp_paths_extra.clone());
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
@@ -2952,13 +2926,23 @@ impl AppContext {
         let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
+        let config = Arc::new(RwLock::new(Arc::new(config)));
+        let lsp_rust_worker_policy = lsp_manager.rust_worker_policy();
+        let lsp_diagnostics_activity = lsp_manager.diagnostics_activity();
+        let lsp_manager = Arc::new(parking_lot::Mutex::new(lsp_manager));
+        let project_applicability = Arc::new(lsp_applicability::ProjectApplicability::new(
+            Arc::clone(&lsp_manager),
+            Arc::clone(&status_emitter.context),
+        ));
+        let installer_applicability_observer =
+            project_applicability.observe_installer(&app, &config);
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
             backup: parking_lot::Mutex::new(backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            config,
             config_publication: parking_lot::Mutex::new(()),
             config_pin_identity: next_config_pin_identity(),
             config_live: crate::config_live::ConfigLiveState::default(),
@@ -3042,11 +3026,11 @@ impl AppContext {
             watcher_thread: parking_lot::Mutex::new(None),
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
-            lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
-            lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
-            project_applicability_epoch: Arc::new(AtomicU64::new(0)),
-            project_applicability_progress: Arc::default(),
+            lsp_rust_worker_policy,
+            lsp_diagnostics_activity,
+            lsp_manager,
+            project_applicability,
+            installer_applicability_observer: Some(installer_applicability_observer),
             health_memory_walk: parking_lot::Mutex::new(HealthMemoryWalks::default()),
             lsp_post_edit_worker_running: Arc::new(AtomicBool::new(false)),
             lsp_watcher_forward_slot: Default::default(),
@@ -4002,7 +3986,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 
@@ -5541,189 +5525,26 @@ impl AppContext {
         self.note_request();
     }
 
-    /// Refreshes the project snapshot on one worker. Batches arriving during a
-    /// walk replace one pending request instead of creating waiting threads.
     fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        // Applicability only reads project files and LSP settings. A detached
-        // walk must not keep storage locks and pinned directories alive after
-        // the context's last storage-using owner has gone away.
-        let mut walk_config = (*config).clone();
-        walk_config.cache_lease = None;
-        walk_config.storage_lease = None;
-        let config = Arc::new(walk_config);
-        let progress = Arc::clone(&self.project_applicability_progress);
-        let mut refresh = progress.refresh.lock();
-        let epoch = self
-            .project_applicability_epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        let root_changed = root_changed
-            || refresh
-                .pending
-                .as_ref()
-                .is_some_and(|request| request.root_changed);
-        refresh.pending = Some(ApplicabilityRefresh {
-            config,
-            epoch,
-            root_changed,
-        });
-        if refresh.running {
-            return;
-        }
-        if refresh
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.config.project_root.is_none())
-        {
-            refresh.pending = None;
-            drop(refresh);
-            progress.settle(epoch);
-            return;
-        }
-        refresh.running = true;
-        drop(refresh);
-        let epochs = Arc::clone(&self.project_applicability_epoch);
-        let manager = Arc::clone(&self.lsp_manager);
-        let status_context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        #[cfg(test)]
-        progress.refresh_spawns.fetch_add(1, Ordering::SeqCst);
-        let worker_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new()
-            .name("aft-lsp-applicability".to_string())
-            .spawn(move || {
-                // A panic must release the worker reservation as well as waiters.
-                struct WorkerGuard(Arc<ProjectApplicabilityProgress>, bool);
-                impl Drop for WorkerGuard {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            let pending = {
-                                let mut refresh = self.0.refresh.lock();
-                                refresh.running = false;
-                                refresh.pending.take()
-                            };
-                            if let Some(request) = pending {
-                                self.0.settle(request.epoch);
-                            }
-                        }
-                    }
-                }
-                struct Settled(Arc<ProjectApplicabilityProgress>, u64);
-                impl Drop for Settled {
-                    fn drop(&mut self) {
-                        self.0.settle(self.1);
-                    }
-                }
-                let progress = worker_progress;
-                let mut worker = WorkerGuard(Arc::clone(&progress), true);
-                loop {
-                    let request = {
-                        let mut refresh = progress.refresh.lock();
-                        match refresh.pending.take() {
-                            Some(request) => request,
-                            None => {
-                                refresh.running = false;
-                                worker.1 = false;
-                                break;
-                            }
-                        }
-                    };
-                    let ApplicabilityRefresh {
-                        config,
-                        epoch,
-                        root_changed,
-                    } = request;
-                    let settled = Settled(Arc::clone(&progress), epoch);
-                    // Even a superseded root change must clear the previous root's
-                    // snapshot: a later watcher-only request may now own publication.
-                    if root_changed {
-                        manager.lock().clear_project_applicability();
-                    }
-                    let Some(root) = config.project_root.as_deref() else {
-                        continue;
-                    };
-                    let current = || epochs.load(Ordering::SeqCst) == epoch;
-                    progress.pause_while_held();
-                    if !current() {
-                        continue;
-                    }
-                    #[cfg(test)]
-                    progress.note_scan_for_test();
-                    let walk = match crate::lsp::manager::walk_applicable_area(
-                        root, None, &config, None,
-                    ) {
-                        Ok(walk) => walk,
-                        Err(error) => {
-                            // Entry-limit failures are logged by the cache once
-                            // per retry, not on every lookup during backoff.
-                            if !matches!(
-                                error,
-                                crate::lsp::manager::ApplicabilityResolutionError::EntryLimitReached { .. }
-                            ) {
-                                crate::slog_warn!(
-                                    "language-server applicability walk stopped early: {error:?}"
-                                );
-                            }
-                            if current() {
-                                let mut lsp = manager.lock();
-                                if current() {
-                                    lsp.clear_project_applicability();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    {
-                        let mut lsp = manager.lock();
-                        if !current() {
-                            continue;
-                        }
-                        let snapshot = lsp.classify_applicable_servers(walk, &config);
-                        lsp.store_project_applicability(snapshot);
-                    }
-                    // Waiters need the stored result, not status publication.
-                    drop(settled);
-                    if let Some(ctx) = status_context.upgrade() {
-                        ctx.signal_status_changed();
-                    }
-                }
-            });
-        if let Err(error) = spawned {
-            let pending = {
-                let mut refresh = progress.refresh.lock();
-                refresh.running = false;
-                refresh.pending.take()
-            };
-            if let Some(request) = pending {
-                progress.settle(request.epoch);
-            }
-            crate::slog_warn!("could not start the language-server applicability walk: {error}");
-        }
+        self.project_applicability.refresh(config, root_changed);
     }
 
-    /// Whether the applicability walk started by the latest configuration
-    /// publication is still running.
+    /// Whether the latest applicability refresh is still running.
     pub fn project_applicability_walk_running(&self) -> bool {
-        let latest = self.project_applicability_epoch.load(Ordering::SeqCst);
-        self.project_applicability_progress
-            .settled
-            .load(Ordering::SeqCst)
-            < latest
+        let progress = &self.project_applicability.progress;
+        let latest = progress.requested.load(Ordering::SeqCst);
+        progress.settled.load(Ordering::SeqCst) < latest
     }
 
-    /// Waits, at most `timeout`, until the language-server applicability walk
-    /// started by the latest configuration publication has finished. Returns
+    /// Waits, at most `timeout`, until the latest language-server applicability
+    /// refresh has finished. Returns
     /// whether it finished. Callers that turn applicability into a reported
     /// diagnostics state (blocking inspect, tests reading the status bar right
     /// after configure) use it so a walk still running is not reported as
     /// "pending" diagnostics.
     pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability_progress;
+        let progress = &self.project_applicability.progress;
         let mut gate = progress.gate.lock();
         gate.waiters += 1;
         let finished = loop {
@@ -5743,14 +5564,14 @@ impl AppContext {
     /// root's result does so before pausing.
     #[doc(hidden)]
     pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability_progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability_progress))
+        self.project_applicability.progress.gate.lock().held = true;
+        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
     }
 
     /// Test hook: how many callers are inside `wait_for_project_applicability`.
     #[doc(hidden)]
     pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability_progress.gate.lock().waiters
+        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -12624,7 +12445,8 @@ mod configure_applicability_tests {
         ctx.refresh_project_applicability(Arc::new(config.clone()), false);
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
-            .project_applicability_progress
+            .project_applicability
+            .progress
             .refresh_spawns
             .load(Ordering::SeqCst);
         let before = crate::lsp::manager::applicability_metrics(&root).full_walks;
@@ -12634,7 +12456,8 @@ mod configure_applicability_tests {
             crate::lsp::manager::walk_applicable_area(&root, None, &config, None).unwrap();
         }
         assert_eq!(
-            ctx.project_applicability_progress
+            ctx.project_applicability
+                .progress
                 .refresh_spawns
                 .load(Ordering::SeqCst),
             spawns
@@ -12667,7 +12490,7 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         );
-        let progress = &ctx.project_applicability_progress;
+        let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
         let deadline = Instant::now() + Duration::from_secs(10);
