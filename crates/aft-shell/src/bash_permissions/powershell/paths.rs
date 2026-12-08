@@ -1,12 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    cmdlets::{self, Binding},
+    cmdlets::{self, Binding, Kind},
     effects,
     policy::is_static_word,
     Command,
 };
-use crate::bash_permissions::path_resolution;
+use crate::bash_permissions::{
+    path_resolution,
+    scan::{is_file_operand, FILE_COMMANDS},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -71,6 +74,63 @@ pub(super) fn targets(
     Some(targets)
 }
 
+pub(super) fn native_targets(command: &Command, program: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    if !FILE_COMMANDS.contains(&program) {
+        return Vec::new();
+    }
+    command.raw_words[1..]
+        .iter()
+        .zip(&command.words[1..])
+        .filter(|(_, word)| is_file_operand(program, word))
+        .filter_map(|(raw, word)| resolve(raw, word, true, cwd))
+        .collect()
+}
+
+/// Report concrete reads without changing the command ask for reads whose
+/// targets cannot be determined, just as Bash does for `cat`.
+pub(super) fn read_targets(bindings: &[Binding<'_>], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for binding in bindings {
+        // Resolve-Path uses this parameter as its location while resolving
+        // its other paths, even when it returns absolute paths.
+        let base = binding
+            .args
+            .iter()
+            .find(|(param, _)| param.name == "RelativeBasePath")
+            .and_then(|(_, arg)| arg.as_ref());
+        let resolved_base = base.and_then(|arg| {
+            let (raw, word) = arg.single()?;
+            resolve(raw, word, true, cwd)
+        });
+        let path_cwd = if base.is_some() {
+            resolved_base.as_deref()
+        } else {
+            cwd
+        };
+        for (param, arg) in &binding.args {
+            if param.kind != Kind::ReadPath || param.name == "RelativeBasePath" {
+                continue;
+            }
+            let Some(arg) = arg else { continue };
+            for (&raw, &word) in arg.raw.iter().zip(&arg.words) {
+                let literal = param.name == "LiteralPath";
+                if raw == word && !raw.contains(['\'', '"', '`', '(', ')', '{', '}']) {
+                    // The lexer keeps unquoted commas in the word, but the
+                    // cmdlet receives a separate path for each array element.
+                    targets.extend(
+                        raw.split(',')
+                            .filter_map(|part| resolve(part, part, literal, path_cwd)),
+                    );
+                } else {
+                    targets.extend(resolve(raw, word, literal, path_cwd));
+                }
+            }
+        }
+        targets.extend(resolved_base);
+    }
+    targets
+}
+
 fn binding_targets(
     binding: &Binding<'_>,
     shape: Shape,
@@ -131,7 +191,7 @@ fn operands<'a>(binding: &'a Binding<'_>) -> Option<Operands<'a>> {
     let mut args = Operands::default();
     for (param, arg) in &binding.args {
         let Some(arg) = arg else { continue };
-        let param = param.to_ascii_lowercase();
+        let param = param.name.to_ascii_lowercase();
         let slot = match param.as_str() {
             "path" | "filepath" | "literalpath" => &mut args.path,
             "destination" | "newname" | "name" => &mut args.destination,

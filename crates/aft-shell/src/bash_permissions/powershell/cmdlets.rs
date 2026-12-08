@@ -25,6 +25,8 @@ pub(super) enum Kind {
     StaticOrBlock,
     /// A file system path reported to the path model.
     Path,
+    /// A read path reported when it resolves without evaluating an argument.
+    ReadPath,
     /// A literal operand the path model needs (destination, new name, item
     /// type, variable name).
     Operand,
@@ -60,6 +62,7 @@ pub(super) const ALL: u64 = u64::MAX;
 /// (set mask, position or -1, attribute flags).
 type Slot = (u64, i8, u8);
 
+#[derive(Debug)]
 pub(super) struct Param {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -283,7 +286,7 @@ impl Arg<'_> {
 /// The arguments bound in one parameter set PowerShell may choose.
 #[derive(Debug)]
 pub(super) struct Binding<'a> {
-    pub args: Vec<(&'static str, Option<Arg<'a>>)>,
+    pub args: Vec<(&'static Param, Option<Arg<'a>>)>,
 }
 
 enum Token<'a> {
@@ -408,7 +411,7 @@ fn tokens<'a>(cmdlet: &Cmdlet, command: &'a Command) -> Option<Vec<Token<'a>>> {
 fn accepts(kind: Kind, form: Form) -> bool {
     match kind {
         Kind::Static => form == Form::Static,
-        Kind::Any => true,
+        Kind::Any | Kind::ReadPath => true,
         Kind::Block => form == Form::Block,
         Kind::StaticOrBlock => form != Form::Computed,
         Kind::Path | Kind::Operand => form == Form::Static,
@@ -501,10 +504,7 @@ fn bind_set<'a>(
     });
 
     let mut binding = Binding {
-        args: named
-            .iter()
-            .map(|(param, arg)| (param.name, arg.clone()))
-            .collect(),
+        args: named.to_vec(),
     };
     let mut assigned: Vec<&'static Param> = Vec::new();
     let mut coerced = false;
@@ -522,7 +522,7 @@ fn bind_set<'a>(
             _ => {}
         }
         unreadable |= !accepts(param.kind, form);
-        binding.args.push((param.name, Some(arg.clone())));
+        binding.args.push((param, Some(arg.clone())));
         assigned.push(param);
     }
     let set_bound =
@@ -544,7 +544,7 @@ fn bind_set<'a>(
                 unreadable |= binding
                     .args
                     .iter()
-                    .filter(|(name, _)| *name == param.name)
+                    .filter(|(bound, _)| std::ptr::eq(*bound, param))
                     .any(|(_, arg)| arg.as_ref().is_some_and(|arg| arg.form() == Form::Computed));
             }
             continue;

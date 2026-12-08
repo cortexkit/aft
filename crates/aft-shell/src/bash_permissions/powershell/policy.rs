@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use super::{
     aliases, cmdlets,
@@ -7,7 +10,10 @@ use super::{
 };
 use crate::bash_permissions::{
     arity,
-    scan::{parse_failed_ask, push_ask, push_external_path, resolve_existing},
+    scan::{
+        parse_failed_ask, push_ask, push_external_path, resolve_existing, ReadExemption,
+        READ_ONLY_FILE_COMMANDS,
+    },
     PermissionAsk, PermissionKind,
 };
 
@@ -16,6 +22,7 @@ pub(in crate::bash_permissions) fn permission_asks(
     project_root: &Path,
     cwd: &Path,
     legacy: bool,
+    read_exemption: Option<ReadExemption<'_>>,
 ) -> Vec<PermissionAsk> {
     let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
         return vec![parse_failed_ask(true)];
@@ -62,7 +69,7 @@ pub(in crate::bash_permissions) fn permission_asks(
                 // Block arguments can become command arguments inside the body.
                 command.words.len() != 1
             } else {
-                unknown_head(command) || unreadable_command(command, canonical, legacy)
+                unknown_head(command)
             }
         {
             return vec![parse_failed_ask(true)];
@@ -74,11 +81,23 @@ pub(in crate::bash_permissions) fn permission_asks(
             || (directory_changes == 1 && paths::changes_directory(model)))
         .then_some(cwd.as_path());
         let redirect_cwd = (directory_changes == 0).then_some(cwd.as_path());
+        let (operands, exemption) = if literal_block {
+            (Vec::new(), None)
+        } else {
+            let Some(paths) = file_operands(command, canonical, legacy, path_cwd, read_exemption)
+            else {
+                return vec![parse_failed_ask(true)];
+            };
+            paths
+        };
         let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
             return vec![parse_failed_ask(true)];
         };
         for path in targets {
             push_external_path(&mut asks, &mut seen, &root, &path, None);
+        }
+        for path in operands {
+            push_external_path(&mut asks, &mut seen, &root, &path, exemption);
         }
         if !literal_block {
             push_ask(&mut asks, &mut seen, bash_ask(command, canonical, legacy));
@@ -146,14 +165,33 @@ fn unknown_head(command: &Command) -> bool {
             && !paths::location_function(head))
 }
 
-/// Whether the command, already known to have a literal head, uses anything
-/// the reader does not model.
-fn unreadable_command(command: &Command, canonical: &str, legacy: bool) -> bool {
+/// File operands and their exemption, or `None` if the command is unreadable.
+fn file_operands<'a>(
+    command: &Command,
+    canonical: &str,
+    legacy: bool,
+    cwd: Option<&Path>,
+    read_exemption: Option<ReadExemption<'a>>,
+) -> Option<(Vec<PathBuf>, Option<ReadExemption<'a>>)> {
     match heads::classify(&command.words[0], canonical, legacy) {
-        Head::Cmdlet(cmdlet) => cmdlets::bind(cmdlet, command).is_none(),
-        Head::Location => command.words.len() != 1,
-        Head::PowerShell => true,
-        Head::Native => runs_unreadable_code(command, canonical) || native::unreadable(command),
+        Head::Cmdlet(cmdlet) => {
+            let bindings = cmdlets::bind(cmdlet, command)?;
+            Some((paths::read_targets(&bindings, cwd), read_exemption))
+        }
+        Head::Location => (command.words.len() == 1).then_some((Vec::new(), None)),
+        Head::PowerShell => None,
+        Head::Native => {
+            if runs_unreadable_code(command, canonical) || native::unreadable(command) {
+                return None;
+            }
+            let program = program(canonical);
+            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&program.as_str()) {
+                read_exemption
+            } else {
+                None
+            };
+            Some((paths::native_targets(command, &program, cwd), exemption))
+        }
     }
 }
 

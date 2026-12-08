@@ -8,16 +8,15 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
-const FILE_COMMANDS: &[&str] = &[
+pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".",
 ];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
-/// File commands whose path arguments are only read. Only these (and `<`
-/// input redirects) may use a read exemption; a command that can modify,
-/// move or delete its arguments always gets the normal external-directory ask.
-const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
+/// Native file commands whose path arguments are only read. A command that
+/// can modify, move or delete its arguments never gets a read exemption.
+pub(super) const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
@@ -25,7 +24,7 @@ const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 /// its own task output files (which live under the AFT storage root, outside
 /// every project) without a prompt whose "always allow" could never match the
 /// next task's freshly named directory.
-type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
+pub(super) type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
 
 #[derive(Debug, Clone)]
 struct Part {
@@ -75,8 +74,8 @@ pub fn scan_with_cwd(
 /// path must equal a registered artifact of a task owned by this session.
 /// There is no `bash-tasks` prefix rule, so other sessions' artifacts and
 /// unregistered files next to an artifact still ask. The exemption covers
-/// only read-only uses (`cat` arguments and `<` input redirects); every other
-/// out-of-root path in the command still produces its own ask.
+/// only read-only uses, such as Bash's `cat` arguments and `<` input redirects
+/// or PowerShell's modeled read operands. Writes still produce their own asks.
 pub fn scan_with_cwd_for_session(
     command: &str,
     ctx: &dyn PermissionScanHost,
@@ -185,7 +184,13 @@ pub(super) fn scan_in_launch_shell(
         Some(LaunchSyntax::Posix(syntax)) => syntax,
         #[cfg(any(windows, test))]
         Some(LaunchSyntax::PowerShell { legacy }) => {
-            return super::powershell::policy::permission_asks(command, project_root, cwd, legacy);
+            return super::powershell::policy::permission_asks(
+                command,
+                project_root,
+                cwd,
+                legacy,
+                read_exemption,
+            );
         }
     };
     scan_with_syntax_and_names(
@@ -2003,13 +2008,15 @@ fn track_cwd_change(
 
 fn path_args(parts: &[Part]) -> impl Iterator<Item = &str> {
     let head = parts.first().map(|part| part.text.as_str()).unwrap_or("");
-    parts.iter().skip(1).filter_map(move |part| {
-        if part.text.starts_with('-') || (head == "chmod" && part.text.starts_with('+')) {
-            None
-        } else {
-            Some(part.text.as_str())
-        }
-    })
+    parts
+        .iter()
+        .skip(1)
+        .map(|part| part.text.as_str())
+        .filter(move |arg| is_file_operand(head, arg))
+}
+
+pub(super) fn is_file_operand(head: &str, arg: &str) -> bool {
+    !(arg.starts_with('-') || (head == "chmod" && arg.starts_with('+')))
 }
 
 fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {

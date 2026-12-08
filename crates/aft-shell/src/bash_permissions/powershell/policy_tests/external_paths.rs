@@ -128,6 +128,14 @@ fn read_exemption_does_not_cover_writes_or_other_files() {
         ("./cat.exe ../outside/owned.txt", None),
         ("Get-Item ../outside/other.txt", Some(&other)),
         (
+            "Get-Content -Path ../outside/owned.txt,../outside/other.txt",
+            Some(&other),
+        ),
+        (
+            "Select-String -InputObject ../outside/other.txt -Pattern fixture",
+            None,
+        ),
+        (
             "Select-String -LiteralPath '../outside/[item].txt' SECRET",
             Some(&literal),
         ),
@@ -155,4 +163,22 @@ fn read_exemption_does_not_cover_writes_or_other_files() {
             "{source}: {asks:?}"
         );
     }
+}
+
+#[test]
+fn resolve_path_uses_its_explicit_base_for_relative_operands() {
+    let (_fixture, project) = fixture();
+    let outside = project.parent().unwrap().join("outside");
+    let asks = powershell_asks(
+        "Resolve-Path -RelativeBasePath ../outside -LiteralPath other.txt",
+        &project,
+        WindowsShell::Pwsh,
+        None,
+    );
+    let paths: Vec<_> = asks
+        .iter()
+        .flat_map(|ask| &ask.targets)
+        .map(|grant| &grant.path)
+        .collect();
+    assert_eq!(paths, [&outside.join("other.txt"), &outside], "{asks:?}");
 }
