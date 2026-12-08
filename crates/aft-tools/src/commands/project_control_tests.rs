@@ -208,6 +208,51 @@ fn project_control_file_tools_refuse_mutating_an_intermediate_link() {
 }
 
 #[test]
+#[cfg(unix)]
+fn project_control_file_tools_refuse_exactly_granted_link_targets() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let (_dir, root, ctx) = fixture();
+        let scope = register(&ctx, true);
+        let target = root.with_file_name("external-mcp.json");
+        let ordinary = root.with_file_name("ordinary.json");
+        {
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            for path in [&target, &ordinary] {
+                fs::write(path, "original\n").unwrap();
+                let grant = AccessGrant {
+                    path: path.clone(),
+                    kind: GrantKind::File,
+                    operation: AccessOperation::Write,
+                };
+                access_grants::insert(&conn, &scope, &grant).unwrap();
+            }
+        }
+        let _scope = crate::access_policy::scope_guard(Some(scope));
+        ctx.update_config(|config| config.sandbox.profile.worker = mode);
+        std::os::unix::fs::symlink(&target, root.join(".mcp.json")).unwrap();
+
+        let write = |path: &std::path::Path| {
+            let req = RawRequest {
+                id: format!("{mode}-write-{}", path.display()),
+                command: "write".into(),
+                params: json!({"file": path, "content": "new\n"}),
+                lsp_hints: None,
+                session_id: None,
+            };
+            super::write::handle_write(&req, &ctx)
+        };
+        let reply = write(&ordinary);
+        assert!(reply.success, "{mode}: {reply:?}");
+        assert_eq!(fs::read_to_string(&ordinary).unwrap(), "new\n");
+        refused(&write(&target), target.to_str().unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+    }
+}
+
+#[test]
 fn project_control_incomplete_walk_uses_existing_path_access_refusal() {
     let (_dir, root, ctx) = fixture();
     let _scope = crate::access_policy::scope_guard(Some(register(&ctx, true)));

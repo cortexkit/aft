@@ -94,8 +94,11 @@ fn overlaps(path: &Path, control: &Path, tree: bool) -> bool {
 
 /// A control can be reached through a link, or be a link itself. Only inspect
 /// existing control directories, and never descend into an ungranted target.
+/// An exact file grant makes the write a candidate for the link check without
+/// adding another root to scan for controls.
 pub(super) fn protects_write(
     roots: &[&Path],
+    exact_file_grant: bool,
     spelled: &Path,
     identity: &Path,
     tree: bool,
@@ -114,7 +117,7 @@ pub(super) fn protects_write(
     {
         return Ok(true);
     }
-    if !roots.iter().any(|root| overlaps(identity, root, tree)) {
+    if !exact_file_grant && !roots.iter().any(|root| overlaps(identity, root, tree)) {
         return Ok(false);
     }
     for root in checkouts {
@@ -216,7 +219,7 @@ mod tests {
     use super::*;
 
     fn protects(root: &Path, spelled: &Path, identity: &Path, tree: bool) -> bool {
-        protects_write(&[root], spelled, identity, tree).unwrap()
+        protects_write(&[root], false, spelled, identity, tree).unwrap()
     }
 
     #[test]
@@ -289,9 +292,9 @@ mod tests {
         fs::write(&file, "content").unwrap();
         let roots = [root.as_path(), file.as_path()];
 
-        assert!(!protects_write(&roots, &file, &file, true).unwrap());
+        assert!(!protects_write(&roots, false, &file, &file, true).unwrap());
         std::os::unix::fs::symlink(&file, root.join(".mcp.json")).unwrap();
-        assert!(protects_write(&roots, &file, &file, true).unwrap());
+        assert!(protects_write(&roots, false, &file, &file, true).unwrap());
     }
 
     #[test]
@@ -301,7 +304,7 @@ mod tests {
         let deep = (0..=MAX_CONTROL_DEPTH).fold(root.join(".vscode"), |path, _| path.join("dir"));
         fs::create_dir_all(deep).unwrap();
         let ordinary = root.join("ordinary.txt");
-        let error = protects_write(&[root], &ordinary, &ordinary, false).unwrap_err();
+        let error = protects_write(&[root], false, &ordinary, &ordinary, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
     }
 }

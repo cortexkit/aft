@@ -1267,7 +1267,16 @@ impl AccessPolicy {
                 .chain(grants.map(|grant| &grant.path))
                 .map(PathBuf::as_path)
                 .collect::<Vec<_>>();
-            match project_controls::protects_write(&roots, spelled, identity, tree) {
+            let exact_file_grant = self.grants.iter().any(|grant| {
+                grant.kind == GrantKind::File && grant.covers(AccessOperation::Write, identity)
+            });
+            match project_controls::protects_write(
+                &roots,
+                exact_file_grant,
+                spelled,
+                identity,
+                tree,
+            ) {
                 Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
                 Err(error) => {
                     return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
@@ -1998,6 +2007,26 @@ mod tests {
         assert_eq!(
             policy.decide_capability(AccessOperation::Write, GrantKind::Subtree, &target),
             AccessDecision::Ask
+        );
+    }
+
+    #[test]
+    fn project_controls_do_not_treat_a_missing_exact_file_as_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let target = base.join("missing.json");
+        let mut policy = policy(&root, &base.join("store"));
+        policy.set_worker_project_control_mode(Some(crate::config::SandboxMode::Strict));
+        policy.grants.push(AccessGrant {
+            path: target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        });
+        assert_eq!(
+            policy.decide_file_write(&target, &target, true),
+            AccessDecision::Allow
         );
     }
 
