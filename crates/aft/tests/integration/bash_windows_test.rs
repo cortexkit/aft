@@ -118,6 +118,85 @@ fn windows_bash_detached_task_does_not_hold_standalone_pipes_open() {
     wait_for("finished");
 }
 
+#[test]
+fn windows_bash_job_reopens_after_aft_restart() {
+    use std::ffi::OsStr;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let release = ReleaseOnDrop::new(project.path().join("release"));
+    let start = || {
+        AftProcess::spawn_with_env(&[
+            ("SHELL", OsStr::new("")),
+            ("AFT_STORAGE_DIR", storage.path().as_os_str()),
+        ])
+    };
+    let mut aft = start();
+    aft.configure(project.path());
+    let gate = test_gate::gate_with_limit("release", "sleep 0.1", 60, "-f");
+    let command = format!("printf started > started; {gate}; printf finished > finished");
+    let response = aft.send(
+        &json!({"id":"win-job-detach","command":"bash",
+        "params":{"command":command,"workdir":project.path(),"background":true}})
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let task_id = response["task_id"].as_str().expect("task ID");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !project.path().join("started").exists() {
+        assert!(Instant::now() < deadline, "Git Bash did not reach its gate");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(aft.shutdown().success());
+
+    // The test held no job handle across shutdown. Only the gated root can
+    // have kept the name alive for a new AFT process.
+    let name: Vec<u16> = format!("Local\\AFT-shell-{task_id}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let job = unsafe { OpenJobObjectW(0x0004, 0, name.as_ptr()) };
+    assert!(
+        !job.is_null(),
+        "detached job could not be reopened: {}",
+        std::io::Error::last_os_error()
+    );
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut aft = start();
+    aft.configure(project.path());
+    let killed = aft.send(
+        &json!({"id":"win-job-kill","command":"bash_kill",
+        "params":{"task_id":task_id}})
+        .to_string(),
+    );
+    assert_eq!(killed["success"], true, "{killed}");
+    assert_eq!(killed["status"], "killed", "{killed}");
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    assert_ne!(
+        unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(
+        accounting.ActiveProcesses, 0,
+        "kill reply preceded job settlement"
+    );
+    drop(release);
+    assert!(!project.path().join("finished").exists());
+}
+
 /// Issue #26 protection: a 30-second sleep with a 60-second user-timeout
 /// must complete cleanly without the bridge transport timing out first.
 /// Transport budget is max(30s, 60s+5s) = 65s, leaving 35s of headroom past

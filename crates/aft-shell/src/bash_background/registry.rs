@@ -66,7 +66,9 @@ use super::process::{
     is_process_alive, is_recorded_process_alive, live_process_group_members, GroupListing,
     LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
 };
-use super::pty_process::{spawn_pty_for_command, PTY_SCOPE_RETRY};
+use super::pty_process::spawn_pty_for_command;
+#[cfg(target_os = "linux")]
+use super::pty_process::PTY_SCOPE_RETRY;
 use super::pty_runtime::PtyRuntime;
 use super::watches::{
     PatternMatch, WatchPattern, WatchRegistry, WATCH_TARGET_ERASED_CONTEXT,
@@ -105,6 +107,9 @@ mod scope_spawn;
 #[path = "withdraw_liveness.rs"]
 mod withdraw_liveness;
 use scope_spawn::spawn_detached_child;
+#[cfg(windows)]
+#[path = "windows_piped_spawn.rs"]
+mod windows_piped_spawn;
 
 struct UncommittedLayout<'a> {
     task: &'a ResolvedTask,
@@ -5484,18 +5489,25 @@ impl BgTaskRegistry {
             .transpose()?
             .flatten();
         #[cfg(not(target_os = "linux"))]
-        let mut scope: Option<super::task_scope::ScopeLaunch> = {
+        let scope: Option<super::task_scope::ScopeLaunch> = {
             let _ = linux_scope;
             None
         };
+        #[cfg(unix)]
         let mut memory_monitor = if scope.is_some() {
             None
         } else {
             Self::prepare_memory_limit(memory_limit_mib, &task_id)?
         };
-        metadata.memory_policy = memory_monitor
-            .as_ref()
-            .map(|monitor| monitor.policy.clone());
+        #[cfg(unix)]
+        {
+            metadata.memory_policy = memory_monitor
+                .as_ref()
+                .map(|monitor| monitor.policy.clone());
+        }
+        #[cfg(windows)]
+        let mut windows_job =
+            super::memory_limit::windows::Job::prepare(memory_limit_mib, &task_id);
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -5515,10 +5527,15 @@ impl BgTaskRegistry {
         let mut spawned_pgid = None;
         let spawned = loop {
             // Attach may choose sampling; publish that policy before opening the gate.
+            #[cfg(unix)]
             let mut publish_memory_policy = |policy: &super::memory_limit::MemoryPolicy| {
                 metadata.memory_policy = Some(policy.clone());
                 self.persist_task(&paths, &metadata)
                     .map_err(|error| error.to_string())
+            };
+            #[cfg(windows)]
+            let mut publish_job = |assigned, pid| {
+                self.persist_windows_launch(&mut metadata, &paths, assigned, pid, memory_limit_mib)
             };
             let spawned = spawn_pty_for_command(
                 self,
@@ -5536,13 +5553,20 @@ impl BgTaskRegistry {
                 self.inner.wake_tx.clone(),
                 &mut io_handles,
                 &mut spawned_pgid,
+                #[cfg(unix)]
                 &mut memory_monitor,
+                #[cfg(unix)]
                 &mut publish_memory_policy,
+                #[cfg(windows)]
+                &mut windows_job,
+                #[cfg(windows)]
+                &mut publish_job,
                 defer_bootstrap,
                 scope.as_ref().map(|scope| (scope, memory_limit_mib)),
             );
             // The scope could not be created; the command never ran, so it
             // starts again without one, as a piped task does.
+            #[cfg(target_os = "linux")]
             if scope.is_some()
                 && spawned.as_ref().err().map(String::as_str) == Some(PTY_SCOPE_RETRY)
             {
@@ -5559,6 +5583,10 @@ impl BgTaskRegistry {
         let mut runtime = match spawned {
             Ok(runtime) => runtime,
             Err(error) => {
+                #[cfg(windows)]
+                if let Some(job) = windows_job.as_ref().filter(|_| metadata.windows_job) {
+                    let _ = job.terminate();
+                }
                 crate::slog_warn!("failed to spawn PTY background bash task {task_id}: {error}");
                 if super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
@@ -5599,6 +5627,9 @@ impl BgTaskRegistry {
             self.wait_before_bootstrap_release_for_test(&task_id);
         }
 
+        #[cfg(windows)]
+        let memory_monitor =
+            scope_spawn::windows_memory_monitor(memory_limit_mib, windows_job.as_ref());
         if let Some(monitor) = memory_monitor {
             metadata.memory_policy = Some(monitor.policy.clone());
             self.inner
@@ -5641,6 +5672,8 @@ impl BgTaskRegistry {
 
         let terminal_reader_done = Arc::clone(&runtime.reader_done);
         let task = Arc::new(BgTask {
+            #[cfg(windows)]
+            windows_job,
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -5806,328 +5839,6 @@ impl BgTaskRegistry {
             let _ = delete_task_bundle(paths);
         }
         error.into()
-    }
-
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell(
-            spawn_plan,
-            command,
-            super::BashShell::Bash,
-            PathBuf::from("cmd.exe"),
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            max_running,
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
-    /// Spawns a background launch: refused when `max_running` background
-    /// tasks already run in this registry. See [`Self::spawn_with_shell_in_slot`].
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_shell(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        shell: super::BashShell,
-        shell_path: PathBuf,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell_in_slot(
-            spawn_plan,
-            command,
-            shell,
-            shell_path,
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            super::TaskSlot::Background { max: max_running },
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
-    /// Spawns a piped task. A [`super::TaskSlot::Foreground`] command always
-    /// starts; a background launch is refused when its slots are all taken.
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_with_shell_in_slot_typed(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        shell: super::BashShell,
-        shell_path: PathBuf,
-        session_id: String,
-        workdir: PathBuf,
-        mut env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        slot: super::TaskSlot,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-        _linux_scope: bool,
-    ) -> Result<String, RegistryError> {
-        let canonical_project_root =
-            canonicalized_path(project_root.as_deref().unwrap_or(&workdir));
-        self.start_watchdog();
-
-        let _admission = self.background_admission_guard(slot);
-        self.check_background_slot_typed(slot, &session_id)?;
-
-        let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
-        let task_layout = allocate_task_layout(&storage_dir, &session_id)
-            .map_err(|error| format!("failed to create background task layout: {error}"))?;
-        let layout_cleanup = UncommittedLayout::new(&task_layout);
-        crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
-            .map_err(|error| format!("failed to retain task startup image: {error}"))?;
-        let task_id = task_layout.paths.task_id.clone();
-        let paths = task_layout.paths.clone();
-        let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
-
-        let mut metadata = PersistedTask::starting(
-            task_id.clone(),
-            session_id.clone(),
-            command.to_string(),
-            workdir.clone(),
-            project_root.clone(),
-            timeout_ms,
-            notify_on_completion,
-            compressed,
-        );
-        metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
-        metadata.default_hard_kill = hard_kill.renewable();
-        let completion_secrets = crate::sandbox_spawn::completion_secrets(&spawn_plan, &env);
-        metadata.completion_has_env_secrets = Some(!completion_secrets.values.is_empty());
-        metadata.completion_has_non_ticket_env_secrets =
-            Some(completion_secrets.has_non_ticket_secrets);
-        metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
-        attach_sandbox_metadata(&mut metadata, &spawn_plan);
-        let mut memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
-        metadata.memory_policy = memory_monitor
-            .as_ref()
-            .map(|monitor| monitor.policy.clone());
-        if let Err(error) = write_task_at(&task_layout, &metadata) {
-            let _ = delete_resolved_task(&task_layout);
-            return Err(format!("failed to persist background task metadata: {error}").into());
-        }
-        let mut io_handles = TaskIoHandles::create(&task_layout, BgMode::Pipes, false)
-            .map_err(|error| format!("failed to pre-open task output handles: {error}"))?;
-        write_unenforced_sandbox_warning(&spawn_plan, &io_handles, TaskArtifact::Stderr)?;
-
-        // Commit point; see the Unix `spawn_with_shell`.
-        if let Err(error) = super::commit_spawn_receipt(&task_id) {
-            let _ = delete_resolved_task(&task_layout);
-            return Err(RegistryError::StartupDeadline(error));
-        }
-        layout_cleanup.disarm();
-        self.dual_write_task(&paths, &metadata);
-
-        let mut child = match spawn_detached_child(
-            &spawn_plan,
-            command,
-            shell,
-            &shell_path,
-            &paths,
-            &workdir,
-            &env,
-            &mut io_handles,
-            false,
-            memory_monitor.is_some(),
-            None,
-        ) {
-            Ok(child) => child,
-            Err(error) => {
-                crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
-                if super::spawn_receipt_committed() {
-                    metadata.notify_on_completion = true;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-                    let _ = self.persist_task(&paths, &metadata);
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
-                } else {
-                    let _ = delete_task_bundle(&paths);
-                }
-                return Err(error.into());
-            }
-        };
-
-        let child_pid = child.id();
-        child.declare_agent();
-        if let Some(mut monitor) = memory_monitor.take() {
-            if let Err(error) = monitor.attach(child_pid) {
-                log_bash_kill(
-                    &task_id,
-                    Some(child_pid),
-                    None,
-                    "spawn_memory_attach_failed",
-                );
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
-            }
-            use std::io::Write;
-            let released = if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(b"aft-memory-ready\n")
-                    .map_err(|error| error.to_string())
-            } else {
-                crate::windows_shell::release_memory_file_gate(&paths.exit)
-            };
-            if let Err(error) = released {
-                log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
-                monitor.terminate();
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
-            }
-            metadata.memory_policy = Some(monitor.policy.clone());
-            self.inner
-                .memory_monitors
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(task_id.clone(), monitor);
-        }
-        log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
-        metadata.status = BgTaskStatus::Running;
-        metadata.child_pid = Some(child_pid);
-        metadata.pgid = None;
-        if let Err(error) = self.persist_task(&paths, &metadata) {
-            crate::slog_warn!(
-                "running bash task {task_id} persistence failed; retaining live task: {error}"
-            );
-        }
-
-        let task = Arc::new(BgTask {
-            start_view: Mutex::new(None),
-            #[cfg(unix)]
-            provider_preflight: Mutex::new(None),
-            changed_files: crate::bash_changed_files::current(),
-            completion_secrets: Mutex::new(Some(completion_secrets.values)),
-            db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
-            shell_output: Default::default(),
-            db_harness: metadata.harness.clone(),
-            launching_identity: metadata.launching_identity.clone(),
-            scope_key: metadata
-                .lifecycle_scope()
-                .map(task_records::ScopeKey::from_stamp),
-            task_id: task_id.clone(),
-            session_id,
-            paths: paths.clone(),
-            artifact_root: canonical_artifact_root(&paths),
-            project_root: canonical_project_root,
-            started: Instant::now(),
-            terminal_reader_done: Arc::new(AtomicBool::new(true)),
-            holds_background_slot: AtomicBool::new(slot.holds_slot()),
-            hard_kill_renewable: hard_kill.renewable(),
-            drain_reply: self.new_drain_reply_cache(&metadata, hard_kill.renewable()),
-            persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
-            last_reminder_at: Mutex::new(None),
-            terminal_at: Mutex::new(None),
-            terminal_published: AtomicBool::new(false),
-            terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(false),
-            notice_registry: Mutex::new(None),
-            exit_marker_probe: Mutex::new(Default::default()),
-            #[cfg(unix)]
-            adopted_exit: Mutex::new(Default::default()),
-            terminal_persist_dirty: AtomicBool::new(false),
-            timeout_kill_queued: AtomicBool::new(false),
-            kill_settled: std::sync::Condvar::new(),
-            descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
-            remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
-            local_capture_command: Default::default(),
-            #[cfg(unix)]
-            runon_copy_overlaps: Mutex::default(),
-            remote_launch_ready: AtomicBool::new(false),
-            runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
-            remote_worker_running: AtomicBool::new(false),
-            terminal_render: Mutex::new(()),
-            state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
-                temp_cleanup: None,
-                temp_cleanup_retry: Default::default(),
-                removed_temp_dir: None,
-                scratch_released: false,
-                awaited_runtime: awaited_work::Runtime::spawning(&metadata),
-                metadata,
-                runtime: TaskRuntime::Piped(Some(child)),
-                io_handles: Some(io_handles),
-                detached: false,
-                child_exit_observed: false,
-                descendant_sampling_started: false,
-                descendant_sample_pending: false,
-                root_reclaim_group_unowned: false,
-                kill_in_flight: false,
-                buffer: BgBuffer::registered(&paths, BgMode::Pipes),
-                terminal_output_cache: None,
-                terminal_output_revision: 0,
-                terminal_output_cache_bytes: 0,
-                pending_terminal_override: None,
-            }),
-        });
-
-        self.record_live_delivery_session(&task.session_id);
-        self.remember_session_harness(&task);
-        self.inner
-            .tasks
-            .lock()
-            .map_err(|_| "background task registry lock poisoned".to_string())?
-            .insert(task_id.clone(), Arc::clone(&task));
-        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-        self.inner
-            .cleanup_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), task);
-
-        Ok(task_id)
     }
 
     pub fn replay_session(&self, storage_dir: &Path, session_id: &str) -> Result<(), String> {
@@ -10287,10 +9998,14 @@ impl BgTaskRegistry {
             };
             // Pruning the record ends the scratch's retention too: without the
             // record nothing could find and delete the directory later.
-            let ready = delivered_terminal && expired && self.reap_terminal_child(&task) && {
-                self.release_task_scratch(&task, false);
-                self.cleanup_terminal_task_temp(&task).unwrap_or(false)
-            };
+            let ready = delivered_terminal
+                && expired
+                && !task.has_live_windows_job()
+                && self.reap_terminal_child(&task)
+                && {
+                    self.release_task_scratch(&task, false);
+                    self.cleanup_terminal_task_temp(&task).unwrap_or(false)
+                };
             if !ready {
                 self.inner
                     .cleanup_queue
@@ -12154,7 +11869,7 @@ impl BgTaskRegistry {
                     });
                 #[cfg(not(unix))]
                 let cancel_unknown = false;
-                if task.is_terminal() && !cancel_unknown {
+                if task.is_terminal() && !cancel_unknown && !task.has_live_windows_job() {
                     // A member the pause's own recorded intent already ended
                     // (its worker settled the pause first) was stopped by this
                     // pause, not finished before it.
@@ -12207,6 +11922,15 @@ impl BgTaskRegistry {
                     }
                 }
                 Ok(snapshot) => {
+                    #[cfg(windows)]
+                    if let Some(warning) = snapshot
+                        .kill_state_warning
+                        .as_deref()
+                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                    {
+                        errors.push(format!("{}: {warning}", task.task_id));
+                        continue;
+                    }
                     if let Some(cancel) = snapshot.remote_cancel.as_deref() {
                         crate::slog_info!(
                             "scope-end remote cancel task={}: {cancel}",
@@ -12409,6 +12133,8 @@ impl BgTaskRegistry {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
+            #[cfg(windows)]
+            windows_job: scope_spawn::reopen_windows_job(&metadata).ok().flatten(),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -13148,7 +12874,14 @@ impl BgTaskRegistry {
         match plan {
             KillSignalPlan::Nothing => {}
             #[cfg(any(windows, test, feature = "test-support"))]
-            KillSignalPlan::DrainPty => self.poll_task(&task)?,
+            KillSignalPlan::DrainPty => {
+                #[cfg(windows)]
+                {
+                    deferred_error = self.kill_terminal_windows_job(&task, kill_reason).err();
+                    scope_kill_attempted = true;
+                }
+                self.poll_task(&task)?;
+            }
             KillSignalPlan::RetirePty(runtime) => {
                 if let Some(mut runtime) = runtime {
                     close_pty_master(runtime.master.take());
@@ -13352,10 +13085,9 @@ impl BgTaskRegistry {
                     coverage_note = self.signal_live_pty_kill(&task, pid, evidence);
                 }
                 #[cfg(windows)]
-                {
-                    // Keep the waiter alive until taskkill has enumerated its
-                    // PowerShell descendants. A direct handle kill comes last
-                    // as a fallback, outside the process-tree traversal.
+                if task.windows_job.is_none() {
+                    // For a task without a job, kill the root by handle only
+                    // after taskkill has had a chance to find descendants.
                     let mut state = task
                         .lock_state()
                         .map_err(|_| "background task lock poisoned".to_string())?;
@@ -13365,6 +13097,9 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pid.map(|pid| pid as i32));
                 close_pty_master(master);
+                #[cfg(windows)]
+                let scope_result = Ok(());
+                #[cfg(not(windows))]
                 let scope_result = self.kill_task_scope_with_reason(&task.task_id, kill_reason);
                 scope_kill_attempted = true;
                 let unconfirmed =
@@ -16353,6 +16088,12 @@ mod watch_scan;
 
 #[path = "verified_kill.rs"]
 mod verified_kill;
+#[cfg(all(test, windows))]
+#[path = "windows_job_tests.rs"]
+mod windows_job_tests;
+#[cfg(windows)]
+#[path = "windows_kill.rs"]
+mod windows_kill;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use verified_kill::install_kill_signal_gate_for_test;
 pub(super) use verified_kill::log_bash_kill;

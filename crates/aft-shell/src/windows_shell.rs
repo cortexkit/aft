@@ -251,10 +251,6 @@ impl WindowsShell {
         bytes
     }
 
-    pub(crate) fn uses_memory_file_gate(&self) -> bool {
-        matches!(self, Self::Pwsh | Self::Powershell)
-    }
-
     /// Keep command text off the Windows command line and inside the task's
     /// private directory. The wrapper is read as text, never executed as a .ps1.
     pub(crate) fn write_wrapper(
