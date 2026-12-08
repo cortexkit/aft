@@ -1,11 +1,20 @@
 //! Logical undo-store access; never copy the path-hashed storage directories.
 
 use super::*;
-use crate::agent_data::registry::{export_path, ExportPaths};
+use crate::agent_data::copy_session::plan::UndoRecord;
+use crate::agent_data::registry::ExportPaths;
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+type OwnedUndo = BTreeMap<String, Vec<(PathBuf, BackupEntry, Option<Result<Arc<[u8]>, String>>)>>;
+
+pub(crate) struct CopyBackupFence {
+    _leases: Vec<crate::fs_lock::LockGuard>,
+    _sessions: Vec<AdvisoryLockGuard>,
+    _namespace: AdvisoryLockGuard,
+}
 
 impl BackupStore {
     pub fn set_portable_registry(&mut self, registry: Arc<dyn ProjectRegistry>) {
@@ -31,9 +40,28 @@ impl BackupStore {
         let locks = self
             .acquire_stack_disk_locks(session, &keys)
             .map_err(|error| error.to_string())?;
-        type OwnedEntry = (PathBuf, BackupEntry, Option<Result<Arc<[u8]>, String>>);
-        let mut groups: std::collections::BTreeMap<String, Vec<OwnedEntry>> =
-            std::collections::BTreeMap::new();
+        let owned = self.read_portable_undo_locked(session, keys)?;
+        drop(locks);
+        Self::export_owned_undo(owned, registry, drops)
+    }
+
+    pub(crate) fn export_portable_undo_locked(
+        &mut self,
+        session: &str,
+        keys: Vec<PathBuf>,
+        registry: &mut ExportPaths<'_>,
+        drops: &mut DropCounts,
+    ) -> Result<Vec<SnapshotGroup>, String> {
+        let owned = self.read_portable_undo_locked(session, keys)?;
+        Self::export_owned_undo(owned, registry, drops)
+    }
+
+    fn read_portable_undo_locked(
+        &mut self,
+        session: &str,
+        keys: Vec<PathBuf>,
+    ) -> Result<OwnedUndo, String> {
+        let mut groups = OwnedUndo::new();
         let mut count = 0usize;
         let mut bytes = 0u64;
         for key in keys {
@@ -68,7 +96,14 @@ impl BackupStore {
                 }
             }
         }
-        drop(locks);
+        Ok(groups)
+    }
+
+    fn export_owned_undo(
+        groups: OwnedUndo,
+        registry: &mut ExportPaths<'_>,
+        drops: &mut DropCounts,
+    ) -> Result<Vec<SnapshotGroup>, String> {
         let mut portable = Vec::new();
         for (id, entries) in groups {
             let count = entries.len() as u64;
@@ -91,8 +126,7 @@ impl BackupStore {
                         break;
                     }
                 };
-                let reply = registry.resolve(&path)?;
-                let key = match export_path(&path, reply) {
+                let key = match registry.export(&path)? {
                     Ok(key) => key,
                     Err(drop) => {
                         reason = Some(drop.reason());
@@ -139,6 +173,14 @@ impl BackupStore {
         let _locks = self
             .acquire_stack_disk_locks(session, &keys)
             .map_err(|error| error.to_string())?;
+        self.held_undo_paths_locked(session, keys)
+    }
+
+    pub(crate) fn held_undo_paths_locked(
+        &mut self,
+        session: &str,
+        keys: Vec<PathBuf>,
+    ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
         let mut held: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         for key in keys {
             self.ensure_stack_hydrated_locked(session, &key)
@@ -158,6 +200,66 @@ impl BackupStore {
         Ok(held)
     }
 
+    pub(crate) fn holds_only_copy_undo_locked(
+        &mut self,
+        session: &str,
+        keys: Vec<PathBuf>,
+        planned: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0u64;
+        for key in keys {
+            self.ensure_stack_hydrated_locked(session, &key)
+                .map_err(|error| error.to_string())?;
+            for entry in self
+                .entries
+                .get(session)
+                .and_then(|files| files.get(&key))
+                .into_iter()
+                .flatten()
+            {
+                let Some(guard) = &entry.imported_guard else {
+                    return Ok(false);
+                };
+                let same_postimage = match (&entry.post_state, &guard.expected) {
+                    (Some(PathFingerprint::Absent), ExpectedState::Absent) => true,
+                    (Some(PathFingerprint::Content(a)), ExpectedState::File(b)) => a == b,
+                    _ => false,
+                };
+                if !same_postimage || entry.hardlink_detached {
+                    return Ok(false);
+                }
+                bytes = bytes.saturating_add(entry.content_size());
+                if bytes > crate::agent_data::snapshot::SESSION_LIMIT {
+                    return Ok(false);
+                }
+                let before = match entry.kind {
+                    BackupEntryKind::Content => {
+                        Some(entry.content_bytes().map_err(|e| e.to_string())?)
+                    }
+                    BackupEntryKind::Tombstone => None,
+                    _ => return Ok(false),
+                };
+                let id = UndoRecord {
+                    target_path: &key,
+                    operation: &undo_group_id(entry),
+                    id: &entry.backup_id,
+                    order: entry.order,
+                    timestamp: entry.timestamp,
+                    mode: entry.mode,
+                    before: before.as_deref(),
+                    portable_path: &guard.path,
+                    expected: &guard.expected,
+                }
+                .digest()?;
+                if !planned.contains(&id) || !seen.insert(id) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The key an undo stack is stored under for `path`, so a path from
     /// elsewhere can be compared with the keys `held_undo_paths` returns.
     pub(crate) fn path_key(path: &Path) -> PathBuf {
@@ -166,7 +268,15 @@ impl BackupStore {
 
     /// Every path the session has an undo stack for, in memory or on disk,
     /// sorted. Refuses a session with more paths than a snapshot may carry.
-    fn session_stack_keys(&self, session: &str) -> Result<Vec<PathBuf>, String> {
+    pub(crate) fn session_stack_keys(&self, session: &str) -> Result<Vec<PathBuf>, String> {
+        self.portable_stack_keys(session, false)
+    }
+
+    pub(crate) fn portable_stack_keys(
+        &self,
+        session: &str,
+        allow_unpublished: bool,
+    ) -> Result<Vec<PathBuf>, String> {
         let mut keys = HashSet::new();
         for key in self
             .entries
@@ -207,9 +317,16 @@ impl BackupStore {
                             continue;
                         }
                         let meta_path = item.path().join("meta.json");
-                        let size = std::fs::metadata(&meta_path)
-                            .map_err(|error| error.to_string())?
-                            .len();
+                        let size = match std::fs::metadata(&meta_path) {
+                            Ok(meta) => meta.len(),
+                            Err(error)
+                                if allow_unpublished
+                                    && error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                continue
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        };
                         if size > crate::agent_data::snapshot::SESSION_LIMIT {
                             return Err("session_limit".into());
                         }
@@ -252,6 +369,15 @@ impl BackupStore {
         &mut self,
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
+    ) -> Result<(), String> {
+        self.install_portable_undo_inner(session, groups, None)
+    }
+
+    pub(crate) fn install_portable_undo_inner(
+        &mut self,
+        session: &str,
+        groups: &[(SnapshotGroup, Vec<PathBuf>)],
+        fence: Option<&CopyBackupFence>,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
         for (group, paths) in groups {
@@ -308,11 +434,14 @@ impl BackupStore {
                 return Err("imported stack exceeds undo depth".into());
             }
         }
-        let mut keys: Vec<_> = stacks.keys().cloned().collect();
-        keys.sort();
-        let _locks = self
-            .acquire_stack_disk_locks(session, &keys)
-            .map_err(|error| error.to_string())?;
+        let _locks = if fence.is_none() {
+            let keys: Vec<_> = stacks.keys().cloned().collect();
+            self.acquire_stack_disk_locks(session, &keys)
+                .map_err(|error| error.to_string())?
+        } else {
+            // The fence excludes new leases, even for stacks not on disk yet.
+            Vec::new()
+        };
         for (path, stack) in &stacks {
             self.write_snapshot_to_disk_locked(session, path, stack)
                 .map_err(|error| error.to_string())?;
@@ -320,6 +449,59 @@ impl BackupStore {
         self.entries.insert(session.to_string(), stacks);
         self.touch_session(session);
         Ok(())
+    }
+
+    pub(crate) fn try_copy_backup_fence(
+        &self,
+        from: &str,
+        target: &Self,
+        to: &str,
+    ) -> Result<Option<CopyBackupFence>, String> {
+        let namespace = self
+            .storage_dir
+            .as_deref()
+            .ok_or("missing backup storage")?;
+        create_private_durable_dir(namespace).map_err(|error| error.to_string())?;
+        // Repair cannot migrate a legacy session while its location is in use.
+        let Some(namespace) = lock_backup_namespace_inner(namespace, None, true, false)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let source = self
+            .session_dir(from)
+            .ok_or("missing source backup store")?;
+        let target = target
+            .session_dir(to)
+            .ok_or("missing target backup store")?;
+        if source == target {
+            return Err("source and target share a legacy backup store".into());
+        }
+        let mut fence = CopyBackupFence {
+            _leases: Vec::new(),
+            _sessions: Vec::new(),
+            _namespace: namespace,
+        };
+        let mut dirs = [source, target];
+        dirs.sort();
+        for dir in dirs {
+            create_private_durable_dir(dir.parent().ok_or("invalid backup store")?)
+                .map_err(|error| error.to_string())?;
+            let Some(gate) = session_gc_gate(&dir, false).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            // Ordinary operations release the gate after admission but hold
+            // their stack lease until they finish. Check those leases too.
+            let Some(leases) =
+                acquire_inactive_session_leases(&dir).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            fence._sessions.push(gate);
+            fence._leases.extend(leases);
+        }
+        Ok(Some(fence))
     }
 }
 
