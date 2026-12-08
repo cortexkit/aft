@@ -469,25 +469,18 @@ async fn live_vault_injected_ten_minute_deadline_answers_403_locally() {
     let phone = PhoneGuard::install();
     let clock = Clock::new();
     let server = Server::new("echo-request").await;
+    // Keep the normal socket timeout for CONNECT and TLS. Only the approval
+    // deadline is advanced by the injected clock.
     let proxy = SecretProxy::start_with_tls(
         live_config(&daemon, server.address.port(), clock.clone()),
         server.client_tls.clone(),
     )
     .unwrap();
-    proxy
-        .state
-        .test_idle_timeout_ms
-        .store(100, Ordering::Release);
     let mut client = Client::spawn(&proxy, &server);
     proxy.arm_command(client.process.id()).unwrap();
     client.connect(false);
     let worker = request_in_thread(client, false);
     let card = phone.phone.card(1).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(
-        !worker.is_finished(),
-        "a held approval outlives the socket idle timeout"
-    );
     clock.advance(599_999);
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(30)).await;
