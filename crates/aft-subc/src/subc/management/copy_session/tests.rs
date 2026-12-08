@@ -371,6 +371,50 @@ fn copy_session_pending_retry_finishes_interrupted_publication() {
 }
 
 #[test]
+#[cfg(unix)]
+fn copy_session_pending_retry_repairs_missing_undo_post_state() {
+    let f = Fixture::new();
+    let file = f.registry.project.join("inside.txt");
+    f.edit(Harness::Pi, "old-chat", &file);
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    let req = request("pending", "pi", "broca");
+
+    // The undo metadata has been renamed when the backup sync group finishes,
+    // but the post-state annotation and the checkpoint have not been written.
+    aft_base::durability::FAIL_GROUP_SYNC.with(|fail| fail.set(true));
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    let target = f
+        .storage
+        .join("runner/backups")
+        .join(hash_session("new-chat"));
+    let stack = fs::read_dir(target)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| path.join("meta.json").is_file())
+        .expect("the interrupted copy published undo metadata");
+    assert!(!stack.join("post-state.json").exists());
+
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap(),
+        json!({"done":{"undo_files":1,"undo_entries":1,"checkpoints":1,"dropped":{},"already_done":false}})
+    );
+    assert!(stack.join("post-state.json").is_file());
+    assert_eq!(
+        f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
+        true
+    );
+    f.undo(Harness::Runner)
+        .restore_latest("new-chat", &file)
+        .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"undo baseline");
+}
+
+#[test]
 fn copy_session_pending_retry_preserves_newer_same_name_checkpoint() {
     let f = Fixture::new();
     let file = f.registry.project.join("inside.txt");
