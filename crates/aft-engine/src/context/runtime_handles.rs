@@ -12,6 +12,11 @@ pub(super) struct WatcherGap {
 
 impl App {
     #[doc(hidden)]
+    pub fn install_provider_vault(&self, vault: aft_base::provider_vault::ProviderVault) {
+        let _ = self.provider_vault.set(vault);
+    }
+
+    #[doc(hidden)]
     pub fn set_subc_connection_file(&self, path: PathBuf) {
         *self.subc_connection_file.write() = Some(path);
     }

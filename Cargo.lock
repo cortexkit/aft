@@ -650,6 +650,7 @@ dependencies = [
  "blake3",
  "bytes",
  "content_inspector",
+ "cortexkit-claustrum-client",
  "cortexkit-occipital-lang",
  "cortexkit-occipital-registry",
  "cortexkit-persona",
@@ -1760,6 +1761,24 @@ checksum = "99d5304c25fbd474819881cb0c6da816880318d9932fe7824f071390a81a54d7"
 dependencies = [
  "async-trait",
  "sha2",
+]
+
+[[package]]
+name = "cortexkit-claustrum-client"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80523711bdcca33d4fc052f9daf1fb8f846433c2990b9910762f31161a9b6e7c"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-client-rs",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -8499,6 +8518,21 @@ name = "zeroize"
 version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+dependencies = [
+ "serde",
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "zerotrie"

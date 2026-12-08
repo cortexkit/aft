@@ -4671,7 +4671,7 @@ async fn run_module_loop_with_task_scopes(
     // prefrontal and plexus over its own connection, off the frame loop.
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
-    consent::install_subc_transport(connection_file_path);
+    consent::install_subc_transport(connection_file_path, &shared_app);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
     let (bus_worker, bus_health) = task_scope_runtime::start_publication_services(

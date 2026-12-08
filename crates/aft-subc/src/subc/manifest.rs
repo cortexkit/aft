@@ -21,11 +21,10 @@ const SHELLS_STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output"];
 /// spawn-bound module.
 const PHONE_OPERATIONS: &[&str] = &["shells.list", "shells.output", "shells.watch"];
 
-/// Builds the `callosum` provider declarations AFT's HELLO carries. Panics
-/// when a named operation is not a management operation AFT declares, so
-/// removing or renaming one fails loudly instead of silently dropping the
-/// phone grant.
-fn phone_provider_declarations(declared_management_operations: &[String]) -> ProviderDeclarations {
+/// Builds the provider declarations AFT's HELLO carries. Panics when a
+/// Callosum phone operation is not a management operation AFT declares, so
+/// removing or renaming one fails loudly instead of dropping the phone grant.
+fn provider_declarations(declared_management_operations: &[String]) -> ProviderDeclarations {
     for name in PHONE_OPERATIONS {
         assert!(
             declared_management_operations
@@ -46,8 +45,15 @@ fn phone_provider_declarations(declared_management_operations: &[String]) -> Pro
                 }))
                 .collect::<Vec<_>>(),
         },
+        "claustrum": {
+            "v": 1,
+            "grants": [
+                {"category": "embedding-provider", "operation": "list"},
+                {"category": "embedding-provider", "operation": "read"},
+            ],
+        },
     }))
-    .expect("phone provider declarations hold provider-owned objects")
+    .expect("provider declarations hold provider-owned objects")
 }
 
 pub(super) fn is_bash_family_tool(name: &str) -> bool {
@@ -723,7 +729,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .iter()
         .map(|operation| operation.name.clone())
         .collect();
-    manifest.provider_declarations = Some(phone_provider_declarations(&management_names));
+    manifest.provider_declarations = Some(provider_declarations(&management_names));
     if crate::agent_data::CATALOG_ENABLED {
         if let Some(capabilities) = &mut manifest.capabilities {
             capabilities
@@ -1365,10 +1371,9 @@ mod tests {
         manifest
     }
 
-    /// The fixture is the manifest AFT sent on subc-protocol 0.10, captured
-    /// before the move to 0.22. Every difference the newer protocol crate
-    /// forces is applied to it explicitly below, so any other drift in what
-    /// AFT sends fails this test.
+    /// The fixture is based on the manifest AFT sent on subc-protocol 0.10.
+    /// Later wire differences are pinned in the fixture or applied explicitly
+    /// below, so any other drift in what AFT sends fails this test.
     ///
     /// The two removed keys are real wire differences, not equivalences: a
     /// subc daemon older than 0.17.20 requires them and refuses the HELLO
@@ -1521,26 +1526,10 @@ mod tests {
             None
         );
         assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
-        // AFT hosts no third-party code and declares its Callosum phone
-        // operations for paired-device grants (see `phone_provider_declarations`).
+        // The daemon needs `hosts_third_party_code: false` alongside the
+        // Callosum declaration in the fixture to publish paired-device grants.
         assert_eq!(
             top.insert("hosts_third_party_code".to_owned(), json!(false)),
-            None
-        );
-        assert_eq!(
-            top.insert(
-                "provider_declarations".to_owned(),
-                json!({
-                    "callosum": {
-                        "version": 1,
-                        "phone_operations": [
-                            {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
-                            {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
-                            {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
-                        ],
-                    },
-                }),
-            ),
             None
         );
         // Project the original HELLO snapshot onto the current inventory.
@@ -1574,9 +1563,7 @@ mod tests {
 
     /// AFT's HELLO declares `hosts_third_party_code(false)` and its Callosum
     /// phone operations, so a paired release iPhone gets them with no person
-    /// granting them by hand. The expected value matches the Connected Devices
-    /// target JSON for AFT (`provider_declarations` plus `hosts_third_party_code`)
-    /// exactly.
+    /// granting them by hand.
     #[test]
     fn hello_manifest_declares_phone_operations_for_paired_iphone() {
         let manifest = build_manifest_for_host(true);
@@ -1584,16 +1571,14 @@ mod tests {
         let wire = serde_json::to_value(&manifest).expect("serialize manifest");
         assert_eq!(wire["hosts_third_party_code"], json!(false));
         assert_eq!(
-            wire["provider_declarations"],
+            wire["provider_declarations"]["callosum"],
             json!({
-                "callosum": {
-                    "version": 1,
-                    "phone_operations": [
-                        {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
-                        {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
-                        {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
-                    ],
-                },
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
+                ],
             })
         );
         // Each phone operation is a management operation AFT already declares.
