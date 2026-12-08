@@ -1,0 +1,278 @@
+use super::*;
+use crate::bash_background::registry::{BgTaskRegistry, BgTaskSnapshot};
+use crate::bash_background::{BashShell, BgTaskStatus, HardKill, TaskSlot};
+use crate::config::SandboxMode;
+use crate::sandbox_profile::SandboxProfile;
+use std::time::{Duration, Instant};
+
+const SESSION: &str = "control-rollback";
+const UNDO_LINE: &str =
+    "AFT undid changes to project control files, which worker commands can't change:";
+const UNRESTORED_LINE: &str = "AFT could not restore these project control paths; ask the agent that started you to check them:";
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    project: PathBuf,
+    storage: PathBuf,
+    private_temp: PathBuf,
+    registry: BgTaskRegistry,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let storage = temp.path().join("storage");
+        let private_temp = temp.path().join("private");
+        for dir in [&project, &storage, &private_temp] {
+            fs::create_dir(dir).unwrap();
+        }
+        Self {
+            _temp: temp,
+            project,
+            storage,
+            private_temp,
+            registry: BgTaskRegistry::default(),
+        }
+    }
+
+    fn start(
+        &self,
+        command: &str,
+        mode: SandboxMode,
+        background: bool,
+        timeout: Duration,
+    ) -> String {
+        // The test launcher executes the production wrapper without applying
+        // read-only mounts, so the command can make changes for AFT to undo.
+        fs::write(self.project.join("sandbox-launch"), b"while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -- ]; then shift; exec \"$@\"; fi\n  shift\ndone\nexit 78\n").unwrap();
+        let mut profile = SandboxProfile::build(
+            vec![self.project.clone()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            self.private_temp.clone(),
+        )
+        .unwrap();
+        profile.mode = mode;
+        profile.worker_jail = true;
+        self.registry
+            .spawn_with_shell_in_slot(
+                SpawnPlan::launcher_for_test(profile, PathBuf::from("/bin/sh")),
+                command,
+                BashShell::Bash,
+                PathBuf::from("/bin/bash"),
+                SESSION.into(),
+                self.project.clone(),
+                Default::default(),
+                HardKill::After(timeout),
+                None,
+                self.storage.clone(),
+                if background {
+                    TaskSlot::Background { max: 1 }
+                } else {
+                    TaskSlot::Foreground
+                },
+                background,
+                false,
+                Some(self.project.clone()),
+            )
+            .unwrap()
+    }
+
+    fn wait(&self, id: &str) -> BgTaskSnapshot {
+        until(|| {
+            let snapshot = self.registry.status(
+                id,
+                SESSION,
+                Some(&self.project),
+                Some(&self.storage),
+                4096,
+            )?;
+            snapshot.info.status.is_terminal().then_some(snapshot)
+        })
+    }
+
+    fn capture(&self) -> Capture {
+        Capture::start(
+            [self.project.as_path()],
+            &self.project,
+            &PinnedDir::open(&self.private_temp).unwrap(),
+        )
+    }
+}
+
+fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "task did not settle");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn project_control_rollback_foreground_restores_creates_deletes_and_nested_files() {
+    let f = Fixture::new();
+    fs::create_dir(f.project.join(".vscode")).unwrap();
+    fs::write(f.project.join(".vscode/tasks.json"), "original task").unwrap();
+    fs::write(f.project.join(".bashrc"), "original shell").unwrap();
+    let command = "printf new > .mcp.json; printf new > .vscode/tasks.json; rm .bashrc; mkdir .idea; printf new > .idea/extra; printf keep > ordinary";
+    let id = f.start(
+        command,
+        SandboxMode::Standard,
+        false,
+        Duration::from_secs(10),
+    );
+    let done = f.wait(&id);
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert_eq!(
+        done.output_preview.trim(),
+        format!("{UNDO_LINE} .bashrc, .idea, .idea/extra, .mcp.json, .vscode/tasks.json.")
+    );
+    assert!(!f.project.join(".mcp.json").exists());
+    assert!(!f.project.join(".idea").exists());
+    assert_eq!(
+        fs::read_to_string(f.project.join(".vscode/tasks.json")).unwrap(),
+        "original task"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".bashrc")).unwrap(),
+        "original shell"
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join("ordinary")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn project_control_rollback_background_reports_an_oversize_original() {
+    let f = Fixture::new();
+    fs::write(f.project.join(".mcp.json"), vec![b'x'; COPY_LIMIT + 1]).unwrap();
+    let id = f.start(
+        "printf changed > .mcp.json; printf new > .envrc",
+        SandboxMode::Strict,
+        true,
+        Duration::from_secs(10),
+    );
+    let completion = until(|| {
+        f.registry
+            .pending_completions_for_session(SESSION)
+            .into_iter()
+            .find(|completion| completion.task_id == id)
+    });
+    assert_eq!(
+        completion.output_preview.trim(),
+        format!("{UNDO_LINE} .envrc.\n{UNRESTORED_LINE} .mcp.json.")
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "changed"
+    );
+    assert!(!f.project.join(".envrc").exists());
+}
+
+#[test]
+fn project_control_rollback_killed_and_timed_out_tasks_restore_before_reply() {
+    for kill in [true, false] {
+        let f = Fixture::new();
+        let id = f.start(
+            "printf new > .mcp.json; touch ready; exec sleep 60",
+            SandboxMode::Strict,
+            true,
+            if kill {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(2)
+            },
+        );
+        until(|| f.project.join("ready").is_file().then_some(()));
+        let snapshot = if kill {
+            f.registry
+                .kill_relaxed(&id, &f.project, &f.storage)
+                .unwrap()
+        } else {
+            f.wait(&id)
+        };
+        assert_eq!(
+            snapshot.info.status,
+            if kill {
+                BgTaskStatus::Killed
+            } else {
+                BgTaskStatus::TimedOut
+            },
+            "{snapshot:?}"
+        );
+        assert!(
+            snapshot
+                .output_preview
+                .contains(&format!("{UNDO_LINE} .mcp.json.")),
+            "{snapshot:?}"
+        );
+        assert!(!f.project.join(".mcp.json").exists());
+    }
+}
+
+#[test]
+fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
+    let f = Fixture::new();
+    fs::write(f.project.join(".mcp.json"), "baseline").unwrap();
+    let mut capture = f.capture();
+    let (root, before) = capture.roots.pop().unwrap().before.unwrap();
+    fs::write(f.project.join(".mcp.json"), "worker").unwrap();
+    let after = Scanner::run(&root, &before.targets);
+    fs::write(f.project.join(".mcp.json"), "later").unwrap();
+    let mut result = Changes::default();
+    result.undo(&root, before, after, capture.archive.as_ref());
+    assert_eq!(
+        result.note(&f.project).unwrap(),
+        format!("{UNRESTORED_LINE} .mcp.json.")
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "later"
+    );
+
+    let deep = (0..=MAX_CONTROL_DEPTH).fold(f.project.join(".vscode"), |path, _| path.join("dir"));
+    fs::create_dir_all(deep).unwrap();
+    let capture = f.capture();
+    fs::write(f.project.join(".mcp.json"), "no validated baseline").unwrap();
+    assert_eq!(
+        capture.finish(true).unwrap(),
+        format!("{UNRESTORED_LINE} {}.", f.project.display())
+    );
+    assert_eq!(
+        fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
+        "no validated baseline"
+    );
+}
+
+#[test]
+fn project_control_rollback_tracks_nested_links_into_another_writable_root() {
+    let f = Fixture::new();
+    let sibling = f._temp.path().join("sibling");
+    fs::create_dir_all(sibling.join("settings")).unwrap();
+    std::os::unix::fs::symlink(sibling.join("settings"), f.project.join(".vscode")).unwrap();
+    std::os::unix::fs::symlink("../target.json", sibling.join("settings/tasks.json")).unwrap();
+    fs::write(sibling.join("target.json"), "original").unwrap();
+    let capture = Capture::start(
+        [f.project.as_path(), sibling.as_path()],
+        &f.project,
+        &PinnedDir::open(&f.private_temp).unwrap(),
+    );
+    fs::write(sibling.join("target.json"), "changed").unwrap();
+    assert_eq!(
+        capture.finish(true).unwrap(),
+        format!("{UNDO_LINE} {}.", sibling.join("target.json").display())
+    );
+    assert_eq!(
+        fs::read_to_string(sibling.join("target.json")).unwrap(),
+        "original"
+    );
+}

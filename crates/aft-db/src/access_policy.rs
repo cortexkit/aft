@@ -4,6 +4,7 @@
 pub mod directory_scope;
 pub use directory_scope::directory_scope;
 pub mod environment;
+pub mod project_controls;
 
 use aft_base::cortexkit_data::{self, Floor as DataFloor};
 
@@ -401,6 +402,8 @@ pub enum AccessDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDenial {
     Floor,
+    ProjectControl,
+    ProjectControlUnverified(std::io::ErrorKind, Option<i32>),
     OutsideRoots,
     ReadOnly,
     UnsafeTemp(temp::TempDenial),
@@ -600,6 +603,7 @@ pub struct AccessPolicy {
     pub grants: Vec<AccessGrant>,
     /// Built-in worker library reads are ordinary policy, not saved approvals.
     worker_read_grants: Vec<AccessGrant>,
+    worker_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
     /// Shell-only configured write exceptions; they do not grant access to private stores.
     pub shell_write_allow: Vec<PathBuf>,
@@ -788,6 +792,7 @@ impl AccessPolicy {
             shell_write_floor,
             grants: Vec::new(),
             worker_read_grants: Vec::new(),
+            worker_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
             shell_write_allow: config
                 .sandbox
@@ -1238,6 +1243,42 @@ impl AccessPolicy {
     /// Exact location checks still preserve final symlinks instead of following them.
     pub fn decide_tree_write(&self, path: &Path) -> AccessDecision {
         self.decide_tree_write_using(path, FloorView::FileTools)
+    }
+
+    pub fn set_worker_project_control_mode(&mut self, mode: Option<crate::config::SandboxMode>) {
+        self.worker_project_controls = mode.is_some_and(project_controls::enabled);
+    }
+
+    /// Check a file tool's spelling as well as the resolved identity it will
+    /// touch. The worker restriction never participates in shell grant admission.
+    pub fn decide_file_write(&self, spelled: &Path, identity: &Path, tree: bool) -> AccessDecision {
+        let decision = if tree {
+            self.decide_tree_write(identity)
+        } else {
+            self.decide(AccessOperation::Write, identity, false)
+        };
+        if self.worker_project_controls && !matches!(decision, AccessDecision::Deny(_)) {
+            let grants = self.grants.iter().filter(|grant| {
+                grant.operation == AccessOperation::Write && grant.kind == GrantKind::Subtree
+            });
+            let roots = self
+                .roots
+                .iter()
+                .chain(grants.map(|grant| &grant.path))
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            match project_controls::protects_write(&roots, spelled, identity, tree) {
+                Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
+                Err(error) => {
+                    return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
+                        error.kind(),
+                        error.raw_os_error(),
+                    ))
+                }
+                Ok(false) => {}
+            }
+        }
+        decision
     }
 
     pub fn decide_shell_tree_write(&self, path: &Path) -> AccessDecision {
