@@ -277,16 +277,15 @@ fn detached_shell_command_for(
                 .get_args()
                 .map(|arg| arg.to_os_string())
                 .collect::<Vec<_>>();
-            let (payload, _) = crate::sandbox_spawn::pty_command_for_plan(
+            let overlong_environment = windows_waiter::exceeds_environment_limit(
                 spawn_plan,
                 cmd.get_program(),
                 &args,
-                &paths.json,
+                paths,
                 workdir,
                 env,
             )?;
-            let (waiter, fallback, refusal) = if windows_waiter::exceeds_environment_limit(&payload)
-            {
+            let (waiter, fallback, refusal) = if overlong_environment {
                 (
                     None,
                     "cmd.exe's starter cannot keep an oversized child environment variable",

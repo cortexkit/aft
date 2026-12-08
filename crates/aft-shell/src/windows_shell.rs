@@ -185,10 +185,12 @@ impl WindowsShell {
             WindowsShell::Posix(shell_path) => {
                 // git-bash speaks POSIX: same temp-file + `mv` rename. Single-
                 // quote the user command so embedded `;`/`&`/`$` stay literal.
+                // Use the shell's default utility path for the marker rename:
+                // the command's own PATH may not include Git Bash utilities.
                 let exit_str = exit_path.display().to_string();
                 let tmp_path = format!("{}.tmp", exit_str);
                 format!(
-                    "{} -c {} ; printf '%s' \"$?\" > {} && mv {} {}",
+                    "{} -c {} ; printf '%s' \"$?\" > {} && command -p mv {} {}",
                     posix_single_quote(&shell_path.display().to_string()),
                     posix_single_quote(command),
                     posix_single_quote(&tmp_path),
@@ -1889,8 +1891,8 @@ mod tests {
             "wrapper must capture $? for the exit marker: {script}"
         );
         assert!(
-            script.contains("bash.exit.tmp") && script.contains("mv "),
-            "wrapper must write the marker atomically via temp-file + rename: {script}"
+            script.contains("bash.exit.tmp") && script.contains("command -p mv "),
+            "wrapper must rename the marker without relying on the command's PATH: {script}"
         );
     }
 

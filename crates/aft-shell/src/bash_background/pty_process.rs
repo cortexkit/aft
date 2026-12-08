@@ -279,16 +279,15 @@ pub(super) fn spawn_pty_for_command(
             let posix = matches!(shell, WindowsShell::Posix(_));
             let program = shell.binary();
             let overlong_environment = if powershell || (posix && job.is_some()) {
-                let (payload, _) = crate::sandbox_spawn::pty_command_for_plan(
+                windows_waiter::exceeds_environment_limit(
                     spawn_plan,
                     std::ffi::OsStr::new(program.as_ref()),
                     &args,
-                    &paths.json,
+                    paths,
                     workdir,
                     env,
                 )
-                .map_err(PtyAttemptError::Spawn)?;
-                windows_waiter::exceeds_environment_limit(&payload)
+                .map_err(PtyAttemptError::Spawn)?
             } else {
                 false
             };

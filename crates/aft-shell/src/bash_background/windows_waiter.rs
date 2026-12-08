@@ -20,11 +20,28 @@ pub(super) const STARTER_PATH_REFUSAL: &str = "The command did not run: AFT can'
 const CMD_MAX_STRING: usize = 8_191;
 
 #[cfg(windows)]
-pub(super) fn exceeds_environment_limit(command: &portable_pty::CommandBuilder) -> bool {
-    // cmd drops oversized inherited environment entries, including PATH.
-    command.iter_full_env_as_str().any(|(key, value)| {
+pub(super) fn exceeds_environment_limit(
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    program: &OsStr,
+    args: &[OsString],
+    paths: &TaskPaths,
+    workdir: &Path,
+    environment: &HashMap<String, String>,
+) -> Result<bool, String> {
+    // Inspect the scrubbed environment before choosing a launcher. This
+    // builder is never spawned; cmd would drop oversized inherited entries.
+    let (command, _) = crate::sandbox_spawn::pty_command_for_plan(
+        plan,
+        program,
+        args,
+        &paths.json,
+        workdir,
+        environment,
+    )?;
+    let oversized = command.iter_full_env_as_str().any(|(key, value)| {
         key.encode_utf16().count() + 1 + value.encode_utf16().count() > CMD_MAX_STRING
-    })
+    });
+    Ok(oversized)
 }
 
 pub(crate) struct Launch {

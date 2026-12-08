@@ -246,6 +246,9 @@ impl BgTaskRegistry {
         let child_pid = child.id();
         child.declare_agent();
         if windows_job.is_some() {
+            // Kill-on-close only protects the root after assignment. Rust's
+            // std::process::Command cannot assign the root atomically at creation,
+            // so a crash between spawn and assignment can still strand it.
             if let Err(error) = Job::attach_pending(&mut windows_job, &task_id, child_pid)
                 .and_then(|()| {
                     #[cfg(test)]

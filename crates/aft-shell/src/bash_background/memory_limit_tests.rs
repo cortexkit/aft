@@ -372,7 +372,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
 
 #[cfg(windows)]
 #[test]
-fn memory_limit_cmd_waiter_contains_and_kills_git_bash_tree() {
+fn memory_limit_job_contains_and_kills_git_bash_tree() {
     const CHILD: &str = "AFT_TEST_GIT_BASH_MEMORY_WAITER_CHILD";
     if std::env::var_os(CHILD).is_some() {
         assert_memory_waiter_contains_and_kills_tree(super::super::BashShell::Bash);
@@ -387,7 +387,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_git_bash_tree() {
     // exercises the bundled redirector regardless of the host's $SHELL.
     let (_, test_name) = concat!(
         module_path!(),
-        "::memory_limit_cmd_waiter_contains_and_kills_git_bash_tree"
+        "::memory_limit_job_contains_and_kills_git_bash_tree"
     )
     .split_once("::")
     .unwrap();
@@ -399,7 +399,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_git_bash_tree() {
         .unwrap();
     assert!(
         status.success(),
-        "native Git Bash memory waiter test failed: {status}"
+        "native Git Bash memory job test failed: {status}"
     );
 }
 
@@ -617,9 +617,18 @@ fn assert_memory_waiter_contains_and_kills_tree(shell: super::super::BashShell) 
             unsafe { QueryFullProcessImageNameW(handles.0[1], 0, image.as_mut_ptr(), &mut length) },
             0
         );
-        assert!(String::from_utf16_lossy(&image[..length as usize])
-            .to_ascii_lowercase()
-            .ends_with("\\cmd.exe"));
+        // Piped Git Bash starts suspended and directly joins the job. The
+        // other forms still use a cmd.exe waiter for gating or exit recording.
+        let expected = if form != "pty" && !shell.is_powershell() {
+            "\\bash.exe"
+        } else {
+            "\\cmd.exe"
+        };
+        let image = String::from_utf16_lossy(&image[..length as usize]);
+        assert!(
+            image.to_ascii_lowercase().ends_with(expected),
+            "{form}: expected {expected} as memory job root, got {image}"
+        );
         trace_step("membership_verified", "");
         std::fs::write(&release, b"allocate").unwrap();
         trace_step("release", "");
