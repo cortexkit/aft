@@ -109,6 +109,10 @@ const NAMESPACED: &[(&str, &str, &str, &[Sentence])] = &[
     ),
 ];
 
+pub(super) fn known_id(id: &str) -> bool {
+    DEFINED.iter().any(|(tag, _)| *tag == id) || NAMESPACED.iter().any(|(tag, ..)| *tag == id)
+}
+
 pub(super) fn for_tools(
     tools: &[CatalogTool],
     hashline_enabled: bool,

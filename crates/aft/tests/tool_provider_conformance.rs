@@ -4,8 +4,8 @@ use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
 };
 use cortexkit_role_tool_provider_conformance::{
-    CallSpec, Capability, Exchange, ObservedFrame, RouteFailure, ScopedPrincipals,
-    ToolProviderSubject, ToolRoute,
+    CallSpec, Capability, CatalogTextOverrideProbe, Exchange, ObservedFrame, RouteFailure,
+    ScopedPrincipals, ToolProviderSubject, ToolRoute,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,6 +40,8 @@ mod aft_binary;
 mod legacy_catalog;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
+#[path = "tool_provider_conformance/text_override.rs"]
+mod text_override;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
 #[cfg(feature = "test-hooks")]
@@ -461,6 +463,7 @@ struct Subject {
     served_tools: Mutex<Option<BTreeSet<String>>>,
     capture_live_status: bool,
     catalog_powershell: bool,
+    catalog_text_override: bool,
     #[cfg(feature = "test-hooks")]
     yield_probe: Mutex<Option<(PathBuf, bool)>>,
     #[cfg(feature = "test-hooks")]
@@ -484,6 +487,7 @@ impl Subject {
             served_tools: Mutex::new(None),
             capture_live_status: false,
             catalog_powershell: false,
+            catalog_text_override: false,
             #[cfg(feature = "test-hooks")]
             yield_probe: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1046,6 +1050,9 @@ impl Harness for Subject {
         }
         if self.catalog_powershell {
             advertise_catalog_powershell(&mut command, root)?;
+        }
+        if self.catalog_text_override {
+            text_override::configure(root)?;
         }
         // The kit compares the complete quick-call terminal replies. Freeze
         // their request IDs just as for the exact tool-result probes.
@@ -3650,6 +3657,10 @@ impl ToolProviderSubject for Subject {
         self.versioned.then(versions::fixture)
     }
 
+    fn catalog_text_override_probe(&self) -> Option<CatalogTextOverrideProbe> {
+        self.catalog_text_override.then(text_override::probe)
+    }
+
     /// A preset that serves `bash` declares the held-call, late-result,
     /// cancellation and scope cases; `approval_execution` also needs the kill
     /// hook, which only a `test-timing-hooks` build has. The reader serves no
@@ -4517,8 +4528,9 @@ async fn every_catalog_preset_passes_the_conformance_suite() {
 /// refuses a preset-less tool call on a scoped route. The route adapter
 /// (`Route::adapt_preset`) therefore adds the subject's preset to every
 /// scoped tool call that is not a role operation.
-async fn conformance_inventory(subject: Subject) {
+async fn conformance_inventory(mut subject: Subject) {
     use cortexkit_role_tool_provider_conformance::{CaseOutcome, SuiteVerdict, CASES};
+    subject.catalog_text_override = true;
     let fixtures: Value =
         serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
     let build = if cfg!(feature = "test-timing-hooks") {
@@ -4644,6 +4656,8 @@ async fn conformance_inventory(subject: Subject) {
         "catalog_tools_refused",
         "catalog_direct_narrowed",
         "catalog_direct_refused",
+        "catalog_text_override_applied",
+        "catalog_text_override_refused",
         "catalog_schemas_portable",
         "catalog_notice_templates",
     ] {

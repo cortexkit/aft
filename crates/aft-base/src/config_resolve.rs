@@ -105,6 +105,12 @@ pub struct ResolveResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDev {
+    pub text_overrides: Option<BTreeMap<String, PathBuf>>,
+}
+
 /// Strict raw shape for aft.jsonc. This mirrors the TypeScript Zod schema, not
 /// the flat runtime [`Config`]. Privileged process-state fields are deliberately
 /// absent and therefore rejected by `deny_unknown_fields`.
@@ -120,6 +126,8 @@ pub struct RawAftConfig {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     #[schemars(description = "Set how AFT makes sure its own files reach the disk.")]
     pub durability: Option<RawDurability>,
+    #[schemars(skip)]
+    pub dev: Option<RawDev>,
     #[schemars(description = "Set where AFT keeps its data on this machine.")]
     pub storage: Option<RawStorage>,
     #[serde(rename = "$schema")]
@@ -2005,6 +2013,18 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .dev
+                .take()
+                .is_some_and(|dev| dev.text_overrides.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "dev.text_overrides",
+                    &tier.tier,
+                    "catalog overrides are process-wide; only the user-tier base may set them",
+                );
+            }
+            if override_config
                 .durability
                 .take()
                 .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -2073,6 +2093,9 @@ fn apply_harness_override(
 }
 
 fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) {
+    if let Some(text_overrides) = override_config.dev.and_then(|dev| dev.text_overrides) {
+        base.dev.get_or_insert_with(RawDev::default).text_overrides = Some(text_overrides);
+    }
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
     }
@@ -3010,6 +3033,13 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
+        .dev
+        .as_ref()
+        .is_some_and(|dev| dev.text_overrides.is_some())
+    {
+        push_drop(dropped, "dev.text_overrides", tier, USER_ONLY_REASON);
+    }
+    if raw
         .shell
         .as_ref()
         .is_some_and(|shell| shell.env_provider.is_some())
@@ -3253,6 +3283,11 @@ fn apply_resolved_config(
     mode: ConfigMode<'_>,
 ) -> Result<(), Vec<String>> {
     config.shell = raw.shell.clone().unwrap_or_default();
+    config.text_overrides = raw
+        .dev
+        .as_ref()
+        .and_then(|dev| dev.text_overrides.clone())
+        .unwrap_or_default();
     if let Some(provider) = &config.shell.env_provider {
         provider.validate().map_err(|error| vec![error])?;
     }
@@ -7044,6 +7079,28 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn config_text_overrides_only_resolve_from_the_user_base() {
+        let result = resolve_config(&[
+            tier(
+                "user",
+                r#"{"dev":{"text_overrides":{"bench":"user.json"}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"dev":{"text_overrides":{"bench":"project.json","other":"other.json"}}}"#,
+            ),
+        ]);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.text_overrides,
+            BTreeMap::from([("bench".into(), PathBuf::from("user.json"))])
+        );
+        assert!(result.dropped.iter().any(|drop| drop.tier == "project"
+            && drop.key == "dev.text_overrides"
+            && drop.reason == USER_ONLY_REASON));
     }
 
     #[test]
