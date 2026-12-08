@@ -165,15 +165,18 @@ async fn wait_for_standing_pass(db: &Path, root: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(conn) = db::open_readonly(db) {
-                if db::standing_roots::needs_strict_verify(
+                match db::standing_roots::needs_strict_verify(
                     &conn,
                     root.to_str().unwrap(),
                     IndexKind::Search,
-                )
-                .unwrap()
-                    == Some(false)
-                {
-                    return;
+                ) {
+                    Ok(Some(false)) => return,
+                    Ok(_) => {}
+                    // The database can open before the daemon creates this table.
+                    Err(db::standing_roots::StandingRootError::Sqlite(
+                        rusqlite::Error::SqliteFailure(_, Some(message)),
+                    )) if message == "no such table: standing_root_freshness" => {}
+                    Err(error) => panic!("reading standing root freshness: {error}"),
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

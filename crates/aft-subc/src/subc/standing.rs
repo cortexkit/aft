@@ -2106,6 +2106,102 @@ mod tests {
         assert!(!fixture.standing_actor_registered());
     }
 
+    #[test]
+    fn standing_builds_unrelated_roots_while_a_bound_session_holds_its_lifecycle() {
+        use crate::config::{IndexConfig, IndexRootConfig};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("storage");
+        let umbrella = temp.path().join("repos");
+        let mut paths = Vec::new();
+        for name in ["gin", "django", "okhttp", "tokio"] {
+            let root = umbrella.join("corpora").join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("lib.rs"), format!("pub fn {name}() {{}}\n")).unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["add", "lib.rs"],
+                vec![
+                    "-c",
+                    "user.name=Standing Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    name,
+                ],
+            ] {
+                let output = crate::git_test_support::git_command()
+                    .current_dir(&root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git fixture: {output:?}");
+            }
+            paths.push(std::fs::canonicalize(root).unwrap());
+        }
+        let session_root = paths[0].clone();
+        paths.push(std::fs::canonicalize(umbrella).unwrap());
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut config = Config {
+            project_root: Some(session_root.clone()),
+            storage_dir: Some(storage.clone()),
+            cache_dir: Some(cache_dir),
+            harness: Some(crate::harness::Harness::Opencode),
+            index: IndexConfig {
+                roots: paths
+                    .iter()
+                    .map(|path| IndexRootConfig {
+                        path: path.to_str().unwrap().to_owned(),
+                        indexes: vec![IndexKind::Search],
+                    })
+                    .collect(),
+            },
+            ..Config::default()
+        };
+        aft_engine::test_bridge::display_data::reader_floor::prepare_cache_root_for_test(
+            &mut config,
+        );
+        let session = Arc::new(AppContext::from_app(crate::test_app(), config));
+        session.set_canonical_cache_root(session_root.clone());
+        session.mark_subc_bound();
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(
+            ProjectRootId::from_path(&session_root).unwrap(),
+            Arc::clone(&session),
+        );
+        let actor = StandingActor::new(session.app(), executor).with_startup_storage_dir(&storage);
+        actor.begin_session_bind(&session);
+        let conn = crate::db::open(&storage.join("aft.db")).unwrap();
+        let strict = |path: &Path| {
+            crate::db::standing_roots::needs_strict_verify(
+                &conn,
+                path.to_str().unwrap(),
+                IndexKind::Search,
+            )
+            .unwrap()
+            .expect("a freshness row for every configured root")
+        };
+        assert!(paths.iter().all(|path| strict(path)));
+        // Keep the bound session's lifecycle busy until the other repositories
+        // are verified. The cache probe and session claim must not wait on it.
+        session
+            .run_if_subc_bound_generation(session.configure_generation(), || {
+                actor.tick();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for root in &paths[1..4] {
+                    while strict(root) {
+                        assert!(Instant::now() < deadline, "{} never built", root.display());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                assert!(strict(&session_root), "the bound root was not handed off");
+            })
+            .expect("the session was bound");
+    }
+
     /// A standing entry over a small Rust crate, reconciled but with no
     /// pass run yet: its first snapshot leaves every kind strict.
     struct StandingFixture {
