@@ -194,7 +194,21 @@ fn catalog_powershell_fixture_is_discovered_and_marks_execution() {
     let executable = catalog_pwsh_path(root.path());
     let marker = catalog_pwsh_marker(root.path());
     assert!(!marker.exists());
-    let status = Command::new(executable).status().unwrap();
+    // Another test thread can fork while this fixture's write handle is
+    // still open; the child holds it until its own exec, and Linux refuses to
+    // run a file open for writing (ETXTBSY). Retry briefly instead of failing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match Command::new(&executable).status() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => break result.unwrap(),
+        }
+    };
     assert_eq!(status.code(), Some(99));
     assert_eq!(std::fs::read(marker).unwrap(), b"invoked");
 }
@@ -4934,7 +4948,10 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             .await
             .unwrap();
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), wire.next())
+        // A positive wait: a loaded runner can take seconds to record the
+        // failed authorization. A prompt expiry instead would answer with a
+        // different text, which the assertions below reject.
+        let reply = tokio::time::timeout(Duration::from_secs(30), wire.next())
             .await
             .expect("durable authorization failure must answer before prompt expiry")
             .unwrap();

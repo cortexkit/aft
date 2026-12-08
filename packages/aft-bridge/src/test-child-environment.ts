@@ -69,6 +69,8 @@ export function isolatedAftEnvironment(
     mkdirSync(env[key], { recursive: true });
   }
   delete env.AFT_ALLOW_PRODUCTION_MIGRATION;
+  delete env.GITHUB_TOKEN;
+  env.AFT_TEST_DISABLE_LSP_AUTO_INSTALL = "1";
   createdRoots().add(resolve(root));
   return env;
 }
