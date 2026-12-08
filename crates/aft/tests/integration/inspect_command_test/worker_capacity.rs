@@ -174,7 +174,7 @@ fn shared_rust_analyzer_policy_head_inspect_waits_for_retiring_worker() {
     assert!(uncovered_files(&head).is_empty(), "{head:#}");
     assert!(
         diagnostic_sources_for(&head, "src/lib.rs")
-            .contains(&("rustc".to_string(), "fake compile error".to_string())),
+            .contains(&("rustc".to_string(), "flycheck diagnostic".to_string())),
         "{head:#}"
     );
     assert_eq!(ctx.lsp().server_count(), 1);
