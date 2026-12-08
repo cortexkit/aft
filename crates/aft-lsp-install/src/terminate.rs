@@ -3,9 +3,7 @@ use std::io;
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
-use tokio::time;
-#[cfg(unix)]
-use tokio::time::Instant;
+use tokio::time::{self, Instant};
 
 pub(crate) const QUARANTINE_REASON: &str =
     "install blocked after unconfirmed npm termination; restart the host to retry";
@@ -56,8 +54,7 @@ impl Tree {
         }
     }
 
-    #[cfg(unix)]
-    async fn confirm(&self, child: &mut Child, deadline: Instant) -> bool {
+    pub(crate) async fn wait_for_exit(&self, child: &mut Child, deadline: Instant) -> bool {
         loop {
             if matches!(child.try_wait(), Ok(Some(_))) && !self.needs_cleanup() {
                 return true;
@@ -73,7 +70,7 @@ impl Tree {
     pub(crate) async fn terminate(&self, child: &mut Child, polite: bool) -> bool {
         if polite {
             let _ = self.signal(libc::SIGTERM);
-            if self.confirm(child, Instant::now() + GRACE).await {
+            if self.wait_for_exit(child, Instant::now() + GRACE).await {
                 return true;
             }
         }
@@ -83,7 +80,7 @@ impl Tree {
         } else {
             Duration::from_millis(500)
         };
-        self.confirm(child, Instant::now() + grace).await
+        self.wait_for_exit(child, Instant::now() + grace).await
     }
 
     #[cfg(windows)]
