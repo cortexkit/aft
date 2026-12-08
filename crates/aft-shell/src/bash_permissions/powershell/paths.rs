@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use super::{effects, policy::is_static_word, Command};
+use super::{
+    cmdlets::{self, Binding},
+    effects,
+    policy::is_static_word,
+    Command,
+};
 use crate::bash_permissions::path_resolution;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,30 +16,30 @@ enum Shape {
     New,
     Tee,
     Location,
-    PopLocation,
 }
 
 fn shape(head: &str) -> Option<Shape> {
     Some(match head.to_ascii_lowercase().as_str() {
-        "set-content" | "add-content" | "clear-content" | "remove-item" | "set-item"
-        | "out-file" | "export-csv" | "export-clixml" => Shape::One,
+        "set-content" | "add-content" | "clear-content" | "remove-item" | "out-file" => Shape::One,
         "move-item" | "copy-item" => Shape::Transfer,
         "rename-item" => Shape::Rename,
         "new-item" | "mkdir" => Shape::New,
         "tee-object" => Shape::Tee,
         "set-location" | "push-location" => Shape::Location,
-        "pop-location" => Shape::PopLocation,
         _ => return None,
     })
 }
 
-pub(super) fn has_command_model(head: &str) -> bool {
-    shape(head).is_some()
+pub(super) fn changes_directory(head: &str) -> bool {
+    matches!(shape(head), Some(Shape::Location))
+        || head.eq_ignore_ascii_case("pop-location")
+        || location_function(head)
 }
 
-pub(super) fn changes_directory(head: &str) -> bool {
-    matches!(shape(head), Some(Shape::Location | Shape::PopLocation))
-        || head.eq_ignore_ascii_case("cd..")
+/// The built-in functions that change location and take no arguments:
+/// `cd..`, `cd\`, `cd~` and the drive functions such as `D:`.
+pub(super) fn location_function(head: &str) -> bool {
+    head.eq_ignore_ascii_case("cd..")
         || head.eq_ignore_ascii_case("cd~")
         || head.eq_ignore_ascii_case("cd\\")
         || matches!(head.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
@@ -55,10 +60,24 @@ pub(super) fn targets(
     let Some(shape) = shape(head) else {
         return Some(targets);
     };
-    if shape == Shape::PopLocation {
-        return None;
+    // Every parameter set PowerShell could choose must name modeled targets.
+    for binding in cmdlets::bind(cmdlets::find(head)?, command)? {
+        for target in binding_targets(&binding, shape, cwd)? {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
     }
-    let args = operands(command, shape)?;
+    Some(targets)
+}
+
+fn binding_targets(
+    binding: &Binding<'_>,
+    shape: Shape,
+    cwd: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    let args = operands(binding)?;
     let path = match args.path {
         Some(path) => path,
         // A named -Variable binding selects no file for Tee-Object.
@@ -105,131 +124,53 @@ struct Operands<'a> {
     variable: bool,
 }
 
-fn operands(command: &Command, shape: Shape) -> Option<Operands<'_>> {
+/// Read the path-model operands from one parameter set's binding. The table
+/// gives these parameters the `Path` or `Operand` kind, so the binder has
+/// already required each to be one literal word.
+fn operands<'a>(binding: &'a Binding<'_>) -> Option<Operands<'a>> {
     let mut args = Operands::default();
-    let mut pending = None;
-    let mut positional = Vec::new();
-    let mut words = command.raw_words[1..].iter().zip(&command.words[1..]);
-    while let Some((raw, word)) = words.next() {
-        // A comma can make an array; splatting can supply both a path and
-        // a different parameter set than the words suggest.
-        if raw.contains(',') || raw.starts_with('@') {
-            return None;
-        }
-        let mut operand = Operand {
-            raw,
-            word,
-            literal: false,
-        };
-        if let Some(name) = raw.strip_prefix('-').filter(|name| !name.is_empty()) {
-            if pending.is_some() {
-                return None;
-            }
-            let flag = name.split(':').next()?.to_ascii_lowercase();
-            match flag.as_str() {
-                "whatif"
-                | "confirm"
-                | "force"
-                | "recurse"
-                | "passthru"
-                | "append"
-                | "noclobber"
-                | "nonewline"
-                | "notypeinformation"
-                | "includetypeinformation"
-                | "verbose"
-                | "debug"
-                    if !name.contains(':') =>
+    for (param, arg) in &binding.args {
+        let Some(arg) = arg else { continue };
+        let param = param.to_ascii_lowercase();
+        let slot = match param.as_str() {
+            "path" | "filepath" | "literalpath" => &mut args.path,
+            "destination" | "newname" | "name" => &mut args.destination,
+            "variable" => {
+                let (raw, word) = arg.single()?;
+                if !is_static_word(raw)
+                    || word.contains(':')
+                    || effects::is_binding_preference(word)
                 {
-                    continue
+                    return None;
                 }
-                "path" | "literalpath" | "lp" | "pspath"
-                    if !matches!(shape, Shape::Tee | Shape::PopLocation) => {}
-                "filepath" if matches!(shape, Shape::One | Shape::Tee) => {}
-                "destination" if shape == Shape::Transfer => {}
-                "newname" if shape == Shape::Rename => {}
-                "name" if shape == Shape::New => {}
-                "variable" if shape == Shape::Tee => {}
-                "value" | "itemtype" | "type" | "encoding" | "inputobject" | "delimiter"
-                | "depth" | "width" | "erroraction" => {}
-                _ => return None,
-            }
-            if let Some((_, value)) = raw.split_once(':').filter(|(_, value)| !value.is_empty()) {
-                operand.raw = value;
-                operand.word = word.split_once(':')?.1;
-            } else {
-                pending = Some(flag);
+                args.variable = true;
                 continue;
             }
-            bind_operand(&mut args, &flag, operand)?;
-        } else if let Some(flag) = pending.take() {
-            bind_operand(&mut args, &flag, operand)?;
-        } else {
-            positional.push(operand);
+            // A newly created link could change the meaning of a later literal
+            // path, while the scanner only sees the filesystem before execution.
+            "itemtype" => {
+                let (_, word) = arg.single()?;
+                if !word.eq_ignore_ascii_case("file") && !word.eq_ignore_ascii_case("directory") {
+                    return None;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let (raw, word) = arg.single()?;
+        let operand = Operand {
+            raw,
+            word,
+            literal: param == "literalpath",
+        };
+        if slot.replace(operand).is_some() {
+            return None;
         }
-    }
-    if pending.is_some() {
-        return None;
-    }
-    let mut positional = positional.into_iter();
-    if args.path.is_none() && !args.variable {
-        args.path = positional.next();
-    }
-    if args.destination.is_none() && matches!(shape, Shape::Transfer | Shape::Rename) {
-        args.destination = positional.next();
-    }
-    // Non-content shapes have no remaining file-like positional parameter
-    // that can silently be ignored by the target check.
-    if matches!(
-        shape,
-        Shape::Transfer
-            | Shape::Rename
-            | Shape::New
-            | Shape::Location
-            | Shape::PopLocation
-            | Shape::Tee
-    ) && positional.next().is_some()
-    {
-        return None;
     }
     if args.variable && args.path.is_some() {
         return None;
     }
     Some(args)
-}
-
-fn bind_operand<'a>(args: &mut Operands<'a>, flag: &str, mut operand: Operand<'a>) -> Option<()> {
-    let slot = match flag {
-        "path" | "filepath" => &mut args.path,
-        "literalpath" | "lp" | "pspath" => {
-            operand.literal = true;
-            &mut args.path
-        }
-        "destination" | "newname" | "name" => &mut args.destination,
-        "variable" => {
-            if !is_static_word(operand.raw)
-                || operand.word.contains(':')
-                || effects::is_binding_preference(operand.word)
-            {
-                return None;
-            }
-            args.variable = true;
-            return Some(());
-        }
-        // A newly created link could change the meaning of a later literal
-        // path, while the scanner only sees the filesystem before execution.
-        "itemtype" | "type"
-            if !operand.word.eq_ignore_ascii_case("file")
-                && !operand.word.eq_ignore_ascii_case("directory") =>
-        {
-            return None
-        }
-        _ => return Some(()),
-    };
-    if slot.replace(operand).is_some() {
-        return None;
-    }
-    Some(())
 }
 
 fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {

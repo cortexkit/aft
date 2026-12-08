@@ -2,7 +2,10 @@
 // Copyright (c) 2025 opencode. MIT License; see ../../../THIRD-PARTY-NOTICES.txt.
 
 mod aliases;
+mod cmdlet_table;
+mod cmdlets;
 mod effects;
+mod heads;
 mod lex;
 mod native;
 mod paths;
@@ -34,6 +37,19 @@ pub(super) struct RedirectTarget<W> {
     pub raw: String,
 }
 
+/// What an earlier pipeline element can send into a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PipelineInput {
+    /// The command starts its pipeline.
+    None,
+    /// The upstream element is a single quoted string literal. A string has
+    /// no properties that name a cmdlet parameter, so only parameters that
+    /// take pipeline input by value can bind it.
+    Strings,
+    /// Any object, including objects whose properties bind parameters by name.
+    Any,
+}
+
 #[derive(Debug)]
 pub(super) struct Command<W = String> {
     pub resource: String,
@@ -45,6 +61,7 @@ pub(super) struct Command<W = String> {
     pub invocation: bool,
     pub redirects: Vec<RedirectTarget<W>>,
     pub method: bool,
+    pub pipeline: PipelineInput,
 }
 
 type ScannedCommand = Command<Vec<u16>>;
@@ -75,6 +92,7 @@ impl ScannedCommand {
                 })
                 .collect::<Option<_>>()?,
             method: self.method,
+            pipeline: self.pipeline,
         })
     }
 }
@@ -172,6 +190,8 @@ struct State {
     redirect_target: bool,
     dangling: bool,
     invocation: bool,
+    // Input that the next finished command receives from a preceding `|`.
+    pipeline: PipelineInput,
     initial_expression: bool,
     initial_clause: Clause,
 }
@@ -209,6 +229,7 @@ impl State {
             redirect_target: false,
             dangling: false,
             invocation: false,
+            pipeline: PipelineInput::None,
             initial_expression,
             initial_clause,
         }
@@ -225,6 +246,26 @@ impl State {
     fn after_member_operator(&self) -> bool {
         self.indexable == Indexable::Member
             && self.previous_word_end().is_some_and(member_operator_end)
+    }
+
+    /// Whether the element being finished is one quoted string literal with
+    /// no member access, indexing, operators, redirects or nested commands.
+    fn string_literal_element(&self) -> bool {
+        let quoted = |raw: &str, open: &str, close: &str| {
+            raw.len() >= open.len() + close.len() && raw.starts_with(open) && raw.ends_with(close)
+        };
+        self.expression
+            && !self.started
+            && !self.invocation
+            && self.clause == Clause::None
+            && self.redirects.is_empty()
+            && !self.has_file_redirect
+            && self.nested.is_empty()
+            && matches!(self.raw_words.as_slice(), [raw]
+                if quoted(raw, "'", "'")
+                    || quoted(raw, "\"", "\"")
+                    || quoted(raw, "@'", "'@")
+                    || quoted(raw, "@\"", "\"@"))
     }
 
     fn reset_member(&mut self) {
@@ -304,6 +345,7 @@ impl State {
                 invocation: self.invocation,
                 redirects: std::mem::take(&mut self.redirects),
                 method: false,
+                pipeline: self.pipeline,
             });
         } else if (plain && self.invocation)
             || (required && self.words.is_empty() && self.nested.is_empty())
@@ -312,6 +354,7 @@ impl State {
             self.invalid = true;
         }
         self.invalid |= self.redirect_target;
+        self.pipeline = PipelineInput::None;
         self.commands.append(&mut self.nested);
         self.words.clear();
         self.raw_words.clear();
@@ -801,6 +844,7 @@ fn scan_list(
                     invocation: false,
                     redirects: Vec::new(),
                     method: true,
+                    pipeline: PipelineInput::None,
                 });
                 s.indexable = Indexable::Closed;
                 s.has_member_access = false;
@@ -885,7 +929,19 @@ fn scan_list(
                     continue;
                 }
             }
+            // Decide what the next command receives before the upstream
+            // element's words are cleared by finishing it.
+            let piped = if c == '|' && !doubled {
+                if s.string_literal_element() {
+                    PipelineInput::Strings
+                } else {
+                    PipelineInput::Any
+                }
+            } else {
+                PipelineInput::None
+            };
             s.finish_command(input, at, s.dangling || !(newline || c == ';'), context)?;
+            s.pipeline = piped;
             s.dangling = !newline && (c == '|' || (c == '&' && doubled));
             s.statement_head = !s.dangling;
             continue;

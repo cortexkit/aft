@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::{paths, scan};
+mod review_three;
 mod review_two;
 use crate::{
     bash_permissions::{
@@ -60,13 +61,7 @@ fn powershell_windows_variants_choose_the_reader_and_keep_cmd_unreadable() {
 fn powershell_aliases_expand_in_both_directions() {
     let root = tempfile::tempdir().unwrap();
     let source = "-LiteralPath marker.txt";
-    for head in [
-        "ReMoVe-ItEm",
-        "rI",
-        "rm",
-        "DeL",
-        "Microsoft.PowerShell.Management\\Remove-Item",
-    ] {
+    for head in ["ReMoVe-ItEm", "rI", "rm", "DeL"] {
         let line = format!("{head} {source}");
         let asks = asks(&line, root.path(), WindowsShell::Pwsh);
         assert_eq!(asks.len(), 1, "{line}: {asks:?}");
@@ -198,7 +193,7 @@ fn powershell_foreach_object_only_reads_literal_script_blocks() {
     for source in [
         "1 | % { Write-Output fixture }",
         "1 | foreach -Process { Write-Output fixture }",
-        "1 | ForEach-Object -B {} -Pr { Write-Output fixture } -E {}",
+        "1 | ForEach-Object -B {} -Proc { Write-Output fixture } -En {}",
         "1 | % -Parallel { Write-Output fixture }",
     ] {
         let actual = asks(source, root.path(), WindowsShell::Pwsh);

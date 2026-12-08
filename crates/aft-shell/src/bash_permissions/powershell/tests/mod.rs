@@ -99,6 +99,114 @@ fn oracle_binary() -> Option<PathBuf> {
         .or_else(|| which::which("pwsh").ok())
 }
 
+/// The reader's cmdlet table in the line format `cmdlet_oracle.ps1` prints.
+fn cmdlet_table_lines() -> Vec<String> {
+    use super::cmdlets::{Ty, BY_PROPERTY, BY_VALUE, MANDATORY, REMAINING};
+    let mut lines = Vec::new();
+    // `mkdir` is a function only in Windows sessions.
+    for cmdlet in super::cmdlet_table::CMDLETS
+        .iter()
+        .filter(|cmdlet| cmdlet.name != "mkdir")
+    {
+        lines.push(format!("{}|{}", cmdlet.name, cmdlet.sets.join(",")));
+        for param in cmdlet.params.iter().filter(|param| !param.extra) {
+            let mut slots = Vec::new();
+            for set in 0..cmdlet.sets.len() {
+                let Some(&(_, position, flags)) =
+                    param.slots.iter().find(|slot| slot.0 & (1 << set) != 0)
+                else {
+                    continue;
+                };
+                let flags: String = [
+                    (MANDATORY, 'M'),
+                    (BY_VALUE, 'V'),
+                    (BY_PROPERTY, 'P'),
+                    (REMAINING, 'R'),
+                ]
+                .into_iter()
+                .filter(|(bit, _)| flags & bit != 0)
+                .map(|(_, letter)| letter)
+                .collect();
+                slots.push(format!("{set}:{position}:{flags}"));
+            }
+            let ty = match param.ty {
+                Ty::Flag => "Flag",
+                Ty::Script => "Script",
+                Ty::Object => "Object",
+                Ty::Text => "Text",
+            };
+            lines.push(format!(
+                "  {}|{}|{ty}|{}",
+                param.name,
+                param.aliases.join(","),
+                slots.join(";")
+            ));
+        }
+    }
+    lines
+}
+
+#[test]
+fn cmdlet_table_matches_pwsh() {
+    let Some(pwsh) = oracle_binary() else {
+        eprintln!("skipped PowerShell cmdlet table oracle: pwsh not found");
+        return;
+    };
+    let names: Vec<_> = super::cmdlet_table::CMDLETS
+        .iter()
+        .map(|cmdlet| cmdlet.name)
+        .filter(|name| *name != "mkdir")
+        .collect();
+    let mut child = std::process::Command::new(pwsh)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("cmdlet_oracle.ps1"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start PowerShell cmdlet oracle");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(&serde_json::to_vec(&names).unwrap())
+        .expect("send cmdlet names");
+    let output = child.wait_with_output().expect("wait for cmdlet oracle");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    let mut live: Vec<String> = stdout.lines().map(str::to_owned).collect();
+    let verbs = live.pop().expect("verb line");
+    let verbs = verbs.strip_prefix("verbs|").expect("verb line");
+    let missing: Vec<_> = verbs
+        .split(',')
+        .filter(|verb| {
+            !super::heads::approved_verbs()
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(verb))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "verbs missing from the reader: {missing:?}"
+    );
+    assert_eq!(live, cmdlet_table_lines());
+    println!(
+        "cmdlet table matches pwsh for {} cmdlets ({} lines)",
+        names.len(),
+        live.len()
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn review_two_runtime_oracle() {

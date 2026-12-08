@@ -149,12 +149,13 @@ fn commands_with_unmodeled_write_targets_are_unreadable() {
 
 #[test]
 fn explicit_executable_extensions_keep_both_name_candidates() {
+    // `.cmd` and `.bat` targets are unreadable since cmd.exe re-parses their
+    // arguments; other explicit extensions still report the bare name.
     let root = tempfile::tempdir().unwrap();
     for (spelled, bare) in [
-        ("npm.cmd --version", "npm --version"),
         ("npm.ps1 --version", "npm --version"),
-        ("git.bat status --short", "git status --short"),
-        (r"& '.\NpM.CmD' --version", "npm --version"),
+        ("git.exe status --short", "git status --short"),
+        (r"& '.\NpM.ExE' --version", "npm --version"),
     ] {
         for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
             let actual = asks(spelled, root.path(), shell);

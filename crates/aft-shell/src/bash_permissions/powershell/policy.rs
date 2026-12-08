@@ -1,6 +1,10 @@
 use std::{collections::HashSet, path::Path};
 
-use super::{aliases, native, paths, scan_with_effects, Command};
+use super::{
+    aliases, cmdlets,
+    heads::{self, Head},
+    native, paths, scan_with_effects, Command,
+};
 use crate::bash_permissions::{
     arity,
     scan::{parse_failed_ask, push_ask, push_external_path, resolve_existing},
@@ -37,24 +41,28 @@ pub(in crate::bash_permissions) fn permission_asks(
     let cwd = resolve_existing(cwd);
     let names: Vec<_> = commands
         .iter()
-        .map(|command| aliases::canonical(basename(&command.words[0]), legacy))
+        .map(|command| {
+            let head = &command.words[0];
+            // Only a name PowerShell looks up can select a cmdlet's path model;
+            // a path-qualified head runs a file whatever its name is.
+            let canonical = heads::canonical(head, legacy);
+            (canonical, if heads::bare(head) { canonical } else { "" })
+        })
         .collect();
     let directory_changes = names
         .iter()
-        .filter(|name| paths::changes_directory(name))
+        .filter(|(_, model)| paths::changes_directory(model))
         .count();
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
-    for (command, canonical) in commands.iter().zip(names) {
+    for (command, (canonical, model)) in commands.iter().zip(names) {
         let literal_block = command.invocation && is_block(&command.raw_words[0]);
         if command.method
             || if literal_block {
                 // Block arguments can become command arguments inside the body.
                 command.words.len() != 1
             } else {
-                unknown_head(command)
-                    || runs_unreadable_code(command, canonical)
-                    || native::unreadable(command, canonical, legacy)
+                unknown_head(command) || unreadable_command(command, canonical, legacy)
             }
         {
             return vec![parse_failed_ask(true)];
@@ -63,10 +71,10 @@ pub(in crate::bash_permissions) fn permission_asks(
         // execution order. A directory change can invalidate relative paths
         // anywhere else in the line, including in an argument substitution.
         let path_cwd = (directory_changes == 0
-            || (directory_changes == 1 && paths::changes_directory(canonical)))
+            || (directory_changes == 1 && paths::changes_directory(model)))
         .then_some(cwd.as_path());
         let redirect_cwd = (directory_changes == 0).then_some(cwd.as_path());
-        let Some(targets) = paths::targets(command, canonical, path_cwd, redirect_cwd) else {
+        let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
             return vec![parse_failed_ask(true)];
         };
         for path in targets {
@@ -125,7 +133,28 @@ fn unknown_head(command: &Command) -> bool {
     !basename(head).is_ascii()
         || head.contains('\0')
         || !is_static_word(raw)
-        || (command.invocation && (head.starts_with('@') || head.contains(['*', '?', '[', ']'])))
+        || (command.invocation && head.starts_with('@'))
+        // PowerShell expands wildcards in a path-qualified command name, so
+        // the pattern would not name the program that runs. A bare name with
+        // a wildcard never resolves; `?` alone is the Where-Object alias.
+        || (head != "?" && head.contains(['*', '?', '[', ']']))
+        || heads::module_qualified(head)
+        // Name lookup may ignore trailing dots and spaces, so the spelled
+        // name need not be the command that runs.
+        || (heads::bare(head)
+            && head.ends_with(['.', ' '])
+            && !paths::location_function(head))
+}
+
+/// Whether the command, already known to have a literal head, uses anything
+/// the reader does not model.
+fn unreadable_command(command: &Command, canonical: &str, legacy: bool) -> bool {
+    match heads::classify(&command.words[0], canonical, legacy) {
+        Head::Cmdlet(cmdlet) => cmdlets::bind(cmdlet, command).is_none(),
+        Head::Location => command.words.len() != 1,
+        Head::PowerShell => true,
+        Head::Native => runs_unreadable_code(command, canonical) || native::unreadable(command),
+    }
 }
 
 pub(super) fn is_static_word(raw: &str) -> bool {
@@ -168,38 +197,12 @@ fn shell_name(name: &str) -> bool {
     )
 }
 
+/// Native programs that run code the reader can't follow: nested shells
+/// (unless they get one literal script block) and program launchers.
 fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
     let args = &command.raw_words[1..];
     match program(canonical).as_str() {
-        "invoke-expression" | "add-type" | "invoke-history" | "invoke-item" | "import-module" => {
-            true
-        }
-        "invoke-cimmethod" | "invoke-wmimethod" | "add-pssnapin" | "update-typedata"
-        | "update-formatdata" | "dotnet" | "conhost" | "new-object" => true,
-        // Variable cmdlets can bind names through wildcards or argument expansion.
-        "set-variable" | "new-variable" | "clear-variable" | "remove-variable" => true,
-        // The write targets of these commands are not part of the path model.
-        "start-transcript"
-        | "compress-archive"
-        | "expand-archive"
-        | "export-alias"
-        | "export-formatdata"
-        | "invoke-webrequest"
-        | "invoke-restmethod"
-        | "new-modulemanifest"
-        | "save-module"
-        | "save-help"
-        | "new-itemproperty"
-        | "set-itemproperty"
-        | "clear-itemproperty"
-        | "copy-itemproperty"
-        | "move-itemproperty"
-        | "remove-itemproperty"
-        | "rename-itemproperty"
-        | "set-acl" => true,
-        "set-alias" | "new-alias" | "import-alias" | "new-psdrive" | "remove-psdrive" => {
-            !args.is_empty()
-        }
+        "dotnet" | "conhost" => true,
         "pwsh" | "powershell" => {
             let basename = powershell_name(canonical).to_ascii_lowercase();
             !matches!(
@@ -212,37 +215,8 @@ fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
                     | "powershell.com"
             ) || !literal_child_shell(&command.words[1..], args)
         }
-        "invoke-command" | "start-job" | "start-threadjob" => !literal_job(args),
-        "foreach-object" => !literal_foreach(args),
-        // The target or the selected verb can dispatch through a file association.
-        "start-process" => true,
-        _ => shell_name(canonical),
+        name => shell_name(canonical) || native::windows_launcher(name),
     }
-}
-
-fn literal_foreach(args: &[String]) -> bool {
-    // A name passed to -MemberName (or supplied positionally) can call a
-    // method on each input object. Accept only blocks whose bodies we scan.
-    if args.is_empty() {
-        return false;
-    }
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if !is_block(arg) {
-            let Some(flag) = arg.strip_prefix('-').filter(|flag| !flag.is_empty()) else {
-                return false;
-            };
-            let flag = flag.to_ascii_lowercase();
-            if !["begin", "process", "end", "remainingscripts", "parallel"]
-                .iter()
-                .any(|name| name.starts_with(&flag))
-                || !args.next().is_some_and(|block| is_block(block))
-            {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
@@ -275,16 +249,6 @@ fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
     false
 }
 
-fn literal_job(args: &[String]) -> bool {
-    // These simple bindings cannot select an additional script or a file
-    // through remoting parameters, splatting or an initialization script.
-    match args {
-        [block] => is_block(block),
-        [flag, block] => flag.eq_ignore_ascii_case("-ScriptBlock") && is_block(block),
-        _ => false,
-    }
-}
-
 fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let mut patterns = Vec::new();
     let mut always = Vec::new();
@@ -310,6 +274,11 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let folded = literal.to_ascii_lowercase();
     let folded_canonical = canonical.to_ascii_lowercase();
     let executable = program(literal);
+    // Alias spellings name the cmdlet only when PowerShell looks the head up.
+    let alternates = heads::bare(literal)
+        .then(|| aliases::alternates(canonical, legacy))
+        .into_iter()
+        .flatten();
     for candidate in [
         literal.as_str(),
         &folded,
@@ -318,7 +287,7 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
         &executable,
     ]
     .into_iter()
-    .chain(aliases::alternates(canonical, legacy))
+    .chain(alternates)
     {
         push(format!("{candidate}{suffix}"));
         let mut decoded = command.words.clone();

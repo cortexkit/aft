@@ -144,6 +144,14 @@ pub(super) fn canonical(head: &str, legacy: bool) -> &str {
         .map_or(head, |(cmdlet, _)| cmdlet)
 }
 
+/// Whether the name is a command or alias in the default session's alias table.
+pub(super) fn known(name: &str, legacy: bool) -> bool {
+    groups(legacy).any(|(cmdlet, aliases)| {
+        cmdlet.eq_ignore_ascii_case(name)
+            || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+    })
+}
+
 pub(super) fn alternates<'a>(
     canonical: &'a str,
     legacy: bool,
