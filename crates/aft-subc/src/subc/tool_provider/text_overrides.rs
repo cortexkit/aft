@@ -265,6 +265,7 @@ impl Selection {
                     )
                 })?;
                 guide.guide = rendered;
+                guide.sections.clear();
             }
         }
         Ok(())
