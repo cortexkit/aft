@@ -38,7 +38,7 @@ impl ContentSink for Records {
             .expect("no panics while holding it")
             .contains_key(&key);
         if !known {
-            match extract(bytes, &language) {
+            match extract(bytes, &language, Path::new(path)) {
                 Ok(record) => {
                     self.by_key
                         .lock()
