@@ -316,6 +316,7 @@ impl BgTaskRegistry {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn prepare_memory_limit(
         memory_limit_mib: Option<u64>,
         task_id: &str,
@@ -443,7 +444,14 @@ impl BgTaskRegistry {
                 .task_scopes
                 .kill_with_audit(task_id, recorded.as_deref(), pid, pgid, reason)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let Some(task) = self.task(task_id) else {
+                return Ok(());
+            };
+            self.kill_terminal_windows_job(&task, reason)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (task_id, reason);
             Ok(())
@@ -540,7 +548,21 @@ impl BgTaskRegistry {
         let mut monitors = self.inner.memory_monitors.lock().ok()?;
         if !monitors.contains_key(&task.task_id) {
             let policy = state.metadata.memory_policy.clone()?;
-            match super::super::memory_limit::Monitor::recover(policy, &task.task_id) {
+            #[cfg(unix)]
+            let recovered = super::super::memory_limit::Monitor::recover(policy, &task.task_id);
+            #[cfg(windows)]
+            let recovered = task
+                .windows_job
+                .as_ref()
+                .map(|job| {
+                    super::super::memory_limit::Monitor::for_windows_job(
+                        policy.mib,
+                        Arc::clone(job),
+                    )
+                })
+                .map(Some)
+                .ok_or("cannot reopen the Windows memory job");
+            match recovered {
                 Ok(Some(monitor)) => {
                     #[cfg(target_os = "linux")]
                     if let Some(scope) = monitor.task_scope() {

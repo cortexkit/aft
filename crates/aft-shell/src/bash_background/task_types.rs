@@ -1,6 +1,9 @@
 use super::*;
 
 pub struct BgTask {
+    // Keep the job's name and accounting alive even if its root exits first.
+    #[cfg(windows)]
+    pub(super) windows_job: Option<Arc<super::super::memory_limit::windows::Job>>,
     pub(super) start_view: Mutex<Option<crate::gh_shim_speech::start_view::StartView>>,
     #[cfg(unix)]
     pub(super) provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
@@ -105,6 +108,14 @@ pub struct BgTask {
 }
 
 impl BgTask {
+    pub(super) fn has_live_windows_job(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(job) = &self.windows_job {
+            return !matches!(job.active_processes(), Ok(0));
+        }
+        false
+    }
+
     pub(super) fn mark_terminal_now(&self) {
         #[cfg(unix)]
         self.finish_local_capture_command();

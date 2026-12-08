@@ -133,7 +133,7 @@ pub(crate) fn wrap(
     )
 }
 
-/// A capped POSIX shell cannot start directly: a Git Bash redirector can
+/// A contained POSIX shell cannot start directly: a Git Bash redirector can
 /// create the real shell before AFT attaches the redirector to the job.
 pub(crate) fn require_gated_posix(
     program: &OsStr,
@@ -143,7 +143,8 @@ pub(crate) fn require_gated_posix(
     environment: &HashMap<String, String>,
     pty: bool,
 ) -> Result<Launch, String> {
-    let refusal = "The command did not run: AFT can't start Git Bash with a memory limit here, because its cmd.exe starter is missing or can't keep the working folder or the arguments.";
+    let refusal =
+        "Git Bash's cmd.exe starter is missing or cannot carry the working folder or arguments";
     wrap_invocation(
         program,
         [String::new(), String::new(), wrapper.display().to_string()],

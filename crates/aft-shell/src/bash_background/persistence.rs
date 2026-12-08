@@ -441,6 +441,10 @@ pub struct PersistedTask {
     /// AFT process responsible for publishing a local shell's launch result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) launch_owner: Option<ProcessIdentity>,
+    /// The gated Windows launch was assigned to the named job for `task_id`.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) windows_job: bool,
     /// `Some` records a completed check of the task's process group, including
     /// an empty group. `None` means it could not be checked; the reason is in
     /// `live_descendants_unavailable`.
@@ -734,6 +738,8 @@ impl PersistedTask {
             execution_note: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
+            #[cfg(windows)]
+            windows_job: false,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
             omitted_windows_siblings: Vec::new(),
@@ -945,6 +951,8 @@ impl From<BashTaskRow> for PersistedTask {
             execution_note: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
+            #[cfg(windows)]
+            windows_job: false,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
             omitted_windows_siblings: Vec::new(),

@@ -238,17 +238,16 @@ pub(crate) struct Monitor {
     #[cfg(target_os = "linux")]
     borrowed_scope: Option<super::task_scope::ScopeHandle>,
     #[cfg(windows)]
-    job: windows::Job,
+    job: std::sync::Arc<windows::Job>,
 }
 
 impl Monitor {
+    #[cfg(unix)]
     pub fn prepare(mib: u64, task_id: &str) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         let (cgroup, holder) = linux::create(mib, task_id);
         #[cfg(not(target_os = "linux"))]
         let cgroup = None;
-        #[cfg(windows)]
-        let job = windows::Job::new(mib, task_id)?;
         let kind = if cgroup.is_some() {
             LINUX_CGROUP_KIND
         } else if cfg!(target_os = "linux") {
@@ -278,11 +277,38 @@ impl Monitor {
             retired_cgroup: None,
             #[cfg(target_os = "linux")]
             borrowed_scope: None,
-            #[cfg(windows)]
-            job,
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn for_windows_job(mib: u64, job: std::sync::Arc<windows::Job>) -> Self {
+        Self {
+            policy: Self::windows_policy(mib),
+            last_sample: None,
+            exceeded: false,
+            accounting_failed: false,
+            job,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_policy(mib: u64) -> MemoryPolicy {
+        MemoryPolicy {
+            mib,
+            kind: "Windows job-object memory limit".into(),
+            cgroup: None,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub fn prepare(mib: u64, task_id: &str) -> Result<Self, String> {
+        Ok(Self::for_windows_job(
+            mib,
+            std::sync::Arc::new(windows::Job::new(Some(mib), task_id)?),
+        ))
+    }
+
+    #[cfg(unix)]
     pub fn attach(&mut self, pid: u32) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(path) = self
@@ -295,8 +321,6 @@ impl Monitor {
                 self.use_watcher_fallback();
             }
         }
-        #[cfg(windows)]
-        self.job.attach(pid)?;
         let _ = pid;
         Ok(())
     }
@@ -314,6 +338,7 @@ impl Monitor {
         }
     }
 
+    #[cfg(unix)]
     pub fn recover(policy: MemoryPolicy, task_id: &str) -> Result<Option<Self>, String> {
         #[cfg(target_os = "linux")]
         if policy.kind == MemoryPolicy::TASK_SCOPE_MEMORY_KIND {
@@ -327,8 +352,6 @@ impl Monitor {
                 )),
             };
         }
-        #[cfg(windows)]
-        let job = windows::Job::new(policy.mib, task_id)?;
         let _ = task_id;
         Ok(Some(Self {
             policy,
@@ -345,8 +368,6 @@ impl Monitor {
             retired_cgroup: None,
             #[cfg(target_os = "linux")]
             borrowed_scope: None,
-            #[cfg(windows)]
-            job,
         }))
     }
 
@@ -440,7 +461,7 @@ impl Monitor {
             let _ = linux::write_control(&path.join("cgroup.kill"), "1");
         }
         #[cfg(windows)]
-        self.job.terminate();
+        let _ = self.job.terminate();
     }
 
     pub fn reason(&self) -> String {
@@ -1043,7 +1064,7 @@ fn group_bytes(pgid: i32) -> Option<u64> {
 
 #[cfg(windows)]
 #[path = "memory_limit_windows.rs"]
-mod windows;
+pub(super) mod windows;
 
 #[cfg(all(test, windows))]
 pub(super) use windows::test_trace;

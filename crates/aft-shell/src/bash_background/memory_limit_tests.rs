@@ -288,7 +288,10 @@ fn allocate_past_cap(
 fn windows_memory_job_diagnostic(id: &str) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::*;
-    let name: Vec<u16> = format!("Local\\AFT-memory-{id}\0").encode_utf16().collect();
+    let name: Vec<u16> = super::super::memory_limit::windows::Job::name(&id)
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let job = unsafe { OpenJobObjectW(0x0004, 0, name.as_ptr()) };
     if job.is_null() {
         return format!("job_query_error={}", std::io::Error::last_os_error());
@@ -574,7 +577,10 @@ fn assert_memory_waiter_contains_and_kills_tree(shell: super::super::BashShell) 
         let allocator = read_pid(&child_ready);
         trace_step("allocator_ready", "");
         let pids = [root, shell_pid, allocator];
-        let name: Vec<u16> = format!("Local\\AFT-memory-{id}\0").encode_utf16().collect();
+        let name: Vec<u16> = super::super::memory_limit::windows::Job::name(&id)
+            .encode_utf16()
+            .chain([0])
+            .collect();
         const JOB_OBJECT_QUERY_RIGHT: u32 = 0x0004;
         let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY_RIGHT, 0, name.as_ptr()) };
         assert!(
