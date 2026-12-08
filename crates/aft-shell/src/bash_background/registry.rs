@@ -25245,26 +25245,29 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn windows_environment_probe_diagnostics(paths: &TaskPaths, launched_at_ms: u64) -> String {
+    fn windows_probe_diagnostics(paths: &TaskPaths, launched_at_ms: u64) -> String {
         use std::io::Read;
 
         const TAIL_BYTES: usize = 4096;
-        const WITNESS_STARTED: &str = "AFT_POWERSHELL_WITNESS_STARTED_MS=";
         let output_tail = |tail: std::io::Result<Vec<u8>>| match tail {
             Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
             Err(error) => format!("<unreadable: {error}>"),
         };
         let stderr = read_file_tail_capped(paths, TaskArtifact::Stderr, TAIL_BYTES);
-        let witness_start_ms = stderr.as_ref().ok().and_then(|bytes| {
-            String::from_utf8_lossy(bytes).lines().find_map(|line| {
-                let started: u64 = line.strip_prefix(WITNESS_STARTED)?.parse().ok()?;
-                started.checked_sub(launched_at_ms)
+        let witness_start_ms = |prefix| {
+            stderr.as_ref().ok().and_then(|bytes| {
+                String::from_utf8_lossy(bytes).lines().find_map(|line| {
+                    let started: u64 = line.strip_prefix(prefix)?.parse().ok()?;
+                    started.checked_sub(launched_at_ms)
+                })
             })
-        });
+        };
+        let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
+        let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
         let record = match read_task(&paths.json) {
             Ok(record) => format!(
                 "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
-                 exit_marker_unavailable={:?}, status_reason={:?}, finished_at={:?}",
+                 exit_marker_unavailable={:?}, status_reason={:?}, started_at={}, finished_at={:?}",
                 record.status,
                 record.child_pid,
                 record
@@ -25274,6 +25277,7 @@ mod tests {
                 record.exit_code,
                 record.exit_marker_unavailable,
                 record.status_reason,
+                record.started_at,
                 record.finished_at,
             ),
             Err(error) => format!("<unreadable: {error}>; root_alive=unknown"),
@@ -25294,10 +25298,12 @@ mod tests {
             "Bash tool shell: {shell:?}\n\
              persisted task record ({}): {record}\n\
              pending exit marker (exit.tmp): {pending}\n\
-             time from spawn request to first Windows PowerShell witness statement (ms): {witness_start_ms:?}\n\
-             {} (PowerShell witness, last {TAIL_BYTES} bytes): {}\n\
+             spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
+             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+             {} (last {TAIL_BYTES} bytes): {}\n\
              {} (last {TAIL_BYTES} bytes): {}",
             paths.json.display(),
+            unix_millis(),
             paths.stdout.display(),
             output_tail(read_file_tail_capped(paths, TaskArtifact::Stdout, TAIL_BYTES)),
             paths.stderr.display(),
@@ -25340,22 +25346,62 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_piped_background_stdin_reaches_eof() {
-        // Let Git Bash's cat and Windows PowerShell read the inherited stdin
-        // directly, without redirecting it inside the command.
-        let command = concat!(
-            "command -p cat && powershell.exe -NoProfile -NonInteractive -Command ",
-            r#""[Console]::WriteLine([Console]::In.Read())""#,
+    fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
+        // Mark entry to the payload without reading or redirecting stdin.
+        let command = format!(
+            r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
         );
-        let (registry, _dir, task_id) = spawn_windows_registry_command(command);
+        let launched_at_ms = unix_millis();
+        let (registry, _dir, task_id) = spawn_windows_registry_command(&command);
+        let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
         let task = registry.task_for_session(&task_id, "session").unwrap();
         let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(10));
-        assert_eq!(marker.as_deref().map(str::trim), Some("0"));
-        let stdout = registry
-            .read_artifact(&task_id, "session", TaskArtifact::Stdout)
-            .unwrap();
-        assert_eq!(String::from_utf8(stdout).unwrap().trim(), "-1");
+        assert_eq!(
+            marker.as_deref().map(str::trim),
+            Some("0"),
+            "{probe}: expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+            task.paths.exit.display(),
+            windows_probe_diagnostics(&task.paths, launched_at_ms),
+        );
+        let stdout =
+            read_file_tail_capped(&task.paths, TaskArtifact::Stdout, expected_stdout.len() + 1);
+        assert!(
+            stdout
+                .as_deref()
+                .is_ok_and(|bytes| bytes == expected_stdout),
+            "{probe}: expected stdout {:?}\n{}",
+            String::from_utf8_lossy(expected_stdout),
+            windows_probe_diagnostics(&task.paths, launched_at_ms),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_cat_reaches_eof() {
+        assert_windows_piped_background_stdin_eof("command -p cat", b"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_read_reaches_eof() {
+        assert_windows_piped_background_stdin_eof(
+            r#"read -r x; result=$?; [ "$result" -eq 1 ] && [ -z "$x" ]"#,
+            b"",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_powershell_reaches_eof() {
+        assert_windows_piped_background_stdin_eof(
+            concat!(
+                "powershell.exe -NoProfile -NonInteractive -Command ",
+                r#""[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f "#,
+                "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
+                r#"[Console]::Write([Console]::In.Read())""#,
+            ),
+            b"-1",
+        );
     }
 
     #[cfg(windows)]
@@ -25431,7 +25477,7 @@ mod tests {
                     Some("0"),
                     "expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
                     task.paths.exit.display(),
-                    windows_environment_probe_diagnostics(&task.paths, launched_at_ms),
+                    windows_probe_diagnostics(&task.paths, launched_at_ms),
                 );
                 let stdout = registry
                     .read_artifact(&task_id, "session", TaskArtifact::Stdout)
