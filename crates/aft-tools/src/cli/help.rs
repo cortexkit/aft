@@ -242,6 +242,8 @@ pub const COMMANDS: &[Command] = &[
         value!("--failure-fd", "fd", "Report a launch failure on a file descriptor."),
         value!("--failure-marker", "path", "Write a marker file if the launch fails.", true),
         OptionSpec::flag(&["--remote-strict"], "Require the sandbox backend's strict remote mode."),
+        #[cfg(target_os = "linux")]
+        OptionSpec::flag(&["--bwrap-inner"], "Internal: run inside bubblewrap's namespace (used by AFT itself)."),
         #[cfg(feature = "test-timing-hooks")]
         value!("--test-start-gate", "path", "Wait for the test start gate."),
     ], operands: Operand::SandboxTarget),
