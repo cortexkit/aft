@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+mod seed_tests;
 use std::sync::{Arc, Mutex};
 
 use super::entry_points;
@@ -333,6 +336,54 @@ impl Drop for InventoryGuard {
 }
 
 impl InspectInventory {
+    /// The first census can wait briefly for a sibling-seeded checkout. A
+    /// published but unusable view, or a root whose walk differs from the
+    /// store's scan, goes straight to the walk.
+    #[doc(hidden)]
+    pub fn from_bound_checkout(
+        root: &Path,
+        checkout: &crate::data_layer::runtime::DataCheckout,
+        wait_until: Option<std::time::Instant>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        use std::time::{Duration, Instant};
+
+        let reader = checkout.checkout();
+        let mut generation = reader.readiness_generation();
+        if let Some(view) = checkout.view() {
+            return Self::from_checkout(root, &view);
+        }
+        let deadline = wait_until?.min(Instant::now() + Duration::from_secs(1));
+        if canonicalize_normalized(root) != canonicalize_normalized(checkout.root())
+            || walks_use_other_ignore_settings(root)
+            || !checkout.may_publish_seeded_view()
+        {
+            return checkout
+                .view()
+                .and_then(|view| Self::from_checkout(root, &view));
+        }
+        loop {
+            if cancelled() || Instant::now() >= deadline {
+                return None;
+            }
+            if let Some(view) = checkout.view() {
+                return Self::from_checkout(root, &view);
+            }
+            if !checkout.first_text_building() {
+                return checkout
+                    .view()
+                    .and_then(|view| Self::from_checkout(root, &view));
+            }
+            // Cancellation is not signaled on the checkout's condition variable.
+            reader.wait_for_readiness_change(
+                &mut generation,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(25)),
+            );
+        }
+    }
+
     #[doc(hidden)]
     pub fn install(self: &Arc<Self>) -> InventoryGuard {
         InventoryGuard(CURRENT.with(|slot| slot.replace(Some(Arc::clone(self)))))

@@ -1020,11 +1020,11 @@ pub(super) fn restore_launch_before(
     };
     #[cfg(test)]
     ctx.note_launch_restore_attempt();
-    let db = ctx
-        .db()
+    use super::persistence::timing;
+    let db = timing::slot(|| ctx.db())
         .ok_or_else(|| refusal("grants_unavailable", "scope persistence unavailable"))?;
     let lock = || {
-        db.lock()
+        timing::connection(|| db.lock())
             .map_err(|_| refusal("grants_unavailable", "grant database lock poisoned"))
     };
     let head_key = head_scope(identity);
