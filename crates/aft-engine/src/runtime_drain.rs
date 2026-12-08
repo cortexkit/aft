@@ -2712,12 +2712,14 @@ pub(crate) mod tests {
         })
         .unwrap();
         std::fs::write(&file, "n = 1\n").unwrap();
-        for slice in 0..64 {
-            if !drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {
-                break;
-            }
-            assert_ne!(slice, 63, "the watcher did not finish applying the removal");
-        }
+        let _clock = WatcherDrainTestClock::freeze();
+        // Receive the removal first: its applicability refresh can take the
+        // LSP manager lock that the diagnostics phase needs to retire the file.
+        assert!(drain_watcher_events_bounded(&ctx, 0).has_more);
+        assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
+        let applied = drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
+        assert_eq!(applied.processed, 1);
+        assert!(!applied.has_more);
 
         let reopened =
             crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
