@@ -198,7 +198,7 @@ rustls.workspace = true
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-provider = "=0.15.31"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 cortexkit-doctor = "=0.4.2"
@@ -244,8 +244,8 @@ aft-db = { path = "../aft-db", version = "0.71.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.71.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.31"
-cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.35"
+cortexkit-role-tool-provider = { version = "=0.15.31", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 cortexkit-doctor-conformance = "=0.4.2"

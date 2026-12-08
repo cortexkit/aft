@@ -73,6 +73,64 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn config_settings_dependencies_validate_and_survive_normalization() {
+    let declaration = settings_declaration();
+    let schema = Schema::new(declaration.clone()).expect("Subconscious accepts dependency marks");
+    for schema in [&declaration, schema.normalized()] {
+        let fields = &schema["properties"];
+        let remote = &fields["remote_exec"];
+        assert_eq!(remote["x-ck-requires"], json!(["exec-remote/v1"]));
+        assert_eq!(
+            remote["properties"]["default_demand"]["x-ck-shown-when"],
+            json!({"setting": "/remote_exec/enabled", "equals": true})
+        );
+        assert_eq!(remote["x-ck-platforms"], json!(["macos", "linux"]));
+        assert_eq!(
+            fields["durability"]["properties"]["macos_full_sync"]["x-ck-platforms"],
+            json!(["macos"])
+        );
+
+        let bash = &fields["bash"]["properties"];
+        for (key, platforms) in [
+            ("disclaim_privacy", json!(["macos"])),
+            ("linux_scope", json!(["linux"])),
+            ("linux_scope_max_runtime_secs", json!(["linux"])),
+            ("runon_env", json!(["macos", "linux"])),
+        ] {
+            assert_eq!(bash[key]["x-ck-platforms"], platforms, "bash.{key}");
+        }
+        assert_eq!(
+            fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
+            json!(["macos", "linux"])
+        );
+
+        for (backend, values) in [
+            (
+                &fields["semantic"]["properties"]["backend"],
+                ["fastembed", "openai_compatible", "ollama", "synapse"],
+            ),
+            (
+                &fields["search"]["properties"]["rerank"]["properties"]["backend"],
+                ["off", "onnx", "remote", "synapse"],
+            ),
+        ] {
+            assert!(backend.get("x-ck-requires").is_none());
+            let branches = backend["oneOf"].as_array().expect("titled backend choices");
+            assert_eq!(branches.len(), values.len());
+            for (branch, value) in branches.iter().zip(values) {
+                assert_eq!(branch["const"], value);
+                assert!(branch["title"].as_str().is_some_and(|s| !s.is_empty()));
+                if value == "synapse" {
+                    assert_eq!(branch["x-ck-requires"], json!(["local-embed-rerank/v1"]));
+                } else {
+                    assert!(branch.get("x-ck-requires").is_none(), "{value}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn config_settings_editor_keeps_plugin_preferences() {
     let editor = editor_schema();
     for path in PLUGIN_ONLY_KEYS.iter().copied().chain([
@@ -86,7 +144,7 @@ fn config_settings_editor_keeps_plugin_preferences() {
 }
 
 #[test]
-fn config_settings_named_stack_settings_have_levels() {
+fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
             return;
@@ -98,7 +156,7 @@ fn config_settings_named_stack_settings_have_levels() {
                 } else {
                     format!("{parent}.{key}")
                 };
-                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) {
+                if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || field["x-ck-hidden"] == true {
                     continue;
                 }
                 let index = match field["x-ck-level"].as_str() {
@@ -503,6 +561,23 @@ fn config_settings_layer_policy_golden() {
         include_str!("../../../tests/fixtures/settings_wire/layers.golden")
     );
     validated();
+}
+
+#[test]
+fn config_settings_text_overrides_are_hidden_live_and_user_only() {
+    let schema = validated();
+    let dev = &schema.normalized()["properties"]["dev"];
+    let field = &dev["properties"]["text_overrides"];
+    assert_eq!(dev["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-hidden"], true);
+    assert_eq!(field["x-ck-apply"], "live");
+    assert!(field.get("x-ck-level").is_none());
+    let value = json!({"dev": {"text_overrides": {"": "must reach AFT to be reported invalid", "short": "/srv/bench/short.json"}}});
+    let context = ValidationContext::default();
+    assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &value, &context).is_err());
+    }
 }
 
 #[test]

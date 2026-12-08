@@ -974,6 +974,9 @@ pub struct Config {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     /// User-selected file flush policy; only macOS has a full drive-flush option.
     pub durability: DurabilityConfig,
+    /// User-selected benchmark inputs for the SUBC tool catalog.
+    #[serde(skip)]
+    pub text_overrides: BTreeMap<String, PathBuf>,
     /// Existing cache parent; AFT owns only its `aft` namespace. None preserves the storage-root layout.
     #[serde(skip_deserializing)]
     pub cache_dir: Option<PathBuf>,
@@ -1161,6 +1164,7 @@ impl Default for Config {
         Config {
             memory: None,
             durability: DurabilityConfig::default(),
+            text_overrides: BTreeMap::new(),
             cache_dir: None,
             cache_dir_configured: None,
             cache_unavailable: None,
