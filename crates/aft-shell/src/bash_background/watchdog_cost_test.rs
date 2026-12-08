@@ -5,6 +5,65 @@ use super::test_support::watchdog_fixture as fixture;
 #[path = "store_sweeps_test.rs"]
 mod store_sweeps;
 
+thread_local! {
+    static TERMINAL_IMAGE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_terminal_image_attempt() {
+    TERMINAL_IMAGE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+}
+
+#[test]
+fn watchdog_cost_retirement_settles_terminal_scratch_once() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let (mut metadata, paths) = fixture(storage.path(), "session", true, 0);
+    metadata.sandbox_temp_dir = Some(storage.path().join("scratch"));
+    fs::create_dir(metadata.sandbox_temp_dir.as_ref().unwrap()).unwrap();
+    write_task_at(
+        &resolve_task_layout(&paths.session_dir, &paths.task_id).unwrap(),
+        &metadata,
+    )
+    .unwrap();
+    registry
+        .insert_rehydrated_task(metadata, paths.clone(), true)
+        .unwrap();
+    let task = registry.task(&paths.task_id).unwrap();
+    registry
+        .inner
+        .watchdog_tasks
+        .lock()
+        .unwrap()
+        .insert(task.task_id.clone(), task.clone());
+
+    TERMINAL_IMAGE_ATTEMPTS.set(0);
+    super::super::watchdog::run_pass(&registry, WatchdogPassCause::Tick, &mut HashMap::new());
+    assert_eq!(TERMINAL_IMAGE_ATTEMPTS.get(), 1);
+    assert!(registry.running_tasks().is_empty());
+    let saved = super::super::persistence::read_task(&paths.json).unwrap();
+    assert!(saved.sandbox_temp_delete_at.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn watchdog_cost_unchanged_undelivered_tasks_skip_saved_image_probes() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    const TASKS: usize = 16;
+    for _ in 0..TASKS {
+        fixture(storage.path(), "history", false, 2);
+    }
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    work_counts::reset();
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    let counts = work_counts::get();
+    assert_eq!(counts.metadata_reads, 0);
+    assert!(
+        counts.stats <= 2 * TASKS + 2,
+        "warm GC repeated image path probes: {counts:?}"
+    );
+}
+
 #[test]
 fn watchdog_cost_gc_teardown_does_not_enumerate_or_resolve_sibling_history() {
     let storage = tempfile::tempdir().unwrap();

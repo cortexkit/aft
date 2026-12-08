@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(super) use crate::task_temp_reads::is_managed;
 use crate::task_temp_reads::MANAGED_TEMP_ROOT as ROOT;
@@ -238,6 +238,17 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+#[derive(Default)]
+struct LaunchSweep {
+    cursor: Option<ReadDir>,
+}
+
+impl LaunchSweep {
+    fn run(&mut self, parent: &Parent, now: SystemTime, _tick: Instant) -> io::Result<usize> {
+        sweep_stale(parent, &mut self.cursor, now)
+    }
+}
+
 pub(super) fn create(task_io: &Path) -> io::Result<PathBuf> {
     if let Ok(relative) = task_io.strip_prefix(provider_root()) {
         if let Some(name) = relative
@@ -249,11 +260,11 @@ pub(super) fn create(task_io: &Path) -> io::Result<PathBuf> {
             return Parent::open(&provider_root().join(name))?.allocate(task_io);
         }
     }
-    static CURSOR: OnceLock<Mutex<Option<ReadDir>>> = OnceLock::new();
+    static SWEEP: OnceLock<Mutex<LaunchSweep>> = OnceLock::new();
     let parent = Parent::open(Path::new(ROOT))?;
-    if let Ok(mut cursor) = CURSOR.get_or_init(|| Mutex::new(None)).lock() {
+    if let Ok(mut sweep) = SWEEP.get_or_init(Default::default).lock() {
         // A failed maintenance pass must not prevent a fresh task from starting.
-        let _ = sweep_stale(&parent, &mut cursor, SystemTime::now());
+        let _ = sweep.run(&parent, SystemTime::now(), Instant::now());
     }
     parent.allocate(task_io)
 }
@@ -358,8 +369,6 @@ fn sweep_stale(
 #[test]
 #[ignore = "measurement; print allocation and launch-time sweep costs on a private scratch root"]
 fn shell_cpu_task_temp_measurement() {
-    use std::time::Instant;
-
     for count in [0, 16, 128, 512] {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("scratch");
@@ -369,7 +378,7 @@ fn shell_cpu_task_temp_measurement() {
         for _ in 0..count {
             parent.allocate(&io).unwrap();
         }
-        let mut cursor = None;
+        let mut sweep = LaunchSweep::default();
         let mut sweep_wall = Duration::ZERO;
         let mut allocate_wall = Duration::ZERO;
         let mut entries = 0;
@@ -377,7 +386,7 @@ fn shell_cpu_task_temp_measurement() {
         for _ in 0..CALLS {
             let start = Instant::now();
             let parent = Parent::open(&root).unwrap();
-            entries += sweep_stale(&parent, &mut cursor, SystemTime::now()).unwrap();
+            entries += sweep.run(&parent, SystemTime::now(), start).unwrap();
             sweep_wall += start.elapsed();
             let start = Instant::now();
             let temp = parent.allocate(&io).unwrap();
@@ -389,6 +398,42 @@ fn shell_cpu_task_temp_measurement() {
         let micros = |duration: Duration| duration.as_secs_f64() * 1e6 / f64::from(CALLS);
         eprintln!("SHELL_CPU task_temp active={count} entries/call={:.2} open_and_sweep_us/call={:.2} allocate_us/call={:.2}", entries as f64 / f64::from(CALLS), micros(sweep_wall), micros(allocate_wall));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn task_temp_resumes_stale_sweep_only_after_one_minute() {
+    let fixture = tempfile::tempdir().unwrap();
+    let parent = Parent::open(&fixture.path().join("scratch")).unwrap();
+    let mut sweep = LaunchSweep::default();
+    let now = SystemTime::now() + STALE_AFTER * 2;
+    let tick = Instant::now();
+    let first = parent
+        .allocate(&fixture.path().join("missing-first-io"))
+        .unwrap();
+    assert!(sweep.run(&parent, now, tick).unwrap() > 0);
+    assert!(!first.exists());
+
+    let second = parent
+        .allocate(&fixture.path().join("missing-second-io"))
+        .unwrap();
+    let second_pass = Duration::from_secs(59);
+    assert_eq!(
+        sweep
+            .run(&parent, now + second_pass, tick + second_pass)
+            .unwrap(),
+        0
+    );
+    assert!(second.exists());
+
+    let next_minute = Duration::from_secs(60);
+    assert!(
+        sweep
+            .run(&parent, now + next_minute, tick + next_minute)
+            .unwrap()
+            > 0
+    );
+    assert!(!second.exists());
 }
 
 #[cfg(test)]
