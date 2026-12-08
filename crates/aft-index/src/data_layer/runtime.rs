@@ -2203,6 +2203,12 @@ impl DataCheckout {
             && self.work.checkout.last_failure().is_none()
     }
 
+    /// A queued or running first build with a candidate sibling publication.
+    #[doc(hidden)]
+    pub fn may_publish_seeded_view(&self) -> bool {
+        self.first_text_building() && self.work.checkout.has_sibling_seed_candidate()
+    }
+
     /// Runs the checkout's background work on `executor` from now on: the
     /// root's executor installed after the checkout was bound.
     #[doc(hidden)]
