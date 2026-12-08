@@ -1432,6 +1432,10 @@ mod tests {
             }),
         );
         operations.insert(
+            2,
+            json!({"name": "agent_data.copy_session", "kind": "mutate"}),
+        );
+        operations.insert(
             0,
             json!({"name": "scope.background_tasks", "kind": "query"}),
         );

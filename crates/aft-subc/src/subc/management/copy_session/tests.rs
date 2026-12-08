@@ -1,13 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aft_engine::checkpoint::CheckpointStore;
 use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 
 use super::*;
 use crate::agent_data::native::NativeStores;
 use crate::agent_data::ProjectRegistry;
 use crate::backup::{hash_session, BackupStore};
-use crate::checkpoint::CheckpointStore;
 use crate::harness::Harness;
 
 #[derive(Debug)]
@@ -219,7 +219,7 @@ fn copy_session_wire_vectors() {
     send("already-done", original.clone());
     send("request-key-conflict", request("copy", "pi", "pi"));
     send("target-not-empty", request("other-key", "pi", "broca"));
-    let mut invalid = original.clone();
+    let mut invalid = request("invalid", "pi", "broca");
     invalid["params"]["folder"] = json!("relative/path");
     send("invalid-params", invalid);
     vector(
@@ -271,4 +271,78 @@ fn copy_session_refuses_a_held_checkpoint_store_and_retries() {
     assert_eq!(response.code, "busy");
     drop(lock);
     assert!(f.send(Some(&prefrontal()), req).is_ok());
+}
+
+#[test]
+fn copy_session_refuses_an_undo_stack_lease_on_either_side() {
+    for session in ["old-chat", "new-chat"] {
+        let f = Fixture::new();
+        f.edit(Harness::Pi, session, &f.registry.project.join("inside.txt"));
+        let dir = f.storage.join("pi/backups").join(hash_session(session));
+        let stack = fs::read_dir(&dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|item| item.path().join("meta.json").is_file())
+            .unwrap();
+        let lease = dir
+            .join(".locks")
+            .join(stack.file_name())
+            .with_extension("lock");
+        let held = crate::fs_lock::try_acquire(&lease, std::time::Duration::ZERO).unwrap();
+        let req = request("held", "pi", "pi");
+        assert_eq!(
+            f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+            "busy"
+        );
+        drop(held);
+        if session == "old-chat" {
+            assert!(f.send(Some(&prefrontal()), req).is_ok());
+        } else {
+            assert_eq!(
+                f.send(Some(&prefrontal()), req).unwrap_err().code,
+                "target_not_empty"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_session_pending_retry_finishes_interrupted_publication() {
+    let f = Fixture::new();
+    let file = f.registry.project.join("inside.txt");
+    f.edit(Harness::Pi, "old-chat", &file);
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    let req = request("pending", "pi", "broca");
+    let done = f.send(Some(&prefrontal()), req.clone()).unwrap();
+    let receipt = f
+        .storage
+        .join("copy-session-receipts")
+        .join(format!("{}.json", blake3::hash(b"pending").to_hex()));
+    let mut record: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    record["done"] = Value::Null;
+    fs::write(receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+    let meta = f
+        .storage
+        .join("runner/checkpoints")
+        .join(hash_session("new-chat"))
+        .join("save/meta.json");
+    fs::remove_file(&meta).unwrap();
+    assert_eq!(
+        f.send(Some(&prefrontal()), request("pending", "pi", "pi"))
+            .unwrap_err()
+            .code,
+        "request_key_conflict"
+    );
+    assert_eq!(f.send(Some(&prefrontal()), req.clone()).unwrap(), done);
+    assert!(meta.is_file());
+    assert_eq!(
+        f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
+        true
+    );
+    f.undo(Harness::Runner)
+        .restore_latest("new-chat", &file)
+        .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"undo baseline");
 }

@@ -81,6 +81,16 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     if request.request_key.trim().is_empty() || request.request_key.contains('\0') {
         return Err(Error::Invalid("A request key is required."));
     }
+    let serialized =
+        serde_json::to_vec(&request).map_err(|error| Error::Unavailable(error.to_string()))?;
+    let mut receipt = receipts::open(&stores.storage_root, &request.request_key, &serialized)?;
+    if let Some(done) = receipt.done.take() {
+        return Ok(Done {
+            already_done: true,
+            ..done
+        });
+    }
+
     let folder = Path::new(&request.folder);
     if !folder.is_absolute() {
         return Err(Error::Invalid("Folder must be an absolute path."));
@@ -91,16 +101,6 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         return Err(Error::Invalid(
             "Source and target must be different sessions.",
         ));
-    }
-
-    let serialized =
-        serde_json::to_vec(&request).map_err(|error| Error::Unavailable(error.to_string()))?;
-    let mut receipt = receipts::open(&stores.storage_root, &request.request_key, &serialized)?;
-    if let Some(done) = receipt.done.take() {
-        return Ok(Done {
-            already_done: true,
-            ..done
-        });
     }
 
     let folder = folder
