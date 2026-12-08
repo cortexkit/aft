@@ -434,7 +434,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
                 self.assertEqual(e2e["needs"], f"build-{platform}")
-                self.assertNotIn("if", e2e)
+                if platform == "darwin-arm64":
+                    self.assertEqual(e2e["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                else:
+                    self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -658,6 +661,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         cases = (
             ("schedule", cutoff, False, False),
             ("schedule", cutoff - timedelta(seconds=1), False, True),
+            ("schedule", cutoff - timedelta(seconds=1), True, True),
             ("push", cutoff, True, True),
             ("workflow_dispatch", cutoff, True, True),
         )
@@ -692,7 +696,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
 
                 self.assertEqual((root / "output").read_text(), f"granted={str(expect_grant).lower()}\n")
                 self.assertEqual((root / "hold.json").exists(), expect_grant)
-                self.assertEqual(wait_durations, [1.0] if event == "schedule" and expect_request else [])
+                self.assertEqual(wait_durations, [1.0] if expect_request and not expect_grant else [])
                 self.assertEqual((root / "summary").exists(), not expect_grant)
 
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
