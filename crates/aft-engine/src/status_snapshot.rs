@@ -271,8 +271,7 @@ impl AppContext {
         // `<cache_dir>/index/<key>/` and `<cache_dir>/semantic/<key>/`; from
         // 0.64 every index lives in the index store, whose size the data layer
         // adds as `data_store_bytes` (see `data_layer::surfaces::apply_to_status`).
-        // The old folders are never read and `aft cache prune-legacy` deletes
-        // them, so status no longer sizes them. The two byte fields stay, at 0,
+        // The old folders are never read, so status no longer sizes them. The two byte fields stay, at 0,
         // because plugins and the status push contract read them.
         let storage_dir = config.storage_dir.as_ref().map(|d| d.display().to_string());
         let cache_dir = config.cache_storage_dir();
