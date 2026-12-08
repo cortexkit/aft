@@ -1252,11 +1252,16 @@ fn no_files(value: &usize) -> bool {
 }
 
 /// Vector segments of the plane's model a family keeps before a fill round
-/// merges them. Each round publishes one, folds never copy vectors, and a
-/// vector segment leaves only once no checkout reaches any of its vectors,
-/// so without merging their number only grew: 133 of one family's 212
-/// segments, and 291 of another's 335, after three days of use.
+/// tries to merge them. Each round publishes one, folds never copy vectors,
+/// and without merging a vector segment leaves only once no checkout reaches
+/// any of its vectors. After three days, vectors occupied 133 of one family's
+/// 212 segments and 291 of another's 335.
 const MERGE_AT: usize = 8;
+
+/// A larger segment joins a merge only when the smaller segments selected
+/// so far total at least a quarter of its file size. This keeps small edits
+/// from repeatedly rewriting the same large segment.
+const MERGE_SIZE_RATIO: u64 = 4;
 
 /// A vector segment written less than this long ago is left out of a
 /// merge. Its vectors may be reached only by a checkout's changes that are
@@ -2346,8 +2351,8 @@ impl VectorPlane {
         ))
     }
 
-    /// Merges vector segments of this plane's model into one, when the
-    /// family holds more than [`MERGE_AT`] of them (see
+    /// Merges a group of this plane's vector segments into one, when the
+    /// family holds more than [`MERGE_AT`] for its model (see
     /// [`merge_vector_segments`]). The current states of the family's
     /// checkouts bound in this process, published or not, count among the
     /// readers whose vectors the merge keeps. `None` when nothing was
@@ -2438,14 +2443,74 @@ fn merge_now_ms() -> u64 {
     unix_ms()
 }
 
+#[derive(Clone, Copy)]
+struct MergeCandidate {
+    place: usize,
+    size: u64,
+    copy_bytes: usize,
+}
+
+fn same_merge_tier(smaller_bytes: u64, next_size: u64) -> bool {
+    next_size <= smaller_bytes.saturating_mul(MERGE_SIZE_RATIO)
+}
+
+/// Scan candidates in on-disk size order so small edits coalesce before
+/// they can make a larger segment worth rewriting. The copy budget counts
+/// only live vector bytes, so skip a candidate that doesn't fit rather
+/// than assuming every larger file costs more to copy.
+fn choose_merge(candidates: &mut [MergeCandidate], budget: usize, pressure: bool) -> Vec<usize> {
+    let mut group = Vec::new();
+    for (start, first) in candidates.iter().enumerate() {
+        if first.copy_bytes > budget {
+            continue;
+        }
+        group.push(first.place);
+        let mut size = first.size;
+        let mut remaining = budget - first.copy_bytes;
+        for next in &candidates[start + 1..] {
+            if !same_merge_tier(size, next.size) {
+                break;
+            }
+            if next.copy_bytes <= remaining {
+                group.push(next.place);
+                size = size.saturating_add(next.size);
+                remaining -= next.copy_bytes;
+            }
+        }
+        if group.len() >= 2 {
+            return group;
+        }
+        group.clear();
+    }
+
+    // Too many old segments can slow reads even when no tier fits the
+    // budget. Merge only the cheapest pair to relieve that pressure.
+    if pressure {
+        candidates.sort_unstable_by_key(|candidate| {
+            (candidate.copy_bytes, candidate.size, candidate.place)
+        });
+        if let [first, second, ..] = candidates {
+            if first
+                .copy_bytes
+                .checked_add(second.copy_bytes)
+                .is_some_and(|cost| cost <= budget)
+            {
+                group.extend([first.place, second.place]);
+            }
+        }
+    }
+    group
+}
+
 /// Merges vector segments of `model` into one new segment, when the
 /// newest generation holds more than `limits.merge_at` of them.
 ///
-/// It takes the vector-only segments older than `limits.grace`, those
-/// whose reached vectors take the fewest bytes first, while the vectors it
-/// copies stay within `limits.budget`. Into the new segment go the chunk
-/// maps and vectors of those segments that a reader reaches, by the rule
-/// readers follow ([`needed_vector_segments`]): each chunk map of a
+/// It groups vector-only segments older than `limits.grace` by file size,
+/// starting with the smallest segment that can merge with at least one
+/// other within `limits.budget` of reached vector bytes. When more than
+/// `limits.merge_at` segments are eligible but none can be grouped, it tries
+/// the cheapest pair. The new segment keeps the maps and vectors readers
+/// reach, by the rule in [`needed_vector_segments`]: each chunk map of a
 /// checkout's path from the newest segment holding it, and each vector its
 /// chunks name from the newest segment holding that. The readers are every
 /// checkout state the generation names, and `bound`: the current states of
@@ -2504,7 +2569,7 @@ fn merge_vector_segments(
         return Ok(None);
     }
     let now = merge_now_ms();
-    let eligible = ours
+    let mut eligible = ours
         .iter()
         .copied()
         .filter(|&place| {
@@ -2514,6 +2579,17 @@ fn merge_vector_segments(
         })
         .collect::<Vec<_>>();
     if eligible.len() < 2 {
+        return Ok(None);
+    }
+    eligible.sort_unstable_by_key(|&place| (entries[place].len, place));
+    let pressure = eligible.len() > limits.merge_at;
+    // A group starts with two segments within the size ratio. If every
+    // adjacent pair fails that test, a reachability scan cannot find a group.
+    if !pressure
+        && !eligible
+            .windows(2)
+            .any(|pair| same_merge_tier(entries[pair[0]].len, entries[pair[1]].len))
+    {
         return Ok(None);
     }
     let ours_at = |place: usize| vectors[place].as_ref().expect("a segment of the model");
@@ -2582,25 +2658,20 @@ fn merge_vector_segments(
         }
     }
 
-    // The segments to merge: vector-only and old enough, fewest reached
-    // vector bytes first, cut where the copied bytes would pass the budget.
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
-    let mut candidates = Vec::new();
-    for place in eligible {
-        let bytes = reached_texts.get(&place).map_or(0, HashSet::len) * per_vector;
-        candidates.push((bytes, place));
-    }
-    candidates.sort_unstable();
-    let mut taken = Vec::new();
-    let mut copied = 0usize;
-    for (bytes, place) in candidates {
-        if copied.saturating_add(bytes) > limits.budget {
-            break;
-        }
-        copied += bytes;
-        taken.push(place);
-    }
-    if taken.len() < 2 {
+    let mut candidates: Vec<MergeCandidate> = eligible
+        .into_iter()
+        .map(|place| MergeCandidate {
+            place,
+            size: entries[place].len,
+            copy_bytes: reached_texts
+                .get(&place)
+                .map_or(0, HashSet::len)
+                .saturating_mul(per_vector),
+        })
+        .collect();
+    let mut taken = choose_merge(&mut candidates, limits.budget, pressure);
+    if taken.is_empty() {
         return Ok(None);
     }
     taken.sort_unstable();
@@ -3791,6 +3862,75 @@ mod tests {
             .iter()
             .map(|query| rows(&plane.search(&view, query, 10, &|_| true).unwrap().results))
             .collect()
+    }
+
+    fn pick(victims: &[(u64, usize)], budget: usize, pressure: bool) -> Vec<usize> {
+        let mut candidates: Vec<MergeCandidate> = victims
+            .iter()
+            .enumerate()
+            .map(|(place, &(size, copy_bytes))| MergeCandidate {
+                place,
+                size,
+                copy_bytes,
+            })
+            .collect();
+        choose_merge(&mut candidates, budget, pressure)
+    }
+
+    #[test]
+    fn merge_tiers_allow_a_larger_victim_only_after_the_small_ones_add_up() {
+        assert_eq!(pick(&[(2, 2), (4, 4), (25, 25)], 32, false), [0, 1]);
+        assert_eq!(pick(&[(2, 2), (4, 4), (24, 24)], 32, false), [0, 1, 2]);
+        assert_eq!(pick(&[(2, 2), (20, 13), (25, 1)], 14, false), [1, 2]);
+        assert_eq!(pick(&[(2, 2), (3, 3), (4, 1)], 4, false), [0, 2]);
+    }
+
+    #[test]
+    fn merge_pressure_relaxes_size_but_not_the_live_vector_budget() {
+        let victims = [(2, 2), (12, 4), (80, 1)];
+        assert!(pick(&victims, 5, false).is_empty());
+        assert!(pick(&victims, 2, true).is_empty());
+        assert_eq!(pick(&victims, 5, true), [2, 0]);
+    }
+
+    #[test]
+    fn a_fill_compacts_small_edits_without_rewriting_the_base_segment() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let base: String = (0..1024)
+            .map(|i| format!("pub fn base_{i}(x: usize) -> usize {{ x + {i} }}\n"))
+            .collect();
+        write(&root, "src/base.rs", &base);
+        let checkout = bind(store.path(), &root);
+        let mut plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100)
+            .with_merge_grace(Duration::ZERO);
+        plane.merge.merge_at = usize::MAX;
+        let mut recorder = Recorder::default();
+        assert_eq!(fill(&plane, &mut recorder, 1).segments_published, 1);
+        let initial = plane.load().unwrap();
+        let base_segment = *initial.open.keys().next().unwrap();
+        drop(initial);
+
+        let mut paths = Vec::new();
+        for i in 0..MERGE_AT {
+            extra_file(&root, i, &format!("value + {i}"));
+            paths.push(format!("src/extra{i}.rs").into_bytes());
+        }
+        checkout.record_paths(&paths).unwrap();
+        checkout.refresh_callgraph().unwrap();
+        assert_eq!(fill(&plane, &mut recorder, 1).segments_published, MERGE_AT);
+        let before = answers(&plane, &checkout);
+        assert!(before.iter().any(|rows| !rows.is_empty()));
+
+        plane.merge.merge_at = MERGE_AT;
+        let report = fill(&plane, &mut recorder, 1);
+        assert_eq!(report.merges, 1, "{report:?}");
+        assert_eq!(report.merged_segments, MERGE_AT, "{report:?}");
+        let loaded = plane.load().unwrap();
+        assert_eq!(loaded.open.len(), 2);
+        assert!(loaded.open.contains_key(&base_segment));
+        assert_eq!(answers(&plane, &checkout), before);
     }
 
     #[test]
