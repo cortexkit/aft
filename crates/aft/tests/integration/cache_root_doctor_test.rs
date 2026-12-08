@@ -295,9 +295,28 @@ fn tree(root: &Path) -> Vec<PathBuf> {
 #[cfg(unix)]
 #[test]
 fn cache_root_doctor_fresh_install_without_storage_succeeds_and_creates_nothing() {
+    fix_config_without_storage(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_root_doctor_accepts_vault_api_keys_without_storage() {
+    fix_config_without_storage(Some(
+        r#"{"semantic":{"api_key":"{vault:apikey:embed}"},"search":{"rerank":{"api_key":"{vault:apikey:rerank}"}}}"#,
+    ));
+}
+
+#[cfg(unix)]
+fn fix_config_without_storage(user_config: Option<&str>) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
+    let config_dir = temp.path().join("config");
+    if let Some(contents) = user_config {
+        let user = config_dir.join("cortexkit/aft.jsonc");
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        fs::write(user, contents).unwrap();
+    }
     // No daemon is listed, so a scan (if one ran) could not refuse.
     let path = process_snapshot_fixture(temp.path(), "");
     let before = tree(temp.path());
@@ -308,14 +327,14 @@ fn cache_root_doctor_fresh_install_without_storage_succeeds_and_creates_nothing(
         .env("PATH", path)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_CONFIG_HOME", &config_dir)
         .env("XDG_DATA_HOME", temp.path().join("data"))
         .env("XDG_RUNTIME_DIR", temp.path().join("runtime"))
         .env_remove("AFT_STORAGE_DIR");
     let output = BoundedChild::spawn(&mut command, "aft fix-config on a fresh install")
         .output(CHILD_TIMEOUT);
-    assert!(output.status.success(), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}: {output:?}");
     assert!(report["cache_cleanup"]["error"].is_null(), "{report}");
     assert_eq!(report["cache_cleanup"]["removed"], serde_json::json!([]));
     assert_eq!(
