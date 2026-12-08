@@ -25553,39 +25553,92 @@ mod tests {
     fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         use crate::sandbox_spawn::environment_tests::{
             assert_stripped_environment_with_path_check, request_environment,
-            with_daemon_environment,
+            with_configured_daemon_environment,
         };
-        with_daemon_environment(
+        use std::collections::BTreeSet;
+
+        with_configured_daemon_environment(
             "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
+            |command| {
+                // Use a controlled PATH while keeping the installed shell and
+                // native probe discoverable. Put a unique directory at each end
+                // so a reset or truncation cannot pass the membership check.
+                let fixture = tempfile::tempdir().unwrap();
+                let first = fixture.path().join("first tools");
+                let last = fixture.path().join("last tools");
+                fs::create_dir(&first).unwrap();
+                fs::create_dir(&last).unwrap();
+                let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+                let mut entries = vec![
+                    first.join(""),
+                    PathBuf::new(),
+                    system.join("WindowsPowerShell").join("v1.0"),
+                    system.clone(),
+                ];
+                for binary in ["git.exe", "pwsh.exe"] {
+                    if let Ok(path) = which::which(binary) {
+                        entries.extend(path.parent().map(Path::to_path_buf));
+                    }
+                }
+                entries.extend((0..160).map(|i| {
+                    system.join(format!("unused tool directory with long name {i:03}"))
+                }));
+                entries.push(last);
+                let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+                assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
+                command.env("PATH", path);
+                fixture
+            },
             || {
-                // Pass the cmd.exe switches unchanged through Git Bash without
-                // requiring a Bash-only environment assignment in the command.
+                // Read the native environment after Git Bash converts PATH back
+                // to Windows form. cmd.exe's SET is not a reliable witness for
+                // an inherited PATH longer than cmd.exe's 8191-character limit.
+                let probe = concat!(
+                    "powershell.exe -NoProfile -NonInteractive -Command \"",
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
+                    "[Console]::WriteLine((ConvertTo-Json -Compress ",
+                    "-InputObject ([Environment]::GetEnvironmentVariables())))\"",
+                );
                 let mut environment = request_environment();
-                environment.insert("MSYS2_ARG_CONV_EXCL".into(), "/d;/c".into());
+                environment.insert(
+                    "MSYS2_ARG_CONV_EXCL".into(),
+                    "[Console]::OutputEncoding".into(),
+                );
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
-                    "cmd.exe /d /c set",
+                    probe,
                     environment,
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
                 assert_eq!(wait_for_file(&task.paths.exit).trim(), "0");
-                let stdout = String::from_utf8(
-                    registry
-                        .read_artifact(&task_id, "session", TaskArtifact::Stdout)
-                        .unwrap(),
-                )
-                .unwrap();
-                let environment = stdout
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
+                let stdout = registry
+                    .read_artifact(&task_id, "session", TaskArtifact::Stdout)
+                    .unwrap();
+                let environment = serde_json::from_slice::<HashMap<String, String>>(&stdout)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(key, value)| (key.to_ascii_uppercase(), value))
                     .collect();
                 assert_stripped_environment_with_path_check(environment, true, |path, expected| {
-                    // A native child of Git Bash gets Windows paths again, but
-                    // MSYS can normalize their spelling and prepend its own bins.
-                    let normalize = |path: PathBuf| path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                    let actual: HashSet<_> = std::env::split_paths(path).map(normalize).collect();
-                    std::env::split_paths(expected).map(normalize).all(|entry| actual.contains(&entry))
+                    // Shells may add their own bins. MSYS can also drop empty
+                    // list fields and normalize the spelling of directory paths.
+                    let entries = |value: &str| -> BTreeSet<PathBuf> {
+                        std::env::split_paths(value)
+                            .filter(|entry| !entry.as_os_str().is_empty())
+                            .map(|entry| {
+                                PathBuf::from(
+                                    entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                )
+                            })
+                            .collect()
+                    };
+                    let actual = entries(path);
+                    let expected = entries(expected);
+                    let missing = expected.difference(&actual).collect::<Vec<_>>();
+                    assert!(
+                        missing.is_empty(),
+                        "child lost AFT's effective PATH entries: {missing:?}\nexpected: {expected:?}\nactual: {actual:?}"
+                    );
                 });
             },
         );
