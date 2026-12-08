@@ -13,12 +13,11 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        check_direct_param, check_model_param, composition_digest, schema_digest, select_direct,
-        select_tools, session_capabilities, system_text_digest, CatalogAnswer, CatalogRequest,
-        CatalogTool, Reply, SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
+        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
+        SystemTextAnswer,
     },
-    describe::{Major, RoleDescribe},
-    errors, SystemTextFacts,
+    errors,
 };
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
@@ -28,12 +27,19 @@ use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
 mod attach;
+mod catalog_contract;
+#[cfg(test)]
+pub(super) use catalog_contract::describe;
+pub(super) use catalog_contract::{
+    describe_with_overrides, validate_catalog_request, validate_catalog_request_with_default,
+};
 mod catalog_guides;
 mod guidance;
 mod ledger_admission;
 mod ledger_stop;
 mod route_order;
 mod shell_detaches;
+pub(super) mod text_overrides;
 pub(super) mod versions;
 pub(super) use shell_detaches::ShellDetaches;
 #[cfg(test)]
@@ -209,42 +215,6 @@ pub(super) fn check_program_scope(
 /// run. Pattern-watch matches are not completions either, and AFT offers no
 /// asynchronous pattern watches on runner-hosted sessions.
 pub(crate) const SESSION_NOTICES: &str = cortexkit_role_tool_provider::SESSION_NOTICES_V1;
-
-pub(super) fn describe() -> Value {
-    serde_json::to_value(
-        RoleDescribe::new(
-            vec![Major {
-                version: "tool-provider/v1".into(),
-                ops: vec![
-                    "role.describe".into(),
-                    "tool.catalog".into(),
-                    "tool.views".into(),
-                    "tool.call".into(),
-                    "tool.withdraw".into(),
-                    super::call_yield::TOOL_YIELD.into(),
-                    cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION.into(),
-                    "late_results".into(),
-                    "late_results.ack".into(),
-                ],
-                stability: "alpha".into(),
-            }],
-            env!("CARGO_PKG_VERSION"),
-        )
-        .with_capabilities(vec![
-            "tool-catalog-confine/v1".into(),
-            cortexkit_role_tool_provider::CATALOG_MODEL.into(),
-            cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
-            cortexkit_role_tool_provider::CATALOG_DIRECT.into(),
-            "tool-views/v1".into(),
-            cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
-            SESSION_NOTICES.into(),
-            super::call_yield::CALL_YIELD.into(),
-            cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
-            cortexkit_role_tool_provider::HELD_RELEASE_V1.into(),
-        ]),
-    )
-    .expect("the commons role declaration is JSON")
-}
 
 // Each tool has explicit tags and result permissions: read and bash prohibit
 // replacement of line-addressed output, while powershell permits replacement.
@@ -761,87 +731,6 @@ impl HeadSettings {
     };
 }
 
-pub(super) fn validate_catalog_request(
-    body: Value,
-) -> Result<(CatalogRequest, CatalogPreset), ErrorBody> {
-    validate_catalog_request_with_default(body, CatalogPreset::Head)
-}
-
-pub(super) fn validate_catalog_request_with_default(
-    mut body: Value,
-    default: CatalogPreset,
-) -> Result<(CatalogRequest, CatalogPreset), ErrorBody> {
-    // Decode facts separately so malformed values name the contract's `facts`
-    // field rather than the generic catalog arguments field.
-    let facts = body
-        .as_object_mut()
-        .and_then(|body| body.remove("facts"))
-        .map(serde_json::from_value::<SystemTextFacts>)
-        .transpose()
-        .map_err(|e| errors::invalid_request("facts", e.to_string()))?;
-    let mut request: CatalogRequest = serde_json::from_value(body)
-        .map_err(|e| errors::invalid_request("arguments", e.to_string()))?;
-    request.facts = facts;
-    cortexkit_role_tool_provider::catalog::check_notice_templates_request(
-        &request,
-        &[cortexkit_role_tool_provider::SESSION_NOTICES_V1.to_owned()],
-    )?;
-    // The tool-provider contract reads a system-text item's preset as
-    // optional, where a missing preset asks for the provider's default text.
-    // AFT does not offer default text (its manifest does not declare
-    // system-text-default/v1), so it keeps refusing such an item with the
-    // error the contract's decoder gave while the preset was required. That
-    // decoder refused it before any other check ran, so this check runs first.
-    if request
-        .system_text
-        .as_ref()
-        .is_some_and(|item| item.preset.is_none())
-    {
-        return Err(errors::invalid_request(
-            "arguments",
-            "missing field `preset`",
-        ));
-    }
-    let preset = match request.preset.as_deref() {
-        Some(preset) => CatalogPreset::parse("preset", Some(preset))?,
-        None => default,
-    };
-    check_model_param(&request.params)?;
-    if let Some(key) = request
-        .params
-        .keys()
-        .find(|key| !matches!(key.as_str(), "model" | "tools" | "direct"))
-    {
-        return Err(errors::invalid_request(
-            &format!("params.{key}"),
-            "unsupported catalog parameter",
-        ));
-    }
-    check_direct_param(&request.params)?;
-    if let Some(item) = &request.system_text {
-        // Checked above: a system-text item without a preset never gets here.
-        let text_preset = item.preset.as_deref().unwrap_or_default();
-        if text_preset != "broca" && text_preset != preset.name() {
-            return Err(errors::invalid_request(
-                "system_text.preset",
-                format!(
-                    "AFT serves the {:?} system text beside the {:?} catalog preset, or the legacy \"broca\" text; this request asked for {:?}",
-                    preset.name(), preset.name(), text_preset
-                ),
-            ));
-        }
-        for (key, value) in &item.params {
-            if key != "worker" || !value.is_boolean() || text_preset != "broca" {
-                return Err(errors::invalid_request(
-                    &format!("system_text.params.{key}"),
-                    "unsupported system-text parameter",
-                ));
-            }
-        }
-    }
-    Ok((request, preset))
-}
-
 #[cfg(test)]
 thread_local! {
     pub(super) static CATALOG_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -851,7 +740,7 @@ thread_local! {
 /// blocking wait limit. Only remotely enabled sessions see bash's `runon`
 /// argument, and only sessions with `revision_reads` on see `ref`. A runner
 /// head's catalog follows the settings of a default configuration here; a
-/// project route renders with its own through [`catalog_for_route`].
+/// project route renders with its own through [`catalog_for_route_with_override`].
 pub(super) fn catalog_for_request(
     request: CatalogRequest,
     preset: CatalogPreset,
@@ -861,7 +750,7 @@ pub(super) fn catalog_for_request(
     revision_reads: bool,
     worker_wait_max_ms: u64,
 ) -> Result<Value, ErrorBody> {
-    catalog_for_route(
+    catalog_for_route_with_override(
         request,
         preset,
         disabled,
@@ -870,6 +759,7 @@ pub(super) fn catalog_for_request(
         worker_wait_max_ms,
         false,
         HeadSettings::from_config(&crate::config::Config::default()),
+        None,
     )
     .map(|rendered| rendered.answer)
 }
@@ -903,10 +793,7 @@ pub(super) struct RenderedCatalog {
     pub(super) bash_in_catalog: bool,
 }
 
-/// Render a project route's catalog under that project's `head` settings,
-/// confined to the project root when `confined`. For a runner head the reply
-/// also carries the hashline registration its edit and read tools need (see
-/// [`record_runner_head_edit_mode`]); any other catalog carries `None`.
+#[cfg(test)]
 pub(super) fn catalog_for_route(
     request: CatalogRequest,
     preset: CatalogPreset,
@@ -916,6 +803,34 @@ pub(super) fn catalog_for_route(
     worker_wait_max_ms: u64,
     confined: bool,
     head: HeadSettings,
+) -> Result<RenderedCatalog, ErrorBody> {
+    catalog_for_route_with_override(
+        request,
+        preset,
+        disabled,
+        powershell_available,
+        offers,
+        worker_wait_max_ms,
+        confined,
+        head,
+        None,
+    )
+}
+
+/// Render a project route's catalog under that project's `head` settings,
+/// confined to the project root when `confined`. For a runner head the reply
+/// also carries the hashline registration its edit and read tools need (see
+/// [`record_runner_head_edit_mode`]); any other catalog carries `None`.
+pub(super) fn catalog_for_route_with_override(
+    request: CatalogRequest,
+    preset: CatalogPreset,
+    disabled: &[String],
+    powershell_available: bool,
+    offers: (bool, bool),
+    worker_wait_max_ms: u64,
+    confined: bool,
+    head: HeadSettings,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     render_catalog(
         request,
@@ -929,6 +844,7 @@ pub(super) fn catalog_for_route(
             rich_ui: false,
             head,
         },
+        text_override,
     )
 }
 
@@ -940,6 +856,7 @@ pub(super) fn catalog_for_rich_ui_request(
     worker_wait_max_ms: u64,
     confined: bool,
     head: HeadSettings,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<Value, ErrorBody> {
     render_catalog(
         request,
@@ -953,6 +870,7 @@ pub(super) fn catalog_for_rich_ui_request(
             rich_ui: true,
             head,
         },
+        text_override,
     )
     .map(|rendered| rendered.answer)
 }
@@ -1366,9 +1284,10 @@ fn render_catalog(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
+    text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let digest_only = request.digest_only == Some(true);
-    let (answer, registration) = render_catalog_answer(
+    let (mut answer, registration) = render_catalog_answer(
         request,
         preset,
         disabled,
@@ -1376,12 +1295,21 @@ fn render_catalog(
         offers,
         worker_wait_max_ms,
         options,
+        text_override,
     )?;
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
+    if let Some(selected) = text_override {
+        answer =
+            answer.with_text_override(CatalogTextOverride::new(&selected.name, &selected.digest));
+    }
+    let mut answer = serde_json::to_value(answer).expect("catalog is JSON");
+    let digest = catalog_content_digest(answer.clone(), preset);
     let answer = if digest_only {
-        json!({"generation": answer.generation, "catalog_digest": answer.catalog_digest})
+        json!({"generation": digest, "catalog_digest": digest})
     } else {
-        serde_json::to_value(answer).expect("catalog is JSON")
+        answer["generation"] = json!(digest);
+        answer["catalog_digest"] = json!(digest);
+        answer
     };
     Ok(RenderedCatalog {
         answer,
@@ -1398,9 +1326,11 @@ fn render_catalog_answer(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
+    selection: Option<&text_overrides::Selection>,
 ) -> Result<(CatalogAnswer, Option<RegistrationRequest>), ErrorBody> {
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
+    let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
     let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session(
         preset,
@@ -1544,9 +1474,13 @@ fn render_catalog_answer(
         *tools = selected.into_iter().cloned().collect();
         Ok(narrowed)
     };
-    // Direct calls receive descriptions for their own tool set. The legacy
-    // tools selector filters the already-rendered entries without changing them.
-    let mut narrowed = direct && select(&mut answer.tools)?;
+    let mut narrowed = text_override.is_some_and(|text| text.hide_tools(&mut answer.tools));
+    // Keep the existing direct catalog when no override is selected. With an
+    // override, render the full visible entries before filtering either list.
+    let select_before_text = direct && text_override.is_none();
+    if select_before_text {
+        narrowed |= select(&mut answer.tools)?;
+    }
     let hashline_tags = if hashline_enabled {
         let serves = |plugin_name: &str| {
             answer
@@ -1568,11 +1502,26 @@ fn render_catalog_answer(
         None
     };
     render_tool_references(&mut answer.tools);
-    if request.params.contains_key("tools") {
-        if !direct {
-            narrowed = select(&mut answer.tools)?;
+    let tool_names = |tools: &[CatalogTool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    if let Some(text_override) = text_override {
+        let visible = tool_names(&answer.tools);
+        text_override.replace_tool_text(&mut answer.tools, &visible);
+    }
+    let selects_tools = request.params.contains_key("tools");
+    if selects_tools && !select_before_text {
+        narrowed |= select(&mut answer.tools)?;
+    }
+    let served_names = text_override.map(|_| tool_names(&answer.tools));
+    if selects_tools {
+        let mut guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
+        if let (Some(selected), Some(served)) = (selection, &served_names) {
+            selected.replace_guides(&mut guides, served)?;
         }
-        let guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
         answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {
@@ -1604,7 +1553,20 @@ fn render_catalog_answer(
                 .find(|name| **name == bare || same_tool(name, bare))
                 .map(|name| name.to_string())
         };
-        let text = guidance::render(
+        let system_text = text_override
+            .zip(served_names.as_ref())
+            .map(|(text, served)| {
+                text.system_text
+                    .iter()
+                    .map(|(section, replacement)| {
+                        (
+                            section.clone(),
+                            resolve_tool_references(replacement, served),
+                        )
+                    })
+                    .collect()
+            });
+        let text = guidance::render_with_overrides(
             preset,
             request.facts.as_ref(),
             &served,
@@ -1614,6 +1576,7 @@ fn render_catalog_answer(
             } else {
                 hashline_tags.as_deref()
             },
+            system_text.as_ref(),
         );
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
@@ -1628,12 +1591,6 @@ fn render_catalog_answer(
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
     }
-    let digest = catalog_content_digest(
-        serde_json::to_value(&answer).expect("catalog is JSON"),
-        preset,
-    );
-    answer.generation = digest.clone();
-    answer.catalog_digest = digest;
     Ok((answer, registration))
 }
 
@@ -5940,6 +5897,12 @@ mod tests {
     fn full_catalog_goldens_and_digest_only_have_exact_identity() {
         let _legacy_catalog = versions::legacy_catalog();
         let platform = catalog_platform::CatalogPlatform::native();
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = text_overrides::tests::configured(
+            dir.path(),
+            &[("bench", r#"{"v":1,"tools":{"read":{"hidden":true}}}"#)],
+        );
+        assert!(overrides.advertised());
         let mut presets_seen = BTreeSet::new();
         for (_, raw) in CATALOG_FIXTURES {
             let fixtures: Value = serde_json::from_str(raw).unwrap();
@@ -5950,7 +5913,8 @@ mod tests {
                         .unwrap_or("head")
                         .to_string(),
                 );
-                check_catalog_golden(fixture, &platform);
+                check_catalog_golden(fixture, &platform, &Default::default());
+                check_catalog_golden(fixture, &platform, &overrides);
             }
         }
         let every: BTreeSet<String> = CatalogPreset::ALL
@@ -6062,20 +6026,30 @@ mod tests {
         reply
     }
 
-    fn check_catalog_golden(fixture: &Value, platform: &catalog_platform::CatalogPlatform) {
+    fn check_catalog_golden(
+        fixture: &Value,
+        platform: &catalog_platform::CatalogPlatform,
+        overrides: &text_overrides::Registry,
+    ) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
         let available = fixture["powershell_available"].as_bool().unwrap();
         let runon = remote_runs(fixture);
         let catalog = |request: Value, disabled: &[String], available: bool| {
-            catalog_for_session_with(
+            let (request, preset) = validate_catalog_request(request)?;
+            let selected = overrides.resolve(&request)?;
+            catalog_for_route_with_override(
                 request,
+                preset,
                 disabled,
                 available,
-                runon,
+                (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
                 head_settings(fixture),
+                selected.as_ref(),
             )
+            .map(|rendered| rendered.answer)
         };
         let request = fixture["request"].clone();
         let actual = catalog(request.clone(), &disabled, available).unwrap();
@@ -8429,6 +8403,58 @@ pub(in crate::subc) mod route_tests {
             errors::invalid_request_field(&error),
             Some("params.tools[3]")
         );
+    }
+
+    #[tokio::test]
+    async fn call_uses_major_version_from_the_overridden_catalog() {
+        let (_dir, root) = test_support::test_root("catalog-text-override");
+        let overrides = tempfile::tempdir().unwrap();
+        let mut metrics = DispatchPathMetrics::new();
+        metrics.text_overrides = text_overrides::tests::configured(
+            overrides.path(),
+            &[(
+                "bench",
+                r#"{"v":1,"tools":{"read":{"description":"Benchmark read."},"grep":{"hidden":true}}}"#,
+            )],
+        );
+        let metrics = Arc::new(metrics);
+        let mut identity = test_support::route_identity(&root, "catalog-text-override");
+        Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+        let ctx = test_support::test_ctx();
+        let reply = exchange_with_actor(
+            json!({"op":"tool.catalog","preset":"head","params":{"tools":["read"],"text_override":"bench"}}),
+            identity.clone(),
+            ctx.clone(),
+            &metrics,
+            |_, _| panic!("catalog does not dispatch tools"),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(answer["text_override"]["name"], "bench");
+        let tools = answer["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
+        assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
+        let pin = tool.schema_pin().encode().unwrap();
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        let call = exchange_with_actor(
+            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
+            identity, ctx, &metrics, |request, _| {
+                assert_eq!(request.command, "read");
+                CALLED.store(true, Ordering::SeqCst);
+                Response::success(request.id, json!({}))
+            },
+        ).await;
+        assert_eq!(
+            call.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&call.body)
+        );
+        let body: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(body["isError"], false, "{body}");
+        assert!(CALLED.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

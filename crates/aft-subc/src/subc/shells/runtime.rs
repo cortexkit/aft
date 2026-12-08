@@ -451,6 +451,10 @@ impl Service {
                         &service.state.read().await.status,
                         agent_ids.as_deref(),
                     );
+                    let mut status = json!(status);
+                    if let Some(overrides) = metrics.text_overrides.status() {
+                        status["text_overrides"] = overrides;
+                    }
                     if let Err(error) = send(
                         &tx,
                         &metrics,
