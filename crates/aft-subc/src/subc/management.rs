@@ -7,6 +7,13 @@ const DESKTOP_APP: &str = "alfonso-desktop";
 const OPERATOR_CARRIER_MESSAGE: &str =
     "is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`";
 
+pub(super) fn desktop_operator_required(method: &str) -> ErrorBody {
+    ErrorBody::new(
+        "operator_carrier_required",
+        format!("{method} {OPERATOR_CARRIER_MESSAGE}"),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct ManagementIdentity {
     pub(super) principal: Option<Principal>,
@@ -34,10 +41,7 @@ impl ManagementIdentity {
         {
             Ok(())
         } else {
-            Err(ErrorBody::new(
-                "operator_carrier_required",
-                format!("{method} {OPERATOR_CARRIER_MESSAGE}"),
-            ))
+            Err(desktop_operator_required(method))
         }
     }
 }

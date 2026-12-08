@@ -634,6 +634,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         description: Some("Shows the output of one agent command as it runs, and how it ended.".into()),
                     },
                     ManagementOperation {
+                        name: "shells.stop".into(),
+                        kind: ManagementOperationKind::Mutate,
+                        description: Some("Stops a running command when a person presses Stop in the trusted desktop app.".into()),
+                    },
+                    ManagementOperation {
                         name: "aft.status".into(),
                         kind: ManagementOperationKind::Query,
                         description: Some("Shows whether AFT is running normally and how far its project indexes are built.".into()),
@@ -658,6 +663,8 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("valid shells.watch title")
         .operation_title("shells.output", "Show a command's output")
         .expect("valid shells.output title")
+        .operation_title("shells.stop", "Stop a running command")
+        .expect("valid shells.stop title")
         .operation_title("aft.status", "Show AFT's status")
         .expect("valid aft.status title")
         .operation_title(super::permissions::LIST_OPERATION, "List saved permissions")
@@ -669,6 +676,8 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("valid permissions.revoke title")
         .operation_requires("shells.output", vec!["shells.list".into()])
         .expect("shells.output depends on a declared operation")
+        .operation_requires("shells.stop", vec!["shells.list".into()])
+        .expect("shells.stop depends on a declared operation")
         .operation_requires(
             super::permissions::REVOKE_OPERATION,
             vec![super::permissions::LIST_OPERATION.into()],
@@ -990,7 +999,7 @@ mod tests {
         for op in ["shells.watch", "shells.output"] {
             assert!(manifest.is_watch_operation(op), "{op} must be a watch");
         }
-        for op in ["shells.list", "aft.status"] {
+        for op in ["shells.list", "shells.stop", "aft.status"] {
             assert!(!manifest.is_watch_operation(op), "{op} is unary");
         }
         assert_eq!(manifest.operation_delivery.len(), 2);
@@ -1001,7 +1010,7 @@ mod tests {
         );
     }
 
-    const APP_OPERATION_COPY: [(&str, &str, &str); 6] = [
+    const APP_OPERATION_COPY: [(&str, &str, &str); 7] = [
         (
             "shells.list",
             "List running commands",
@@ -1016,6 +1025,11 @@ mod tests {
             "shells.output",
             "Show a command's output",
             "Shows the output of one agent command as it runs, and how it ended.",
+        ),
+        (
+            "shells.stop",
+            "Stop a running command",
+            "Stops a running command when a person presses Stop in the trusted desktop app.",
         ),
         (
             "aft.status",
@@ -1046,6 +1060,7 @@ mod tests {
     fn expected_app_operation_requires() -> Value {
         json!({
             "shells.output": ["shells.list"],
+            "shells.stop": ["shells.list"],
             "permissions.revoke": ["permissions.list"],
         })
     }
@@ -1183,6 +1198,7 @@ mod tests {
                 ("shells.list", &ManagementOperationKind::Query),
                 ("shells.watch", &ManagementOperationKind::Query),
                 ("shells.output", &ManagementOperationKind::Query),
+                ("shells.stop", &ManagementOperationKind::Mutate),
                 ("aft.status", &ManagementOperationKind::Query),
             ]
         );
@@ -1456,6 +1472,7 @@ mod tests {
             json!({"name": "shells.list", "kind": "query"}),
             json!({"name": "shells.watch", "kind": "query"}),
             json!({"name": "shells.output", "kind": "query"}),
+            json!({"name": "shells.stop", "kind": "mutate"}),
             json!({"name": "aft.status", "kind": "query"}),
         ]);
         for (name, _, description) in APP_OPERATION_COPY {

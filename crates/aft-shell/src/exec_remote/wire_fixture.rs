@@ -249,6 +249,7 @@ pub enum Script {
     PlacementCancelStallsWithOutput,
     AcceptedCancelStalls,
     AcceptedCancelStallsWithOutput,
+    AcceptedCancelWithGatedProof,
     GatedAdmissionBackstop {
         connect: bool,
         cancel: AdmissionCancel,
@@ -696,15 +697,22 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
-                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                             if matches!(script, Script::AcceptedCancelWithGatedProof) {
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(1, 123, 1))).unwrap()));
+                             }
                          }
-                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              assert_eq!(body["params"]["job_id"], id().to_string());
                              let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
                                  reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
                              });
-                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
+                             let outcome = if matches!(script, Script::AcceptedCancelWithGatedProof) {
+                                 assert!(cancelled);
+                                 Outcome::Cancelled
+                             } else { Outcome::Exit { code: 7 } };
+                             let terminal = TerminalRecord::new(id(), outcome, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
                              let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
                              let end = reply(FrameType::StreamEnd, Value::Null);
                              let writer = writer.clone();
@@ -1084,7 +1092,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }

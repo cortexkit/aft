@@ -1,11 +1,17 @@
-use super::wire::{ListParams, OutputParams, WatchParams, MAX_CHUNK_BYTES};
+use super::wire::{ListParams, OutputParams, StopParams, WatchParams, MAX_CHUNK_BYTES};
 use crate::subc::{ManagementAdmission, ManagementIdentity};
 use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::{ErrorBody, Principal};
 
-pub(super) const OPERATIONS: [&str; 4] =
-    ["shells.list", "shells.watch", "shells.output", "aft.status"];
+const STOP: &str = "shells.stop";
+pub(super) const OPERATIONS: [&str; 5] = [
+    "shells.list",
+    "shells.watch",
+    "shells.output",
+    STOP,
+    "aft.status",
+];
 
 pub(in crate::subc) fn is_request(body: &Value) -> bool {
     method(body).is_some_and(|method| OPERATIONS.contains(&method))
@@ -23,6 +29,7 @@ pub(super) fn operation(body: &Value) -> &'static str {
         Some("shells.list") => "shells.list",
         Some("shells.watch") => "shells.watch",
         Some("shells.output") => "shells.output",
+        Some(STOP) => STOP,
         Some("aft.status") => "aft.status",
         _ => "unknown",
     }
@@ -43,8 +50,13 @@ pub(super) fn log_refusal(op: &'static str, error: &ErrorBody) {
 }
 
 pub(in crate::subc) fn operator_refusal(body: &Value) -> ErrorBody {
-    let error = operator_required();
-    log_refusal(operation(body), &error);
+    let op = operation(body);
+    let error = if op == STOP {
+        crate::subc::management::desktop_operator_required(STOP)
+    } else {
+        operator_required()
+    };
+    log_refusal(op, &error);
     error
 }
 
@@ -62,20 +74,34 @@ pub(in crate::subc) fn federated_operator(
 }
 
 fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result<(), ErrorBody> {
-    if matches!(identity.principal, Some(Principal::Direct)) {
-        return identity.require_desktop_operator(method);
-    }
     let scoped = identity.scope.is_some()
         || matches!(identity.admission, ManagementAdmission::ProjectFree { .. });
-    if federated_operator(
+    let paired = federated_operator(
         identity.principal.as_ref(),
         identity.harness.as_deref(),
         scoped,
-    ) {
+    );
+    if method == STOP {
+        if paired || identity.admission == ManagementAdmission::ShellsOnly {
+            return Err(shells_read_only());
+        }
+        return identity.require_desktop_operator(STOP);
+    }
+    if matches!(identity.principal, Some(Principal::Direct)) {
+        return identity.require_desktop_operator(method);
+    }
+    if paired {
         Ok(())
     } else {
         Err(operator_required())
     }
+}
+
+pub(super) fn shells_read_only() -> ErrorBody {
+    ErrorBody::new(
+        "shells_read_only",
+        "this operator route can view but not stop shells",
+    )
 }
 
 pub(in crate::subc) fn operator_required() -> ErrorBody {
@@ -93,11 +119,28 @@ pub(super) enum Request {
     List(ListParams),
     Watch(WatchParams),
     Output(OutputParams),
+    Stop(StopParams),
     Status { agent_ids: Option<Vec<String>> },
 }
 
 pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Request, ErrorBody> {
     admit_operator(identity, operation(body))?;
+    if method(body) == Some(STOP) {
+        let invalid = || ErrorBody::new("invalid_request", "shells.stop needs a valid task_id");
+        let params: StopParams = if let Some(params) = body.get("params") {
+            serde_json::from_value(params.clone()).map_err(|_| invalid())?
+        } else {
+            StopParams {
+                task_id: body
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?
+                    .into(),
+            }
+        };
+        crate::task_temp_reads::validate_task_id(&params.task_id).map_err(|_| invalid())?;
+        return Ok(Request::Stop(params));
+    }
     let params = body
         .get("params")
         .filter(|v| !v.is_null())
@@ -188,7 +231,11 @@ mod tests {
                 if !expected {
                     assert_eq!(
                         admit(&identity, &request).err().unwrap().code,
-                        "shells_operator_required"
+                        if method == STOP {
+                            "operator_carrier_required"
+                        } else {
+                            "shells_operator_required"
+                        }
                     );
                 }
             }
@@ -269,16 +316,30 @@ mod tests {
                 admission: ManagementAdmission::ShellsOnly,
                 ..Default::default()
             };
-            assert_eq!(admit(&identity, &request).err().unwrap().code, "shells_read_only");
+            assert_eq!(
+                admit(&identity, &request).err().unwrap().code,
+                "shells_read_only"
+            );
         }
         for identity in [
-            ManagementIdentity { operator_app: None, ..desktop() },
             ManagementIdentity {
-                scope: Some(ScopeStamp::new(Principal::Direct, "test", 1, ScopeKind::Head)),
+                operator_app: None,
+                ..desktop()
+            },
+            ManagementIdentity {
+                scope: Some(ScopeStamp::new(
+                    Principal::Direct,
+                    "test",
+                    1,
+                    ScopeKind::Head,
+                )),
                 ..desktop()
             },
         ] {
-            assert_eq!(admit(&identity, &request).err().unwrap().code, "operator_carrier_required");
+            assert_eq!(
+                admit(&identity, &request).err().unwrap().code,
+                "operator_carrier_required"
+            );
         }
     }
 
@@ -290,7 +351,10 @@ mod tests {
             serde_json::json!({"op":"shells.stop","task_id":""}),
             serde_json::json!({"op":"shells.stop","task_id":"01a25742-68e8-724d-9b62-5cb86baf859f"}),
         ] {
-            assert_eq!(admit(&desktop(), &request).err().unwrap().code, "invalid_request");
+            assert_eq!(
+                admit(&desktop(), &request).err().unwrap().code,
+                "invalid_request"
+            );
         }
     }
 

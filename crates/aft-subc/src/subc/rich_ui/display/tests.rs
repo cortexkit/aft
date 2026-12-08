@@ -578,6 +578,47 @@ fn held_background_case(name: &str, status: BgTaskStatus, exit: Option<i64>, rea
     }
 }
 #[test]
+fn shells_stop_records_the_person_on_foreground_and_background_completions() {
+    for (name, background, phase) in [
+        ("display-person-foreground", false, "foreground_finished"),
+        ("display-person-background", true, "background_finished"),
+    ] {
+        let f = fixture("bash", name);
+        held(&f);
+        let _active = enter(Some(&f.key));
+        let mut display = current_task().unwrap();
+        let mut metadata = task();
+        if background {
+            metadata.status = BgTaskStatus::Running;
+            bash_reply(&mut display, bash_bodies(&metadata, Some(0), None), true);
+            reply(&f.key, false, false, None);
+        }
+        metadata.mark_terminal(
+            BgTaskStatus::Killed,
+            Some(137),
+            Some("stopped_by_person".into()),
+        );
+        metadata.group_kill_sent = true;
+        let bodies = terminal_bodies(&metadata, "ok\n", "");
+        if background {
+            bash_terminal(&display, bodies, "bash-demo1", Some(2400));
+        } else {
+            bash_reply(&mut display, bodies, false);
+            reply(&f.key, false, false, None);
+        }
+        let writes = publications();
+        let record = writes
+            .iter()
+            .find(|entry| entry.kind == DisplayKind::Completion)
+            .unwrap();
+        assert_eq!(record.body["phase"], phase);
+        assert_eq!(record.body["reason"], "killed");
+        assert_eq!(record.body["endReason"], "killed");
+        assert_eq!(record.body["stoppedBy"], "person");
+    }
+}
+
+#[test]
 fn held_background_records_exit_not_hold_release() {
     held_background_case("display-held-exit", BgTaskStatus::Completed, Some(0), None);
 }

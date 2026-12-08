@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::registry::{ShellStop, STOPPED_BY_PERSON_REASON};
 use crate::bash_background::HardKill;
 use crate::exec_remote::wire_fixture::{AdmissionCancel, Daemon, LATE_CANCEL_OUTPUT};
 
@@ -580,6 +581,94 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
     assert!(registry
         .drain_completions_for_session(Some("session"))
         .is_empty());
+}
+
+#[tokio::test]
+async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
+    let daemon = daemon(Script::AcceptedCancelWithGatedProof, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let _clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for("runner starts the job", || {
+        task.state
+            .lock()
+            .unwrap()
+            .metadata
+            .remote
+            .as_ref()?
+            .started
+            .as_ref()
+            .map(|_| ())
+    })
+    .await;
+
+    let reader = registry.shell_reader(&task_id).unwrap();
+    let stop = tokio::task::spawn_blocking(move || reader.stop_by_person());
+    daemon.wait_for_requests("exec.attach", 1).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), stop)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ShellStop::Pending)
+    );
+    assert!(!task.state.lock().unwrap().metadata.is_terminal());
+
+    daemon.completion_gate.notify_one();
+    let done = tokio::time::timeout(Duration::from_secs(8), terminal(&registry, &task_id))
+        .await
+        .unwrap();
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.exit_code, None);
+    assert_eq!(
+        done.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(
+        saved.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    let record = crate::bash_background::frames::bash_bodies(&saved, None, None).facts;
+    assert_eq!(record["endReason"], "killed");
+    assert_eq!(record["stoppedBy"], "person");
+}
+
+#[tokio::test]
+async fn person_stop_remote_cancel_can_end_unconfirmed_without_claiming_an_exit() {
+    let daemon = daemon(Script::AcceptedCancelStalls, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let reader = registry.shell_reader(&task_id).unwrap();
+    let stop = tokio::task::spawn_blocking(move || reader.stop_by_person());
+    daemon.wait_for_requests("exec.attach", 1).await;
+    clock.advance(CANCEL_WAIT);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ShellStop::Unconfirmed)
+    );
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(done.exit_code, None);
+    assert_eq!(
+        done.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    assert!(done.output_preview.contains(KILL_UNCONFIRMED));
+    assert_eq!(
+        registry.shell_reader(&task_id).unwrap().stop_by_person(),
+        Some(ShellStop::AlreadyFinished)
+    );
 }
 
 #[tokio::test]

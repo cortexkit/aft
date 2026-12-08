@@ -864,10 +864,13 @@ async function formatBashStatusText(
   role: WatchCallerRole,
 ): Promise<string> {
   const status = data.status as string;
+  const personStopped = data.status_reason === "stopped_by_person";
+  const stopped = status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof data.exit_code === "number" ? ` (exit ${data.exit_code})` : "";
   const dur =
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
-  let text = formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${exit}${dur}`;
+  let text =
+    formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${stopped}${exit}${dur}`;
   if (typeof data.live_descendants_summary === "string") {
     text += ` · ${data.live_descendants_summary}`;
   }
@@ -880,9 +883,10 @@ async function formatBashStatusText(
   if (typeof data.remote_phase_note === "string") {
     text += ` · ${data.remote_phase_note}`;
   }
+  if (status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (data.output_incomplete === true || (status === "failed" && data.status_reason)) {
     const reason =
-      typeof data.status_reason === "string" && data.status_reason
+      !personStopped && typeof data.status_reason === "string" && data.status_reason
         ? data.status_reason
         : "PTY output may be incomplete";
     text += `\n[${reason}]`;

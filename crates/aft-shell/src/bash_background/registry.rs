@@ -245,21 +245,7 @@ pub(crate) const OWNER_PAUSED_REASON: &str = "paused_by_owner";
 /// daemon confirmed the program's run scope ended.
 pub const RUN_ENDED_REASON: &str = "run_ended";
 
-/// How an owner-directed stop is labelled to the agent: a run or scope end,
-/// a cancellation that leaves the scope usable, or the person revoking a
-/// folder the command's sandbox allowed.
-/// `None` for any other status reason.
-pub fn scope_end_label(reason: Option<&str>) -> Option<&'static str> {
-    match reason {
-        Some(SCOPE_REVOKED_REASON | "scope revoked") => Some("scope revoked"),
-        Some(RUN_ENDED_REASON) => Some("run ended"),
-        Some(OWNER_PAUSED_REASON) => Some("cancelled by owner"),
-        Some(folder_grants::FOLDER_ACCESS_REVOKED_REASON) => {
-            Some(folder_grants::FOLDER_ACCESS_REVOKED_LABEL)
-        }
-        _ => None,
-    }
-}
+pub use kill_state::{person_stop_label, scope_end_label, ShellStop, STOPPED_BY_PERSON_REASON};
 #[path = "folder_grants.rs"]
 pub mod folder_grants;
 #[path = "remote.rs"]
@@ -12893,6 +12879,7 @@ impl BgTaskRegistry {
         }
         #[cfg(unix)]
         if task.lock_state().is_ok_and(|s| s.metadata.remote.is_some()) {
+            let person_stop = person_stop_label(reason.as_deref()).is_some();
             if scope_end_label(reason.as_deref()).is_some() {
                 let mut db = DeferredDbWrites::new(self, &task);
                 let mut state = task
@@ -12916,7 +12903,12 @@ impl BgTaskRegistry {
                 return Ok(snapshot);
             }
             return self
-                .kill_remote_task_with_saves(&task, saves, reply_kill && !resource_kill)
+                .kill_remote_task_with_saves(
+                    &task,
+                    saves,
+                    reply_kill && !resource_kill,
+                    person_stop,
+                )
                 .map_err(RegistryError::from);
         }
         let mut terminalized = false;
@@ -12945,6 +12937,12 @@ impl BgTaskRegistry {
                 .lock_state()
                 .map_err(|_| "background task lock poisoned".to_string())?;
             if state.metadata.status.is_terminal() {
+                if person_stop_label(reason.as_deref()).is_some() {
+                    drop(state);
+                    return Ok(
+                        self.snapshot_with_terminal_cache(&task, RUNNING_OUTPUT_PREVIEW_BYTES)
+                    );
+                }
                 state.pending_terminal_override = None;
                 let live_count = state
                     .metadata
@@ -13005,7 +13003,9 @@ impl BgTaskRegistry {
                         reason.clone()
                     } else if committed_piped_override.is_some() {
                         state.metadata.status_reason.clone()
-                    } else if marker == ExitMarker::Killed {
+                    } else if marker == ExitMarker::Killed
+                        && person_stop_label(reason.as_deref()).is_none()
+                    {
                         reason.clone()
                     } else {
                         None
@@ -13165,6 +13165,8 @@ impl BgTaskRegistry {
             }
             KillSignalPlan::AwaitOtherKill => {
                 // The kill in flight owns the scope too.
+                #[cfg(test)]
+                wait_on_kill_signal_gate_for_test(&format!("{task_id}:awaiting-other-kill"));
                 self.await_kill_in_flight(&task);
                 scope_kill_attempted = true;
             }
@@ -13286,7 +13288,7 @@ impl BgTaskRegistry {
                         state.metadata.mark_terminal(
                             BgTaskStatus::FateUnknown,
                             None,
-                            Some(unconfirmed),
+                            kill_outcome_reason(reason.as_deref(), unconfirmed),
                         );
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
@@ -13330,7 +13332,10 @@ impl BgTaskRegistry {
                                 crate::slog_warn!(
                                 "background task {task_id} was terminated but its exit marker could not be written: {error}"
                             );
-                                Some(kill_marker_failure_reason(reason.as_deref(), &error))
+                                kill_outcome_reason(
+                                    reason.as_deref(),
+                                    kill_marker_failure_reason(reason.as_deref(), &error),
+                                )
                             }
                         };
 
@@ -13584,7 +13589,9 @@ impl BgTaskRegistry {
             };
             let reason = memory_reason.clone().or(reason).or(inherited_reason);
             let reason = match (reason, output_incomplete) {
-                (Some(reason), Some(incomplete)) => Some(format!("{reason}; {incomplete}")),
+                (Some(reason), Some(incomplete)) => {
+                    kill_outcome_reason(Some(&reason), format!("{reason}; {incomplete}"))
+                }
                 (None, Some(incomplete)) => Some(incomplete.to_owned()),
                 (reason, None) => reason,
             };
@@ -16169,37 +16176,6 @@ fn terminal_metadata_from_marker(
     metadata
 }
 
-/// Status reason for a task being ended as killed whose exit marker could not
-/// be written. The task still ends: its process group is already gone, and
-/// leaving it in `killing` would mean no completion is ever delivered. The
-/// reason keeps any caller-supplied reason and names the failed write so the
-/// missing marker is visible in `bash_status` and the completion.
-fn kill_marker_failure_reason(reason: Option<&str>, error: &str) -> String {
-    let failure = format!("the exit marker could not be written: {error}");
-    match reason {
-        Some(reason) => format!("{reason}; {failure}"),
-        None => failure,
-    }
-}
-
-fn terminal_exit_code_for_status(status: &BgTaskStatus) -> Option<i64> {
-    match status {
-        BgTaskStatus::TimedOut => Some(124),
-        BgTaskStatus::Killed => Some(137),
-        _ => None,
-    }
-}
-
-fn forced_terminal_exit_code(status: &BgTaskStatus, resource_kill: bool) -> Option<i64> {
-    // A failed resource-limit stop is still a known forced termination. Ordinary
-    // failures without an observed code must continue to report an unknown code.
-    if resource_kill {
-        Some(137)
-    } else {
-        terminal_exit_code_for_status(status)
-    }
-}
-
 fn pending_resource_stop_reason(state: &BgTaskState) -> Option<String> {
     (state.pending_terminal_override == Some(BgTaskStatus::Failed)
         && (state.metadata.memory_policy.is_some()
@@ -16463,7 +16439,10 @@ mod pty_input_write;
 mod adopted_identity;
 mod kill_state;
 mod pty_capture;
-use kill_state::{KillSignalPlan, KillStateSave};
+use kill_state::{
+    forced_terminal_exit_code, kill_marker_failure_reason, kill_outcome_reason,
+    terminal_exit_code_for_status, KillSignalPlan, KillStateSave,
+};
 
 #[path = "awaited_work.rs"]
 #[doc(hidden)]

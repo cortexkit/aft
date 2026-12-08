@@ -1413,6 +1413,61 @@ mod tests {
             .any(|identity| identity.pid == pgid as u32 && identity.started_at_ms != 1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn person_stop_waits_for_an_agent_kill_and_keeps_its_reason() {
+        use std::time::Duration;
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let id = registry
+            .spawn(
+                SpawnPlan::Unsandboxed,
+                "exec sleep 30",
+                "session".into(),
+                dir.path().into(),
+                HashMap::new(),
+                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                None,
+                dir.path().into(),
+                8,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let (agent_started, release_agent) = install_kill_signal_gate_for_test(&id);
+        let (person_waiting, release_person) =
+            install_kill_signal_gate_for_test(&format!("{id}:awaiting-other-kill"));
+        let agent = {
+            let registry = registry.clone();
+            let id = id.clone();
+            std::thread::spawn(move || registry.kill_for_reply(&id, "session").unwrap())
+        };
+        agent_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reader = registry.shell_reader(&id).unwrap();
+        let person = std::thread::spawn(move || reader.stop_by_person());
+        person_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_person.send(()).unwrap();
+        release_agent.send(()).unwrap();
+        assert_eq!(
+            person.join().unwrap(),
+            Some(super::super::ShellStop::Stopped)
+        );
+        let agent = agent.join().unwrap();
+        assert_eq!(agent.info.status, BgTaskStatus::Killed);
+        assert_eq!(agent.info.status_reason, None);
+        assert_eq!(
+            registry
+                .shell_reader(&id)
+                .unwrap()
+                .live_snapshot()
+                .unwrap()
+                .metadata
+                .status_reason,
+            None
+        );
+    }
+
     /// A kill's claim on `kill_in_flight` is released even when the kill
     /// thread dies after claiming its task, so a later kill finishes it.
     #[cfg(unix)]

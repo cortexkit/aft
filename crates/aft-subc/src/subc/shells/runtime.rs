@@ -4,7 +4,9 @@ use super::super::{
 };
 use super::{admission, state, wire::*};
 use crate::bash_background::persistence::BgMode;
-use crate::bash_background::registry::{ShellReader, ShellSnapshotCache};
+use crate::bash_background::registry::{
+    ShellReader, ShellSnapshotCache, ShellStop, STOPPED_BY_PERSON_REASON,
+};
 use crate::bash_background::BgTaskStatus;
 use crate::db::access_grant_rows::GrantHolder;
 use crate::db::access_grants::ScopeKey;
@@ -438,6 +440,29 @@ impl Service {
                 });
                 Ok(())
             }
+            admission::Request::Stop(params) => {
+                let service = self.clone();
+                let tx = tx.clone();
+                let metrics = metrics.clone();
+                let frame = frame.clone();
+                let response_guard = super::super::ResponseTaskGuard::new(&metrics);
+                tokio::spawn(async move {
+                    let _response = response_guard;
+                    let reply = service.stop_task(params.task_id).await;
+                    if let Err(error) = send(
+                        &tx,
+                        &metrics,
+                        &frame,
+                        FrameType::Response,
+                        &json!({"result":reply}),
+                    )
+                    .await
+                    {
+                        log::warn!("shells/v1 stop: {error}");
+                    }
+                });
+                Ok(())
+            }
             admission::Request::Status { agent_ids } => {
                 let service = self.clone();
                 let tx = tx.clone();
@@ -736,6 +761,71 @@ impl Service {
 }
 
 impl Service {
+    async fn stop_task(&self, task_id: String) -> StopReply {
+        self.refresh(true).await;
+        let (initial, reader) = {
+            let state = self.state.read().await;
+            let row = state.rows.get(&task_id).cloned();
+            let reader = self.sources.read().await.get(&task_id).cloned();
+            (row, reader)
+        };
+        let Some(initial) = initial else {
+            return StopReply::NotFound { task_id };
+        };
+        if initial.state == "ended" {
+            return StopReply::AlreadyFinished { row: initial };
+        }
+        let Some(reader) = reader.filter(|reader| !reader.is_persisted()) else {
+            return StopReply::NotFound { task_id };
+        };
+        let kill_reader = reader.clone();
+        let Ok(Some(outcome)) =
+            tokio::task::spawn_blocking(move || kill_reader.stop_by_person()).await
+        else {
+            return StopReply::NotFound { task_id };
+        };
+
+        // Publish the reply row through the same journal as watch. Sampling
+        // just this task also works while an unrelated DB reader is busy.
+        let _refresh = self.refresh_gate.lock().await;
+        let holder = self
+            .state
+            .read()
+            .await
+            .rows
+            .get(&task_id)
+            .map(|row| row.holder.clone())
+            .unwrap_or(initial.holder);
+        let Ok(Some(row)) = tokio::task::spawn_blocking(move || {
+            let snapshot = reader.live_snapshot()?;
+            let mut row = project_row(&snapshot, None);
+            row.holder = holder;
+            set_row_revision(&mut row, &reader, snapshot.metadata.shell_revision);
+            Some(row)
+        })
+        .await
+        else {
+            return StopReply::NotFound { task_id };
+        };
+        let mut state = self.state.write().await;
+        let before = state.sequence;
+        state.upsert(row.clone());
+        if state.sequence != before {
+            self.changed.send_replace(state.sequence);
+        }
+        match outcome {
+            ShellStop::AlreadyFinished => StopReply::AlreadyFinished { row },
+            _ => match row.end_reason.as_deref() {
+                Some("killed" | "cancelled" | "folder_access_revoked") => {
+                    StopReply::Stopped { row }
+                }
+                Some("lost") => StopReply::StopUnconfirmed { row },
+                Some(_) => StopReply::AlreadyFinished { row },
+                None => StopReply::StopPending { row },
+            },
+        }
+    }
+
     async fn output(
         &self,
         tx: &WriterSender,
@@ -976,7 +1066,20 @@ fn project_row(
             signal: None,
         }),
         end_reason,
+        stopped_by: (terminal
+            && metadata.status_reason.as_deref() == Some(STOPPED_BY_PERSON_REASON))
+        .then(|| "person".into()),
     }
+}
+
+fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) {
+    row.revision = 0;
+    let fingerprint = blake3::hash(&serde_json::to_vec(row).unwrap())
+        .to_hex()
+        .to_string();
+    row.revision = reader
+        .shell_revision_if_changed(&row.task_id, &fingerprint)
+        .unwrap_or(previous);
 }
 
 fn readiness(value: &Value) -> Readiness {
@@ -1351,15 +1454,9 @@ fn collect_with_revisions(
     let mut root_agents = facts.root_agents.clone();
     root_agents.retain(|root, _| bound_roots.contains(root));
     for row in &mut rows {
-        let mut fingerprint_row = row.clone();
-        fingerprint_row.revision = 0;
-        let fingerprint = blake3::hash(&serde_json::to_vec(&fingerprint_row).unwrap())
-            .to_hex()
-            .to_string();
-        if let Some(registry) = sources.get(&row.task_id) {
-            row.revision = registry
-                .shell_revision_if_changed(&row.task_id, &fingerprint)
-                .unwrap_or(row.revision);
+        if let Some(reader) = sources.get(&row.task_id) {
+            let previous = row.revision;
+            set_row_revision(row, reader, previous);
         }
     }
     let mut roots = Vec::new();
