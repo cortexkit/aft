@@ -11,6 +11,7 @@ use aft_store::content::{
     Body, CallSite, ContentRecord, FieldFact, Import, MethodFact, OutlineSymbol, PythonBinding,
     RecordBody, RefKind, Reference, ReturnFact, Surface, Symbol, TypeFact,
 };
+use tree_sitter::Tree;
 
 use crate::callgraph::python::CallBinding;
 use crate::callgraph_store::join::dispatch::{
@@ -20,6 +21,7 @@ use crate::callgraph_store::join::{
     self, BlobImport, BlobRef, BlobRefKind, BlobSymbol, CallgraphBlob, ConfigBlob,
     ManifestJoinError, ParseBlob,
 };
+use crate::error::AftError;
 use crate::parser::todo_markers::{self as todos, TodoLanguage};
 use crate::parser::LangId;
 
@@ -211,6 +213,41 @@ fn parsed_or_embedded_path(path: &[u8]) -> bool {
 /// with neither.
 #[must_use]
 pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
+    language_for_with_hdl(path, source, |path, text| {
+        crate::parser::downloaded::confirm_hdl_source(path, text).unwrap_or(true)
+    })
+}
+
+/// Keep the classification parse (or its error) until immediate extraction.
+/// The ordinary language lookup does not need to own a tree.
+pub(super) struct ClassifiedLanguage {
+    pub name: String,
+    pub hdl_parse: Option<Result<Tree, AftError>>,
+}
+
+pub(super) fn language_for_extraction(path: &str, source: &[u8]) -> Option<ClassifiedLanguage> {
+    let mut hdl_parse = None;
+    let name = language_for_with_hdl(path, source, |path, text| {
+        match crate::parser::downloaded::classify_hdl_source(path, text) {
+            Ok(None) => false,
+            Ok(Some(tree)) => {
+                hdl_parse = Some(Ok(tree));
+                true
+            }
+            Err(error) => {
+                hdl_parse = Some(Err(error));
+                true
+            }
+        }
+    })?;
+    Some(ClassifiedLanguage { name, hdl_parse })
+}
+
+fn language_for_with_hdl(
+    path: &str,
+    source: &[u8],
+    is_hdl: impl FnOnce(&Path, &str) -> bool,
+) -> Option<String> {
     #[cfg(any(test, feature = "test-support"))]
     if super::grammar::extraction_for_test(source)
         == Some(super::grammar::TestExtraction::MarkersOnly)
@@ -243,11 +280,7 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
             if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
                 // Keep inability to load/parse as a candidate so extraction reports
                 // its typed gap; only a completed negative check rejects HDL.
-                let confirmed = parsed_text(source).and_then(|text| {
-                    crate::parser::downloaded::confirm_hdl_source(path, text)
-                        .map_err(join::extraction_error)
-                });
-                if matches!(confirmed, Ok(false)) {
+                if parsed_text(source).is_ok_and(|text| !is_hdl(path, text)) {
                     return None;
                 }
             }
