@@ -2091,7 +2091,7 @@ mod tests {
         fixture.actor = fixture.actor.with_process_context(Some(process));
         fixture
             .session
-            .set_harness(crate::harness::Harness::Opencode);
+            .update_config(|config| config.harness = Some(crate::harness::Harness::Opencode));
         fixture.session.mark_subc_bound();
 
         fixture.actor.tick();
