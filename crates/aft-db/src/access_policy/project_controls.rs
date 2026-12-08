@@ -92,8 +92,7 @@ fn overlaps(path: &Path, control: &Path, tree: bool) -> bool {
     starts_with(path, control) || (tree && starts_with(control, path))
 }
 
-/// A control can be reached through a link, or be a link itself. Only inspect
-/// existing control directories, and never descend into an ungranted target.
+/// A control can be reached through a link, or be a link itself.
 /// An exact file grant makes the write a candidate for the link check without
 /// adding another root to scan for controls.
 pub(super) fn protects_write(
@@ -122,7 +121,6 @@ pub(super) fn protects_write(
     }
     for root in checkouts {
         let mut walk = LinkWalk {
-            roots,
             identity,
             tree,
             visited: HashSet::new(),
@@ -142,7 +140,6 @@ pub(super) fn protects_write(
 }
 
 struct LinkWalk<'a> {
-    roots: &'a [&'a Path],
     identity: &'a Path,
     tree: bool,
     visited: HashSet<PathBuf>,
@@ -150,22 +147,32 @@ struct LinkWalk<'a> {
 }
 
 impl LinkWalk<'_> {
+    fn spend_entries(&mut self, count: usize) -> io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or(io::ErrorKind::ArgumentListTooLong)?;
+        Ok(())
+    }
+
     fn inspect(&mut self, parent: &Path, relative: &Path, depth: usize) -> io::Result<bool> {
         if depth > MAX_CONTROL_DEPTH {
             return Err(io::ErrorKind::ArgumentListTooLong.into());
         }
         let mut path = parent.to_path_buf();
-        let mut parts = relative.components().peekable();
+        let mut parts = relative.components();
         while let Some(part) = parts.next() {
-            self.remaining = self
-                .remaining
-                .checked_sub(1)
-                .ok_or(io::ErrorKind::ArgumentListTooLong)?;
+            self.spend_entries(1)?;
             path.push(part);
             match path.symlink_metadata() {
                 Ok(meta) if meta.is_symlink() => {
                     path.extend(parts);
                     let resolved = aft_base::policy_path::resolve_read_path(&path)?;
+                    self.spend_entries(resolved.links.len().saturating_sub(1))?;
+                    let depth = depth + resolved.links.len();
+                    if depth > MAX_CONTROL_DEPTH {
+                        return Err(io::ErrorKind::ArgumentListTooLong.into());
+                    }
                     let target = aft_base::path_identity::normalize_path(&resolved.target);
                     if overlaps(self.identity, &target, self.tree)
                         || resolved
@@ -175,10 +182,30 @@ impl LinkWalk<'_> {
                     {
                         return Ok(true);
                     }
-                    if !self.roots.iter().any(|root| starts_with(&target, root)) {
-                        return Ok(false);
+                    if !resolved.canonical {
+                        // The resolver can return a lexical target for an absent
+                        // path. An inaccessible path is not a confirmed absence.
+                        return match fs::metadata(&path) {
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                Ok(false)
+                            }
+                            Err(error) => Err(error),
+                            Ok(_) => Err(io::ErrorKind::Other.into()),
+                        };
                     }
-                    return self.descend(&target, depth + 1);
+                    // The launcher refuses links through ungranted paths it
+                    // cannot mount safely. File tools can inspect an external
+                    // directory to find links back into a writable checkout.
+                    return if fs::metadata(&resolved.target)?.is_dir() {
+                        self.descend(&target, depth)
+                    } else {
+                        Ok(false)
+                    };
                 }
                 Ok(meta) if !meta.is_dir() => return Ok(false),
                 Ok(_) => {}
@@ -190,26 +217,17 @@ impl LinkWalk<'_> {
     }
 
     fn descend(&mut self, path: &Path, depth: usize) -> io::Result<bool> {
-        if !self.visited.insert(path.to_owned()) {
+        if self.visited.contains(path) {
             return Ok(false);
         }
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(false)
-            }
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
+        for entry in fs::read_dir(path)? {
             if self.inspect(path, Path::new(&entry?.file_name()), depth + 1)? {
                 return Ok(true);
             }
         }
+        // Only reuse completed walks. A cycle must exhaust a walk limit,
+        // not look like a directory already checked for control targets.
+        self.visited.insert(path.to_owned());
         Ok(false)
     }
 }
@@ -306,5 +324,35 @@ mod tests {
         let ordinary = root.join("ordinary.txt");
         let error = protects_write(&[root], false, &ordinary, &ordinary, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_controls_refuse_unverified_external_walks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        let external = base.join("external");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        symlink(&external, root.join(".vscode")).unwrap();
+        let ordinary = root.join("ordinary.txt");
+        let write_error = || {
+            protects_write(&[&root], false, &ordinary, &ordinary, false)
+                .unwrap_err()
+                .kind()
+        };
+
+        let cycle = external.join("cycle");
+        symlink(".", &cycle).unwrap();
+        assert_eq!(write_error(), io::ErrorKind::ArgumentListTooLong);
+        fs::remove_file(cycle).unwrap();
+
+        for index in 0..=MAX_CONTROL_ENTRIES {
+            fs::write(external.join(index.to_string()), []).unwrap();
+        }
+        assert_eq!(write_error(), io::ErrorKind::ArgumentListTooLong);
     }
 }
