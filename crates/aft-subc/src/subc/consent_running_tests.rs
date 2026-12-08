@@ -54,6 +54,69 @@ fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     crate::sandbox_spawn::with_worker_jail(false, || crate::commands::bash::handle(&request, ctx))
 }
 
+#[tokio::test]
+async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+        config.bash_permissions = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:scanner-escape");
+    let marker = run.project_root.join("program-escape-marker");
+    let command = format!("printf x >> '{}'", marker.display());
+    let corr = 9071;
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command": command,
+                "escape_sandbox": "Write the marker with the person's login.",
+            }),
+            corr,
+            shell_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let scanner = controlled.request(0).await;
+    assert_eq!(scanner["operation"], "exec", "{scanner}");
+    assert_eq!(scanner["command"], command);
+    assert!(!marker.exists());
+    controlled.answer(&scanner, "allow_once");
+
+    let card = controlled.request(1).await;
+    assert_eq!(card["kind"], "sandbox_escape", "{card}");
+    assert_eq!(card["sandbox_escape"]["command"], command);
+    assert!(!marker.exists());
+    f.fake.answer(
+        card["sandbox_escape"]["call_key"].as_str().unwrap(),
+        json!({
+            "kind": "sandbox_escape",
+            "state": "answered",
+            "sandbox_escape": card["sandbox_escape"],
+            "answered_choice_id": "run_once",
+        }),
+    );
+    controlled.changed.notify_waiters();
+
+    let result = tokio::select! {
+        request = controlled.request(2) => panic!("unexpected ask after Run once: {request}"),
+        result = late(&f, &run, corr) => result,
+    };
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+    assert_eq!(f.fake.calls("consent.request"), [scanner, card]);
+    assert_eq!(
+        *controlled.scopes.lock().unwrap(),
+        [
+            selector(run.scope.as_ref().unwrap()),
+            selector(f.head.scope.as_ref().unwrap()),
+        ],
+    );
+}
+
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
     let carrier = tool_provider::LedgerEdge::key(run, "").carrier;
     tokio::time::timeout(Duration::from_secs(10), async {
