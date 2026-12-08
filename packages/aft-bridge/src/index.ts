@@ -7,7 +7,6 @@
  * each host plugin.
  */
 
-// --- logger contract ---
 export { setActiveLogger } from "./active-logger.js";
 // --- bash.env deny list (shared by both plugin hosts and the engine) ---
 export {
@@ -422,6 +421,8 @@ export {
   revisionRefArg,
 } from "./revision-reads.js";
 export { RevivableTransportPool } from "./revivable-transport.js";
+// --- logger contract ---
+export { ESCAPE_SANDBOX_DESCRIPTION, ESCAPE_SANDBOX_UNAVAILABLE } from "./sandbox-escape.js";
 // --- semantic-index status vocabulary (shared by both plugin hosts) ---
 export type { SemanticBackendDetail, SemanticIndexStatusKind } from "./semantic-status.js";
 export {

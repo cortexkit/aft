@@ -296,7 +296,10 @@ fn wait_for_index_ready<F>(aft: &mut AftProcess, mut request: F) -> Value
 where
     F: FnMut() -> Value,
 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // On slow runners, opening the project database can take over 10 seconds
+    // after configure replies, before the index can be published.
+    let timeout = Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     let mut last_response = None;
 
     while Instant::now() < deadline {
@@ -310,7 +313,7 @@ where
     }
 
     panic!(
-        "search index should become ready within 10s; last response: {:?}",
+        "search index should become ready within {timeout:?}; last response: {:?}",
         last_response
     );
 }
