@@ -329,6 +329,68 @@ fn copy_session_refuses_an_undo_stack_lease_on_either_side() {
 }
 
 #[test]
+fn copy_session_preserves_deep_undo_history_with_or_without_retry() {
+    const ENTRIES: usize = 25;
+    for interrupted in [false, true] {
+        let f = Fixture::new();
+        let file = f.registry.project.join("inside.txt");
+        let mut source = f.undo(Harness::Pi);
+        source.set_policy(crate::backup::BackupPolicy {
+            max_depth: 30,
+            ..source.policy()
+        });
+        fs::write(&file, "0").unwrap();
+        for edit in 0..ENTRIES {
+            assert!(source
+                .snapshot_with_op("old-chat", &file, "edit", Some(&format!("edit-{edit}")))
+                .unwrap()
+                .is_some());
+            fs::write(&file, (edit + 1).to_string()).unwrap();
+            source.record_post_mutation_states();
+        }
+        assert_eq!(source.disk_history_count("old-chat", &file), ENTRIES);
+        f.checkpoints(Harness::Pi)
+            .create_for_files("old-chat", "save", vec![file.clone()])
+            .unwrap();
+
+        let mut target = f.undo(Harness::Runner);
+        let target_depth = target.policy().max_depth;
+        assert!(target_depth < ENTRIES);
+        let req = request("deep", "pi", "broca");
+        if interrupted {
+            let blocker = f.block_target_checkpoint();
+            assert_eq!(
+                f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+                "unavailable"
+            );
+            assert_eq!(target.disk_history_count("new-chat", &file), ENTRIES);
+            fs::remove_file(blocker).unwrap();
+        }
+
+        assert_eq!(
+            f.send(Some(&prefrontal()), req.clone()).unwrap(),
+            json!({"done":{"undo_files":1,"undo_entries":ENTRIES,"checkpoints":1,"dropped":{},"already_done":false}})
+        );
+        assert_eq!(
+            f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
+            true
+        );
+        let history = target.history("new-chat", &file);
+        assert_eq!(history.len(), ENTRIES);
+        for (edit, entry) in history.iter().enumerate() {
+            assert_eq!(entry.content().unwrap(), edit.to_string());
+        }
+
+        assert!(target
+            .snapshot("new-chat", &file, "next edit")
+            .unwrap()
+            .is_some());
+        assert_eq!(target.disk_history_count("new-chat", &file), target_depth);
+        assert_eq!(source.disk_history_count("old-chat", &file), ENTRIES);
+    }
+}
+
+#[test]
 fn copy_session_pending_retry_finishes_interrupted_publication() {
     let f = Fixture::new();
     let file = f.registry.project.join("inside.txt");

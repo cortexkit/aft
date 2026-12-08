@@ -434,11 +434,21 @@ impl BackupStore {
                     });
             }
         }
+        let mut max_depth = self.policy.max_depth;
         for stack in stacks.values_mut() {
             stack.sort_by_key(|entry| entry.order);
-            if stack.len() > self.policy.max_depth {
+            max_depth = max_depth.max(stack.len());
+        }
+        if max_depth > self.policy.max_depth {
+            if fence.is_none() {
                 return Err("imported stack exceeds undo depth".into());
             }
+            // Only the copy's temporary store expands to fit the validated source
+            // history. The live destination prunes to its own depth on a normal write.
+            self.set_policy(BackupPolicy {
+                max_depth,
+                ..self.policy
+            });
         }
         let _locks = if fence.is_none() {
             let keys: Vec<_> = stacks.keys().cloned().collect();
