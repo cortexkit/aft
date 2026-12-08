@@ -125,7 +125,20 @@ struct Publication {
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
+#[cfg(all(test, unix))]
+mod routed_test_sink;
+#[cfg(all(test, unix))]
+pub(in crate::subc) use routed_test_sink::RoutedTestSink;
+
 pub(crate) fn enabled() -> bool {
+    #[cfg(all(test, unix))]
+    if routed_test_sink::active() {
+        return true;
+    }
+    writer_enabled()
+}
+
+fn writer_enabled() -> bool {
     #[cfg(test)]
     if TEST_SINK.with(|sink| sink.borrow().is_some()) {
         return true;
@@ -193,7 +206,10 @@ fn register_in(
         count(RegisterNoCallKey);
         return;
     }
-    if !enabled() {
+    let enabled = writer_enabled();
+    #[cfg(all(test, unix))]
+    let enabled = enabled || routed_test_sink::contains(&key(ledger_key));
+    if !enabled {
         count(RegisterDisabled);
         if display_switch().is_err() {
             count(RegisterOptOut);
@@ -629,6 +645,13 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     });
     if snapshots.is_empty() {
         return false;
+    }
+    #[cfg(all(test, unix))]
+    if routed_test_sink::publish(&capture.capture_key, &snapshots) {
+        for _ in &snapshots {
+            count(Emitted);
+        }
+        return true;
     }
     #[cfg(test)]
     if TEST_SINK.with(|sink| {

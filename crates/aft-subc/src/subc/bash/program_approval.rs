@@ -40,6 +40,28 @@ impl ProgramReplyWindowForTest {
     pub(in crate::subc) fn expire(&self) {
         self.0.reply.fire.notify_one();
     }
+
+    pub(in crate::subc) async fn expire_startup_after_registration(&self) -> String {
+        self.0.committed.notified().await;
+        self.0.startup.fire.notify_one();
+        self.0.task_id.lock().unwrap().take().unwrap()
+    }
+
+    pub(in crate::subc) fn hold_startup_response(response: &Response) {
+        if let Some(task) = response.data["task_id"].as_str().filter(|_| response.success) {
+            let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
+            *timing.task_id.lock().unwrap() = Some(task.to_owned());
+            timing.committed.notify_one();
+            BashTimingForTest::wait(&timing.result, "approved bash startup response");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ProgramReplyWindowForTest {
+    fn drop(&mut self) {
+        BashTimingForTest::release(&self.0.result);
+    }
 }
 
 /// The grants an approved rerun carries. A first-party head without a run
