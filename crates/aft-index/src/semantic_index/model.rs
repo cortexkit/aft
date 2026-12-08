@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn semantic_vault_authorization_header_is_reread_and_second_401_reports_that_version() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{self, BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -378,6 +378,7 @@ mod tests {
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
                 let mut matched = false;
+                let mut content_length = None;
                 let mut reader = BufReader::new(&stream);
                 loop {
                     let mut line = String::new();
@@ -388,12 +389,23 @@ mod tests {
                     if let Some((name, value)) = line.split_once(':') {
                         if name.eq_ignore_ascii_case("authorization") {
                             matched = value.trim() == format!("Bearer {token}");
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            content_length = Some(value.trim().parse().unwrap());
                         }
                     }
                 }
                 assert!(
                     matched,
                     "provider did not receive the expected vault credential"
+                );
+                // Closing with unread POST data can reset the socket and hide the 401.
+                // Drain through the same reader because it may already hold body bytes.
+                let content_length =
+                    content_length.expect("embedding POST must send Content-Length");
+                let drained = io::copy(&mut reader.take(content_length), &mut io::sink()).unwrap();
+                assert_eq!(
+                    drained, content_length,
+                    "embedding POST body was incomplete"
                 );
                 // A provider can reflect the credential in an error response.
                 write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", token.len(), token).unwrap();
