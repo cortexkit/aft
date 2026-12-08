@@ -3,8 +3,7 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "crates/aft-subc/src/subc/shells/wire.rs",
-    "crates/aft-subc/src/subc/shells/state.rs"
+    "harness-goldens"
   ],
   "note": "The shells/v1 feed keeps finished rows for 60 minutes instead of 30; the on-disk task records and output files were already retained for 24 hours. No ranking-fence file changes; search retrieval, scoring, and result ordering are untouched."
 }
