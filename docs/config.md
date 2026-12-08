@@ -1173,7 +1173,7 @@ AFT sets `GIT_OPTIONAL_LOCKS=0` for every language server so Git status calls by
 | Dockerfile Language Server | `.dockerfile` | `docker-language-server start --stdio` (preferred); `docker-langserver --stdio` fallback |
 
 Docker's `docker-language-server` is preferred when available and runs with `start --stdio`.
-The npm `docker-langserver` server remains a fallback; AFT's plugins continue to auto-install
+The npm `docker-langserver` server remains a fallback; AFT can auto-install
 `dockerfile-language-server-nodejs` when `lsp.auto_install` is enabled.
 
 **TypeScript 7 and later** ship no `tsserver.js`, so `typescript-language-server` cannot
@@ -1253,11 +1253,15 @@ hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, tex
 GitHub releases. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
 
+AFT writes failed or skipped language-server installs to its log, with the server, project root,
+and reason. It doesn't send an install summary to the session. Configure can still warn that a
+server binary is missing.
+
 Configure via `lsp.*`:
 
 ```jsonc
 "lsp": {
-  // Auto-install relevant language servers on plugin startup. Default: true.
+  // Auto-install relevant language servers when AFT configures a project. Default: true.
   // Set false to require manual install (servers still work if on PATH).
   "auto_install": true,
 
