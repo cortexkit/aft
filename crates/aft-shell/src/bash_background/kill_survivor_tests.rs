@@ -1444,9 +1444,8 @@ fn pty_kill_stops_a_child_that_ignores_the_hangup() {
 /// reaches its status and its completion as well as the kill reply.
 #[test]
 fn live_kill_that_sent_nothing_records_fate_unknown() {
-    let (registry, _dir, task_id, killed) = kill_without_group_proof(|registry, task_id| {
-        registry.kill(task_id, SESSION).unwrap()
-    });
+    let (registry, _dir, task_id, killed) =
+        kill_without_group_proof(|registry, task_id| registry.kill(task_id, SESSION).unwrap());
     let note = super::verified_kill::NOTHING_SENT_NOTE;
     assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
     assert_eq!(killed.kill_state_warning.as_deref(), Some(note));

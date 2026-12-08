@@ -39,6 +39,37 @@ pub(super) fn kill_outcome_reason(reason: Option<&str>, detail: String) -> Optio
     })
 }
 
+fn unconfirmed_local_kill_reason(
+    metadata: &mut PersistedTask,
+    reason: Option<&str>,
+    detail: String,
+) -> Option<String> {
+    if person_stop_label(reason).is_none() {
+        return Some(detail);
+    }
+    // Keep the stop attribution separate from why termination was not confirmed.
+    match metadata.execution_note.as_mut() {
+        Some(note) => {
+            if !note.is_empty() {
+                note.push('\n');
+            }
+            note.push_str(&detail);
+        }
+        None => metadata.execution_note = Some(detail),
+    }
+    Some(STOPPED_BY_PERSON_REASON.into())
+}
+
+pub(super) fn mark_piped_kill_unconfirmed(
+    metadata: &mut PersistedTask,
+    reason: Option<&str>,
+    detail: String,
+) {
+    let reason = unconfirmed_local_kill_reason(metadata, reason, detail);
+    // An unconfirmed stop must not schedule the same kill on each poll.
+    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, reason);
+}
+
 pub(super) fn saved_person_stop_reason(metadata: &PersistedTask) -> Option<String> {
     person_stop_label(metadata.status_reason.as_deref()).map(|_| STOPPED_BY_PERSON_REASON.into())
 }
@@ -353,8 +384,12 @@ impl BgTaskRegistry {
         if let Some(unconfirmed) = unconfirmed.clone() {
             if !state.metadata.status.is_terminal() {
                 state.pending_terminal_override = Some(BgTaskStatus::FateUnknown);
-                state.metadata.status_reason =
-                    kill_outcome_reason(state.metadata.status_reason.as_deref(), unconfirmed);
+                let reason = state.metadata.status_reason.take();
+                state.metadata.status_reason = unconfirmed_local_kill_reason(
+                    &mut state.metadata,
+                    reason.as_deref(),
+                    unconfirmed,
+                );
             }
         }
 
@@ -378,7 +413,11 @@ impl BgTaskRegistry {
             let (target_status, reason) = match unconfirmed {
                 Some(unconfirmed) => (
                     BgTaskStatus::FateUnknown,
-                    kill_outcome_reason(reason.as_deref(), unconfirmed),
+                    unconfirmed_local_kill_reason(
+                        &mut state.metadata,
+                        reason.as_deref(),
+                        unconfirmed,
+                    ),
                 ),
                 None => (target_status, reason),
             };

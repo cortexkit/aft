@@ -11060,7 +11060,7 @@ impl BgTaskRegistry {
                             .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
-                    if let Some(note) = rendered_execution_note(&state.metadata) {
+                    if let Some(note) = completion_preview::completion_note(&state.metadata) {
                         output_preview = format!("{note}\n{output_preview}");
                     }
                 }
@@ -13284,11 +13284,10 @@ impl BgTaskRegistry {
                     )
                     .filter(|_| scope_result.is_err() || natural_exit_before_signal.is_none());
                     if let Some(unconfirmed) = unconfirmed {
-                        // An unconfirmed stop must not schedule the same kill on each poll.
-                        state.metadata.mark_terminal(
-                            BgTaskStatus::FateUnknown,
-                            None,
-                            kill_outcome_reason(reason.as_deref(), unconfirmed),
+                        kill_state::mark_piped_kill_unconfirmed(
+                            &mut state.metadata,
+                            reason.as_deref(),
+                            unconfirmed,
                         );
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)

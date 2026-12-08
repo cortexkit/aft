@@ -85,6 +85,19 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
     }
 }
 
+pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
+    let note = rendered_execution_note(metadata);
+    if metadata.status == BgTaskStatus::FateUnknown {
+        if let Some(label) = person_stop_label(metadata.status_reason.as_deref()) {
+            return Some(match note {
+                Some(note) => format!("[{label}]\n{note}"),
+                None => format!("[{label}]"),
+            });
+        }
+    }
+    note
+}
+
 /// Print what a remote run's report says about the workspace after the
 /// command's output, where a reader looks once the output ends.
 pub(super) fn append_remote_report(output: &mut String, metadata: &PersistedTask) {

@@ -5923,6 +5923,11 @@ mod bash_companion_format_tests {
         );
         assert_eq!(format_bash_kill(&data),
             "Task bash-3f2a9c1d0e4b7a65: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.");
+        data["output_preview"] = json!("AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.");
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]\nAFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent."
+        );
     }
 
     #[test]
