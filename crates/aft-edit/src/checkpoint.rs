@@ -429,9 +429,13 @@ struct CheckpointLockGuard {
 
 impl CheckpointStore {
     pub fn new() -> Self {
+        Self::for_storage(crate::storage_path::storage_dir(None))
+    }
+
+    #[doc(hidden)]
+    pub fn for_storage(storage_dir: PathBuf) -> Self {
         let project_root = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
         let project_key = crate::path_identity::project_scope_key(&project_root);
-        let storage_dir = crate::storage_path::storage_dir(None);
         let lock_path = storage_dir
             .join("checkpoints")
             .join(project_key)
@@ -1492,6 +1496,10 @@ impl CheckpointStore {
     }
 
     fn hydrate_session_locked(&mut self, session: &str) -> Result<(), AftError> {
+        self.hydrate_session(session, true)
+    }
+
+    fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<(), AftError> {
         let Some(session_dir) = self.durable_session_dir(session) else {
             return Ok(());
         };
@@ -1500,7 +1508,9 @@ impl CheckpointStore {
             return Ok(());
         }
 
-        recover_replaced_checkpoints(&session_dir);
+        if repair {
+            recover_replaced_checkpoints(&session_dir);
+        }
         let entries = fs::read_dir(&session_dir).map_err(|error| AftError::IoError {
             path: session_dir.display().to_string(),
             message: format!("failed to read durable checkpoint session: {error}"),
@@ -1554,7 +1564,9 @@ impl CheckpointStore {
             self.checkpoints.remove(session);
         } else {
             self.checkpoints.insert(session.to_string(), hydrated);
-            self.evict_excess_checkpoints_locked(session)?;
+            if repair {
+                self.evict_excess_checkpoints_locked(session)?;
+            }
         }
         // Keep cache ownership bounded to names still present in this session.
         let names = self.checkpoints.get(session);
