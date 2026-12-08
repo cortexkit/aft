@@ -474,12 +474,12 @@ impl Changes {
         let paths = |set: &BTreeSet<PathBuf>| {
             set.iter()
                 .map(|path| {
-                    let path = path.strip_prefix(project).unwrap_or(path);
-                    let path = if path.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        path
-                    };
+                    let path = aft_base::path_identity::normalize_path(path);
+                    let path = path
+                        .strip_prefix(project)
+                        .ok()
+                        .filter(|relative| !relative.as_os_str().is_empty())
+                        .unwrap_or(&path);
                     path.to_string_lossy().escape_debug().to_string()
                 })
                 .collect::<Vec<_>>()

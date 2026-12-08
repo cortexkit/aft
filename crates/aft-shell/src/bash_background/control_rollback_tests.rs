@@ -245,7 +245,7 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     fs::write(f.project.join(".mcp.json"), "no validated baseline").unwrap();
     assert_eq!(
         capture.finish(true).unwrap(),
-        format!("{UNRESTORED_LINE} ..")
+        format!("{UNRESTORED_LINE} {}.", f.project.display())
     );
     assert_eq!(
         fs::read_to_string(f.project.join(".mcp.json")).unwrap(),
