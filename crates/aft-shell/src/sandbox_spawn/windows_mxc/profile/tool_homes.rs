@@ -104,10 +104,11 @@ const LOCAL_FALLBACK: &[(&str, &str)] = &[
     ("GOPATH", "go"),
 ];
 
-pub(crate) fn resolve(home: &Path, getenv: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+pub(super) fn approved(home: &Path, getenv: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     TOOLS
         .iter()
         .map(|tool| resolve_one(tool, home, &getenv))
+        .filter(|path| path.is_dir() && !home.starts_with(path))
         .collect()
 }
 
@@ -180,6 +181,31 @@ fn resolve_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mxc_tool_homes_create_missing_default_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("account");
+        let local = home.join("local-data");
+        std::fs::create_dir_all(&local).unwrap();
+        let expected = [
+            local.join("npm-cache"),
+            local.join("pnpm/store"),
+            local.join("pip/Cache"),
+            home.join(".cargo/registry"),
+            home.join(".cargo/git"),
+        ];
+        assert!(expected.iter().all(|path| !path.exists()));
+
+        let caches = approved(&home, |key| (key == "LOCALAPPDATA").then(|| local.clone().into()));
+        for path in expected {
+            assert!(path.is_dir(), "cache was not created: {}", path.display());
+            assert!(caches.contains(&path));
+        }
+        for parent in [local.clone(), local.join("pnpm"), home.join(".cargo")] {
+            assert!(!caches.contains(&parent));
+        }
+    }
 
     #[test]
     fn mxc_tool_homes_resolve_the_expected_cache_roots() {

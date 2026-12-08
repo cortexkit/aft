@@ -33,11 +33,7 @@ pub(super) fn build(
     let initial_temp = std::env::temp_dir()
         .canonicalize()
         .map_err(|error| error.to_string())?;
-    let tools = tool_homes::resolve(&home, |key| std::env::var_os(key));
-    let caches = tools
-        .into_iter()
-        .filter(|path| path.is_dir() && !home.starts_with(path))
-        .collect();
+    let caches = tool_homes::approved(&home, |key| std::env::var_os(key));
     let mut profile = access
         .compile_shell(initial_temp.clone(), caches, Vec::new())
         .map_err(|error| error.to_string())?;
