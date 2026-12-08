@@ -173,9 +173,21 @@ pub(super) fn spawn_detached_child(
                     &mut warned_about_waiter,
                 )
                 .map_err(PipedAttemptError::Setup)?;
+                let stdin = if matches!(shell, crate::windows_shell::WindowsShell::Posix(_)) {
+                    // A native Windows reader started by Git Bash can block on
+                    // inherited NUL even when Bash itself sees EOF. Close the
+                    // pipe writer before launch so no descendant can inherit it.
+                    let (reader, writer) = std::io::pipe().map_err(|e| {
+                        PipedAttemptError::Setup(format!("failed to create EOF stdin pipe: {e}"))
+                    })?;
+                    drop(writer);
+                    Stdio::from(reader)
+                } else {
+                    Stdio::null()
+                };
                 cmd.current_dir(workdir)
                     .creation_flags(flags)
-                    .stdin(Stdio::null())
+                    .stdin(stdin)
                     .stdout(Stdio::from(stdout))
                     .stderr(Stdio::from(stderr));
                 crate::agent_child_env::apply_to_command(&mut cmd, env);
