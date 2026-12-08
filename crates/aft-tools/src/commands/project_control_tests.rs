@@ -209,6 +209,115 @@ fn project_control_file_tools_refuse_mutating_an_intermediate_link() {
 
 #[test]
 #[cfg(unix)]
+fn project_control_file_tools_refuse_targets_linked_from_outside_directories() {
+    use std::os::unix::fs::symlink;
+
+    let (_dir, root, ctx) = fixture();
+    let _scope = crate::access_policy::scope_guard(Some(register(&ctx, true)));
+    let external = root.with_file_name("external");
+    fs::create_dir(&external).unwrap();
+    symlink(&external, root.join(".vscode")).unwrap();
+    symlink("../project/ordinary.json", external.join("tasks.json")).unwrap();
+    fs::write(root.join("ordinary.json"), "old\n").unwrap();
+
+    type Handler = fn(&RawRequest, &AppContext) -> Response;
+    let operations: [(&str, Handler, Value); 4] = [
+        (
+            "write",
+            super::write::handle_write,
+            json!({"file": "ordinary.json", "content": "new\n"}),
+        ),
+        (
+            "edit",
+            super::edit_match::handle_edit_match,
+            json!({"file": "ordinary.json", "match": "old", "replacement": "new", "validate": "off"}),
+        ),
+        (
+            "apply_patch",
+            super::apply_patch::handle_apply_patch,
+            json!({"patch_text": "*** Begin Patch\n*** Update File: ordinary.json\n@@\n-old\n+new\n*** End Patch", "validate": "off"}),
+        ),
+        (
+            "aft_move",
+            super::move_file::handle_move_file,
+            json!({"file": "ordinary.json", "destination": "moved.json"}),
+        ),
+    ];
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        ctx.update_config(|config| config.sandbox.profile.worker = mode);
+        let req = |command: &str, params| RawRequest {
+            id: format!("{mode}-{command}"),
+            command: command.into(),
+            params,
+            lsp_hints: None,
+            session_id: None,
+        };
+        for (command, handler, params) in &operations {
+            refused(
+                &handler(&req(command, params.clone()), &ctx),
+                "ordinary.json",
+            );
+            assert_eq!(
+                fs::read_to_string(external.join("tasks.json")).unwrap(),
+                "old\n"
+            );
+            assert!(!root.join("moved.json").exists());
+        }
+        let reply = super::write::handle_write(
+            &req("write", json!({"file": "unlinked.txt", "content": "new\n"})),
+            &ctx,
+        );
+        assert!(reply.success, "{mode}: {reply:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("unlinked.txt")).unwrap(),
+            "new\n"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn project_control_file_tools_refuse_when_an_outside_directory_is_unreadable() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let (_dir, root, ctx) = fixture();
+    let _scope = crate::access_policy::scope_guard(Some(register(&ctx, true)));
+    ctx.update_config(|config| config.sandbox.profile.worker = SandboxMode::Strict);
+    let external = root.with_file_name("external");
+    fs::create_dir(&external).unwrap();
+    symlink(&external, root.join(".vscode")).unwrap();
+    symlink("../project/ordinary.json", external.join("tasks.json")).unwrap();
+    fs::write(root.join("ordinary.json"), "old\n").unwrap();
+
+    let permissions = fs::metadata(&external).unwrap().permissions();
+    fs::set_permissions(&external, fs::Permissions::from_mode(0)).unwrap();
+    let probe = fs::read_dir(&external);
+    let request = RawRequest {
+        id: "write-unreadable".into(),
+        command: "write".into(),
+        params: json!({"file": "ordinary.json", "content": "new\n"}),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let reply = super::write::handle_write(&request, &ctx);
+    fs::set_permissions(&external, permissions).unwrap();
+
+    assert_eq!(
+        probe
+            .err()
+            .expect("run without DAC override privileges")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied,
+    );
+    assert_eq!(reply.data["code"], "path_access_denied", "{reply:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("ordinary.json")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn project_control_file_tools_refuse_exactly_granted_link_targets() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
