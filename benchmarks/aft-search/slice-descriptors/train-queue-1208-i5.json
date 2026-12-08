@@ -1,0 +1,14 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "slices": [
+    "pin/vault-api-keys",
+    "pin/mac-mini-window"
+  ],
+  "note": "Train of #1728, #1735, #1732; strictest member class, from #1728."
+}
