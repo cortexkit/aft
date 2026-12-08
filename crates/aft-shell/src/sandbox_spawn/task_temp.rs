@@ -355,6 +355,43 @@ fn sweep_stale(
 }
 
 #[cfg(test)]
+#[test]
+#[ignore = "measurement; print allocation and launch-time sweep costs on a private scratch root"]
+fn shell_cpu_task_temp_measurement() {
+    use std::time::Instant;
+
+    for count in [0, 16, 128, 512] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("scratch");
+        let parent = Parent::open(&root).unwrap();
+        let io = fixture.path().join("io");
+        fs::create_dir(&io).unwrap();
+        for _ in 0..count {
+            parent.allocate(&io).unwrap();
+        }
+        let mut cursor = None;
+        let mut sweep_wall = Duration::ZERO;
+        let mut allocate_wall = Duration::ZERO;
+        let mut entries = 0;
+        const CALLS: u32 = 200;
+        for _ in 0..CALLS {
+            let start = Instant::now();
+            let parent = Parent::open(&root).unwrap();
+            entries += sweep_stale(&parent, &mut cursor, SystemTime::now()).unwrap();
+            sweep_wall += start.elapsed();
+            let start = Instant::now();
+            let temp = parent.allocate(&io).unwrap();
+            allocate_wall += start.elapsed();
+            parent
+                .remove(temp.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+        }
+        let micros = |duration: Duration| duration.as_secs_f64() * 1e6 / f64::from(CALLS);
+        eprintln!("SHELL_CPU task_temp active={count} entries/call={:.2} open_and_sweep_us/call={:.2} allocate_us/call={:.2}", entries as f64 / f64::from(CALLS), micros(sweep_wall), micros(allocate_wall));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     fn provider_layout_with_owner(
         parent: &Parent,

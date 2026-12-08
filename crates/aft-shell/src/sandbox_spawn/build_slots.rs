@@ -161,6 +161,62 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "measurement; run alone with an isolated HOME and XDG dirs"]
+    fn shell_cpu_worker_jail_grants_measurement() {
+        use super::super::worker_jail_grants;
+        use std::{fs, hint::black_box, time::Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            std::env::remove_var(key);
+        }
+        let slots = home.join(".local/share/cortexkit/alfonso/worktrees/.build-slots");
+        let project = slots.with_file_name("container").join("checkout");
+        let cargo = home.join(".cargo");
+        for path in [&slots, &project, &cargo] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let wrapper = slots.join("prefrontal-build-slot");
+        fs::write(&wrapper, "operator launcher").unwrap();
+        fs::write(slots.join("rustc-lowprio-direct"), "compiler launcher").unwrap();
+        fs::write(
+            cargo.join("config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", wrapper.display()),
+        )
+        .unwrap();
+        let roots = vec![project];
+        let policy = crate::access_policy::AccessPolicy::from_config(
+            &crate::config::Config::default(),
+            &home.join("store"),
+            roots.clone(),
+            &home,
+        );
+        const CALLS: u32 = 200;
+        for n in [2, 32, 128] {
+            fs::write(slots.join("limit"), n.to_string()).unwrap();
+            let grants = worker_jail_grants(&home, &roots, &[], &policy);
+            assert_eq!(
+                grants.files.len(),
+                n + 2 + super::super::CARGO_HOME_FILES.len()
+            );
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                black_box(worker_jail_grants(&home, &roots, &[], &policy));
+            }
+            eprintln!(
+                "SHELL_CPU jail_slots={n} wall_us/call={:.2}",
+                start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
+            );
+        }
+    }
+
+    #[test]
     fn worker_build_slot_grants_read_the_launcher_directory_and_reject_model_writable_launchers() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
