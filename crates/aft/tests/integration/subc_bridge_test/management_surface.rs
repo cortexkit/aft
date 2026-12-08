@@ -311,5 +311,74 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         0
     );
 
+    assert_copy_session_admission_and_broca_namespace(&mut stream, &root1, &executor).await;
     send_connection_goodbye(&mut stream).await;
+}
+
+async fn assert_copy_session_admission_and_broca_namespace(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    executor: &Executor,
+) {
+    send_management_request(stream, 2, 346, json!({"op":"agent_data.copy_session"})).await;
+    expect_error_frame(stream, 2, 346, "invalid_params").await;
+    send_management_route_bind(stream, 14, 347, root, Some(Principal::Direct)).await;
+    expect_route_bind_ack(stream, 347).await;
+    send_management_request(
+        stream,
+        14,
+        348,
+        json!({
+            "op":"agent_data.copy_session",
+            "principal":{"kind":"reserved","module_id":"prefrontal"}
+        }),
+    )
+    .await;
+    expect_error_frame(stream, 14, 348, "not_allowed").await;
+
+    send_route_bind_with_harness_session_principal_and_doc(
+        stream,
+        15,
+        349,
+        root,
+        "broca",
+        "broca-copy-proof",
+        Some(Principal::Reserved {
+            module_id: "broca".into(),
+        }),
+        json!({"indexes":{"trigram":false,"semantic":false,"callgraph":false}}),
+    )
+    .await;
+    expect_route_bind_ack(stream, 349).await;
+    let file = root.join("broca-copy-proof.txt");
+    std::fs::write(&file, "recorded content").unwrap();
+    send_tool_call(
+        stream,
+        15,
+        350,
+        "safety",
+        json!({
+            "op":"checkpoint","name":"broca-proof","files":[file]
+        }),
+    )
+    .await;
+    loop {
+        let frame = read_frame_timeout(stream, "create broca checkpoint").await;
+        if frame.header.ty == FrameType::Push {
+            continue;
+        }
+        assert_eq!(frame.header.ty, FrameType::Response);
+        assert_eq!((frame.header.channel, frame.header.corr), (15, 350));
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["isError"], false, "{body}");
+        break;
+    }
+    let root_id = ProjectRootId::from_path(root).unwrap();
+    let actor = executor.actor_context(&root_id).expect("broca actor");
+    let checkpoint = actor
+        .storage_dir()
+        .join("runner/checkpoints")
+        .join(aft::backup::hash_session("broca-copy-proof"))
+        .join("broca-proof/meta.json");
+    assert!(checkpoint.is_file(), "{}", checkpoint.display());
 }

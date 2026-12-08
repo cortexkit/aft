@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Update the subc and tool-provider dependencies together to use one protocol version. Search ranking and routing are unchanged."
+}

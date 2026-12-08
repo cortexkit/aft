@@ -534,6 +534,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         description: None,
                     },
                     ManagementOperation {
+                        name: crate::agent_data::copy_session::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Mutate,
+                        description: None,
+                    },
+                    ManagementOperation {
                         name: super::diagnostics_findings::OPERATION.to_string(),
                         kind: ManagementOperationKind::Query,
                         description: Some(
@@ -1125,6 +1130,10 @@ mod tests {
                     &ManagementOperationKind::Query,
                 ),
                 (
+                    crate::agent_data::copy_session::OPERATION,
+                    &ManagementOperationKind::Mutate,
+                ),
+                (
                     super::super::diagnostics_findings::OPERATION,
                     &ManagementOperationKind::Query,
                 ),
@@ -1426,6 +1435,10 @@ mod tests {
                 "name": "diagnostics.findings", "kind": "query",
                 "description": "Read AFT's recorded health findings without scheduling work.",
             }),
+        );
+        operations.insert(
+            2,
+            json!({"name": "agent_data.copy_session", "kind": "mutate"}),
         );
         operations.insert(
             0,
