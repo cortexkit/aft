@@ -25218,6 +25218,12 @@ mod tests {
 
     #[cfg(windows)]
     fn wait_for_file(path: &Path) -> String {
+        wait_for_nonempty_file(path, Duration::from_secs(30))
+            .unwrap_or_else(|| panic!("timed out waiting for non-empty {}", path.display()))
+    }
+
+    #[cfg(windows)]
+    fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> Option<String> {
         // Task io/ artifacts are now pre-created empty (O_EXCL) at spawn under
         // the control/io split, then filled by the child (stdout/stderr) or the
         // daemon after observing exit (the exit marker). Existence is therefore
@@ -25228,16 +25234,75 @@ mod tests {
         loop {
             if let Ok(content) = fs::read_to_string(path) {
                 if !content.trim().is_empty() {
-                    return content;
+                    return Some(content);
                 }
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "timed out waiting for non-empty {}",
-                path.display()
-            );
+            if started.elapsed() >= timeout {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[cfg(windows)]
+    fn windows_environment_probe_diagnostics(paths: &TaskPaths, launched_at_ms: u64) -> String {
+        use std::io::Read;
+
+        const TAIL_BYTES: usize = 4096;
+        const WITNESS_STARTED: &str = "AFT_POWERSHELL_WITNESS_STARTED_MS=";
+        let output_tail = |tail: std::io::Result<Vec<u8>>| match tail {
+            Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
+            Err(error) => format!("<unreadable: {error}>"),
+        };
+        let stderr = read_file_tail_capped(paths, TaskArtifact::Stderr, TAIL_BYTES);
+        let witness_start_ms = stderr.as_ref().ok().and_then(|bytes| {
+            String::from_utf8_lossy(bytes).lines().find_map(|line| {
+                let started: u64 = line.strip_prefix(WITNESS_STARTED)?.parse().ok()?;
+                started.checked_sub(launched_at_ms)
+            })
+        });
+        let record = match read_task(&paths.json) {
+            Ok(record) => format!(
+                "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
+                 exit_marker_unavailable={:?}, status_reason={:?}, finished_at={:?}",
+                record.status,
+                record.child_pid,
+                record
+                    .child_pid
+                    .map(|pid| is_recorded_process_alive(pid, record.started_at)),
+                record.windows_job,
+                record.exit_code,
+                record.exit_marker_unavailable,
+                record.status_reason,
+                record.finished_at,
+            ),
+            Err(error) => format!("<unreadable: {error}>; root_alive=unknown"),
+        };
+        // The POSIX wrapper writes exit.tmp before renaming it to exit. If it
+        // got that far, the temp file can distinguish a rename failure from a
+        // command that never returned to the wrapper.
+        let pending = fs::File::open(paths.exit.with_extension("tmp"))
+            .and_then(|mut file| {
+                let mut bytes = [0; 64];
+                let len = file.read(&mut bytes)?;
+                Ok(format!("{:?}", String::from_utf8_lossy(&bytes[..len])))
+            })
+            .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+        let shell =
+            crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash);
+        format!(
+            "Bash tool shell: {shell:?}\n\
+             persisted task record ({}): {record}\n\
+             pending exit marker (exit.tmp): {pending}\n\
+             time from spawn request to first Windows PowerShell witness statement (ms): {witness_start_ms:?}\n\
+             {} (PowerShell witness, last {TAIL_BYTES} bytes): {}\n\
+             {} (last {TAIL_BYTES} bytes): {}",
+            paths.json.display(),
+            paths.stdout.display(),
+            output_tail(read_file_tail_capped(paths, TaskArtifact::Stdout, TAIL_BYTES)),
+            paths.stderr.display(),
+            output_tail(stderr),
+        )
     }
 
     #[cfg(windows)]
@@ -25322,6 +25387,8 @@ mod tests {
                 let probe = concat!(
                     "powershell.exe -NoProfile -NonInteractive -Command \"",
                     "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
+                    "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
+                    "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
                     "[Console]::WriteLine((ConvertTo-Json -Compress ",
                     "-InputObject ([Environment]::GetEnvironmentVariables())))\"",
                 );
@@ -25330,13 +25397,21 @@ mod tests {
                     "MSYS2_ARG_CONV_EXCL".into(),
                     "[Console]::OutputEncoding".into(),
                 );
+                let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::RelaxedUnenforced,
                     probe,
                     environment,
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
-                assert_eq!(wait_for_file(&task.paths.exit).trim(), "0");
+                let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
+                assert_eq!(
+                    marker.as_deref().map(str::trim),
+                    Some("0"),
+                    "expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+                    task.paths.exit.display(),
+                    windows_environment_probe_diagnostics(&task.paths, launched_at_ms),
+                );
                 let stdout = registry
                     .read_artifact(&task_id, "session", TaskArtifact::Stdout)
                     .unwrap();
