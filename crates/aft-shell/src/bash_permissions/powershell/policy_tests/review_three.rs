@@ -15,8 +15,8 @@ fn assert_readable(sources: &[&str]) {
 
 #[test]
 fn pipeline_input_cannot_bind_unmodeled_new_item_parameters() {
-    // Review 3, R1: an upstream object chose -ItemType (and a hard link's
-    // target) while the reader saw a plain New-Item.
+    // An upstream object chose -ItemType (and a hard link's target) while
+    // the reader saw a plain New-Item.
     assert_unreadable(&[
         r#"ConvertFrom-Json '{"ItemType":"SymbolicLink"}' | New-Item -Path lnk -Value ../outside; Set-Content lnk/b2v.txt pwned"#,
         r#"ConvertFrom-Json '{"ItemType":"HardLink"}' | New-Item -Path h -Value ../outside/victim.txt; Set-Content h pwned-b4v"#,
@@ -41,8 +41,7 @@ fn pipeline_input_cannot_bind_unmodeled_new_item_parameters() {
 
 #[test]
 fn unlisted_cmdlets_are_unreadable() {
-    // Review 3, R2 and R7: cmdlets that run a named command or write files
-    // outside the path model.
+    // Cmdlets that run a named command or write files outside the path model.
     assert_unreadable(&[
         "Trace-Command -Name CommandDiscovery -Command denied-tool -ArgumentList via-trace",
         "Trace-Command -Name ParameterBinding -Command Get-Date -FilePath ../outside/trace.txt",
@@ -75,7 +74,7 @@ fn unlisted_cmdlets_are_unreadable() {
 
 #[test]
 fn wildcard_heads_are_unreadable() {
-    // Review 3, R3: PowerShell expands wildcards in a path-qualified name.
+    // PowerShell expands wildcards in a path-qualified name.
     assert_unreadable(&[
         "./stubs2/denied-too? via-glob",
         "/usr/bin/ech? WILDCARD-HEAD",
@@ -89,7 +88,7 @@ fn wildcard_heads_are_unreadable() {
 
 #[test]
 fn module_qualified_heads_are_unreadable() {
-    // Review 3, R4: the module part may be a path whose module code runs.
+    // The module part may be a path whose module code runs.
     assert_unreadable(&[
         r"./mods/evil\Get-ChildItem",
         r"./mods/evil\Get-Evil",
@@ -115,7 +114,7 @@ fn module_qualified_heads_are_unreadable() {
 
 #[test]
 fn batch_file_targets_and_cmd_metacharacters_are_unreadable() {
-    // Review 3, R5: cmd.exe re-parses a batch file's command line.
+    // cmd.exe re-parses a batch file's command line.
     assert_unreadable(&[
         "argvcmd 'a&denied-tool'",
         "tsc '|' denied-tool",
@@ -141,7 +140,7 @@ fn batch_file_targets_and_cmd_metacharacters_are_unreadable() {
 
 #[test]
 fn windows_program_launchers_are_unreadable() {
-    // Review 3, R6.
+    // Windows programs that start another program or run script code.
     assert_unreadable(&[
         "forfiles /p . /m tracked.txt /c 'cmd /c denied-tool'",
         "wmic process call create 'denied-tool'",
@@ -158,8 +157,7 @@ fn windows_program_launchers_are_unreadable() {
 
 #[test]
 fn computed_script_blocks_are_unreadable() {
-    // Review 3, R8: a script block from a project script, under another
-    // command's name.
+    // A script block from a project script, run under another command's name.
     assert_unreadable(&[
         "Get-Item tracked.txt | Where-Object -FilterScript (Get-Command ./x.ps1).ScriptBlock",
         "Get-Item tracked.txt | Where-Object (Get-Command ./x.ps1).ScriptBlock",
@@ -180,7 +178,7 @@ fn computed_script_blocks_are_unreadable() {
 
 #[test]
 fn dotted_native_options_are_unreadable() {
-    // Review 3, R9: pwsh 7.5.2 passed `-Dmaven.test=true` as two arguments.
+    // pwsh 7.5.2 passed `-Dmaven.test=true` as two arguments.
     assert_unreadable(&[
         "argv -Dmaven.test=true push",
         "fixture -a/b.c",
