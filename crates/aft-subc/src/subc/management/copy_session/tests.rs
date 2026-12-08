@@ -5,9 +5,9 @@ use aft_engine::checkpoint::CheckpointStore;
 use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 
 use super::*;
-use crate::agent_data::ProjectRegistry;
 use crate::agent_data::native::NativeStores;
-use crate::backup::{BackupStore, hash_session};
+use crate::agent_data::ProjectRegistry;
+use crate::backup::{hash_session, BackupStore};
 use crate::harness::Harness;
 
 const SAMPLE_FOLDER: &str = "/projects/chat/subfolder";
@@ -94,12 +94,10 @@ impl Fixture {
     fn edit(&self, harness: Harness, session: &str, path: &Path) {
         let mut store = self.undo(harness);
         fs::write(path, b"undo baseline").unwrap();
-        assert!(
-            store
-                .snapshot_with_op(session, path, "edit", Some("edit-one"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(store
+            .snapshot_with_op(session, path, "edit", Some("edit-one"))
+            .unwrap()
+            .is_some());
         fs::write(path, b"current").unwrap();
         store.record_post_mutation_states();
     }
@@ -270,11 +268,10 @@ fn copy_session_wire_vectors() {
     // Separate operations let the in-project edit survive the outside edit.
     fs::write(&outside, b"original").unwrap();
     let mut undo = drops.undo(Harness::Pi);
-    assert!(
-        undo.snapshot_with_op("old-chat", &outside, "edit", Some("outside-edit"))
-            .unwrap()
-            .is_some()
-    );
+    assert!(undo
+        .snapshot_with_op("old-chat", &outside, "edit", Some("outside-edit"))
+        .unwrap()
+        .is_some());
     fs::write(&outside, b"edited").unwrap();
     undo.record_post_mutation_states();
     let req = request("drop", "pi", "pi");
@@ -363,11 +360,10 @@ fn copy_session_pending_retry_finishes_interrupted_publication() {
         f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
         true
     );
-    assert!(
-        f.checkpoints(Harness::Runner)
-            .restore("new-chat", "save")
-            .is_err()
-    );
+    assert!(f
+        .checkpoints(Harness::Runner)
+        .restore("new-chat", "save")
+        .is_err());
     assert_eq!(fs::read(&file).unwrap(), b"changed after interruption");
     fs::write(&file, b"current").unwrap();
     f.checkpoints(Harness::Runner)
@@ -490,14 +486,12 @@ fn copy_session_pending_retry_preserves_newer_same_name_checkpoint() {
         f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
         "unavailable"
     );
-    assert!(
-        session_bytes(&f.storage, "runner", "new-chat")
-            .iter()
-            .any(
-                |(path, bytes)| path.starts_with(f.storage.join("runner/backups"))
-                    && bytes == b"undo baseline"
-            )
-    );
+    assert!(session_bytes(&f.storage, "runner", "new-chat")
+        .iter()
+        .any(
+            |(path, bytes)| path.starts_with(f.storage.join("runner/backups"))
+                && bytes == b"undo baseline"
+        ));
     fs::remove_file(blocker).unwrap();
 
     fs::write(&file, b"newer checkpoint").unwrap();
@@ -532,11 +526,10 @@ fn copy_session_pending_retry_preserves_newer_undo_in_same_operation_and_path() 
 
     let mut undo = f.undo(Harness::Runner);
     fs::write(&file, b"newer undo baseline").unwrap();
-    assert!(
-        undo.snapshot_with_op("new-chat", &file, "edit", Some("edit-one"))
-            .unwrap()
-            .is_some()
-    );
+    assert!(undo
+        .snapshot_with_op("new-chat", &file, "edit", Some("edit-one"))
+        .unwrap()
+        .is_some());
     // Keep the source postimage applicable; the operation id and path alone
     // would authorize replacing this newer entry with the source stack.
     fs::write(&file, b"current").unwrap();
