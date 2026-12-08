@@ -45,6 +45,8 @@ thread_local! {
     static WALK_BUDGET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(10)) };
     static WALK_ENTRY_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     static WALK_SORT_METADATA_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    #[cfg(test)]
+    static WALK_DEADLINE_AT_SORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fallback filesystem walks started on this thread, by grep's bounded
     /// walk or by aft_search's degraded lexical scan. Tests read it to prove
     /// a request answered without walking the project, which a reply's
@@ -2515,6 +2517,8 @@ fn bounded_fallback_walk_files_with_limits_target(
     let filters = filters.clone();
     let entry_delay = fallback_walk_entry_delay();
     let sort_metadata_delay = fallback_walk_sort_metadata_delay();
+    #[cfg(test)]
+    let deadline_at_sort = WALK_DEADLINE_AT_SORT.replace(false);
     let deadline = Instant::now() + budget;
     let deadline = crate::bounded_io::current().map_or(deadline, |b| {
         b.deadline
@@ -2535,7 +2539,7 @@ fn bounded_fallback_walk_files_with_limits_target(
             entries_visited: 0,
         },
         move |search_root, progress| {
-            Ok(walk_files_unbounded(
+            walk_files_unbounded(
                 &filter_root,
                 &search_root,
                 &filters,
@@ -2545,8 +2549,10 @@ fn bounded_fallback_walk_files_with_limits_target(
                 ignore_ancestors,
                 entry_delay,
                 sort_metadata_delay,
+                #[cfg(test)]
+                deadline_at_sort,
                 &progress,
-            ))
+            )
         },
     );
     if partial.incomplete {
@@ -2587,8 +2593,9 @@ fn walk_files_unbounded(
     ignore_ancestors: bool,
     entry_delay: Duration,
     sort_metadata_delay: Duration,
+    #[cfg(test)] deadline_at_sort: bool,
     progress: &crate::bounded_io::WalkProgress<FallbackWalkOutcome>,
-) -> FallbackWalkOutcome {
+) -> std::io::Result<FallbackWalkOutcome> {
     let coverage = WalkCoverage::default();
     // Built before the file test below, which would stat the starting path.
     let Some(builder) = fallback_target_walk_builder(
@@ -2599,7 +2606,7 @@ fn walk_files_unbounded(
         Some(filter_root),
         filters,
     ) else {
-        return FallbackWalkOutcome {
+        return Ok(FallbackWalkOutcome {
             error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
             files: Vec::new(),
             walk_truncated: false,
@@ -2607,7 +2614,7 @@ fn walk_files_unbounded(
             walk_entry_limit_reached: false,
             skipped_foreign_mounts: 0,
             entries_visited: 0,
-        };
+        });
     };
     let filter_root = if filter_root == search_root && search_root.is_file() {
         search_root.parent().unwrap_or(search_root)
@@ -2671,6 +2678,10 @@ fn walk_files_unbounded(
     }
 
     if !walk_time_limit_reached {
+        #[cfg(test)]
+        if deadline_at_sort {
+            return Err(crate::bounded_io::walk_deadline_error_for_test());
+        }
         if !sort_metadata_delay.is_zero() {
             for _ in &files {
                 std::thread::sleep(sort_metadata_delay);
@@ -2678,7 +2689,7 @@ fn walk_files_unbounded(
         }
         sort_walked_paths_by_mtime_desc(&mut files, filter_root);
     }
-    FallbackWalkOutcome {
+    Ok(FallbackWalkOutcome {
         error: coverage.error(),
         files,
         walk_truncated,
@@ -2686,7 +2697,7 @@ fn walk_files_unbounded(
         walk_entry_limit_reached,
         skipped_foreign_mounts: coverage.skipped_foreign_mounts(),
         entries_visited,
-    }
+    })
 }
 
 fn for_each_bounded_fallback_walk_file_with_limits<F>(
@@ -3960,18 +3971,19 @@ mod tests {
         for name in ["a.rs", "b.rs"] {
             std::fs::write(dir.path().join(name), "needle\n").unwrap();
         }
-        let budget = crate::bounded_io::Budget::after(Duration::from_millis(400));
+        // The sort hook triggers the deadline after the walk publishes its paths.
+        // The wall-clock cap only bounds a hung filesystem helper.
+        let watchdog = Duration::from_secs(60);
+        let budget = crate::bounded_io::Budget::after(watchdog).with_access_budget(watchdog);
         let response = crate::bounded_io::with_budget(Some(budget), || {
-            let walked =
-                with_fallback_walk_sort_metadata_delay_for_test(Duration::from_secs(1), || {
-                    bounded_fallback_walk_files_with_limits(
-                        dir.path(),
-                        dir.path(),
-                        &PathFilters::default(),
-                        10,
-                        Duration::from_secs(5),
-                    )
-                });
+            WALK_DEADLINE_AT_SORT.set(true);
+            let walked = bounded_fallback_walk_files_with_limits(
+                dir.path(),
+                dir.path(),
+                &PathFilters::default(),
+                10,
+                watchdog,
+            );
             assert!(walked.walk_truncated);
             assert!(walked.walk_time_limit_reached);
             assert_eq!(walked.entries_visited, 3);
