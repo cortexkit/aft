@@ -404,8 +404,7 @@ mod tests {
     /// index holds zero entries. That is ready, not an index still loading. A
     /// build that is genuinely still running for the same project keeps
     /// reporting `loading`. The old `semantic/<key>/` file it persists is not
-    /// sized: from 0.64 status never reads the old index folders, which
-    /// `aft cache prune-legacy` deletes.
+    /// sized: since 0.64 status never reads the old index folders.
     #[test]
     fn status_reports_an_empty_finished_semantic_index_as_ready_without_sizing_old_folders() {
         let project = tempfile::tempdir().expect("project dir");

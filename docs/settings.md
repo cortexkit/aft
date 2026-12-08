@@ -188,11 +188,11 @@ Plain Pi only: ask before an AFT tool reaches a path outside the project. On (de
 
 ## sandbox
 
-When AFT verifies that a shell command came from an Alfonso worker, the default sandbox profile is `relaxed`. Other sessions default to `off`. Untrusted routes always use `strict`.
+Verified Alfonso worker shells default to `standard`. Other sessions default to `off`. Untrusted routes always use `strict`.
 
 ## sandbox.profile
 
-User-selected sandbox profiles by role. Projects may only select a stricter profile (off < relaxed < strict).
+User-selected sandbox profiles by role. Projects may only select a stricter profile (`off` < `credentials` < `standard` < `strict`). The old `relaxed` value is treated as `standard`.
 
 ## sandbox.write_allow
 
