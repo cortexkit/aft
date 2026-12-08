@@ -1325,6 +1325,9 @@ mod macos_native_tests {
 
 #[cfg(test)]
 mod tests {
+    // Seatbelt profiles only run on macOS, and the rendered path patterns use `/`
+    // separators; Windows paths can't be checked against them.
+    #[cfg(unix)]
     #[test]
     fn project_controls_render_case_insensitive_write_denies() {
         use aft::config::SandboxMode;
