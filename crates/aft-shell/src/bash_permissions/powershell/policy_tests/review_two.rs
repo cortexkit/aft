@@ -1,0 +1,162 @@
+use super::{asks, assert_unreadable, WindowsShell};
+
+#[test]
+fn stop_parsing_region_is_unreadable() {
+    assert_unreadable(&[
+        "git --% status --short",
+        "argvcmd --% first second",
+        "git --% status; git status",
+        "git status --% | git status",
+    ]);
+}
+
+#[test]
+fn native_launcher_options_and_dynamic_arguments_are_unreadable() {
+    assert_unreadable(&[
+        "git -c 'fixture.unknown=value' status",
+        "git -c core.fsmonitor=fixture-nonexistent status",
+        "git -c core.pager=fixture-nonexistent -p log",
+        "$a = 'status'; git $a --short",
+        "'status' | ForEach-Object { git $_ --short }",
+        "git @fixture",
+        "git @('status', '--short')",
+        "git (Write-Output status)",
+        "tar -I fixture-nonexistent -xf a.tar",
+        "rg --pre fixture-nonexistent pattern",
+        "npx fixture-nonexistent",
+        "env git status",
+        "xargs git status",
+    ]);
+}
+
+#[test]
+fn engine_objects_and_member_or_index_writes_are_unreadable() {
+    assert_unreadable(&[
+        "$ExecutionContext.InvokeCommand.PreCommandLookupAction = $null; git status",
+        "$ExecutionContext.InvokeCommand.PostCommandLookupAction = $null; git status",
+        "$ExecutionContext.InvokeCommand.CommandNotFoundAction = $null; git status",
+        "$ExecutionContext.SessionState.InvokeCommand.PreCommandLookupAction = $null; git status",
+        "$ic = $ExecutionContext.InvokeCommand; git status",
+        "Write-Output ${global:exECUTionContext}",
+        "Write-Output \"$Host\"",
+        "Write-Output @\"\n$Host\n\"@",
+        "$obj.Thing = 1; git status",
+        "$obj.'Thing' += 1; git status",
+        "$obj.$name = 1; git status",
+        "$obj.Thing++; git status",
+        "$obj[0] = 1; git status",
+        "(Get-Item './fixture.txt').IsReadOnly = $true; git status",
+    ]);
+}
+
+#[test]
+fn unmodeled_preference_and_variable_cmdlet_writes_are_unreadable() {
+    assert_unreadable(&[
+        "$PSDefaultParameterValues['New-Item:ItemType'] = 'File'; New-Item fixture.txt",
+        "$PSDefaultParameterValues.'New-Item:ItemType' = 'File'; New-Item fixture.txt",
+        "$PSDefaultParameterValues = @{'New-Item:ItemType'='File'}; New-Item fixture.txt",
+        "${global:PSDefaultParameterValues} = @{}; git status",
+        "Set-Variable PSDefaultParameterValues @{}; git status",
+        "New-Variable -Name PSDefaultParameterValues -Value @{}; git status",
+        "Clear-Variable PSDefaultParameterValues; git status",
+        "Remove-Variable PSDefaultParameterValues; git status",
+        "sv PSDefaultParameterValues @{}; git status",
+        "nv PSDefaultParameterValues @{}; git status",
+        "set PSDefaultParameterValues @{}; git status",
+        "$PSModuleAutoloadingPreference = 'None'; git status",
+    ]);
+}
+
+#[test]
+fn literal_block_invocation_does_not_discard_arguments() {
+    assert_unreadable(&[
+        "& { git @args } status --short",
+        ". { git @args } status --short",
+        "& { git $args } status --short",
+        "& { param($a, $b) git $a $b } status --short",
+        "& { Write-Output fixture } extra-argument",
+    ]);
+}
+
+#[test]
+fn native_empty_arguments_and_argument_mode_changes_are_unreadable() {
+    assert_unreadable(&[
+        "git '' status --short",
+        "argvcmd '' first second",
+        "npm.cmd \"\" --version",
+        "$PSNativeCommandArgumentPassing = 'Legacy'; git status",
+        "$PSNativeCommandArgumentPassing = 'Legacy'; git '' status --short",
+    ]);
+}
+
+#[test]
+fn unmodeled_type_conversions_and_constructors_are_unreadable() {
+    assert_unreadable(&[
+        "[IO.StreamWriter]'./fixture.txt' | Out-Null; git status",
+        "$w = [IO.StreamWriter]'./fixture.txt'; git status",
+        "'./fixture.txt' -as [IO.StreamWriter] | Out-Null; git status",
+        "Write-Output ([IO.StreamWriter]'./fixture.txt').BaseStream.Length",
+        "New-Object IO.StreamWriter './fixture.txt' | Out-Null",
+        "new-object -TypeName IO.StreamWriter './fixture.txt'",
+        "[IO.StreamWriter] $w",
+    ]);
+}
+
+#[test]
+fn home_location_function_invalidates_relative_write_targets() {
+    assert_unreadable(&[
+        "cd~; Set-Content f.txt x",
+        "cd~; Set-Content fixture-cdtilde.txt x; Get-ChildItem -Name $HOME",
+        "& 'CD~'; Write-Output fixture > f.txt",
+    ]);
+}
+
+#[test]
+fn commands_with_unmodeled_write_targets_are_unreadable() {
+    assert_unreadable(&[
+        "Start-Transcript -Path './transcript.txt'; git status; Stop-Transcript",
+        "Compress-Archive -Path ./tracked.txt -DestinationPath './a.zip'",
+        "Export-Alias -Path './alias.txt'",
+        "epal './alias.txt'",
+        "Set-ItemProperty -Path './fixture.txt' -Name IsReadOnly -Value $true",
+        "Expand-Archive x.zip -DestinationPath './fixture-dir'",
+        "Invoke-WebRequest https://example.invalid -OutFile './fixture.txt'",
+    ]);
+}
+
+#[test]
+fn explicit_executable_extensions_keep_both_name_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    for (spelled, bare) in [
+        ("npm.cmd --version", "npm --version"),
+        ("npm.ps1 --version", "npm --version"),
+        ("git.bat status --short", "git status --short"),
+        (r"& '.\NpM.CmD' --version", "npm --version"),
+    ] {
+        for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+            let actual = asks(spelled, root.path(), shell);
+            assert!(
+                matches!(actual.as_slice(), [ask] if !ask.unreadable
+                    && ask.patterns.iter().any(|pattern| pattern == spelled)
+                    && ask.patterns.iter().any(|pattern| pattern == bare)),
+                "{spelled} should also report {bare}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unmodeled_loaders_and_process_launchers_are_unreadable() {
+    assert_unreadable(&[
+        "Invoke-CimMethod -ClassName FixtureClass -MethodName FixtureMethod",
+        "Invoke-WmiMethod -Class FixtureClass -Name FixtureMethod",
+        "icim -ClassName FixtureClass -MethodName FixtureMethod",
+        "Add-PSSnapin x",
+        "asnp x",
+        "Update-TypeData -AppendPath ./t.ps1xml",
+        "Update-FormatData -AppendPath ./t.ps1xml",
+        "pwsh-preview -c {}",
+        "dotnet './fixture.dll' -c {}",
+        "conhost.exe cmd /c rem fixture",
+    ]);
+}
