@@ -42,6 +42,46 @@ fn fixture() -> (tempfile::TempDir, crate::db::TrackedConnection) {
 }
 
 #[test]
+fn scope_config_reopens_legacy_relaxed_roles_as_standard() {
+    use crate::config::SandboxMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let conn = crate::db::open(&path).unwrap();
+    let scope = key("head", 7);
+    let mut config = Config::default();
+    config.sandbox.profile.worker = SandboxMode::Strict;
+    config.sandbox.profile.head = SandboxMode::Strict;
+    config.sandbox.write_allow = vec![dir.path().join("relaxed")];
+    register_scope(&conn, &scope, None, &config).unwrap();
+
+    let read_row = |conn: &Connection| {
+        conn.query_row("SELECT config FROM access_scopes", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let current = read_row(&conn);
+    let strict_roles = r#""profile":{"worker":"strict","head":"strict"}"#;
+    assert!(current.contains(strict_roles));
+    let legacy = current.replacen(
+        strict_roles,
+        r#""profile":{"worker":"relaxed","head":"relaxed"}"#,
+        1,
+    );
+    conn.execute("UPDATE access_scopes SET config=?1", [&legacy])
+        .unwrap();
+    drop(conn);
+
+    let reopened = crate::db::open(&path).unwrap();
+    let restored = store::scope_config(&reopened, &scope).unwrap().unwrap();
+    assert_eq!(restored.sandbox.profile.worker, SandboxMode::Standard);
+    assert_eq!(restored.sandbox.profile.head, SandboxMode::Standard);
+    assert_eq!(restored.sandbox.write_allow, config.sandbox.write_allow);
+    assert_eq!(read_row(&reopened), legacy);
+}
+
+#[test]
 fn grant_rows_name_agent_and_worker_holders() {
     let (dir, conn) = fixture();
     store::insert_from_card(

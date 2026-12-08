@@ -5,8 +5,7 @@
 //! `<storage>/index/<key>/` and `<storage>/semantic/<key>/` folders (and,
 //! before that, the whole folders, which showed every project's total as the
 //! current one's). From 0.64 every index lives in the index store, reported as
-//! `data_store_bytes`; the old folders are never read and
-//! `aft cache prune-legacy` deletes them. Status keeps both fields at 0 so
+//! `data_store_bytes`; the old folders are never read. Status keeps both fields at 0 so
 //! plugins that read them keep working, and must not size the old folders
 //! even when they still hold data.
 

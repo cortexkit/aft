@@ -4551,7 +4551,7 @@ async fn run_module_loop_with_task_scopes(
         None
     };
     let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor));
+        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -8989,6 +8989,7 @@ async fn submit_provider_read(
     phase_trace.mark_executor_submitted();
     let (trace_tx, trace_rx) = oneshot::channel();
     let grant_executor = Arc::clone(executor);
+    let text_overrides = metrics.text_overrides.clone();
     let mut rx = submit_active_tool_call(
         executor,
         active,
@@ -9003,22 +9004,14 @@ async fn submit_provider_read(
         request,
         Box::new(move |ctx| {
             phase_trace.mark_job_admitted();
-            let result = if job_operation == "role.describe" {
-                Ok(tool_provider::describe())
-            } else if job_operation == "tool.views" {
-                tool_views::answer(body)
-            } else if job_operation.starts_with("grants.") && ctx.database_runtime_initializing() {
-                Err(subc_protocol::ErrorBody::new(
-                    "grants_unavailable",
-                    "scope persistence unavailable",
-                ))
-            } else if job_operation.starts_with("grants.") {
-                access_grants::operation(body, &job_operation, &identity, ctx, |scope, path| {
-                    permissions::stop_folder_tasks(&grant_executor, scope, path);
-                })
-            } else {
-                remote_policy::catalog(body, &identity, ctx)
-            };
+            let result = metadata_route::provider_read(
+                &job_operation,
+                body,
+                &identity,
+                ctx,
+                &grant_executor,
+                &text_overrides,
+            );
             if job_operation == "tool.catalog" {
                 if let Err(error) = &result {
                     // Name the refused field and AFT's own message so a refused plan
@@ -10345,6 +10338,13 @@ async fn handle_tool_call_with_capabilities(
         executor
             .actor_context(&identity.root)
             .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+    })
+    .or_else(|| {
+        use consent::sandbox_escape::preflight_response;
+        if !matches!(bare_name.as_str(), "bash" | "powershell") {
+            return None;
+        }
+        preflight_response(executor, &identity, &request_id, &arguments)
     }) {
         let text = crate::subc_format::format_response_with_context(
             &bare_name,
@@ -10364,17 +10364,7 @@ async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
     }
 
-    let requests_host = matches!(bare_name.as_str(), "bash" | "powershell")
-        && arguments
-            .get("sandbox")
-            .or_else(|| {
-                arguments
-                    .get("params")
-                    .and_then(|params| params.get("sandbox"))
-            })
-            .and_then(Value::as_str)
-            == Some("host");
-    if matches!(bind_trust, BindTrust::Untrusted) && requests_host {
+    if matches!(bind_trust, BindTrust::Untrusted) && bash::requests_host(&bare_name, &arguments) {
         let response = Response::error(
             request_id.clone(),
             "sandbox_escalation_denied",

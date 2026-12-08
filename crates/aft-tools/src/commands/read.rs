@@ -117,7 +117,7 @@ fn is_binary(content: &[u8]) -> bool {
 }
 
 fn read_magic(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = crate::task_temp_reads::open(path)?;
+    let mut file = crate::task_temp_reads::open_observed(path)?;
     let mut magic = [0u8; MEDIA_MAGIC_BYTES];
     let len = file.read(&mut magic)?;
     Ok(magic[..len].to_vec())
@@ -2573,7 +2573,7 @@ fn handle_streaming_range_read(
     explicit_end_line: Option<u64>,
     limit: u32,
 ) -> Response {
-    let mut file = match crate::task_temp_reads::open(path) {
+    let mut file = match crate::task_temp_reads::open_observed(path) {
         Ok(file) => file,
         Err(e) => {
             return Response::error(

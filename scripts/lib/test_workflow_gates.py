@@ -1621,7 +1621,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
 
     def test_watcher_has_extra_time_only_on_arm64(self) -> None:
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+                         "${{ inputs.windows_arm64_only && 30 || 25 }}")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
@@ -1983,10 +1983,16 @@ case "$*" in
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
+if [[ $* == *' -p aft-shell --lib '* && $* != *'--skip bwrap_composition_memory_uses_the_real_task_scope'* ]]; then
+  echo 'bubblewrap memory case must be skipped here' >&2; exit 9
+fi
 if [[ $* == *' --list' ]]; then
   if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $* == *' -p aft-tools --lib '* ]]; then count=0; fi
   for ((i=0; i<count; i++)); do printf 'task_scope_case_%s: test\n' "$i"; done
 else
+  if [[ ${SKIP_LINE_FIXTURE:-0} == 1 && $* == *' -p aft-engine --lib '* ]]; then
+    echo 'skipped active composition oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary'
+  fi
   if [[ $count == 19 ]]; then
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
@@ -2004,6 +2010,10 @@ fi
                                     capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("aft-tools: expected 1 systemd user-manager tests, found 0", result.stderr)
+            result = subprocess.run(command, cwd=REPO_ROOT, env={**env, "SKIP_LINE_FIXTURE": "1"},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("aft-engine: a selected test skipped its check", result.stderr)
 
     def test_proof_remaps_every_archive_list_and_partition_to_the_consumer(self) -> None:
         import ast
@@ -2100,6 +2110,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
         e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        acceptance_path = ".github/workflows/sandbox-acceptance.yml"
+        acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
+        caller = tests["jobs"]["sandbox-acceptance"]
+        self.assertEqual(caller["uses"], f"./{acceptance_path}")
+        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(acceptance["jobs"]["macos"]["runs-on"], "macos-26")
+        self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in jobs["unit-macos"]["needs"]}
         hosted["e2e-macos"] = e2e["jobs"]["e2e-macos"]
@@ -2109,7 +2126,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("steps.macos-hold", str(job))
-        for workflow in (tests, suite, e2e):
+        for workflow in (tests, suite, e2e, acceptance):
             for name, job in workflow["jobs"].items():
                 with self.subTest(job=name):
                     self.assertNotIn("mac-mini", str(job.get("runs-on", "")))

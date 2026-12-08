@@ -190,9 +190,11 @@ impl ScopeKey {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
+    serde_json::from_str(json).map_err(json_conversion_error)
+}
+
+fn json_conversion_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }
 
 /// Only a daemon-attested bind may register the ancestry used by grant operations.
@@ -215,7 +217,14 @@ pub fn register_scope(
 pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Option<Config>> {
     let json: Option<String> = conn.query_row("SELECT config FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended=0",
         params![key.owner,key.scope_ref,key.epoch.to_string()], |r| r.get(0)).optional()?;
-    json.map(|json| decode(&json)).transpose()
+    const MODE_PATHS: &[&[&str]] = &[
+        &["sandbox", "profile", "worker"],
+        &["sandbox", "profile", "head"],
+    ];
+    json.map(|json| {
+        crate::config::persisted_sandbox::decode(&json, MODE_PATHS).map_err(json_conversion_error)
+    })
+    .transpose()
 }
 
 /// Confirmed ends remain authoritative even when cleanup of another table fails.

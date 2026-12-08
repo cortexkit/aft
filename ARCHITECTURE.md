@@ -42,13 +42,14 @@ lifecycle. The engine keeps runtime coordination and the re-exports and adapters
 that preserve existing `aft_engine::` paths. It does not depend on `aft-tools`,
 `aft-subc`, or `agent-file-tools`.
 
-Below the engine, five area crates own the implementations:
+Below the engine, six area crates own the implementations:
 
 | Area crate | Owns | Allowed dependencies on other areas |
 |---|---|---|
 | `aft-edit` | File edits, formatting, patches, hashline, backups and checkpoints | None |
 | `aft-index` | Search, index maintenance, embeddings and file watchers | `aft-edit` |
 | `aft-inspect` | Inspection, language servers and alert state | `aft-index`, `aft-edit` |
+| `aft-lsp-install` | Managed language server installation and cache verification | None |
 | `aft-github` | GitHub reads, the `gh` shim and the worker broker client and protocol | `aft-edit` |
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-inspect`, `aft-index`, `aft-edit` |
 
@@ -260,11 +261,12 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Output compression | `crates/aft-base/src/compress/` |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
 | LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
+| LSP installation | `crates/aft-lsp-install/src/`, `crates/aft-engine/src/lsp_install/` (coordinator), `crates/aft-base/src/lsp_install_state.rs` (shared state) |
 | Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |
 | GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`, `gh_shim_worker_broker.rs`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
 | Apps: display records, page bundles | `crates/aft-subc/src/subc/` (`rich_ui/`, `tool_views.rs`), `crates/aft-engine/src/page_collect/`, `crates/aft-db/src/db/rich_ui.rs` |
 | Backups, checkpoints | `crates/aft-edit/src/` (`backup.rs`, `checkpoint.rs`, `agent_data/`), `crates/aft-db/src/db/backups.rs` |
-| Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`alert_render.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `fleet_status.rs`, `memory.rs`) |
+| Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`response_finalize.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `fleet_status.rs`, `memory.rs`) |
 | Watcher | `crates/aft-index/src/` (`watcher_backend/`, `watcher_filter.rs`, `watcher_filter/`), `crates/aft-engine/src/context/watcher_changes.rs` (context wiring) |
 | Persistence | `crates/aft-db/src/db/` |
 
