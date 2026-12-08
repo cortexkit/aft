@@ -205,6 +205,9 @@ pub mod walk_boundary;
 pub mod walk_profile;
 pub mod watcher_markers;
 pub mod windows_command;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_open_retry;
 pub mod windows_path;
 pub mod work_deadline;
 pub mod worker_jail_canary;
