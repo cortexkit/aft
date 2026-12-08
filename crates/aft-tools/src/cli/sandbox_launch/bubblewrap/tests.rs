@@ -119,8 +119,8 @@ fn bwrap_core_strict_fallback_restores_checkout_relative_kube_mandatory_deny() {
     let inner = prepare_inner(profile.clone(), &snapshot);
     assert_eq!(snapshot.mounts[&kube], Mount::EmptyFile);
     assert!(inner.profile.write_deny.is_empty());
-    let fallback = fallback_profile(profile).unwrap();
-    let error = landlock_backend::apply(&fallback).unwrap_err();
+    let (fallback, listing_dirs) = fallback_profile(profile).unwrap();
+    let error = landlock_backend::apply(&fallback, &listing_dirs).unwrap_err();
     assert!(
         error.contains("overlaps mandatory deny") && error.contains("kube/dev"),
         "{error}"
@@ -156,6 +156,48 @@ fn bwrap_core_project_controls_bind_existing_targets_and_report_absent_targets()
         );
         assert!(!editor.exists());
     }
+}
+
+#[test]
+fn bwrap_core_strict_root_listing_requires_only_default_hook_mask() {
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let mut profile = fixture(fixture_dir.path(), SandboxMode::Strict);
+    let root = profile.writable_roots[0].clone();
+    let hooks = root.join(".git/hooks");
+    profile.data_policy.read_allow.push(root.clone());
+    profile.read_deny.push(hooks.clone());
+    profile.linux_mounts = Some(LinuxMountPolicy {
+        read_masks: vec![hooks.clone()],
+        ..Default::default()
+    });
+    let eligible =
+        |profile: &SandboxProfile| hook_listing_roots(profile, profile.linux_mounts.as_ref());
+    assert_eq!(eligible(&profile), [root.clone()]);
+
+    let mut other_hook = profile.clone();
+    other_hook.read_deny = vec![root.join("custom-hooks")];
+    other_hook.linux_mounts.as_mut().unwrap().read_masks = other_hook.read_deny.clone();
+    assert!(eligible(&other_hook).is_empty());
+
+    let mut extra_read_deny = profile.clone();
+    extra_read_deny.read_deny.push(root.join("another-deny"));
+    assert!(eligible(&extra_read_deny).is_empty());
+
+    let mut private = profile.clone();
+    private.data_policy.deny.push(root.join("private/store"));
+    assert!(eligible(&private).is_empty());
+
+    let mut credential_prefix = profile.clone();
+    credential_prefix
+        .deny_prefixes
+        .push(root.join("cargo/credentials"));
+    assert!(eligible(&credential_prefix).is_empty());
+
+    let mut credentials = profile;
+    let masks = &mut credentials.linux_mounts.as_mut().unwrap().credential_masks;
+    // An operator-configured deny can even name the same path as the hook mask.
+    masks.push(hooks);
+    assert!(eligible(&credentials).is_empty());
 }
 
 fn enforcing_launcher() -> Option<PathBuf> {
@@ -605,7 +647,9 @@ fn bwrap_core_reports_unenforced_worker_session_bus() {
         let worker = prepare_inner(profile, &snapshot).mount_report();
         assert_eq!(
             worker,
-            format!("sandbox-launch: profile={mode} backend=bwrap unenforced=[session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect")
+            format!(
+                "sandbox-launch: profile={mode} backend=bwrap unenforced=[session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
+            )
         );
     }
 }

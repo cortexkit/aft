@@ -1,11 +1,11 @@
 use super::socket;
 use aft_base::config::{Config, SandboxMode};
-use aft_engine::bash_background::{persistence::create_task_layout, BgTaskRegistry, HardKill};
+use aft_engine::bash_background::{BgTaskRegistry, HardKill, persistence::create_task_layout};
 use aft_engine::context::AppContext;
 use aft_engine::parser::TreeSitterProvider;
 use aft_engine::sandbox_spawn::{
-    resolve_sandbox_spawn, with_worker_jail, AuthenticatedPrincipal, RequestedSandboxTier,
-    SandboxTaskKind, SpawnPlan,
+    AuthenticatedPrincipal, RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
+    resolve_sandbox_spawn, with_worker_jail,
 };
 use aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test;
 use std::fs;
@@ -97,7 +97,13 @@ impl Shell {
         self.run_task(mode, script, false, Some(reason));
     }
 
-    fn run_task(
+    #[cfg(target_os = "linux")]
+    pub(super) fn deny_read(&self, path: PathBuf) {
+        self.ctx
+            .update_config(|config| config.sandbox.read_deny.push(path));
+    }
+
+    pub(super) fn run_task(
         &self,
         mode: SandboxMode,
         script: &str,

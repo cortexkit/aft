@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 struct TaskImage {
     profile: SandboxProfile,
