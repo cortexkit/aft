@@ -1271,14 +1271,15 @@ jobs:
       - name: Prepare npm packages
         run: |
           chmod +x packages/npm/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/bin/aft
-          node scripts/validate-packages.mjs
+          node scripts/validate-packages.mjs --check-windows-packs
           bun install
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
 
       - name: Rehearse every npm package
         run: |
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+          # The Windows packages were dry-packed during validation above.
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
             npm pack --dry-run "./packages/npm/$platform"
           done
           for package in aft-bridge opencode-plugin pi-plugin aft-cli; do
@@ -1389,7 +1390,7 @@ jobs:
         run: node scripts/version-sync.mjs --from-tag
 
       - name: Validate packages
-        run: node scripts/validate-packages.mjs
+        run: node scripts/validate-packages.mjs --check-windows-packs
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
@@ -1592,7 +1593,7 @@ jobs:
       - name: Verify tested macOS binary for release
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64 --dsym release-assets/aft-darwin-arm64-dsym.zip
       - name: Verify tested Windows binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary release-assets/aft-win32-x64.exe
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary artifacts/win32-x64/aft.exe
       - name: Verify tested Linux binary for release
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary release-assets/aft-linux-x64
 
@@ -1601,7 +1602,9 @@ jobs:
           mkdir -p release-assets
           cp artifacts/darwin-x64/aft release-assets/aft-darwin-x64
           cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
-          cp artifacts/win32-arm64/aft.exe release-assets/aft-win32-arm64.exe
+          for arch in arm64 x64; do
+            cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
+          done
           chmod +x release-assets/aft-*
           # Split debug info (dSYM) for the darwin release binaries, so a
           # deployed binary's thread-stack samples symbolicate by name instead
@@ -1611,8 +1614,9 @@ jobs:
       # Alpha-distribution asset contract (ck setup / ck upgrade): the installer
       # spec fixes the managed binary name as ck-aft, so the archives are
       # ck-aft-<os>-<arch>.zip with ck-aft (ck-aft.exe on Windows) at the
-      # archive root, beside <name>.zip.sha256 holding the shasum -a 256 line
-      # for the ZIP bytes. The release inventory gate keys on these exact
+      # archive root. The Windows ZIPs carry the sandbox launcher
+      # (aft-mxc-launch.exe) next to ck-aft.exe. Each <name>.zip.sha256 holds
+      # the shasum -a 256 line for the whole ZIP. The gate keys on these exact
       # names. Additive: the bare aft-* binary assets above stay untouched for
       # existing consumers (npm resolver, binary downloader, fleet staging).
       - name: Package alpha distribution zips
@@ -1632,7 +1636,8 @@ jobs:
           for arch in arm64 x64; do
             mkdir -p "zip-stage-windows-$arch"
             cp "../release-assets/aft-win32-$arch.exe" "zip-stage-windows-$arch/ck-aft.exe"
-            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe)
+            cp "../artifacts/win32-$arch/aft-mxc-launch.exe" "zip-stage-windows-$arch/"
+            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe aft-mxc-launch.exe)
             rm -rf "zip-stage-windows-$arch"
             shasum -a 256 "ck-aft-windows-$arch.zip" > "ck-aft-windows-$arch.zip.sha256"
           done
