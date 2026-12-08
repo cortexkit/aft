@@ -585,7 +585,8 @@ impl Client {
     }
 
     pub fn connect(&mut self, h2: bool) {
-        assert_eq!(self.command(json!({"op":"connect","h2":h2}))["ok"], true);
+        let reply = self.command(json!({"op":"connect","h2":h2}));
+        assert_eq!(reply["ok"], true, "client connect reply: {reply}");
     }
     pub fn request(&mut self, path: &str, headers: Value, body: &str) -> Value {
         self.command(json!({"op":"request","path":path,"headers":headers,"body":body}))
