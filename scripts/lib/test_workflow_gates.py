@@ -429,7 +429,15 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
         for arch, target in (("x64", "x86_64"), ("arm64", "aarch64")):
             with self.subTest(arch=arch):
                 steps = self.jobs[f"build-win32-{arch}"]["steps"]
-                builds = [step for step in steps if re.search(r"cargo (build|rustc) --release", step.get("run", ""))]
+                # The PDB must match the shipped aft.exe, so every release build of the
+                # aft package keeps its symbols. Other binaries built in the job (the MXC
+                # launcher) ship without a PDB and are not checked here.
+                builds = [
+                    step
+                    for step in steps
+                    if re.search(r"cargo (build|rustc) --release", step.get("run", ""))
+                    and "-p agent-file-tools" in step["run"]
+                ]
                 self.assertTrue(builds)
                 self.assertTrue(all("profile.release.strip=false" in step["run"] for step in builds))
                 verify_index = next(i for i, step in enumerate(steps) if step.get("name") == "Verify and package Windows PDB")
