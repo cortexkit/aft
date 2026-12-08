@@ -202,6 +202,7 @@ mod tests {
                 instance: ServerInstanceId::next(),
                 deferred_events: vec![event],
                 clients_generation: 0,
+                folders_epoch: 0,
                 signal: Default::default(),
                 notification_versions: Default::default(),
                 pending_notifications: Default::default(),
