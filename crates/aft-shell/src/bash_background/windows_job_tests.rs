@@ -8,6 +8,8 @@ use windows_sys::Win32::System::Threading::{
 
 const SESSION: &str = "windows-job";
 const SYNCHRONIZE: u32 = 0x0010_0000;
+// A job can report zero active processes before a terminated process handle is signaled.
+const PROCESS_EXIT_WAIT_MS: u32 = 10_000;
 
 struct Process(OwnedHandle);
 
@@ -171,7 +173,7 @@ fn windows_job_scope_kill_reaches_descendant_that_outlived_taskkill_root() {
     assert_eq!(sleep.wait(0), WAIT_TIMEOUT, "taskkill reached the orphan");
     registry.kill_scope(&scope);
     assert_eq!(
-        sleep.wait(10_000),
+        sleep.wait(PROCESS_EXIT_WAIT_MS),
         WAIT_OBJECT_0,
         "scope kill left the Git Bash child alive"
     );
@@ -194,7 +196,11 @@ fn windows_job_pty_kill_waits_for_git_bash_descendant() {
     let killed = registry.kill(&id, SESSION).unwrap();
     assert_eq!(killed.info.status, BgTaskStatus::Killed);
     assert_eq!(job.active_processes().unwrap(), 0);
-    assert_eq!(sleep.wait(0), WAIT_OBJECT_0);
+    assert_eq!(
+        sleep.wait(PROCESS_EXIT_WAIT_MS),
+        WAIT_OBJECT_0,
+        "PTY job kill left the Git Bash child alive"
+    );
 }
 
 #[test]
