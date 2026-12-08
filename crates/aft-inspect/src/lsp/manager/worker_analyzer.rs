@@ -162,7 +162,8 @@ impl LspManager {
             .retain(|key, _| key.kind != ServerKind::Rust);
         self.transient_backoff
             .retain(|key, _| key.kind != ServerKind::Rust);
-        // The new analyzer can start while the old child still owns its permit.
+        // Reap off-lock; inspect can wait for capacity if the old child still
+        // owns the last slot needed by its replacement.
         Self::spawn_idle_lsp_reap(retired);
     }
 
@@ -355,25 +356,41 @@ fn begin_inspect_start(
 ) -> (ServerAttemptResult, Option<Arc<StartSignal>>) {
     let (mut prepared, signal, capacity) = {
         let mut lsp = manager.lock();
-        lsp.startup_owner = Arc::downgrade(manager);
-        let start = lsp.begin_file_server_start(
-            &candidate.definition,
-            server,
-            &candidate.source_file,
-            config,
-        );
-        let signal = lsp.starting.get(server).map(|r| Arc::clone(&r.signal));
-        match start {
-            FileServerStart::Spawn(prepared)
-                if server.kind == ServerKind::Rust && lsp.rust_cargo_disabled_for_worker() =>
-            {
-                (
-                    prepared,
-                    signal.expect("a prepared startup has a reservation"),
-                    Arc::clone(&lsp.capacity),
-                )
+        loop {
+            lsp.startup_owner = Arc::downgrade(manager);
+            let start = lsp.admit_file_server_start(
+                &candidate.definition,
+                server,
+                &candidate.source_file,
+                config,
+                true,
+            );
+            let signal = lsp.starting.get(server).map(|r| Arc::clone(&r.signal));
+            match start {
+                FileServerStart::Retiring { result, releases } => {
+                    drop(lsp);
+                    if !releases.wait_for_release(deadline) || Instant::now() >= deadline {
+                        return (result, None);
+                    }
+                    let Some(locked) = manager.try_lock_until(deadline) else {
+                        return (result, None);
+                    };
+                    if Instant::now() >= deadline {
+                        return (result, None);
+                    }
+                    lsp = locked;
+                }
+                FileServerStart::Spawn(prepared)
+                    if server.kind == ServerKind::Rust && lsp.rust_cargo_disabled_for_worker() =>
+                {
+                    break (
+                        prepared,
+                        signal.expect("a prepared startup has a reservation"),
+                        Arc::clone(&lsp.capacity),
+                    );
+                }
+                start => return (lsp.launch_file_server_start(server, start), signal),
             }
-            start => return (lsp.launch_file_server_start(server, start), signal),
         }
     };
 
@@ -618,6 +635,64 @@ mod tests {
             "the next worker must reuse the head analyzer"
         );
         assert!(!manager.lock().clients[&key].rust_cargo_disabled_for_worker);
+    }
+
+    #[test]
+    fn shared_rust_analyzer_policy_reports_capacity_gap_when_retirement_outlasts_budget() {
+        let _capacity_test = WORKER_CAPACITY_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "pub fn answer() -> u8 { 42 }\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'shared'\nversion = '0.1.0'\n[lib]\npath = 'lib.rs'\n",
+        )
+        .unwrap();
+        let config = Config {
+            lsp_max_servers: 2,
+            lsp_user_max_servers: Some(1),
+            lsp_user_worker_rust_analyzers: Some(usize::MAX),
+            ..Config::default()
+        };
+        let mut manager = LspManager::new();
+        manager.override_binary(
+            ServerKind::Rust,
+            crate::fake_lsp_test_helper::fake_server_binary(),
+        );
+        manager.set_extra_env("AFT_FAKE_LSP_EXIT_DELAY_MS", "2500");
+        manager.note_rust_analyzer_session(RustAnalyzerSession::Worker);
+        let manager = Arc::new(parking_lot::Mutex::new(manager));
+        let walk =
+            walk_applicable_area(&root, Some(std::slice::from_ref(&file)), &config, None).unwrap();
+        let snapshot = manager.lock().classify_applicable_servers(walk, &config);
+        let key = &snapshot.server_keys[0];
+        let start = |deadline| {
+            start_applicable_server_unlocked(&manager, &snapshot, key, &config, deadline)
+        };
+        let worker = start(Instant::now() + Duration::from_secs(5));
+        assert_eq!(worker.successful.as_slice(), std::slice::from_ref(key));
+
+        assert!(manager.lock().rust_worker_policy.claim_head());
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let head = start(deadline);
+        assert!(
+            Instant::now() >= deadline,
+            "returned before waiting for capacity"
+        );
+        assert!(head.successful.is_empty());
+        let [failure] = head.failures.as_slice() else {
+            panic!(
+                "expected one Rust analyzer capacity gap: {:?}",
+                head.failures
+            );
+        };
+        assert_eq!(&failure.server_key, key);
+        assert!(failure
+            .result
+            .failure_reason()
+            .contains("language server limit reached (lsp.max_servers=1)"));
+        assert_eq!(manager.lock().server_count(), 0);
     }
 
     #[test]

@@ -2040,79 +2040,6 @@ impl LspManager {
         self.wake_post_edit_waiters();
     }
 
-    /// Reuse a running server, replay a failure, or reserve a startup under
-    /// the manager lock before the caller starts the process off-lock.
-    fn begin_file_server_start(
-        &mut self,
-        def: &ServerDef,
-        key: &ServerKey,
-        file_path: &Path,
-        config: &Config,
-    ) -> FileServerStart {
-        self.finish_rust_analyzer_promotion();
-        self.publish_completed_starts();
-        if self.is_quiesced() {
-            return FileServerStart::Failed(ServerAttemptResult::ProjectClosed);
-        }
-        if self.starting.contains_key(key) {
-            return FileServerStart::Wait;
-        }
-        if self.clients.contains_key(key) {
-            return FileServerStart::Running;
-        }
-        let installer = self.installer.snapshot();
-        self.refresh_installer_state(&installer);
-        if let Some(cached) = self.failure_to_replay_at(key, &installer) {
-            return FileServerStart::Failed(cached);
-        }
-        let slot = match self.make_server_capacity(
-            key,
-            config.lsp_max_servers,
-            config
-                .lsp_user_max_servers
-                .unwrap_or(config.lsp_max_servers),
-        ) {
-            Ok(slot) => slot,
-            Err(failure) => {
-                return FileServerStart::Failed(self.record_file_start_failure(def, key, failure))
-            }
-        };
-        self.capacity_slots.insert(key.clone(), slot);
-        self.reap_unreferenced_children_for(key);
-        self.log_transient_retry(key);
-        match self.prepare_spawn_with_folders(def, &key.root, file_path, config, &installer.folders)
-        {
-            Ok(mut prepared) => {
-                prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
-                self.starting.insert(
-                    key.clone(),
-                    StartReservation {
-                        definition: Some(def.clone()),
-                        source_file: Some(file_path.to_path_buf()),
-                        instance: prepared.instance,
-                        deferred_events: Vec::new(),
-                        clients_generation: self.clients_generation,
-                        folders_epoch: installer.folders_epoch,
-                        signal: Arc::new(StartSignal::new(def.teardown)),
-                        notification_versions: HashMap::new(),
-                        pending_notifications: HashSet::new(),
-                        removed_during_replay: HashSet::new(),
-                        replay_pid: None,
-                    },
-                );
-                FileServerStart::Spawn(Box::new(prepared))
-            }
-            Err(error) => {
-                self.capacity_slots.remove(key);
-                FileServerStart::Failed(self.record_file_start_failure(
-                    def,
-                    key,
-                    prepare_failure(error),
-                ))
-            }
-        }
-    }
-
     /// Reserve under mutable manager access, but create the process only on a
     /// startup worker. This method cannot release a caller's MutexGuard over
     /// LspManager, so it must not run the spawn or handshake inline.
@@ -2136,7 +2063,7 @@ impl LspManager {
             FileServerStart::Running => ServerAttemptResult::Ok {
                 server_key: key.clone(),
             },
-            FileServerStart::Failed(result) => result,
+            FileServerStart::Failed(result) | FileServerStart::Retiring { result, .. } => result,
             FileServerStart::Wait => ServerAttemptResult::InProgress {
                 server_key: key.clone(),
             },
@@ -8141,6 +8068,10 @@ enum FileServerStart {
     Running,
     /// The server cannot start; report this.
     Failed(ServerAttemptResult),
+    Retiring {
+        result: ServerAttemptResult,
+        releases: capacity::RetiringCapacity,
+    },
     /// Another thread is starting this server; wait for it, then look again.
     Wait,
     /// This thread reserved the server and starts it without the lock.
