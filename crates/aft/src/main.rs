@@ -47,7 +47,7 @@ use aft::bash_background::BgTaskRegistry;
 use aft::config::Config;
 use aft::context::{App, AppContext, SemanticIndexStatus};
 use aft::log_ctx;
-use aft::lsp::child_registry::LspChildRegistry;
+use aft::lsp::{child_registry::LspChildRegistry, manager::RustAnalyzerSession};
 use aft::protocol::{EchoParams, PushFrame, RawRequest, Response};
 use aft::response_finalize::{DispatchOutcome, PendingResponse, PendingResponses};
 use aft::runtime_registry::RuntimeRegistry;
@@ -2060,11 +2060,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
     let name = tool_call_name(&req).unwrap_or(&req.command);
     if !matches!(name, "inspect" | "aft_inspect") {
         if req.worker_session() {
-            ctx.disable_rust_cargo_for_worker();
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Worker);
         } else if aft::tool_gate::gating_name(name, &req.params).is_some()
             || aft::commands::lsp_navigation::is_lsp_navigation_command(name)
         {
-            ctx.note_rust_analyzer_session(aft::lsp::manager::RustAnalyzerSession::Head);
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Head);
         }
     }
     // The request is admitted here: pin the published config so every handler

@@ -46,6 +46,20 @@ impl StartSignal {
     }
 
     pub(super) fn cancel_before(&self, initialize_cutoff: Option<Instant>) {
+        if let Some(client) = self.cancel_and_take_client(initialize_cutoff) {
+            if self.initialize_cancellation.is_some() {
+                // A ready proxy may finish before the manager takes ownership.
+                std::thread::spawn(move || drop(client));
+            } else {
+                drop(client);
+            }
+        }
+    }
+
+    pub(super) fn cancel_and_take_client(
+        &self,
+        initialize_cutoff: Option<Instant>,
+    ) -> Option<LspClient> {
         let _replay = self.replay_gate.lock();
         if let Some(cancellation) = &self.initialize_cancellation {
             cancellation.cancel(initialize_cutoff);
@@ -53,17 +67,11 @@ impl StartSignal {
         self.cancelled.store(true, Ordering::Release);
         *self.outcome.lock() = Some(ServerAttemptResult::ProjectClosed);
         let completed = self.completion.lock().take();
-        match completed {
-            Some(Ok(client)) if self.initialize_cancellation.is_some() => {
-                // Startup may have returned a ready proxy before the manager takes
-                // ownership. Reap it off-lock just like an installed client.
-                std::thread::spawn(move || drop(client));
-            }
-            Some(Ok(client)) => drop(client),
-            Some(Err(failure)) => Self::log_cancelled_failure(&failure),
-            None => {}
+        if let Some(Err(failure)) = completed.as_ref() {
+            Self::log_cancelled_failure(failure);
         }
         self.finish();
+        completed.and_then(Result::ok)
     }
 
     fn log_cancelled_failure(failure: &SpawnFailure) {

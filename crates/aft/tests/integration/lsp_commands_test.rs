@@ -340,7 +340,7 @@ fn standalone_head_read_and_cancel_do_not_wait_for_worker_analyzer_exit() {
         ("PATH", &path),
         ("AFT_TEST_CHILD_PID", child_pid.as_os_str()),
         ("AFT_TEST_FAKE_RUST", fake.as_os_str()),
-        ("AFT_FAKE_LSP_IGNORE_SHUTDOWN", "1".as_ref()),
+        ("AFT_FAKE_LSP_EXIT_DELAY_MS", "30000".as_ref()),
         ("AFT_FAKE_LSP_IGNORE_SIGTERM", "1".as_ref()),
     ]);
     let hover = aft.send(

@@ -15,6 +15,8 @@ pub enum RustAnalyzerSession {
     Worker = 2,
 }
 
+const HEAD_PROMOTION_PENDING: u8 = 3;
+
 /// A root starts unclaimed (with Cargo enabled). A head claim is permanent for
 /// this manager; workers can share the analyzer without changing its policy.
 #[derive(Default)]
@@ -25,19 +27,34 @@ impl RustAnalyzerPolicy {
         self.0.load(Ordering::Acquire) == RustAnalyzerSession::Worker as u8
     }
 
-    /// True if no analyzer needs reconfiguration for this caller. The first
-    /// head claim leaves the default configuration unchanged, so it can also
-    /// be recorded without the manager lock.
-    pub fn claim_without_restart(&self, session: RustAnalyzerSession) -> bool {
-        match session {
-            RustAnalyzerSession::Head => {
-                self.0
-                    .compare_exchange(0, session as u8, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                    || self.0.load(Ordering::Acquire) == session as u8
-            }
-            RustAnalyzerSession::Worker => self.0.load(Ordering::Acquire) != 0,
+    /// Record the head claim without taking the manager lock. Only the caller
+    /// that changes worker policy to pending needs to queue the replacement.
+    pub fn claim_head(&self) -> bool {
+        match self.0.compare_exchange(
+            0,
+            RustAnalyzerSession::Head as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Err(policy) if policy == RustAnalyzerSession::Worker as u8 => self
+                .0
+                .compare_exchange(
+                    policy,
+                    HEAD_PROMOTION_PENDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            _ => false,
         }
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    pub fn head_promotion_pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) == HEAD_PROMOTION_PENDING
     }
 }
 
@@ -78,27 +95,36 @@ fn reclaim_priority(
 
 impl LspManager {
     pub fn note_rust_analyzer_session(&mut self, session: RustAnalyzerSession) {
-        if self.rust_worker_policy.claim_without_restart(session) {
-            return;
-        }
         match session {
-            RustAnalyzerSession::Head => self
-                .rust_worker_policy
-                .0
-                .store(session as u8, Ordering::Release),
+            RustAnalyzerSession::Head => {
+                self.rust_worker_policy.claim_head();
+                self.finish_rust_analyzer_promotion();
+            }
             RustAnalyzerSession::Worker => {
                 // A head can claim an unclaimed manager without taking its lock.
                 if self
                     .rust_worker_policy
                     .0
                     .compare_exchange(0, session as u8, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
+                    .is_ok()
                 {
-                    return;
+                    self.replace_rust_analyzers(false);
                 }
             }
         }
-        let starting = (session == RustAnalyzerSession::Head)
+    }
+
+    pub fn finish_rust_analyzer_promotion(&mut self) {
+        if self.rust_worker_policy.head_promotion_pending() {
+            self.replace_rust_analyzers(true);
+            self.rust_worker_policy
+                .0
+                .store(RustAnalyzerSession::Head as u8, Ordering::Release);
+        }
+    }
+
+    fn replace_rust_analyzers(&mut self, promote_to_head: bool) {
+        let starting = promote_to_head
             .then(|| self.starting.keys())
             .into_iter()
             .flatten();
@@ -109,23 +135,26 @@ impl LspManager {
             .filter(|key| key.kind == ServerKind::Rust)
             .cloned()
             .collect();
+        let mut retired = Vec::new();
         for key in keys {
             // A worker startup may already have reserved a permit or sent
             // worker-only initialize options. Start fresh on a head claim.
-            if session == RustAnalyzerSession::Head {
+            if promote_to_head {
                 if let Some(reservation) = self.starting.remove(&key) {
-                    reservation.signal.cancel();
-                    if reservation.signal.initialize_cancellation.is_none() {
+                    if let Some(client) = reservation.signal.cancel_and_take_client(None) {
+                        retired.push((key.clone(), client));
+                    } else if reservation.signal.initialize_cancellation.is_none() {
                         self.child_registry.force_kill_server(&key.root, &key.kind);
                     }
                 }
             }
-            // Drop stops the old process group (and releases its worker slot
-            // after exit). The next request initializes the new configuration.
-            self.clients.remove(&key);
             self.forget_server_state(Some(&key));
             self.pending_diagnostic_observations
                 .retain(|observation| observation.server_key != key);
+            if let Some(client) = self.clients.remove(&key) {
+                client.fail_pending_requests();
+                retired.push((key, client));
+            }
         }
         self.wake_post_edit_waiters();
         self.inspect_rust_checks.clear();
@@ -133,6 +162,8 @@ impl LspManager {
             .retain(|key, _| key.kind != ServerKind::Rust);
         self.transient_backoff
             .retain(|key, _| key.kind != ServerKind::Rust);
+        // The new analyzer can start while the old child still owns its permit.
+        Self::spawn_idle_lsp_reap(retired);
     }
 
     pub fn disable_rust_cargo_for_worker(&mut self) {

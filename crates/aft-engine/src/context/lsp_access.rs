@@ -148,10 +148,39 @@ impl AppContext {
     }
 
     pub fn note_rust_analyzer_session(&self, session: RustAnalyzerSession) {
-        // Most requests can reuse the policy without waiting for diagnostics
-        // or language-server startup to release the manager lock.
-        if !self.lsp_rust_worker_policy.claim_without_restart(session) {
-            self.lsp_manager.lock().note_rust_analyzer_session(session);
+        let policy = &self.lsp_rust_worker_policy;
+        if session == RustAnalyzerSession::Head {
+            policy.claim_head();
+        }
+        // Inspect must not reuse worker diagnostics after a head claim, even
+        // if the background job has not acquired the manager yet.
+        if !policy.is_claimed() || policy.head_promotion_pending() {
+            let mut manager = self.lsp_manager.lock();
+            if session == RustAnalyzerSession::Worker {
+                manager.note_rust_analyzer_session(session);
+            }
+            manager.finish_rust_analyzer_promotion();
+        }
+    }
+
+    /// Record the caller's policy at admission without waiting for a worker
+    /// analyzer to be replaced.
+    pub fn note_rust_analyzer_session_on_request_loop(&self, session: RustAnalyzerSession) {
+        let policy = &self.lsp_rust_worker_policy;
+        match session {
+            RustAnalyzerSession::Head if policy.claim_head() => {
+                let manager = Arc::clone(&self.lsp_manager);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("aft-lsp-head-policy".into())
+                    .spawn(move || manager.lock().finish_rust_analyzer_promotion())
+                {
+                    crate::slog_error!("could not queue rust-analyzer head promotion: {error}");
+                }
+            }
+            RustAnalyzerSession::Worker if !policy.is_claimed() => {
+                self.lsp_manager.lock().note_rust_analyzer_session(session);
+            }
+            _ => {}
         }
     }
 

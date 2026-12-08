@@ -2040,10 +2040,8 @@ impl LspManager {
         self.wake_post_edit_waiters();
     }
 
-    /// First step of [`ensure_server_for_file_detailed_unlocked`] for one
-    /// server, under the lock. Mirrors the checks of
-    /// [`Self::ensure_server_for_file_detailed`] (running client, remembered
-    /// failure, orphan reap) and reserves the server when it has to start.
+    /// Reuse a running server, replay a failure, or reserve a startup under
+    /// the manager lock before the caller starts the process off-lock.
     fn begin_file_server_start(
         &mut self,
         def: &ServerDef,
@@ -2051,6 +2049,7 @@ impl LspManager {
         file_path: &Path,
         config: &Config,
     ) -> FileServerStart {
+        self.finish_rust_analyzer_promotion();
         self.publish_completed_starts();
         if self.is_quiesced() {
             return FileServerStart::Failed(ServerAttemptResult::ProjectClosed);
@@ -2560,15 +2559,16 @@ impl LspManager {
             .collect()
     }
 
-    /// Return whether a navigation request would need to initialize an applicable
-    /// server. Missing binaries, inapplicable root markers, and cached start
-    /// failures not yet due for a retry stay on the synchronous path because
-    /// they cannot incur a handshake wait.
+    /// Defer navigation when it could need to initialize a server. Missing
+    /// binaries, inapplicable roots and cached failures need no handshake.
     pub fn navigation_requires_deferred_execution(
         &self,
         file_path: &Path,
         config: &Config,
     ) -> bool {
+        if self.rust_worker_policy.head_promotion_pending() {
+            return true;
+        }
         let Ok(canonical_path) = canonicalize_for_lsp(file_path) else {
             return false;
         };
