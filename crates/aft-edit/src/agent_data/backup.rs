@@ -1,6 +1,7 @@
 //! Logical undo-store access; never copy the path-hashed storage directories.
 
 use super::*;
+use crate::agent_data::copy_session::plan::UndoRecord;
 use crate::agent_data::registry::ExportPaths;
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
@@ -197,6 +198,66 @@ impl BackupStore {
             }
         }
         Ok(held)
+    }
+
+    pub(crate) fn holds_only_copy_undo_locked(
+        &mut self,
+        session: &str,
+        keys: Vec<PathBuf>,
+        planned: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0u64;
+        for key in keys {
+            self.ensure_stack_hydrated_locked(session, &key)
+                .map_err(|error| error.to_string())?;
+            for entry in self
+                .entries
+                .get(session)
+                .and_then(|files| files.get(&key))
+                .into_iter()
+                .flatten()
+            {
+                let Some(guard) = &entry.imported_guard else {
+                    return Ok(false);
+                };
+                let same_postimage = match (&entry.post_state, &guard.expected) {
+                    (Some(PathFingerprint::Absent), ExpectedState::Absent) => true,
+                    (Some(PathFingerprint::Content(a)), ExpectedState::File(b)) => a == b,
+                    _ => false,
+                };
+                if !same_postimage || entry.hardlink_detached {
+                    return Ok(false);
+                }
+                bytes = bytes.saturating_add(entry.content_size());
+                if bytes > crate::agent_data::snapshot::SESSION_LIMIT {
+                    return Ok(false);
+                }
+                let before = match entry.kind {
+                    BackupEntryKind::Content => {
+                        Some(entry.content_bytes().map_err(|e| e.to_string())?)
+                    }
+                    BackupEntryKind::Tombstone => None,
+                    _ => return Ok(false),
+                };
+                let id = UndoRecord {
+                    target_path: &key,
+                    operation: &undo_group_id(entry),
+                    id: &entry.backup_id,
+                    order: entry.order,
+                    timestamp: entry.timestamp,
+                    mode: entry.mode,
+                    before: before.as_deref(),
+                    portable_path: &guard.path,
+                    expected: &guard.expected,
+                }
+                .digest()?;
+                if !planned.contains(&id) || !seen.insert(id) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The key an undo stack is stored under for `path`, so a path from

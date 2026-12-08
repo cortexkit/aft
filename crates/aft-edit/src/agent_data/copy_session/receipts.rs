@@ -4,11 +4,13 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Done, Error};
+use super::{plan::Plan, Done, Error};
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::fs_lock::{self, AcquireError, LockGuard};
 
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+// Room for both stores' entry limits in digests and checkpoint guards, not blobs.
+const MAX_RECEIPT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) struct Receipt {
     _lock: LockGuard,
@@ -16,21 +18,36 @@ pub(super) struct Receipt {
     fingerprint: String,
     pub pending: bool,
     pub done: Option<Done>,
+    pub plan: Option<Plan>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record<T> {
+struct Record<T, P> {
     fingerprint: String,
     done: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<P>,
 }
 
 impl Receipt {
-    pub(super) fn save(&self, done: Option<&Done>) -> Result<(), Error> {
+    pub(super) fn save_pending(&self, plan: &Plan) -> Result<(), Error> {
+        self.save(None, Some(plan))
+    }
+
+    pub(super) fn save_done(&self, done: &Done) -> Result<(), Error> {
+        self.save(Some(done), None)
+    }
+
+    fn save(&self, done: Option<&Done>, plan: Option<&Plan>) -> Result<(), Error> {
         let bytes = serde_json::to_vec(&Record {
             fingerprint: self.fingerprint.clone(),
             done,
+            plan,
         })
         .map_err(|error| Error::Unavailable(error.to_string()))?;
+        if bytes.len() as u64 > MAX_RECEIPT_BYTES {
+            return Err(Error::Unavailable("copy receipt size limit".into()));
+        }
         atomic_write(&self.path, &bytes, AtomicWriteDurability::FileAndDirectory)
             .map_err(unavailable)
     }
@@ -55,8 +72,8 @@ pub(super) fn open(root: &Path, key: &str, request: &[u8]) -> Result<Receipt, Er
             std::fs::remove_file(&path).map_err(unavailable)?;
             None
         }
-        Ok(meta) if meta.is_file() && meta.len() <= 8192 => {
-            let record: Record<Done> =
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES => {
+            let record: Record<Done, Plan> =
                 serde_json::from_slice(&std::fs::read(&path).map_err(unavailable)?)
                     .map_err(|error| Error::Unavailable(error.to_string()))?;
             if record.fingerprint != fingerprint {
@@ -68,12 +85,15 @@ pub(super) fn open(root: &Path, key: &str, request: &[u8]) -> Result<Receipt, Er
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(unavailable(error)),
     };
+    let pending = record.as_ref().is_some_and(|record| record.done.is_none());
+    let (done, plan) = record.map_or((None, None), |record| (record.done, record.plan));
     Ok(Receipt {
         _lock: lock,
         path,
         fingerprint,
-        pending: record.as_ref().is_some_and(|record| record.done.is_none()),
-        done: record.and_then(|record| record.done),
+        pending,
+        done,
+        plan,
     })
 }
 

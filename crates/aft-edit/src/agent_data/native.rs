@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use super::copy_session::plan::Plan;
 use super::participant::{ResolvedSession, SessionStores};
 use super::registry::ExportPaths;
-use super::{DropCounts, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
 use crate::backup::portable::CopyBackupFence;
 use crate::backup::BackupStore;
 use crate::checkpoint::CheckpointStore;
@@ -99,6 +100,7 @@ impl CopyStores<'_> {
         &mut self,
         paths: &mut ExportPaths<'_>,
         drops: &mut DropCounts,
+        resume: bool,
     ) -> Result<SessionSnapshot, String> {
         let session = &self.from.session;
         let keys = self.source_undo.session_stack_keys(session)?;
@@ -109,22 +111,44 @@ impl CopyStores<'_> {
             .hydrate_portable_checkpoints_locked(session, false, false)?;
         groups.extend(
             self.source_checkpoints
-                .export_hydrated_portable_checkpoints(session, paths, drops)?,
+                .export_hydrated_portable_checkpoints(session, paths, drops, |path| {
+                    if resume {
+                        // The receipt supplies the original guard before publication.
+                        Ok(ExpectedState::Absent)
+                    } else {
+                        ExpectedState::capture(path)
+                    }
+                })?,
         );
         Ok(SessionSnapshot { groups })
     }
 
-    pub(super) fn target_paths(&mut self, pending: bool) -> Result<HeldPaths, String> {
+    pub(super) fn target_can_copy(
+        &mut self,
+        pending: bool,
+        plan: Option<&Plan>,
+    ) -> Result<bool, String> {
         let session = &self.to.session;
         let keys = self.target_undo.portable_stack_keys(session, pending)?;
-        let undo = self.target_undo.held_undo_paths_locked(session, keys)?;
         self.target_checkpoints
             .hydrate_portable_checkpoints_locked(session, false, pending)?;
-        Ok(held_paths(
-            undo,
-            self.target_checkpoints
-                .hydrated_portable_checkpoint_paths(session),
-        ))
+        if let Some(plan) = plan {
+            Ok(self
+                .target_checkpoints
+                .holds_only_copy_checkpoints(session, &plan.checkpoints)?
+                && self
+                    .target_undo
+                    .holds_only_copy_undo_locked(session, keys, &plan.undo)?)
+        } else {
+            Ok(self
+                .target_checkpoints
+                .hydrated_portable_checkpoint_paths(session)
+                .is_empty()
+                && self
+                    .target_undo
+                    .held_undo_paths_locked(session, keys)?
+                    .is_empty())
+        }
     }
 
     pub(super) fn publish(

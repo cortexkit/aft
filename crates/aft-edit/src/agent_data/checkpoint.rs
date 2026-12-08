@@ -1,6 +1,7 @@
 //! Checkpoints carry their historical bytes and a separate cut-time baseline.
 
 use super::*;
+use crate::agent_data::copy_session::plan::{checkpoint_file_id, CheckpointPlan};
 use crate::agent_data::registry::ExportPaths;
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
@@ -67,6 +68,43 @@ impl CheckpointStore {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn holds_only_copy_checkpoints(
+        &self,
+        session: &str,
+        planned: &BTreeMap<String, CheckpointPlan>,
+    ) -> Result<bool, String> {
+        for checkpoint in self
+            .checkpoints
+            .get(session)
+            .into_iter()
+            .flat_map(|c| c.values())
+        {
+            let Some(plan) = planned.get(&checkpoint.name) else {
+                return Ok(false);
+            };
+            if checkpoint.created_at != plan.created_at
+                || checkpoint.created_order != plan.created_order
+                || checkpoint.file_contents.len() != plan.files.len()
+                || checkpoint.imported_guards.len() != plan.files.len()
+            {
+                return Ok(false);
+            }
+            for (path, file) in &checkpoint.file_contents {
+                let CheckpointFileKind::Regular { bytes } = &file.kind else {
+                    return Ok(false);
+                };
+                let Some(guard) = checkpoint.imported_guards.get(path) else {
+                    return Ok(false);
+                };
+                let id = checkpoint_file_id(path, &guard.path, file.mode, bytes)?;
+                if plan.files.get(&id) != Some(&guard.expected) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Loads the session's checkpoints, refusing a session larger than one
@@ -157,7 +195,7 @@ impl CheckpointStore {
         drops: &mut DropCounts,
     ) -> Result<Vec<SnapshotGroup>, String> {
         self.hydrate_bounded(session)?;
-        self.export_hydrated_portable_checkpoints(session, registry, drops)
+        self.export_hydrated_portable_checkpoints(session, registry, drops, ExpectedState::capture)
     }
 
     pub(crate) fn export_hydrated_portable_checkpoints(
@@ -165,6 +203,7 @@ impl CheckpointStore {
         session: &str,
         registry: &mut ExportPaths<'_>,
         drops: &mut DropCounts,
+        capture_guard: impl Fn(&Path) -> Result<ExpectedState, String>,
     ) -> Result<Vec<SnapshotGroup>, String> {
         let mut groups = Vec::new();
         let mut bytes = 0u64;
@@ -195,7 +234,7 @@ impl CheckpointStore {
                     if bytes > crate::agent_data::snapshot::SESSION_LIMIT {
                         return Err("session_limit".into());
                     }
-                    let expected = match ExpectedState::capture(path) {
+                    let expected = match capture_guard(path) {
                         Ok(state) => state,
                         Err(_) => {
                             reason = Some("unsupported_kind");

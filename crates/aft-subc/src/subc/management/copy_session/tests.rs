@@ -102,6 +102,18 @@ impl Fixture {
         store.record_post_mutation_states();
     }
 
+    fn block_target_checkpoint(&self) -> PathBuf {
+        // A file where the checkpoint directory should be blocks publication after undo.
+        let blocker = self
+            .storage
+            .join("runner/checkpoints")
+            .join(hash_session("new-chat"))
+            .join("save");
+        fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        fs::write(&blocker, b"block publication").unwrap();
+        blocker
+    }
+
     fn send(&self, principal: Option<&Principal>, mut request: Value) -> Result<Value, ErrorBody> {
         if request["params"]["folder"] == SAMPLE_FOLDER {
             request["params"]["folder"] = json!(self.registry.project.join("subfolder"));
@@ -320,34 +332,144 @@ fn copy_session_pending_retry_finishes_interrupted_publication() {
         .create_for_files("old-chat", "save", vec![file.clone()])
         .unwrap();
     let req = request("pending", "pi", "broca");
-    let done = f.send(Some(&prefrontal()), req.clone()).unwrap();
-    let receipt = f
-        .storage
-        .join("copy-session-receipts")
-        .join(format!("{}.json", blake3::hash(b"pending").to_hex()));
-    let mut record: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-    record["done"] = Value::Null;
-    fs::write(receipt, serde_json::to_vec(&record).unwrap()).unwrap();
-    let meta = f
-        .storage
-        .join("runner/checkpoints")
-        .join(hash_session("new-chat"))
-        .join("save/meta.json");
-    fs::remove_file(&meta).unwrap();
+    let blocker = f.block_target_checkpoint();
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    fs::remove_file(&blocker).unwrap();
+    fs::create_dir(&blocker).unwrap(); // An interrupted record with no published metadata.
     assert_eq!(
         f.send(Some(&prefrontal()), request("pending", "pi", "pi"))
             .unwrap_err()
             .code,
         "request_key_conflict"
     );
-    assert_eq!(f.send(Some(&prefrontal()), req.clone()).unwrap(), done);
-    assert!(meta.is_file());
+    fs::write(&file, b"changed after interruption").unwrap();
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap(),
+        json!({"done":{"undo_files":1,"undo_entries":1,"checkpoints":1,"dropped":{},"already_done":false}})
+    );
+    assert!(blocker.join("meta.json").is_file());
     assert_eq!(
         f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
         true
     );
+    assert!(f
+        .checkpoints(Harness::Runner)
+        .restore("new-chat", "save")
+        .is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"changed after interruption");
+    fs::write(&file, b"current").unwrap();
+    f.checkpoints(Harness::Runner)
+        .restore("new-chat", "save")
+        .unwrap();
     f.undo(Harness::Runner)
         .restore_latest("new-chat", &file)
         .unwrap();
     assert_eq!(fs::read(file).unwrap(), b"undo baseline");
+}
+
+#[test]
+fn copy_session_pending_retry_preserves_newer_same_name_checkpoint() {
+    let f = Fixture::new();
+    let file = f.registry.project.join("inside.txt");
+    fs::write(&file, b"source checkpoint").unwrap();
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    f.edit(Harness::Pi, "old-chat", &file);
+
+    let blocker = f.block_target_checkpoint();
+    let req = request("pending", "pi", "broca");
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    assert!(session_bytes(&f.storage, "runner", "new-chat")
+        .iter()
+        .any(
+            |(path, bytes)| path.starts_with(f.storage.join("runner/backups"))
+                && bytes == b"undo baseline"
+        ));
+    fs::remove_file(blocker).unwrap();
+
+    fs::write(&file, b"newer checkpoint").unwrap();
+    f.checkpoints(Harness::Runner)
+        .create_for_files("new-chat", "save", vec![file.clone()])
+        .unwrap();
+    // The source undo still projects only when its recorded postimage matches.
+    fs::write(&file, b"current").unwrap();
+    let retry = f.send(Some(&prefrontal()), req);
+    f.checkpoints(Harness::Runner)
+        .restore("new-chat", "save")
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"newer checkpoint");
+    assert_eq!(retry.unwrap_err().code, "target_not_empty");
+}
+
+#[test]
+fn copy_session_pending_retry_preserves_newer_undo_in_same_operation_and_path() {
+    let f = Fixture::new();
+    let file = f.registry.project.join("inside.txt");
+    f.edit(Harness::Pi, "old-chat", &file);
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    let blocker = f.block_target_checkpoint();
+    let req = request("pending", "pi", "broca");
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    fs::remove_file(blocker).unwrap();
+
+    let mut undo = f.undo(Harness::Runner);
+    fs::write(&file, b"newer undo baseline").unwrap();
+    assert!(undo
+        .snapshot_with_op("new-chat", &file, "edit", Some("edit-one"))
+        .unwrap()
+        .is_some());
+    // Keep the source postimage applicable; the operation id and path alone
+    // would authorize replacing this newer entry with the source stack.
+    fs::write(&file, b"current").unwrap();
+    undo.record_post_mutation_states();
+    let retry = f.send(Some(&prefrontal()), req);
+    f.undo(Harness::Runner)
+        .restore_latest("new-chat", &file)
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"newer undo baseline");
+    assert_eq!(retry.unwrap_err().code, "target_not_empty");
+}
+
+#[test]
+fn copy_session_pending_retry_refuses_a_changed_source_checkpoint() {
+    let f = Fixture::new();
+    let file = f.registry.project.join("inside.txt");
+    f.edit(Harness::Pi, "old-chat", &file);
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    let blocker = f.block_target_checkpoint();
+    let req = request("pending", "pi", "broca");
+    assert_eq!(
+        f.send(Some(&prefrontal()), req.clone()).unwrap_err().code,
+        "unavailable"
+    );
+    fs::remove_file(&blocker).unwrap();
+
+    fs::write(&file, b"different source checkpoint").unwrap();
+    f.checkpoints(Harness::Pi)
+        .create_for_files("old-chat", "save", vec![file.clone()])
+        .unwrap();
+    fs::write(&file, b"current").unwrap();
+    assert_eq!(
+        f.send(Some(&prefrontal()), req).unwrap_err().code,
+        "target_not_empty"
+    );
+    assert!(!blocker.exists());
+    f.undo(Harness::Runner)
+        .restore_latest("new-chat", &file)
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"undo baseline");
 }

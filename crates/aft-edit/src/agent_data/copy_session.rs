@@ -1,5 +1,6 @@
 //! Same-machine history copy for a trusted management caller.
 
+pub(crate) mod plan;
 mod receipts;
 
 use std::collections::BTreeSet;
@@ -131,39 +132,30 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         .try_copy(&from, &to)
         .map_err(Error::Unavailable)?
         .ok_or(Error::Busy)?;
-    let held = locked
-        .target_paths(receipt.pending)
-        .map_err(Error::Unavailable)?;
-    if !held.is_empty() && !receipt.pending {
+    if !locked
+        .target_can_copy(receipt.pending, receipt.plan.as_ref())
+        .map_err(Error::Unavailable)?
+    {
         return Err(Error::TargetNotEmpty);
     }
 
     let mut drops = DropCounts::default();
     let mut paths = ExportPaths::for_project(stores.registry.as_ref(), &project.project_id);
     let snapshot = locked
-        .snapshot(&mut paths, &mut drops)
+        .snapshot(&mut paths, &mut drops, receipt.plan.is_some())
         .map_err(Error::Unavailable)?;
-    let projection = if snapshot.groups.is_empty() {
-        Vec::new()
-    } else {
-        snapshot
-            .project(stores.registry.as_ref(), &mut drops)
-            .map_err(Error::Unavailable)?
-    };
-    // A retry can complete partial publication, but must never add to history
-    // that does not belong to the same projection.
-    for (key, paths) in held {
-        if !projection.iter().any(|(group, projected)| {
-            group.key() == key
-                && paths.iter().all(|path| {
-                    projected
-                        .iter()
-                        .any(|candidate| BackupStore::path_key(candidate) == *path)
-                })
-        }) {
-            return Err(Error::TargetNotEmpty);
+    let projection = match &receipt.plan {
+        Some(plan) => {
+            drops = plan.dropped.clone();
+            plan.resume(snapshot.groups, stores.registry.as_ref())
+                .map_err(Error::Unavailable)?
+                .ok_or(Error::TargetNotEmpty)?
         }
-    }
+        None if snapshot.groups.is_empty() => Vec::new(),
+        None => snapshot
+            .project(stores.registry.as_ref(), &mut drops)
+            .map_err(Error::Unavailable)?,
+    };
 
     let mut done = Done {
         dropped: drops,
@@ -181,11 +173,13 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     }
     done.undo_files = undo_files.len();
     if !projection.is_empty() {
-        if !receipt.pending {
-            receipt.save(None)?;
+        if receipt.plan.is_none() {
+            let plan =
+                plan::Plan::new(&projection, done.dropped.clone()).map_err(Error::Unavailable)?;
+            receipt.save_pending(&plan)?;
         }
         locked.publish(&projection).map_err(Error::Unavailable)?;
     }
-    receipt.save(Some(&done))?;
+    receipt.save_done(&done)?;
     Ok(done)
 }
