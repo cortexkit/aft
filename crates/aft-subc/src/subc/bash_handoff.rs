@@ -32,6 +32,10 @@ impl DisplayHandoff {
         })
     }
 
+    pub(super) fn matches_reply(&self, response: &Response) -> bool {
+        response.data["task_id"].as_str() == Some(self.task_id.as_str())
+    }
+
     pub(in crate::subc) fn publish(
         self,
         key: crate::db::call_ledger::Key,

@@ -163,6 +163,9 @@ pub(super) fn submit(
     };
     tokio::spawn(async move {
         let handed_off = Arc::new(AtomicBool::new(false));
+        // Consent handles the reply body and may replace it with a refusal.
+        // Keep the worker's display capture for the matching task reply only.
+        let display_handoff = StdMutex::new(None);
         let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
             let approved_budget = if permissions.is_empty() {
                 reply_budget
@@ -225,12 +228,16 @@ pub(super) fn submit(
             let request_id = request_id.clone();
             let completion_tx = completion_tx.clone();
             let handed_off = handed_off.clone();
+            let display_handoff = &display_handoff;
             async move {
                 let mut rx = rx?;
                 match rx.recv().await {
                     Some(done) => {
                         decrement_counted_channel(&metrics.bash_deferred_queued);
-                        if done.result.is_none() {
+                        if let Some(result) = done.result {
+                            *display_handoff.lock().unwrap() = done.display_handoff;
+                            Some((result.response, result.text))
+                        } else {
                             handed_off.store(true, Ordering::SeqCst);
                             let _ = send_counted_channel(
                                 &completion_tx,
@@ -239,8 +246,6 @@ pub(super) fn submit(
                             )
                             .await;
                             None
-                        } else {
-                            done.result.map(|result| (result.response, result.text))
                         }
                     }
                     None => Some((
@@ -393,22 +398,32 @@ pub(super) fn submit(
         // A stop that claimed this reply sends the terminal itself. Complete
         // the hold without a result so the receive loop only retires the wait.
         let result = result.filter(|_| approval.claim_terminal());
+        let display_handoff = display_handoff.into_inner().unwrap().filter(|handoff| {
+            result
+                .as_ref()
+                .is_some_and(|result| handoff.matches_reply(&result.response))
+        });
         #[cfg(test)]
         if let Some(gate) = &handoff {
             *gate.terminal.lock().unwrap() = Some(result.is_some());
             gate.done.notify_one();
         }
-        send_bash_deferred_completion(
+        let _ = send_counted_channel(
             &completion_tx,
-            &metrics,
-            route,
-            corr,
-            flags,
-            ver,
-            root,
-            request_id,
-            result,
-            fatal,
+            &metrics.bash_deferred_queued,
+            BashDeferredCompletion {
+                route,
+                corr,
+                flags,
+                ver,
+                root,
+                request_id,
+                result,
+                held_frame: None,
+                display_handoff,
+                fatal,
+                settles_hold: true,
+            },
         )
         .await;
     });
