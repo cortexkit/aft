@@ -7,6 +7,7 @@ use super::{
 };
 
 /// A file's symbol rows and the entry-point names used by the call graph.
+#[derive(Debug)]
 pub struct CallSymbols {
     pub language: String,
     pub symbols: Vec<Symbol>,
