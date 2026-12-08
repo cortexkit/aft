@@ -288,6 +288,27 @@ impl BgTaskRegistry {
         AwaitedSpawn(CANDIDATE.replace(true))
     }
 
+    pub fn prepare_awaited_promotion(
+        &self,
+        key: &str,
+        session: &str,
+        service: Arc<dyn Sink>,
+    ) -> bool {
+        let Some(task) = self.task(key).filter(|task| task.session_id == session) else {
+            return false;
+        };
+        self.attach_awaited_work(service);
+        // Use the same opening state as a background launch so a concurrent
+        // exit waits for the Open decision before publishing its completion.
+        match self.save_cleanup_state(&task, |state| state.is_none().then_some(State::Opening)) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                log::warn!("could not prepare awaited-work promotion for {key}: {error}");
+                false
+            }
+        }
+    }
+
     fn attach_awaited_work(&self, service: Arc<dyn Sink>) {
         *self.inner.awaited_work.lock() = Some(Arc::downgrade(&service));
     }
@@ -471,10 +492,14 @@ impl BgTaskRegistry {
         let Some(next) = update(state.metadata.awaited_work.as_ref()) else {
             return Ok(false);
         };
+        let opening = matches!(next, State::Opening);
         let previous = state.metadata.awaited_work.replace(next);
         if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
             state.metadata.awaited_work = previous;
             return Err(error);
+        }
+        if opening {
+            state.awaited_runtime.opening = true;
         }
         drop(state);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
