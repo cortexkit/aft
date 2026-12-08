@@ -477,6 +477,93 @@ async fn npm_cutoff_failed_probe_uses_selected_command() {
     assert!(!validator.paths().package(PKG).join("package.json").exists());
 }
 
+#[tokio::test]
+async fn npm_success_waits_for_process_group_to_empty() {
+    check_npm_group_drain(true).await;
+}
+
+#[tokio::test]
+async fn npm_success_fails_and_terminates_a_group_that_does_not_empty() {
+    check_npm_group_drain(false).await;
+}
+
+async fn check_npm_group_drain(release_group_member: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{INSTALL_BODY}
+(
+    trap ': > group-member-terminated; exit 0' TERM
+    : > group-member-started
+    attempts=0
+    while ! test -f release-group-member; do
+        attempts=$((attempts + 1))
+        test "$attempts" -lt 400 || exit 1
+        sleep 0.02
+    done
+    : > group-member-finished
+) &
+while ! test -f group-member-started; do sleep 0.02; done
+printf '%s\n' "$$" > leader-pid
+: > leader-exiting
+"#
+    );
+    let installer = offline(vec![real_layout(&temp.path().join("npm"), "10.0.0", &body)]);
+    let validator = validator(temp.path());
+    let paths = validator.paths().clone();
+    let dir = paths.package(PKG);
+    let task = tokio::spawn(async move {
+        installer
+            .install(
+                &validator,
+                server("typescript").unwrap(),
+                options(Some(PIN)),
+                || false,
+                || {},
+            )
+            .await
+    });
+    // Keep a group member alive until the installer has reaped the npm leader.
+    await_file(&dir.join("leader-exiting")).await;
+    let pid = fs::read_to_string(dir.join("leader-pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    })
+    .await
+    .expect("installer did not reap npm");
+    let lock_still_held = InstallLock::try_acquire(&paths, PKG, now())
+        .unwrap()
+        .is_none();
+    if release_group_member {
+        fs::write(dir.join("release-group-member"), b"").unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if release_group_member {
+        assert!(matches!(result, NpmOutcome::Installed { .. }), "{result:?}");
+        assert!(dir.join("group-member-finished").is_file());
+    } else {
+        assert!(
+            matches!(&result, NpmOutcome::Failed { retry_at: None, reason } if reason == "npm install exited before its process group"),
+            "{result:?}"
+        );
+        assert!(dir.join("group-member-terminated").is_file());
+    }
+    assert!(lock_still_held);
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    assert!(!paths.install_lock(PKG).exists());
+}
+
 const SLOW_EXIT: &str = r#"
 (
     trap 'touch worker-exited; exit 0' TERM
