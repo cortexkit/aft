@@ -374,6 +374,9 @@ mod tests {
                         Err(error) => panic!("provider accept failed: {error}"),
                     }
                 };
+                // Winsock inherits the listener's nonblocking mode on accept.
+                // Only accept should poll; wait for request bytes with a timeout.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
