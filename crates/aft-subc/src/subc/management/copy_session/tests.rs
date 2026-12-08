@@ -1,0 +1,274 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use cortexkit_project_identity::{EnumerateReply, ResolveReply};
+
+use super::*;
+use crate::agent_data::native::NativeStores;
+use crate::agent_data::ProjectRegistry;
+use crate::backup::{hash_session, BackupStore};
+use crate::checkpoint::CheckpointStore;
+use crate::harness::Harness;
+
+#[derive(Debug)]
+struct Registry {
+    project: PathBuf,
+    outside: PathBuf,
+}
+
+fn root_record(root: &Path) -> Value {
+    json!({"root":root,"remotes":[],"identity":"bound", "incarnation":null,
+        "registrationEpoch":null,"approval":{"state":"approved","journalSeq":null},
+        "rootKey":{"kind":"label","rootKey":"checkout"}})
+}
+
+impl ProjectRegistry for Registry {
+    fn resolve(&self, path: &Path) -> Result<ResolveReply, String> {
+        let (id, root) = if path.starts_with(&self.project) {
+            ("chat", &self.project)
+        } else if path.starts_with(&self.outside) {
+            ("other-project", &self.outside)
+        } else {
+            return Err("test path has no fixture project".into());
+        };
+        Ok(
+            serde_json::from_value(json!({"projectId":id,"via":"root","gone":false,
+            "generation":1,"incarnation":"fixture","canonicalRoot":root,
+            "rootRecords":[root_record(root)]}))
+            .unwrap(),
+        )
+    }
+
+    fn enumerate(&self) -> Result<EnumerateReply, String> {
+        let projects =
+            [("chat", &self.project), ("other-project", &self.outside)].map(|(id, root)| {
+                json!({"projectId":id, "name":id,"roots":[root],"implicit":false,"refKind":"local",
+                "rootRecords":[root_record(root)]})
+            });
+        Ok(
+            serde_json::from_value(json!({"workspaces":[],"projects":projects,
+            "generation":1,"incarnation":"fixture"}))
+            .unwrap(),
+        )
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    storage: PathBuf,
+    registry: Arc<Registry>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("chat");
+        let outside = root.join("outside");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(project.join("subfolder")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        Self {
+            _temp: temp,
+            storage: root.join("storage"),
+            registry: Arc::new(Registry { project, outside }),
+        }
+    }
+
+    fn undo(&self, harness: Harness) -> BackupStore {
+        let mut store = BackupStore::new();
+        store.set_storage_dir_for_harness(self.storage.clone(), harness, 0);
+        store.set_portable_registry(self.registry.clone());
+        store
+    }
+
+    fn checkpoints(&self, harness: Harness) -> CheckpointStore {
+        let mut store = CheckpointStore::for_storage(self.storage.clone());
+        store.set_storage_dir_for_harness(self.storage.clone(), harness);
+        store.set_portable_registry(self.registry.clone());
+        store
+    }
+
+    fn edit(&self, harness: Harness, session: &str, path: &Path) {
+        let mut store = self.undo(harness);
+        fs::write(path, b"undo baseline").unwrap();
+        store
+            .snapshot_with_op(session, path, "edit", Some("edit-one"))
+            .unwrap();
+        fs::write(path, b"current").unwrap();
+        store.record_post_mutation_states();
+    }
+
+    fn send(&self, principal: Option<&Principal>, mut request: Value) -> Result<Value, ErrorBody> {
+        if request["params"]["folder"] == "<project>/subfolder" {
+            request["params"]["folder"] = json!(self.registry.project.join("subfolder"));
+        }
+        handle(principal, Some(request), || {
+            Ok(NativeStores {
+                storage_root: self.storage.clone(),
+                registry: self.registry.clone(),
+                database: None,
+            })
+        })
+    }
+}
+
+fn prefrontal() -> Principal {
+    Principal::Reserved {
+        module_id: "prefrontal".into(),
+    }
+}
+
+fn request(key: &str, from: &str, to: &str) -> Value {
+    json!({"op":"agent_data.copy_session","params":{
+        "request_key":key,"from":{"harness":from,"session":"old-chat"},
+        "to":{"harness":to,"session":"new-chat"},"folder":"<project>/subfolder"
+    }})
+}
+
+fn session_bytes(root: &Path, harness: &str, session: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    fn collect(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for item in fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            if item.file_type().unwrap().is_dir() {
+                collect(&item.path(), out);
+            } else {
+                out.push((item.path(), fs::read(item.path()).unwrap()));
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    for domain in ["backups", "checkpoints"] {
+        collect(
+            &root.join(harness).join(domain).join(hash_session(session)),
+            &mut bytes,
+        );
+    }
+    bytes.sort();
+    bytes
+}
+
+#[test]
+fn copy_session_restores_undo_and_checkpoints_without_touching_source() {
+    for (from, source, to, target) in [
+        ("opencode", Harness::Opencode, "opencode2", Harness::Runner),
+        ("pi", Harness::Pi, "pi", Harness::Pi),
+        ("pi", Harness::Pi, "broca", Harness::Runner),
+    ] {
+        let f = Fixture::new();
+        let file = f.registry.project.join("edit.txt");
+        fs::write(&file, b"checkpoint baseline").unwrap();
+        f.checkpoints(source.clone())
+            .create_for_files("old-chat", "save", vec![file.clone()])
+            .unwrap();
+        f.edit(source.clone(), "old-chat", &file);
+        let original = session_bytes(&f.storage, &source.storage_segment(), "old-chat");
+        let reply = f
+            .send(Some(&prefrontal()), request("copy", from, to))
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({"done":{"undo_files":1,"undo_entries":1,"checkpoints":1,"dropped":{},"already_done":false}})
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"current",
+            "copy must not edit the project"
+        );
+        f.undo(target.clone())
+            .restore_latest("new-chat", &file)
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"undo baseline");
+        fs::write(&file, b"current").unwrap();
+        f.checkpoints(target).restore("new-chat", "save").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"checkpoint baseline");
+        assert_eq!(
+            session_bytes(&f.storage, &source.storage_segment(), "old-chat"),
+            original
+        );
+    }
+}
+
+fn vector(name: &str, request: Value, result: Result<Value, ErrorBody>) {
+    let reply = result.unwrap_or_else(|error| serde_json::to_value(error).unwrap());
+    let actual = json!({"request":request,"reply":reply});
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/aft-copy-session-v1");
+    let path = dir.join(format!("{name}.json"));
+    if std::env::var_os("AFT_UPDATE_COPY_SESSION_VECTORS").as_deref() == Some("1".as_ref()) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&actual).unwrap()),
+        )
+        .unwrap();
+    } else {
+        let expected: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(actual, expected, "copy session vector {name}");
+    }
+}
+
+#[test]
+fn copy_session_wire_vectors() {
+    let principal = prefrontal();
+    let f = Fixture::new();
+    let inside = f.registry.project.join("inside.txt");
+    f.edit(Harness::Pi, "old-chat", &inside);
+    let original = request("copy", "pi", "broca");
+    let send = |name, req: Value| vector(name, req.clone(), f.send(Some(&principal), req));
+    send("done", original.clone());
+    send("already-done", original.clone());
+    send("request-key-conflict", request("copy", "pi", "pi"));
+    send("target-not-empty", request("other-key", "pi", "broca"));
+    let mut invalid = original.clone();
+    invalid["params"]["folder"] = json!("relative/path");
+    send("invalid-params", invalid);
+    vector(
+        "not-allowed",
+        original.clone(),
+        handle(Some(&Principal::Direct), Some(original), || {
+            panic!("a non-prefrontal caller must not open storage or the project registry")
+        }),
+    );
+
+    let empty = Fixture::new();
+    let req = request("empty", "pi", "pi");
+    vector(
+        "nothing-to-copy",
+        req.clone(),
+        empty.send(Some(&principal), req),
+    );
+
+    let drops = Fixture::new();
+    drops.edit(
+        Harness::Pi,
+        "old-chat",
+        &drops.registry.project.join("inside.txt"),
+    );
+    let outside = drops.registry.outside.join("outside.txt");
+    // Separate operations let the in-project edit survive the outside edit.
+    fs::write(&outside, b"original").unwrap();
+    let mut undo = drops.undo(Harness::Pi);
+    undo.snapshot_with_op("old-chat", &outside, "edit", Some("outside-edit"))
+        .unwrap();
+    fs::write(&outside, b"edited").unwrap();
+    undo.record_post_mutation_states();
+    let req = request("drop", "pi", "pi");
+    vector(
+        "done-with-drops",
+        req.clone(),
+        drops.send(Some(&principal), req),
+    );
+}
+
+#[test]
+fn copy_session_refuses_a_held_checkpoint_store_and_retries() {
+    let f = Fixture::new();
+    let store = f.checkpoints(Harness::Pi);
+    let lock =
+        crate::fs_lock::try_acquire(store.lock_path_for_test(), std::time::Duration::ZERO).unwrap();
+    let req = request("held", "pi", "pi");
+    let response = f.send(Some(&prefrontal()), req.clone()).unwrap_err();
+    assert_eq!(response.code, "busy");
+    drop(lock);
+    assert!(f.send(Some(&prefrontal()), req).is_ok());
+}

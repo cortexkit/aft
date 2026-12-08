@@ -29,6 +29,26 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {
+    #[cfg(any(test, feature = "test-support"))]
+    let mut backup = if app.has_isolated_test_storage() {
+        BackupStore::new_for_unit_test()
+    } else {
+        BackupStore::new()
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let mut backup = BackupStore::new();
+    let storage = crate::storage_path::storage_dir(config.storage_dir.as_deref());
+    let mut checkpoints = CheckpointStore::for_storage(storage);
+    if let Some(connection_file) = app.subc_connection_file() {
+        let registry =
+            Arc::new(aft_edit::agent_data::transport::EntorhinalRegistry::for_aft(connection_file));
+        backup.set_portable_registry(registry.clone());
+        checkpoints.set_portable_registry(registry);
+    }
+    (backup, checkpoints)
+}
+
 impl AppContext {
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();

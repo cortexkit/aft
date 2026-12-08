@@ -12888,6 +12888,7 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
             .map(|operation| operation.name.as_str())
             .collect::<HashSet<_>>(),
         HashSet::from([
+            "agent_data.copy_session",
             "bash.kill_scope",
             "health.digest",
             "index.disk_pauses",
@@ -12941,7 +12942,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         assert_ne!(tool.name, "health.digest");
         assert_ne!(tool.name, "memory.census");
     }
-
     send_connection_goodbye(&mut stream).await;
 }
 

@@ -528,6 +528,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         description: None,
                     },
                     ManagementOperation {
+                        name: crate::agent_data::copy_session::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Mutate,
+                        description: None,
+                    },
+                    ManagementOperation {
                         name: super::diagnostics_findings::OPERATION.to_string(),
                         kind: ManagementOperationKind::Query,
                         description: Some(
@@ -1117,6 +1122,10 @@ mod tests {
                 (
                     crate::commands::health_digest::HEALTH_DIGEST_OPERATION,
                     &ManagementOperationKind::Query,
+                ),
+                (
+                    crate::agent_data::copy_session::OPERATION,
+                    &ManagementOperationKind::Mutate,
                 ),
                 (
                     super::super::diagnostics_findings::OPERATION,

@@ -20,7 +20,7 @@ pub mod latency;
 #[path = "agent_data/ordinary_backup_format_tests.rs"]
 mod ordinary_format_tests;
 #[path = "agent_data/backup.rs"]
-mod portable;
+pub(crate) mod portable;
 pub mod purge;
 mod status_inventory;
 #[cfg(test)]

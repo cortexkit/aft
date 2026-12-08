@@ -8,6 +8,26 @@ use crate::agent_data::{
 use std::collections::{BTreeMap, BTreeSet};
 
 impl CheckpointStore {
+    pub(crate) fn for_portable_history(root: PathBuf, harness: &crate::harness::Harness) -> Self {
+        let mut store = Self::for_storage(root);
+        // Export must not migrate checkpoints saved before the harness was known.
+        store.storage_harness = Some(harness.storage_segment());
+        store
+    }
+
+    pub(crate) fn try_copy_checkpoint_fence(&self) -> Result<Option<fs_lock::LockGuard>, String> {
+        let parent = self
+            .lock_path
+            .parent()
+            .ok_or("invalid checkpoint lock path")?;
+        crate::backup::create_private_dir_all(parent).map_err(|error| error.to_string())?;
+        match fs_lock::try_acquire_until(&self.lock_path, Instant::now()) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(fs_lock::AcquireError::Timeout) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     pub fn set_portable_registry(&mut self, registry: Arc<dyn ProjectRegistry>) {
         self.portable_registry = Some(registry);
     }
@@ -29,8 +49,14 @@ impl CheckpointStore {
         session: &str,
     ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
         self.hydrate_bounded(session)?;
-        Ok(self
-            .checkpoints
+        Ok(self.hydrated_portable_checkpoint_paths(session))
+    }
+
+    pub(crate) fn hydrated_portable_checkpoint_paths(
+        &self,
+        session: &str,
+    ) -> BTreeMap<String, BTreeSet<PathBuf>> {
+        self.checkpoints
             .get(session)
             .into_iter()
             .flat_map(|checkpoints| checkpoints.values())
@@ -40,15 +66,24 @@ impl CheckpointStore {
                     checkpoint.file_contents.keys().cloned().collect(),
                 )
             })
-            .collect())
+            .collect()
     }
 
     /// Loads the session's checkpoints, refusing a session larger than one
     /// snapshot may carry.
     fn hydrate_bounded(&mut self, session: &str) -> Result<(), String> {
-        let lock = self
+        let _lock = self
             .acquire_mutation_lock()
             .map_err(|error| error.to_string())?;
+        self.hydrate_portable_checkpoints_locked(session, true, false)
+    }
+
+    pub(crate) fn hydrate_portable_checkpoints_locked(
+        &mut self,
+        session: &str,
+        repair: bool,
+        allow_unpublished: bool,
+    ) -> Result<(), String> {
         // Check stored lengths before hydration, which otherwise reads every blob.
         if let Some(dir) = self.durable_session_dir(session) {
             let mut count = 0usize;
@@ -70,11 +105,16 @@ impl CheckpointStore {
                             continue;
                         }
                         let meta_path = item.path().join("meta.json");
-                        if fs::metadata(&meta_path)
-                            .map_err(|error| error.to_string())?
-                            .len()
-                            > crate::agent_data::snapshot::SESSION_LIMIT
-                        {
+                        let size = match fs::metadata(&meta_path) {
+                            Ok(meta) => meta.len(),
+                            Err(error)
+                                if allow_unpublished && error.kind() == io::ErrorKind::NotFound =>
+                            {
+                                continue
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        };
+                        if size > crate::agent_data::snapshot::SESSION_LIMIT {
                             return Err("session_limit".into());
                         }
                         let meta: DiskCheckpointMeta = serde_json::from_slice(
@@ -106,12 +146,8 @@ impl CheckpointStore {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        self.hydrate_session_locked(session)
-            .map_err(|error| error.to_string())?;
-        // Hydration owns its bytes and finishes under the lock; another process
-        // may replace the persisted state but cannot change what was loaded.
-        drop(lock);
-        Ok(())
+        self.hydrate_session(session, repair)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn export_portable_checkpoints_with_paths(
@@ -121,6 +157,15 @@ impl CheckpointStore {
         drops: &mut DropCounts,
     ) -> Result<Vec<SnapshotGroup>, String> {
         self.hydrate_bounded(session)?;
+        self.export_hydrated_portable_checkpoints(session, registry, drops)
+    }
+
+    pub(crate) fn export_hydrated_portable_checkpoints(
+        &self,
+        session: &str,
+        registry: &mut ExportPaths<'_>,
+        drops: &mut DropCounts,
+    ) -> Result<Vec<SnapshotGroup>, String> {
         let mut groups = Vec::new();
         let mut bytes = 0u64;
         let mut entries = 0usize;
@@ -157,8 +202,7 @@ impl CheckpointStore {
                             break;
                         }
                     };
-                    let reply = registry.resolve(path)?;
-                    let key = match crate::agent_data::registry::export_path(path, reply) {
+                    let key = match registry.export(path)? {
                         Ok(key) => key,
                         Err(drop) => {
                             reason = Some(drop.reason());
@@ -202,6 +246,14 @@ impl CheckpointStore {
         let _lock = self
             .acquire_mutation_lock()
             .map_err(|error| error.to_string())?;
+        self.install_portable_checkpoints_locked(session, groups)
+    }
+
+    pub(crate) fn install_portable_checkpoints_locked(
+        &mut self,
+        session: &str,
+        groups: &[(SnapshotGroup, Vec<PathBuf>)],
+    ) -> Result<(), String> {
         let mut imported = HashMap::new();
         for (group, paths) in groups {
             let SnapshotGroup::Checkpoint {

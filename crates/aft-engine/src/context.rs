@@ -2884,14 +2884,7 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(any(test, feature = "test-support"))]
-        let backup = if app.has_isolated_test_storage() {
-            BackupStore::new_for_unit_test()
-        } else {
-            BackupStore::new()
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let backup = BackupStore::new();
+        let (backup, checkpoint_store) = runtime_handles::history_stores(&app, &config);
         let watcher_counters = config
             .project_root
             .as_deref()
@@ -2923,7 +2916,6 @@ impl AppContext {
         let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
         runtime_handles::configure_background_scope(&bash_background, &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
-        let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
         let config = Arc::new(RwLock::new(Arc::new(config)));

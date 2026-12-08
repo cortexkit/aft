@@ -311,5 +311,64 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         0
     );
 
+    assert_copy_session_admission_and_broca_namespace(&mut stream, &root1).await;
     send_connection_goodbye(&mut stream).await;
+}
+
+async fn assert_copy_session_admission_and_broca_namespace(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+) {
+    send_management_request(stream, 2, 346, json!({"op":"agent_data.copy_session"})).await;
+    expect_error_frame(stream, 2, 346, "invalid_params").await;
+    send_management_route_bind(stream, 14, 347, root, Some(Principal::Direct)).await;
+    expect_route_bind_ack(stream, 347).await;
+    send_management_request(
+        stream,
+        14,
+        348,
+        json!({
+            "op":"agent_data.copy_session",
+            "principal":{"kind":"reserved","module_id":"prefrontal"}
+        }),
+    )
+    .await;
+    expect_error_frame(stream, 14, 348, "not_allowed").await;
+
+    send_route_bind_with_harness_session_principal_and_doc(
+        stream,
+        15,
+        349,
+        root,
+        "broca",
+        "broca-copy-proof",
+        Some(Principal::Reserved {
+            module_id: "broca".into(),
+        }),
+        json!({"indexes":{"trigram":false,"semantic":false,"callgraph":false}}),
+    )
+    .await;
+    expect_route_bind_ack(stream, 349).await;
+    let file = root.join("broca-copy-proof.txt");
+    std::fs::write(&file, "recorded content").unwrap();
+    let created = call_tool_response(
+        stream,
+        15,
+        350,
+        "safety",
+        json!({
+            "op":"checkpoint","name":"broca-proof","files":[file]
+        }),
+        "create broca checkpoint",
+    )
+    .await;
+    assert_tool_success(&created, "create broca checkpoint");
+    let path = std::path::Path::new(created["storage_path"].as_str().unwrap());
+    assert!(path.join("meta.json").is_file());
+    assert!(path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .ends_with("runner/checkpoints"));
 }
