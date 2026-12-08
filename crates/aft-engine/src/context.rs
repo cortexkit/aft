@@ -210,6 +210,8 @@ mod executor_adapter;
 pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
+mod status_debounce;
+use status_debounce::status_debounce_sender;
 
 pub type Executor = crate::executor::Executor<AppContext>;
 pub type ExecutorJob = crate::executor::ExecutorJob<AppContext>;
@@ -262,7 +264,6 @@ pub fn progress_origin_guard(
     }))
 }
 pub type SharedStdoutWriter = Arc<Mutex<BufWriter<io::Stdout>>>;
-const STATUS_DEBOUNCE_MS: u64 = 1_000;
 
 thread_local! {
     /// Config snapshots pinned by the requests running on this thread, keyed
@@ -1323,81 +1324,6 @@ impl StatusEmitter {
             *latest = Some(PendingStatusSnapshot::Context(context));
         }
         let _ = self.notify.send(Arc::downgrade(&self.state));
-    }
-}
-
-/// The sender into the one debounce thread that serves every context's status
-/// emitter. A thread per context would sit blocked for as long as the context
-/// lives, and the daemon keeps a context for every root it has served, idle
-/// or not.
-fn status_debounce_sender() -> mpsc::Sender<Weak<StatusEmitterState>> {
-    static SENDER: std::sync::LazyLock<mpsc::Sender<Weak<StatusEmitterState>>> =
-        std::sync::LazyLock::new(|| {
-            let (notify, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("aft-status-debounce".to_string())
-                .spawn(move || status_debounce_loop(rx))
-                .expect("spawn status debounce thread");
-            notify
-        });
-    SENDER.clone()
-}
-
-/// Coalesce status signals per emitter: the first signal opens a window of
-/// `STATUS_DEBOUNCE_MS`, later signals inside it only replace the pending
-/// snapshot, and the window's close pushes the latest one. Windows of
-/// different emitters run independently. Returns once every sender is gone.
-///
-/// This thread only keeps time. Building a push can read the project's
-/// filesystem, which may sit on a slow or unavailable mount, so each push is
-/// built and sent on a thread of its own: one stalled project then delays
-/// only its own status. An emitter whose previous push is still running gets
-/// its window re-armed, so its latest snapshot follows once that push ends
-/// and it never has more than one push thread.
-fn status_debounce_loop(rx: mpsc::Receiver<Weak<StatusEmitterState>>) {
-    // Every window has the same length, so arrival order is deadline order.
-    let mut windows: VecDeque<(Instant, Weak<StatusEmitterState>)> = VecDeque::new();
-    loop {
-        let now = Instant::now();
-        while windows
-            .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((_, state)) = windows.pop_front() else {
-                break;
-            };
-            // A context dropped inside its window pushes nothing.
-            let Some(strong) = state.upgrade() else {
-                continue;
-            };
-            if strong.emitting.swap(true, Ordering::AcqRel) {
-                windows.push_back((now + Duration::from_millis(STATUS_DEBOUNCE_MS), state));
-                continue;
-            }
-            spawn_status_emit(strong);
-        }
-        let signalled = match windows.front() {
-            Some((deadline, _)) => {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(state) => state,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            None => match rx.recv() {
-                Ok(state) => state,
-                Err(_) => return,
-            },
-        };
-        if !windows
-            .iter()
-            .any(|(_, open)| Weak::ptr_eq(open, &signalled))
-        {
-            windows.push_back((
-                Instant::now() + Duration::from_millis(STATUS_DEBOUNCE_MS),
-                signalled,
-            ));
-        }
     }
 }
 
@@ -11691,6 +11617,9 @@ mod callgraph_store_for_ops_tests {
 
 #[cfg(test)]
 mod status_emitter_tests {
+    use super::status_debounce::{
+        status_debounce_loop, status_debounce_loop_with_clock, STATUS_DEBOUNCE_MS,
+    };
     use super::*;
     use crate::parser::TreeSitterProvider;
 
@@ -11873,13 +11802,40 @@ mod status_emitter_tests {
 
     #[test]
     fn status_emitter_dropped_context_pushes_nothing() {
-        // A context dropped inside its open debounce window must not push.
-        let (ctx, rx) = ctx_with_frame_rx();
+        let (mut ctx, rx) = ctx_with_frame_rx();
+        let (notify, notifications) = mpsc::channel();
+        ctx.status_emitter.notify = notify;
+        let (opened_tx, opened) = mpsc::channel();
+        let (expire, expire_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let hang_guard = Duration::from_secs(60);
+        let worker = std::thread::spawn(move || {
+            status_debounce_loop_with_clock(notifications, |deadline| {
+                let Some(deadline) = deadline else {
+                    return Instant::now();
+                };
+                // The worker has queued the window. Only allow it to observe
+                // the deadline once the test has dropped the context.
+                opened_tx.send(()).expect("report open debounce window");
+                expire_rx.recv().expect("release debounce deadline");
+                deadline
+            });
+            let _ = done_tx.send(());
+        });
         ctx.status_emitter().signal(ctx.build_status_snapshot());
+        opened
+            .recv_timeout(hang_guard)
+            .expect("open debounce window");
         drop(ctx);
-        assert!(rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 300))
-            .is_err());
+        expire.send(()).expect("allow the debounce window to close");
+        // The loop processes the due window before seeing the disconnected
+        // input. A disconnected frame receiver has no queued push or live sender.
+        done.recv_timeout(hang_guard).expect("debounce loop exited");
+        worker.join().expect("status debounce worker");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "a context dropped inside its open debounce window must not push"
+        );
     }
 
     #[test]

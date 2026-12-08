@@ -209,16 +209,32 @@ fn warm_search_lane_requires_resident_local_views() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let local_lane = choose(&args);
-    let scoped_lane = choose(&json!({"query": args["query"], "path": "../other"}));
+    // Complete coverage does not guarantee that admission can read the cached
+    // members without blocking. Hold the lock to reproduce that gap.
     ctx.data_checkout()
         .unwrap()
         .meaning_plane_for_test()
         .with_members_lock_for_test(|| {
             assert_eq!(choose(&args), Lane::HeavyInit, "meaning view is contended");
         });
+
+    // Keep the successful probe: a second probe could lose to a concurrent
+    // index update even after the first one found the views ready.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let local_lane = loop {
+        let lane = choose(&args);
+        if lane == Lane::WarmSearch || Instant::now() >= deadline {
+            break lane;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let scoped_lane = choose(&json!({"query": args["query"], "path": "../other"}));
     crate::semantic_admission::note_closed("warm-search-test", root.as_path());
-    assert_eq!(local_lane, Lane::WarmSearch);
+    assert_eq!(
+        local_lane,
+        Lane::WarmSearch,
+        "resident local views did not become ready for admission"
+    );
     assert_eq!(
         scoped_lane,
         Lane::HeavyInit,
