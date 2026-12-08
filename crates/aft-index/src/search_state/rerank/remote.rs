@@ -1,14 +1,20 @@
-use std::time::Instant;
+use std::sync::Weak;
+use std::time::{Duration, Instant};
 
+use aft_base::config::VaultApiKey;
+use aft_base::provider_vault::{send_with_vault_retry, sensitive_bearer, HeldKey};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
 
 use super::{RerankBackend, RerankDoc, RerankError, RerankFingerprint};
 
 /// `tei+http://` and `tei+https://` select the TEI wire format without a new config key.
+#[derive(Debug)]
 pub(crate) struct RemoteReranker {
     endpoint: String,
     model: String,
     api_key_env: Option<String>,
+    vault_key: Option<Weak<HeldKey>>,
     max_batch: usize,
     tei: bool,
 }
@@ -18,6 +24,7 @@ impl RemoteReranker {
         endpoint: &str,
         model: String,
         api_key_env: Option<String>,
+        api_key: Option<&VaultApiKey>,
         max_batch: Option<usize>,
     ) -> Result<Self, RerankError> {
         let (endpoint, tei) = endpoint
@@ -34,10 +41,17 @@ impl RemoteReranker {
         {
             return Err(RerankError::Refused("rerank endpoint must be an HTTP(S) base URL without credentials, query or fragment".into()));
         }
+        let vault_key = api_key
+            .map(|key| {
+                key.held()
+                    .map_err(|error| RerankError::Refused(error.into()))
+            })
+            .transpose()?;
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').into(),
             model,
             api_key_env,
+            vault_key,
             max_batch: max_batch.unwrap_or(20).max(1),
             tei,
         })
@@ -85,22 +99,36 @@ impl RerankBackend for RemoteReranker {
         } else {
             json!({"model": self.model, "query": query, "documents": documents, "top_n": docs.len()})
         };
-        let mut request = client.post(format!("{}/rerank", self.endpoint)).json(&body);
-        if let Some(name) = &self.api_key_env {
-            let key = std::env::var(name)
-                .ok()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    RerankError::Unavailable("rerank API key environment variable is unset".into())
-                })?;
-            request = request.bearer_auth(key);
-        }
-        // Recompute after client construction so setup time consumes the caller's budget.
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|time| !time.is_zero())
-            .ok_or(RerankError::Timeout)?;
-        let response = request.timeout(remaining).send().map_err(http_error)?;
+        let send = |header: Option<HeaderValue>, remaining: Duration| {
+            let mut request = client.post(format!("{}/rerank", self.endpoint)).json(&body);
+            if let Some(header) = header {
+                request = request.header(AUTHORIZATION, header);
+            }
+            request.timeout(remaining).send().map_err(http_error)
+        };
+        let response = if let Some(key) = &self.vault_key {
+            let key = key.upgrade().ok_or(RerankError::Timeout)?;
+            send_with_vault_retry(
+                &key,
+                deadline,
+                || RerankError::Timeout,
+                |header, remaining| send(Some(header), remaining),
+                |response| response.status() == reqwest::StatusCode::UNAUTHORIZED,
+            )?
+            .0
+        } else {
+            let header = self
+                .api_key_env
+                .as_deref()
+                .map(environment_bearer)
+                .transpose()?;
+            // Recompute after client construction so setup consumes the caller's budget.
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|time| !time.is_zero())
+                .ok_or(RerankError::Timeout)?;
+            send(header, remaining)?
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(if status.is_client_error() {
@@ -112,6 +140,19 @@ impl RerankBackend for RemoteReranker {
         let value: Value = response.json().map_err(http_error)?;
         parse_scores(&value, docs.len(), self.tei)
     }
+}
+
+fn environment_bearer(name: &str) -> Result<HeaderValue, RerankError> {
+    let key = zeroize::Zeroizing::new(
+        std::env::var(name)
+            .ok()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                RerankError::Unavailable("rerank API key environment variable is unset".into())
+            })?,
+    );
+    sensitive_bearer(key.as_bytes())
+        .map_err(|_| RerankError::Refused("rerank API key cannot be sent as a header".into()))
 }
 
 fn http_error(error: reqwest::Error) -> RerankError {
@@ -169,7 +210,81 @@ pub mod remote_fixture;
 pub(crate) mod tests {
     use super::remote_fixture::*;
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn remote_rerank_uses_the_cortexkit_semantic_provider_vault() {
+        use aft_base::config::{Config, RerankBackendKind, RerankConfig};
+        use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
+        use std::sync::Arc;
+
+        const KEY: &str = "fixture-rerank-key-from-vault";
+
+        struct Stub;
+        impl VaultSource for Stub {
+            fn read_key<'a>(&'a self, id: &'a str) -> VaultFuture<'a, VaultCredential> {
+                Box::pin(async move {
+                    assert_eq!(id, "apikey:example");
+                    VaultCredential::from_payload(KEY.as_bytes(), 1)
+                })
+            }
+            fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+                Box::pin(async { panic!("a successful request cannot report auth failure") })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let vault = ProviderVault::new(Arc::new(Stub), runtime.handle().clone());
+        let mut config = Config::default();
+        config.search.rerank = Some(RerankConfig {
+            backend: Some(RerankBackendKind::Remote),
+            api_key: Some(serde_json::from_str(r#""{vault:apikey:example}""#).unwrap()),
+            ..RerankConfig::default()
+        });
+        config.attach_provider_vault(Some(&vault));
+        let reference = config
+            .search
+            .rerank
+            .as_ref()
+            .unwrap()
+            .api_key
+            .as_ref()
+            .unwrap();
+        let key = reference.held().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while key.upgrade().unwrap().current().is_none() {
+            assert!(Instant::now() < deadline, "rerank key was not prefetched");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (endpoint, server) = serve_with_auth(
+            r#"{"results":[{"index":0,"relevance_score":0.6}]}"#,
+            200,
+            Duration::ZERO,
+            Some("Bearer fixture-rerank-key-from-vault"),
+        );
+        let backend = RemoteReranker::new(
+            &endpoint,
+            "test-model".into(),
+            Some("AFT_RERANK_TEST_UNSET_ENV_NAME_09F61".into()),
+            Some(reference),
+            None,
+        )
+        .unwrap();
+        assert!(!format!("{backend:?}").contains(KEY));
+        assert_eq!(
+            backend
+                .score(
+                    "q",
+                    &[RerankDoc { text: "a" }],
+                    Instant::now() + Duration::from_secs(5)
+                )
+                .unwrap(),
+            vec![0.6]
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn remote_http_reorders_indices_and_sends_full_batch() {
@@ -178,7 +293,7 @@ pub(crate) mod tests {
             200,
             Duration::ZERO,
         );
-        let backend = RemoteReranker::new(&endpoint, "model".into(), None, Some(2)).unwrap();
+        let backend = RemoteReranker::new(&endpoint, "model".into(), None, None, Some(2)).unwrap();
         let scores = backend
             .score(
                 "query",
@@ -195,8 +310,14 @@ pub(crate) mod tests {
     #[test]
     fn remote_tei_http_adapter() {
         let (endpoint, server) = serve(r#"[{"index":0,"score":0.6}]"#, 200, Duration::ZERO);
-        let backend =
-            RemoteReranker::new(&format!("tei+{endpoint}"), "unused".into(), None, None).unwrap();
+        let backend = RemoteReranker::new(
+            &format!("tei+{endpoint}"),
+            "unused".into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             backend
                 .score(
@@ -220,7 +341,7 @@ pub(crate) mod tests {
             (200, Duration::from_millis(150), Duration::from_millis(100)),
         ] {
             let (endpoint, server) = serve("{}", status, delay);
-            let backend = RemoteReranker::new(&endpoint, "m".into(), None, None).unwrap();
+            let backend = RemoteReranker::new(&endpoint, "m".into(), None, None, None).unwrap();
             let error = backend
                 .score("q", &[RerankDoc { text: "a" }], Instant::now() + deadline)
                 .unwrap_err();
@@ -238,6 +359,7 @@ pub(crate) mod tests {
             "http://127.0.0.1:1",
             "m".into(),
             Some("AFT_RERANK_TEST_UNSET_KEY_04E05A91".into()),
+            None,
             Some(1),
         )
         .unwrap();
@@ -256,7 +378,7 @@ pub(crate) mod tests {
             matches!(backend.score("q", &[RerankDoc{text:"a"}], Instant::now()+Duration::from_secs(1)), Err(RerankError::Unavailable(message)) if message.contains("environment variable is unset"))
         );
         assert_eq!(
-            RemoteReranker::new("http://127.0.0.1:1", "m".into(), None, None)
+            RemoteReranker::new("http://127.0.0.1:1", "m".into(), None, None, None)
                 .unwrap()
                 .max_batch(),
             20
@@ -267,7 +389,7 @@ pub(crate) mod tests {
             "http://localhost?api_key=secret",
         ] {
             assert!(matches!(
-                RemoteReranker::new(endpoint, "m".into(), None, None),
+                RemoteReranker::new(endpoint, "m".into(), None, None, None),
                 Err(RerankError::Refused(_))
             ));
         }

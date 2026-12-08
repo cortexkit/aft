@@ -85,6 +85,174 @@ const PLANES: RequestedPlanes = RequestedPlanes {
     callgraph: true,
 };
 
+fn vault_embedding_config(address: std::net::SocketAddr) -> crate::config::Config {
+    let mut config = crate::config::Config::default();
+    config.semantic.backend = crate::config::SemanticBackend::OpenAiCompatible;
+    config.semantic.base_url = Some(format!("http://{address}/v1"));
+    config.semantic.model = "test-model".into();
+    config.semantic.api_key = Some(serde_json::from_str(r#""{vault:test}""#).unwrap());
+    config
+}
+
+#[test]
+fn semantic_recovers_after_the_first_vault_read_finishes() {
+    use aft_base::provider_vault::{
+        ProviderVault, ReadError, VaultCredential, VaultFuture, VaultSource,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    struct Vault(Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+    impl VaultSource for Vault {
+        fn read_key<'a>(&'a self, _: &'a str) -> VaultFuture<'a, VaultCredential> {
+            let first_read = self.0.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(first_read) = first_read {
+                    first_read.await.unwrap();
+                    return Err(ReadError::Unavailable);
+                }
+                VaultCredential::from_payload(b"test-key", 1)
+            })
+        }
+
+        fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("child"));
+    let storage = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (release_read, first_read) = tokio::sync::oneshot::channel();
+    let vault = ProviderVault::new(
+        Arc::new(Vault(Mutex::new(Some(first_read)))),
+        runtime.handle().clone(),
+    );
+    let mut config = vault_embedding_config(address);
+    config.attach_provider_vault(Some(&vault));
+
+    let ctx = context();
+    assert!(prepare(
+        &root,
+        RequestedPlanes {
+            semantic: true,
+            ..PLANES
+        }
+    ));
+    assert!(activate(&ctx, &root, storage.path(), &config.semantic));
+    let session = session_for_root(&root).unwrap();
+    assert!(session.wait_rounds(1, Duration::from_secs(10)));
+    assert!(
+        matches!(session.embedding().semantic(), Plane::Loading),
+        "the first open must leave meaning retryable while its vault key is pending"
+    );
+    release_read.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "dimension probe never arrived");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("provider accept failed: {error}"),
+        }
+    };
+    // On Windows, accepted sockets can inherit the listener's nonblocking mode.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut authorized = false;
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            authorized |=
+                name.eq_ignore_ascii_case("authorization") && value.trim() == "Bearer test-key";
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    assert!(authorized);
+    reader.read_exact(&mut vec![0; length]).unwrap();
+    let body = r#"{"data":[{"embedding":[1.0,0.0]}]}"#;
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+
+    while session.embedding().semantic().ready().is_none() {
+        assert!(Instant::now() < deadline, "meaning never finished loading");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn semantic_keeps_permanent_vault_refusals_as_gaps() {
+    use aft_base::provider_vault::{
+        ProviderVault, ReadError, VaultCredential, VaultFuture, VaultSource,
+    };
+
+    struct Vault(ReadError);
+    impl VaultSource for Vault {
+        fn read_key<'a>(&'a self, _: &'a str) -> VaultFuture<'a, VaultCredential> {
+            Box::pin(async { Err(self.0) })
+        }
+
+        fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for refusal in [ReadError::NotGranted, ReadError::NotFound] {
+        let vault = ProviderVault::new(Arc::new(Vault(refusal)), runtime.handle().clone());
+        let mut config = vault_embedding_config("127.0.0.1:1".parse().unwrap());
+        config.attach_provider_vault(Some(&vault));
+        let key = config
+            .semantic
+            .api_key
+            .as_ref()
+            .unwrap()
+            .held()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while key.cached_failure() != Some(refusal) {
+            assert!(Instant::now() < deadline, "vault refusal never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let plane = worker::open_semantic(root.path(), &config.semantic, None);
+        let Plane::Gap(reason) = plane else {
+            panic!("a vault refusal must leave a meaning gap: {refusal:?}");
+        };
+        assert!(
+            reason.contains("CortexKit vault has no usable embedding API key"),
+            "{reason}"
+        );
+    }
+}
+
 fn wait_stopped(session: &ParentSession) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !session.stopped() {
