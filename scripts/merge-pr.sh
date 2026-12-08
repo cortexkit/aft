@@ -95,6 +95,10 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --legacy-merge) LEGACY_MERGE=1; shift ;;
     --prepare-only) PREPARE_ONLY=1; shift ;;
+    -h|--help)
+      # The header comment is the manual: print it without the shebang.
+      sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+      exit 0 ;;
     *)
       if [[ -z "$PR" && "$1" =~ ^[1-9][0-9]*$ ]]; then PR="$1"; shift
       else echo "unknown arg: $1" >&2; exit 2
