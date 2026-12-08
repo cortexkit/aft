@@ -10,6 +10,8 @@ use crate::agent_data::ProjectRegistry;
 use crate::backup::{hash_session, BackupStore};
 use crate::harness::Harness;
 
+const SAMPLE_FOLDER: &str = "/projects/chat/subfolder";
+
 #[derive(Debug)]
 struct Registry {
     project: PathBuf,
@@ -100,7 +102,7 @@ impl Fixture {
     }
 
     fn send(&self, principal: Option<&Principal>, mut request: Value) -> Result<Value, ErrorBody> {
-        if request["params"]["folder"] == "<project>/subfolder" {
+        if request["params"]["folder"] == SAMPLE_FOLDER {
             request["params"]["folder"] = json!(self.registry.project.join("subfolder"));
         }
         handle(principal, Some(request), || {
@@ -122,7 +124,7 @@ fn prefrontal() -> Principal {
 fn request(key: &str, from: &str, to: &str) -> Value {
     json!({"op":"agent_data.copy_session","params":{
         "request_key":key,"from":{"harness":from,"session":"old-chat"},
-        "to":{"harness":to,"session":"new-chat"},"folder":"<project>/subfolder"
+        "to":{"harness":to,"session":"new-chat"},"folder":SAMPLE_FOLDER
     }})
 }
 
