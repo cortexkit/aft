@@ -8301,79 +8301,19 @@ async fn handle_management_request(
             management::index_disk_pauses(crate::data_layer::checkout::disk_retry::paused_families)
         }
         crate::commands::health_digest::HEALTH_DIGEST_OPERATION => {
-            let params = decoded
-                .as_ref()
-                .and_then(|value| value.get("params"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let Some(params) = params.as_object() else {
-                return send_management_response(
-                    tx,
-                    frame,
-                    operation,
-                    Response::error(
-                        "management-health-digest",
-                        "invalid_request",
-                        "health.digest params must be an object",
-                    ),
-                    metrics,
-                )
-                .await;
-            };
-            let root = params
-                .get("project_root")
-                .or_else(|| params.get("root"))
-                .and_then(Value::as_str);
-            let Some(root) = root else {
-                return send_management_response(
-                    tx,
-                    frame,
-                    operation,
-                    Response::error(
-                        "management-health-digest",
-                        "invalid_request",
-                        "health.digest requires params.project_root",
-                    ),
-                    metrics,
-                )
-                .await;
-            };
-
-            let mut request = params.clone();
-            request.insert("id".to_string(), json!("management-health-digest"));
-            request.insert(
-                "command".to_string(),
-                json!(crate::commands::health_digest::HEALTH_DIGEST_OPERATION),
+            management::health_digest(executor, decoded.as_ref())
+        }
+        crate::agent_data::copy_session::OPERATION => {
+            management::copy_session::spawn(
+                tx,
+                frame,
+                metrics,
+                principal.cloned(),
+                decoded,
+                shared_app,
+                storage_dir,
             );
-            let request = match serde_json::from_value::<RawRequest>(Value::Object(request)) {
-                Ok(request) => request,
-                // A malformed parameter (a non-string `session_id`, say) is
-                // this request's error, never a reason to end the frame loop.
-                Err(error) => {
-                    return send_management_response(
-                        tx,
-                        frame,
-                        operation,
-                        Response::error(
-                            "management-health-digest",
-                            "invalid_request",
-                            format!(
-                                "health.digest params do not decode: {}",
-                                brief_decode_error(&error)
-                            ),
-                        ),
-                        metrics,
-                    )
-                    .await;
-                }
-            };
-            match ProjectRootId::from_path(Path::new(root))
-                .ok()
-                .and_then(|root_id| executor.actor_context(&root_id))
-            {
-                Some(ctx) => crate::commands::health_digest::handle_health_digest(&request, &ctx),
-                None => crate::commands::health_digest::root_not_bound_response(&request, root),
-            }
+            return Ok(());
         }
         operation if page_collect::is_page_operation(operation) => {
             let params = decoded
