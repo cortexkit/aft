@@ -2502,7 +2502,7 @@ pub struct AppContext {
     lsp_manager: Arc<parking_lot::Mutex<LspManager>>,
     /// The LSP manager's "a worker used this root" flag, readable without the
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
-    lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    lsp_rust_worker_policy: Arc<crate::lsp::manager::RustAnalyzerPolicy>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
     project_applicability: Arc<lsp_applicability::ProjectApplicability>,
     installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,

@@ -21,7 +21,7 @@ use crate::inspect::{
 use crate::lsp::client::RustCheckState;
 use crate::lsp::manager::{
     ApplicabilityResolutionError, ApplicableServerFailure, ApplicableServerSnapshot,
-    ApplicableServerStartOutcomes, NotApplicableServer,
+    ApplicableServerStartOutcomes, NotApplicableServer, RustAnalyzerSession,
 };
 use crate::lsp::roots::ServerKey;
 use crate::protocol::{RawRequest, Response};
@@ -328,7 +328,9 @@ use census::{
 mod entry;
 mod lsp_start;
 mod reply;
-pub use entry::handle_inspect;
+pub use entry::{
+    handle_inspect, handle_inspect_deferred, handle_inspect_deferred_with_reply_deadline,
+};
 use lsp_start::start_applicable_servers_concurrently;
 
 /// Configure records which language servers apply to the project on a
@@ -472,9 +474,7 @@ fn handle_inspect_tool_call_with_deadline(
         return Response::error(&req.id, crate::root_cache::CACHE_DIR_UNAVAILABLE, reason);
     }
     let _activity = ctx.lsp_diagnostics_activity();
-    if req.worker_session() {
-        ctx.disable_rust_cargo_for_worker();
-    }
+    ctx.note_rust_analyzer_session(entry::request_rust_analyzer_session(req));
     let phase_log = InspectPhaseLog::for_request(req.id.clone());
     let deadline = make_deadline();
     let snapshot = match inspect_preflight(req, ctx) {
@@ -1131,36 +1131,12 @@ fn scope_producer_keys(
         .collect()
 }
 
-/// Register one inspect completion whose poll closure only observes the result
-/// channel. Keep payload construction and checks that require newly scanned data
-/// in `handle_inspect_payload` and the scanners that produce those results.
-pub fn handle_inspect_deferred(req: &RawRequest, ctx: Arc<AppContext>) -> DispatchOutcome {
-    handle_inspect_deferred_with_restriction(req, ctx, false)
-}
-
-pub(crate) fn handle_inspect_deferred_with_restriction(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-) -> DispatchOutcome {
-    handle_inspect_deferred_with_reply_deadline(req, ctx, force_restrict, None)
-}
-
-/// Prepare an inspect reply with the transport's restriction and deadline.
-pub fn handle_inspect_deferred_with_reply_deadline(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-    reply_deadline: Option<Instant>,
-) -> DispatchOutcome {
-    handle_inspect_deferred_with_clock(req, ctx, force_restrict, reply_deadline, Instant::now)
-}
-
 pub(crate) fn handle_inspect_deferred_with_clock(
     req: &RawRequest,
     ctx: Arc<AppContext>,
     force_restrict: bool,
     reply_deadline: Option<Instant>,
+    rust_analyzer_session: Option<RustAnalyzerSession>,
     now: impl Fn() -> Instant + Send + 'static,
 ) -> DispatchOutcome {
     let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
@@ -1236,10 +1212,10 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
             let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
             let _activity = ctx.lsp_diagnostics_activity();
-            // The first worker-policy transition can wait for the LSP manager.
+            // A policy transition can wait for the LSP manager.
             // Keep it inside the deferred request's independently bounded body.
-            if request.worker_session() {
-                ctx.disable_rust_cargo_for_worker();
+            if let Some(session) = rust_analyzer_session {
+                ctx.note_rust_analyzer_session(session);
             }
             // Discovery can wait for the manager or walk a large scope. Run it
             // outside executor setup so a slow manager cannot prevent another
@@ -7676,6 +7652,7 @@ mod deferred_terminal_tests {
                 ctx.clone(),
                 false,
                 Some(start + Duration::from_millis(500)),
+                None,
                 move || *now.lock().unwrap(),
             ) else {
                 panic!("inspect must defer");
@@ -7820,11 +7797,14 @@ mod deferred_terminal_tests {
             let now = clock.clone();
             let wake = crate::response_finalize::DeferredResponseWake::default();
             let _wake = wake.install();
-            let DispatchOutcome::Deferred(mut pending) =
-                handle_inspect_deferred_with_clock(request, ctx.clone(), false, None, move || {
-                    *now.lock().unwrap()
-                })
-            else {
+            let DispatchOutcome::Deferred(mut pending) = handle_inspect_deferred_with_clock(
+                request,
+                ctx.clone(),
+                false,
+                None,
+                None,
+                move || *now.lock().unwrap(),
+            ) else {
                 panic!("inspect must be deferred")
             };
             let cancellation = pending.cancellation.clone().unwrap();
@@ -8585,6 +8565,7 @@ mod deferred_terminal_tests {
             ctx.clone(),
             false,
             Some(started + Duration::from_millis(500)),
+            None,
             move || *now.lock().unwrap(),
         ) else {
             panic!("inspect must defer");

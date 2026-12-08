@@ -10690,12 +10690,14 @@ async fn handle_tool_call_with_capabilities(
         return Ok(());
     }
 
-    // Catalog role controls tool behavior, but a stamped worker must never
-    // enable Cargo indirectly by selecting a head catalog on its route.
-    // Inspect applies the policy inside its deadline-bounded deferred body.
-    if access_grants::alfonso_worker(&identity) && bare_name != "inspect" {
-        if let Some(ctx) = executor.actor_context(&identity.root) {
-            ctx.disable_rust_cargo_for_worker();
+    let rust_analyzer_session =
+        access_grants::rust_analyzer_session(&identity, role, call.worker_session);
+    if bare_name != "inspect" && (agent_tool || access_grants::alfonso_worker(&identity)) {
+        if let Some((ctx, session)) = executor
+            .actor_context(&identity.root)
+            .zip(rust_analyzer_session)
+        {
+            ctx.note_rust_analyzer_session(session);
         }
     }
     let lane = queued_call::lane(executor, &identity.root, &bare_name, &arguments);
@@ -10863,19 +10865,14 @@ async fn handle_tool_call_with_capabilities(
                         response
                     }
                     Ok(prepared) => {
-                        let (mut request, surface_downgraded) = prepared.into_parts();
-                        if bare_name_for_run == "inspect"
-                            && access_grants::alfonso_worker(&identity_for_run)
-                        {
-                            request.params[crate::protocol::WORKER_SESSION_FIELD] =
-                                Value::Bool(true);
-                        }
+                        let (request, surface_downgraded) = prepared.into_parts();
                         let outcome = if bare_name_for_run == "inspect" {
                             crate::commands::inspect::handle_inspect_deferred_with_reply_deadline(
                                 &request,
                                 Arc::clone(&deferred_ctx),
                                 matches!(bind_trust, BindTrust::Untrusted),
                                 Some(reply_budget.deadline),
+                                rust_analyzer_session,
                             )
                         } else if bare_name_for_run == "search" {
                             phase_trace.note_arg_shape(crate::run_tool_call::tool_call_arg_shape(
@@ -12593,6 +12590,7 @@ pub(crate) mod test_support {
                 &inspect_request("inspect-wake"),
                 Arc::clone(&ctx),
                 true,
+                None,
                 None,
             )
         else {

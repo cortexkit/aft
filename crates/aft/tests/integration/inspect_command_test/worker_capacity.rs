@@ -59,3 +59,48 @@ fn rust_worker_inspect_capacity_zero_reports_partial_without_spawn() {
     assert!(text.contains("cap=0 reached (current=0)"), "{text}");
     assert_eq!(ctx.lsp().server_count(), 0);
 }
+
+fn shared_rust_analyzer_policy(worker_first: bool) {
+    let _guard = rust_worker_policy_test_guard();
+    let (_temp, root, _) = single_crate_fixture("shared-head-worker");
+    let ctx = configured_context(&root);
+    ctx.update_config(|config| config.lsp_worker_rust_analyzers = 0);
+    ctx.lsp()
+        .override_binary(ServerKind::Rust, fake_server_path());
+
+    let inspect = |session, worker| {
+        inspect_tool_call(
+            &ctx,
+            json!({
+                "id": session, "session_id": session, "command": "inspect",
+                "scope": "src/lib.rs", "sections": "diagnostics", "worker_session": worker,
+            }),
+        )
+    };
+    if worker_first {
+        let response = inspect("worker", true);
+        assert!(response["text"]
+            .as_str()
+            .unwrap()
+            .contains("rust_analyzer_capacity_exhausted"));
+        assert_eq!(ctx.lsp().server_count(), 0);
+    }
+    for (session, worker) in [("head", false), ("worker", true)] {
+        let response = inspect(session, worker);
+        assert!(
+            !ctx.lsp().rust_cargo_disabled_for_worker(),
+            "{session} should see head policy after the head's inspect: {response:#}"
+        );
+        assert_eq!(ctx.lsp().server_count(), 1, "{response:#}");
+    }
+}
+
+#[test]
+fn shared_rust_analyzer_policy_head_first() {
+    shared_rust_analyzer_policy(false);
+}
+
+#[test]
+fn shared_rust_analyzer_policy_worker_first() {
+    shared_rust_analyzer_policy(true);
+}

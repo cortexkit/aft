@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::manager::RustAnalyzerSession;
 use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle};
 
 impl App {
@@ -141,22 +142,17 @@ impl AppContext {
         lsp
     }
 
-    /// Keep Cargo-driven rust-analyzer checks off for this root from the first
-    /// worker call on (see [`LspManager::disable_rust_cargo_for_worker`]).
-    ///
-    /// Every worker tool call asks for this, so the flag is read without the
-    /// manager lock first: once it is set the call returns at once instead of
-    /// waiting behind a language-server start or a diagnostics request that
-    /// holds the lock. After one call sets the flag, later calls never take
-    /// the lock; only calls racing that first one may still contend for it.
+    /// Use worker rust-analyzer policy unless a head has claimed the root.
     pub fn disable_rust_cargo_for_worker(&self) {
-        if self
-            .lsp_rust_worker_policy
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
+        self.note_rust_analyzer_session(RustAnalyzerSession::Worker);
+    }
+
+    pub fn note_rust_analyzer_session(&self, session: RustAnalyzerSession) {
+        // Most requests can reuse the policy without waiting for diagnostics
+        // or language-server startup to release the manager lock.
+        if !self.lsp_rust_worker_policy.claim_without_restart(session) {
+            self.lsp_manager.lock().note_rust_analyzer_session(session);
         }
-        self.lsp_manager.lock().disable_rust_cargo_for_worker();
     }
 
     /// The LSP manager if no other thread holds it right now. For callers on

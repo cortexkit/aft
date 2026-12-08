@@ -2056,12 +2056,16 @@ fn dispatch_outcome(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
 }
 
 fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
-    // Inspect applies worker policy inside its independently timed deferred body.
-    if req.worker_session()
-        && req.command != "inspect"
-        && deferred_tool_call_name(&req) != Some("inspect")
-    {
-        ctx.disable_rust_cargo_for_worker();
+    // Inspect applies the policy inside its independently timed deferred body.
+    let name = tool_call_name(&req).unwrap_or(&req.command);
+    if !matches!(name, "inspect" | "aft_inspect") {
+        if req.worker_session() {
+            ctx.disable_rust_cargo_for_worker();
+        } else if aft::tool_gate::gating_name(name, &req.params).is_some()
+            || aft::commands::lsp_navigation::is_lsp_navigation_command(name)
+        {
+            ctx.note_rust_analyzer_session(aft::lsp::manager::RustAnalyzerSession::Head);
+        }
     }
     // The request is admitted here: pin the published config so every handler
     // below, and every worker thread a deferred handler starts, uses this

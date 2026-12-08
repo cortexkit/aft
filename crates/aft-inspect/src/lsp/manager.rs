@@ -125,7 +125,9 @@ mod worker_analyzer;
 mod workspace_pulls;
 pub use worker_analyzer::start_applicable_server_unlocked;
 #[doc(hidden)]
-pub use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
+pub use worker_analyzer::{
+    DiagnosticsActivity, DiagnosticsActivityGuard, RustAnalyzerPolicy, RustAnalyzerSession,
+};
 
 use background_document_pulls::{run_background_document_pulls, ClosedDocumentPulls};
 use start_signal::StartSignal;
@@ -1046,7 +1048,7 @@ pub struct LspManager {
     background_pull_inflight: bool,
     background_pull_pauses: usize,
     background_pull_idle_waiters: Vec<Sender<()>>,
-    rust_cargo_disabled_for_worker: Arc<std::sync::atomic::AtomicBool>,
+    rust_worker_policy: Arc<RustAnalyzerPolicy>,
     quiesced: std::sync::atomic::AtomicBool,
     /// Active server instances, keyed by (ServerKind, workspace_root).
     clients: HashMap<ServerKey, LspClient>,
@@ -1385,7 +1387,7 @@ impl LspManager {
             #[cfg(test)]
             spawned_hook: None,
             retired_events_dropped: 0,
-            rust_cargo_disabled_for_worker: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rust_worker_policy: Arc::default(),
             quiesced: std::sync::atomic::AtomicBool::new(false),
             clients: HashMap::new(),
             #[cfg(test)]
@@ -1545,46 +1547,6 @@ impl LspManager {
                 epoch: self.diagnostics.current_epoch(),
             },
         });
-    }
-
-    /// A root's analyzer is shared by sessions. Once a worker uses the root,
-    /// keep Cargo disabled until the manager is destroyed: a later head request
-    /// must not re-enable compilation underneath an attached worker.
-    pub fn disable_rust_cargo_for_worker(&mut self) {
-        if self
-            .rust_cargo_disabled_for_worker
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let keys: Vec<_> = self
-            .clients
-            .keys()
-            .filter(|key| key.kind == ServerKind::Rust)
-            .cloned()
-            .collect();
-        for key in keys {
-            // Drop kills the old process group, including any check it started
-            // before the worker arrived. The next request starts a safe instance.
-            self.clients.remove(&key);
-            self.forget_server_state(Some(&key));
-        }
-        self.inspect_rust_checks.clear();
-        self.failed_spawns
-            .retain(|key, _| key.kind != ServerKind::Rust);
-        self.transient_backoff
-            .retain(|key, _| key.kind != ServerKind::Rust);
-    }
-
-    #[doc(hidden)]
-    pub fn rust_worker_policy(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.rust_cargo_disabled_for_worker.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn rust_cargo_disabled_for_worker(&self) -> bool {
-        self.rust_cargo_disabled_for_worker
-            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Remember a failed start of `key` and return the result to report for
@@ -7532,7 +7494,7 @@ struct PreparedSpawn {
     #[cfg(test)]
     spawned_hook: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     instance: ServerInstanceId,
-    rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    rust_worker_policy: Arc<RustAnalyzerPolicy>,
     kind: ServerKind,
     teardown: TeardownMode,
     /// The installable binary name, used in failure reasons.
@@ -7623,10 +7585,7 @@ impl PreparedSpawn {
             None => None,
         };
         let initialize_timeout = initialize_timeout.or_else(|| self.test_initialize_timeout());
-        let worker = self.kind == ServerKind::Rust
-            && self
-                .rust_worker_policy
-                .load(std::sync::atomic::Ordering::Acquire);
+        let worker = self.kind == ServerKind::Rust && self.rust_worker_policy.is_worker();
         if worker {
             disable_rust_cargo_options(&mut self.initialization_options);
         }
@@ -7666,12 +7625,12 @@ impl PreparedSpawn {
                     error: LspError::Io(error),
                 },
             )?;
-        let permit = match self.worker_permit.take() {
-            Some(permit) => Ok(Some(permit)),
-            None if worker => super::client::rust_analyzer_capacity()
+        let permit = match (worker, self.worker_permit.take()) {
+            (true, Some(permit)) => Ok(Some(permit)),
+            (true, None) => super::client::rust_analyzer_capacity()
                 .acquire(&self.worker_admission)
                 .map(Some),
-            None => Ok(None),
+            (false, _) => Ok(None),
         };
         let mut client = match permit.and_then(|permit| {
             LspClient::spawn_with_worker_permit(
@@ -7730,11 +7689,7 @@ impl PreparedSpawn {
         // A worker can arrive while spawn runs without the manager lock.
         // Apply its policy before initialize; finish also rejects an unsafe
         // instance if the policy changed after initialization was sent.
-        if self.kind == ServerKind::Rust
-            && self
-                .rust_worker_policy
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.kind == ServerKind::Rust && self.rust_worker_policy.is_worker() {
             if let Err(error) = client.enable_rust_worker_policy(&self.worker_admission) {
                 return Err(SpawnFailure::NotStarted {
                     exit_log_line: format!(

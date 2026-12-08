@@ -1,11 +1,45 @@
 use super::*;
 use crate::lsp::client::{rust_analyzer_capacity, RustAnalyzerPermit, WorkerAnalyzerAdmission};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const RECLAIM_IDLE_AGE: Duration = Duration::from_secs(2 * 60);
 const CAPACITY_WAIT_LIMIT: Duration = Duration::from_secs(60);
 // Exits notify waiters through the permit. Aging into eligibility, ending a
 // check, and releasing a busy manager can also make a slot reclaimable.
 const CAPACITY_RECHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RustAnalyzerSession {
+    Head = 1,
+    Worker = 2,
+}
+
+/// A root starts unclaimed (with Cargo enabled). A head claim is permanent for
+/// this manager; workers can share the analyzer without changing its policy.
+#[derive(Default)]
+pub struct RustAnalyzerPolicy(AtomicU8);
+
+impl RustAnalyzerPolicy {
+    pub fn is_worker(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RustAnalyzerSession::Worker as u8
+    }
+
+    /// True if no analyzer needs reconfiguration for this caller. The first
+    /// head claim leaves the default configuration unchanged, so it can also
+    /// be recorded without the manager lock.
+    pub fn claim_without_restart(&self, session: RustAnalyzerSession) -> bool {
+        match session {
+            RustAnalyzerSession::Head => {
+                self.0
+                    .compare_exchange(0, session as u8, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    || self.0.load(Ordering::Acquire) == session as u8
+            }
+            RustAnalyzerSession::Worker => self.0.load(Ordering::Acquire) != 0,
+        }
+    }
+}
 
 #[derive(Default)]
 #[doc(hidden)]
@@ -43,6 +77,78 @@ fn reclaim_priority(
 }
 
 impl LspManager {
+    pub fn note_rust_analyzer_session(&mut self, session: RustAnalyzerSession) {
+        if self.rust_worker_policy.claim_without_restart(session) {
+            return;
+        }
+        match session {
+            RustAnalyzerSession::Head => self
+                .rust_worker_policy
+                .0
+                .store(session as u8, Ordering::Release),
+            RustAnalyzerSession::Worker => {
+                // A head can claim an unclaimed manager without taking its lock.
+                if self
+                    .rust_worker_policy
+                    .0
+                    .compare_exchange(0, session as u8, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        let starting = (session == RustAnalyzerSession::Head)
+            .then(|| self.starting.keys())
+            .into_iter()
+            .flatten();
+        let keys: HashSet<_> = self
+            .clients
+            .keys()
+            .chain(starting)
+            .filter(|key| key.kind == ServerKind::Rust)
+            .cloned()
+            .collect();
+        for key in keys {
+            // A worker startup may already have reserved a permit or sent
+            // worker-only initialize options. Start fresh on a head claim.
+            if session == RustAnalyzerSession::Head {
+                if let Some(reservation) = self.starting.remove(&key) {
+                    reservation.signal.cancel();
+                    if reservation.signal.initialize_cancellation.is_none() {
+                        self.child_registry.force_kill_server(&key.root, &key.kind);
+                    }
+                }
+            }
+            // Drop stops the old process group (and releases its worker slot
+            // after exit). The next request initializes the new configuration.
+            self.clients.remove(&key);
+            self.forget_server_state(Some(&key));
+            self.pending_diagnostic_observations
+                .retain(|observation| observation.server_key != key);
+        }
+        self.wake_post_edit_waiters();
+        self.inspect_rust_checks.clear();
+        self.failed_spawns
+            .retain(|key, _| key.kind != ServerKind::Rust);
+        self.transient_backoff
+            .retain(|key, _| key.kind != ServerKind::Rust);
+    }
+
+    pub fn disable_rust_cargo_for_worker(&mut self) {
+        self.note_rust_analyzer_session(RustAnalyzerSession::Worker);
+    }
+
+    #[doc(hidden)]
+    pub fn rust_worker_policy(&self) -> Arc<RustAnalyzerPolicy> {
+        self.rust_worker_policy.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn rust_cargo_disabled_for_worker(&self) -> bool {
+        self.rust_worker_policy.is_worker()
+    }
+
     #[doc(hidden)]
     pub fn diagnostics_activity(&self) -> Arc<parking_lot::Mutex<DiagnosticsActivity>> {
         Arc::clone(&self.diagnostics_activity)
@@ -366,6 +472,8 @@ pub fn start_applicable_server_unlocked(
 mod tests {
     use super::*;
 
+    static WORKER_CAPACITY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     fn analyzer(
         root: PathBuf,
         shared: &Arc<parking_lot::Mutex<ServerCapacity>>,
@@ -414,7 +522,76 @@ mod tests {
     }
 
     #[test]
+    fn shared_rust_analyzer_policy_releases_worker_slot_and_reuses_head() {
+        let _capacity_test = WORKER_CAPACITY_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "pub fn answer() -> u8 { 42 }\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'shared'\nversion = '0.1.0'\n[lib]\npath = 'lib.rs'\n",
+        )
+        .unwrap();
+        let config = Config {
+            lsp_worker_rust_analyzers: 1,
+            lsp_user_worker_rust_analyzers: Some(usize::MAX),
+            ..Config::default()
+        };
+        let mut manager = LspManager::new();
+        manager.override_binary(
+            ServerKind::Rust,
+            crate::fake_lsp_test_helper::fake_server_binary(),
+        );
+        manager.note_rust_analyzer_session(RustAnalyzerSession::Worker);
+        let admission = manager.worker_analyzer_admission(&config);
+        let manager = Arc::new(parking_lot::Mutex::new(manager));
+        let key = ServerKey {
+            kind: ServerKind::Rust,
+            root: root.clone(),
+        };
+        let start = || {
+            let walk =
+                walk_applicable_area(&root, Some(std::slice::from_ref(&file)), &config, None)
+                    .unwrap();
+            let snapshot = manager.lock().classify_applicable_servers(walk, &config);
+            let outcome = start_applicable_server_unlocked(
+                &manager,
+                &snapshot,
+                &key,
+                &config,
+                Instant::now() + Duration::from_secs(5),
+            );
+            assert_eq!(outcome.successful.as_slice(), std::slice::from_ref(&key));
+            manager.lock().clients[&key].instance
+        };
+
+        let worker = start();
+        let capacity = rust_analyzer_capacity();
+        assert!(capacity.exhausted(&admission).is_some());
+
+        manager
+            .lock()
+            .note_rust_analyzer_session(RustAnalyzerSession::Head);
+        let head = start();
+        assert_ne!(worker, head, "the worker initialized with Cargo disabled");
+        capacity.wait_for_release(&admission, Duration::from_secs(5));
+        assert!(capacity.exhausted(&admission).is_none());
+
+        manager
+            .lock()
+            .note_rust_analyzer_session(RustAnalyzerSession::Worker);
+        assert_eq!(
+            start(),
+            head,
+            "the next worker must reuse the head analyzer"
+        );
+        assert!(!manager.lock().clients[&key].rust_cargo_disabled_for_worker);
+    }
+
+    #[test]
     fn rust_worker_inspect_capacity_reclaims_only_idle_lru_and_preserves_busy_workers() {
+        let _capacity_test = WORKER_CAPACITY_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::path_identity::canonicalize_normalized(tmp.path());
         let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
