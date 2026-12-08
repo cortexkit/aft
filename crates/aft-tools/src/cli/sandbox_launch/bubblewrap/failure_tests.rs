@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli::sandbox_launch::{self, SANDBOX_UNAVAILABLE_EXIT_CODE, report_failure};
+use crate::cli::sandbox_launch::{self, report_failure, SANDBOX_UNAVAILABLE_EXIT_CODE};
 use std::ffi::OsString;
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -249,11 +249,9 @@ fn bwrap_failures_only_trusted_path_absence_and_explicit_userns_refusal_fall_bac
     }
     let invalid_image = root.join("invalid-image");
     fs::write(&invalid_image, "not an executable").unwrap();
-    assert!(
-        probe_at(&invalid_image)
-            .unwrap_err()
-            .contains("cannot execute")
-    );
+    assert!(probe_at(&invalid_image)
+        .unwrap_err()
+        .contains("cannot execute"));
 }
 
 #[test]
@@ -623,10 +621,8 @@ fn bwrap_failures_live_inner_refusal_and_payload_status_reach_outer_callers() {
     assert!(!sentinel.exists());
     let output = run(&profile, "78", false);
     assert_eq!(output.status.code(), Some(78), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("sandbox_unavailable: bubblewrap inner sandbox setup failed")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("sandbox_unavailable: bubblewrap inner sandbox setup failed"));
     assert!(!sentinel.exists());
     fs::remove_file(&marker).unwrap();
     profile.mode = SandboxMode::Credentials;

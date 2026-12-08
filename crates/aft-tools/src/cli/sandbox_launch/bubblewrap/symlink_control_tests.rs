@@ -318,12 +318,10 @@ fn bwrap_core_active_symlinked_git_config_refuses_before_the_command_runs() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(&refusal(&config)), "{mode}: {stderr}");
-        assert!(
-            fs::symlink_metadata(&config)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(fs::symlink_metadata(&config)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read_to_string(&config).unwrap(), SEED);
     }
 }

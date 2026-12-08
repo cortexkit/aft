@@ -1,4 +1,4 @@
-use super::{SandboxMode, checked, isolated, launch::Shell};
+use super::{checked, isolated, launch::Shell, SandboxMode};
 use std::os::unix::fs::PermissionsExt;
 use std::{fs, process::Command};
 
