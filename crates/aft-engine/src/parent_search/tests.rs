@@ -85,9 +85,20 @@ const PLANES: RequestedPlanes = RequestedPlanes {
     callgraph: true,
 };
 
+fn vault_embedding_config(address: std::net::SocketAddr) -> crate::config::Config {
+    let mut config = crate::config::Config::default();
+    config.semantic.backend = crate::config::SemanticBackend::OpenAiCompatible;
+    config.semantic.base_url = Some(format!("http://{address}/v1"));
+    config.semantic.model = "test-model".into();
+    config.semantic.api_key = Some(serde_json::from_str(r#""{vault:test}""#).unwrap());
+    config
+}
+
 #[test]
 fn semantic_recovers_after_the_first_vault_read_finishes() {
-    use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
+    use aft_base::provider_vault::{
+        ProviderVault, ReadError, VaultCredential, VaultFuture, VaultSource,
+    };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
@@ -98,6 +109,7 @@ fn semantic_recovers_after_the_first_vault_read_finishes() {
             Box::pin(async move {
                 if let Some(first_read) = first_read {
                     first_read.await.unwrap();
+                    return Err(ReadError::Unavailable);
                 }
                 VaultCredential::from_payload(b"test-key", 1)
             })
@@ -125,11 +137,7 @@ fn semantic_recovers_after_the_first_vault_read_finishes() {
         Arc::new(Vault(Mutex::new(Some(first_read)))),
         runtime.handle().clone(),
     );
-    let mut config = crate::config::Config::default();
-    config.semantic.backend = crate::config::SemanticBackend::OpenAiCompatible;
-    config.semantic.base_url = Some(format!("http://{address}/v1"));
-    config.semantic.model = "test-model".into();
-    config.semantic.api_key = Some(serde_json::from_str(r#""{vault:test}""#).unwrap());
+    let mut config = vault_embedding_config(address);
     config.attach_provider_vault(Some(&vault));
 
     let ctx = context();
@@ -188,6 +196,58 @@ fn semantic_recovers_after_the_first_vault_read_finishes() {
     while session.embedding().semantic().ready().is_none() {
         assert!(Instant::now() < deadline, "meaning never finished loading");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn semantic_keeps_permanent_vault_refusals_as_gaps() {
+    use aft_base::provider_vault::{
+        ProviderVault, ReadError, VaultCredential, VaultFuture, VaultSource,
+    };
+
+    struct Vault(ReadError);
+    impl VaultSource for Vault {
+        fn read_key<'a>(&'a self, _: &'a str) -> VaultFuture<'a, VaultCredential> {
+            Box::pin(async { Err(self.0) })
+        }
+
+        fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for refusal in [ReadError::NotGranted, ReadError::NotFound] {
+        let vault = ProviderVault::new(Arc::new(Vault(refusal)), runtime.handle().clone());
+        let mut config = vault_embedding_config("127.0.0.1:1".parse().unwrap());
+        config.attach_provider_vault(Some(&vault));
+        let key = config
+            .semantic
+            .api_key
+            .as_ref()
+            .unwrap()
+            .held()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while key.cached_failure() != Some(refusal) {
+            assert!(Instant::now() < deadline, "vault refusal never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let plane = worker::open_semantic(root.path(), &config.semantic, None);
+        let Plane::Gap(reason) = plane else {
+            panic!("a vault refusal must leave a meaning gap: {refusal:?}");
+        };
+        assert!(
+            reason.contains("CortexKit vault has no usable embedding API key"),
+            "{reason}"
+        );
     }
 }
 

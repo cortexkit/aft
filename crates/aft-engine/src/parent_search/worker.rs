@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use aft_base::provider_vault::ReadError;
+
 use super::{
     read, write, Child, Discovery, ParentSemantic, ParentSession, Plane, DEFAULT_MAX_CHILD_REPOS,
 };
@@ -14,6 +16,33 @@ use super::{
 /// Longest the worker sleeps between two checks of its stop flag and
 /// holders when no watcher event wakes it.
 const TICK: Duration = Duration::from_millis(250);
+const MAX_SEMANTIC_RETRY: Duration = Duration::from_secs(5);
+
+pub(super) struct SemanticLoad {
+    pub(super) plane: Plane<ParentSemantic>,
+    retry: Option<(Instant, Duration)>,
+}
+
+impl SemanticLoad {
+    pub(super) fn new(plane: Plane<ParentSemantic>) -> Self {
+        Self { plane, retry: None }
+    }
+
+    fn due(&self) -> bool {
+        matches!(self.plane, Plane::Loading)
+            && self.retry.is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    fn finish_attempt(&mut self, plane: Plane<ParentSemantic>) {
+        self.plane = plane;
+        self.retry = matches!(self.plane, Plane::Loading).then(|| {
+            let delay = self
+                .retry
+                .map_or(TICK, |(_, delay)| (delay * 2).min(MAX_SEMANTIC_RETRY));
+            (Instant::now() + delay, delay)
+        });
+    }
+}
 
 pub(super) fn run(weak: Weak<ParentSession>) {
     let Some(first) = weak.upgrade() else {
@@ -149,9 +178,9 @@ fn refresh_inspect(session: &ParentSession, child: &Child) {
 
 fn start_semantic(session: &ParentSession) {
     let embedding = session.embedding();
-    if matches!(embedding.semantic(), Plane::Loading) {
+    if read(&embedding.semantic).due() {
         let semantic = open_semantic(session.root(), &embedding.config, None);
-        *write(&embedding.semantic) = semantic;
+        write(&embedding.semantic).finish_attempt(semantic);
     }
 }
 
@@ -160,6 +189,22 @@ pub(super) fn open_semantic(
     config: &crate::config::SemanticBackendConfig,
     fingerprint: Option<&crate::semantic_index::SemanticIndexFingerprint>,
 ) -> Plane<ParentSemantic> {
+    // A cold open must probe the embedding dimension. If the vault read is
+    // still pending or failed temporarily, defer the probe. A warm open can
+    // reuse its fingerprint and doesn't need to wait for the new key.
+    let vault_key = config
+        .api_key
+        .as_ref()
+        .filter(|_| {
+            fingerprint.is_none()
+                && config.backend == crate::config::SemanticBackend::OpenAiCompatible
+        })
+        .and_then(|key| key.held().ok()?.upgrade());
+    let vault_pending =
+        || vault_key.as_ref().and_then(|key| key.cached_failure()) == Some(ReadError::Unavailable);
+    if vault_pending() {
+        return Plane::Loading;
+    }
     let started = (|| -> Result<ParentSemantic, String> {
         let mut model = crate::semantic_index::EmbeddingModel::from_config(config)?;
         let fingerprint = match fingerprint {
@@ -173,6 +218,11 @@ pub(super) fn open_semantic(
     })();
     match started {
         Ok(semantic) => Plane::Ready(Arc::new(semantic)),
+        Err(error)
+            if crate::semantic_index::embedding_failure_is_transient(&error) && vault_pending() =>
+        {
+            Plane::Loading
+        }
         Err(error) => {
             crate::slog_warn!(
                 "parent folder embedding model unavailable root={} error={}",

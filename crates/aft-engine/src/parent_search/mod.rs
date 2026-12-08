@@ -744,12 +744,12 @@ pub struct ParentSemantic {
 #[doc(hidden)]
 pub struct ParentEmbedding {
     pub config: crate::config::SemanticBackendConfig,
-    semantic: RwLock<Plane<ParentSemantic>>,
+    semantic: RwLock<worker::SemanticLoad>,
 }
 
 impl ParentEmbedding {
     pub fn semantic(&self) -> Plane<ParentSemantic> {
-        read(&self.semantic).clone()
+        read(&self.semantic).plane.clone()
     }
 }
 
@@ -787,11 +787,11 @@ impl ParentSession {
             storage,
             embedding: RwLock::new(Arc::new(ParentEmbedding {
                 config: semantic_config,
-                semantic: RwLock::new(if planes.semantic {
+                semantic: RwLock::new(worker::SemanticLoad::new(if planes.semantic {
                     Plane::Loading
                 } else {
                     Plane::Gap("semantic search is off".into())
-                }),
+                })),
             })),
             discovery: RwLock::new(None),
             children: RwLock::new(Vec::new()),
@@ -872,7 +872,7 @@ impl ParentSession {
         };
         *current = Arc::new(ParentEmbedding {
             config: config.clone(),
-            semantic: RwLock::new(semantic),
+            semantic: RwLock::new(worker::SemanticLoad::new(semantic)),
         });
         self.wake();
     }

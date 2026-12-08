@@ -2241,9 +2241,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     "with": {"phase": "python"},
                 })
                 acquire, release = steps[2], steps[-1]
-                for step, phase in ((acquire, "acquire"), (release, "release")):
+                for step in (acquire, release):
                     self.assertEqual(step["uses"], "./.github/actions/macos-hold")
-                    self.assertEqual(step["with"], {"phase": phase})
+                self.assertEqual(acquire["with"], {"phase": "acquire", "release-window": "true"})
+                self.assertEqual(acquire["id"], "hold")
+                self.assertEqual(job["outputs"]["hold_granted"], "${{ steps.hold.outputs.granted }}")
+                self.assertEqual(release["with"], {"phase": "release"})
                 self.assertNotIn("if", acquire)
                 self.assertEqual(release["if"], "always() && steps.python-preflight.outcome == 'success'")
                 work_budget = work_budgets[name]
@@ -2253,6 +2256,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 # All release work must be inside a separately timed step.
                 arch = name.removeprefix("build-darwin-")
                 self.assertEqual(steps[3]["uses"], f"./.github/actions/release-darwin-{arch}")
+                self.assertEqual(steps[3]["if"], "steps.hold.outputs.granted == 'true'")
                 self.assertEqual(int(steps[3]["timeout-minutes"]), work_budget)
 
     def test_unit_archive_compilation_isolated_and_real_cli_is_retained(self) -> None:

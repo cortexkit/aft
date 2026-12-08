@@ -33,9 +33,9 @@ env:
   # Tags restore the main baseline without creating tag-private compiler caches.
   SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
-  # GitHub can start a scheduled run hours after its cron time. Check once
-  # before either build queues for the shared Mac mini, which the fleet needs
-  # outside its quiet hours.
+  # GitHub can start a scheduled run hours after its cron time. Reject late
+  # runs before they queue for the shared Mac mini. The hold action checks
+  # again on the runner and won't wait past the end of the window.
   # For tags and manual runs, pass without checking the clock. Skipping the
   # window job itself could propagate through the builds to their consumers.
   mac-mini-window:
@@ -252,6 +252,7 @@ jobs:
     timeout-minutes: 200
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
+      hold_granted: ${{ steps.hold.outputs.granted }}
     permissions:
       contents: read
       actions: read
@@ -268,14 +269,17 @@ jobs:
           phase: python
 
       - name: Acquire MOTOR macOS hold
+        id: hold
         uses: ./.github/actions/macos-hold
         with:
           phase: acquire
+          release-window: "true"
 
       # The job timeout includes the drain wait. Cap the work separately so an
       # early grant cannot leave the build running past its renewed lease.
       - name: Build and package macOS ARM64
         id: bundle
+        if: steps.hold.outputs.granted == 'true'
         uses: ./.github/actions/release-darwin-arm64
         timeout-minutes: 150
 
@@ -293,6 +297,8 @@ jobs:
     runs-on: [self-hosted, mac-mini]
     # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
     timeout-minutes: 200
+    outputs:
+      hold_granted: ${{ steps.hold.outputs.granted }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -306,11 +312,14 @@ jobs:
           phase: python
 
       - name: Acquire MOTOR macOS hold
+        id: hold
         uses: ./.github/actions/macos-hold
         with:
           phase: acquire
+          release-window: "true"
 
       - name: Build and package macOS x64
+        if: steps.hold.outputs.granted == 'true'
         uses: ./.github/actions/release-darwin-x64
         timeout-minutes: 150
 
@@ -882,6 +891,7 @@ jobs:
   e2e-darwin-arm64:
     name: Shipped E2E (macOS ARM64)
     needs: build-darwin-arm64
+    if: needs.build-darwin-arm64.outputs.hold_granted == 'true'
     # Stays on GitHub's runner: the rented Mac downloads the 135 MB tested
     # bundle at about 160 KB/s (14 minutes), while the suite itself takes a
     # few minutes here.
@@ -1129,7 +1139,10 @@ jobs:
   # builds skip the packaging rehearsal rather than run incomplete checks.
   rehearse-publish:
     name: Rehearse crates.io and npm packaging
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.build-darwin-arm64.outputs.hold_granted == 'true' &&
+      needs.build-darwin-x64.outputs.hold_granted == 'true'
     runs-on: ubuntu-latest
     # No rehearsal timing yet: v0.63.4 Linux builds peaked at 27.2 min and
     # v0.62.0 npm took 5.8. Allow over twice their sum for package verification.

@@ -207,6 +207,16 @@ impl HeldKey {
         self.state.lock().current.clone()
     }
 
+    /// Why the cache cannot supply a key. An unfinished read is unavailable,
+    /// but an outage need not prevent use of a key that is already cached.
+    pub fn cached_failure(&self) -> Option<ReadError> {
+        let state = self.state.lock();
+        state
+            .current
+            .is_none()
+            .then(|| state.problem.unwrap_or(ReadError::Unavailable))
+    }
+
     fn keep(&self, result: VaultResult<VaultCredential>) -> Option<ReadError> {
         let mut state = self.state.lock();
         let changed_problem = state.keep(result);
