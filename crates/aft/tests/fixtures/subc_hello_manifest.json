@@ -3,6 +3,23 @@
   "module_version": "<CARGO_PKG_VERSION>",
   "protocol_ver": 2,
   "trust_tier": "first_party",
+  "provider_declarations": {
+    "callosum": {
+      "version": 1,
+      "phone_operations": [
+        {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
+        {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
+        {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]}
+      ]
+    },
+    "claustrum": {
+      "v": 1,
+      "grants": [
+        {"category": "embedding-provider", "operation": "list"},
+        {"category": "embedding-provider", "operation": "read"}
+      ]
+    }
+  },
   "provides": [
     {
       "role": "tool_provider",

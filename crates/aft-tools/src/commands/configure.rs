@@ -2967,16 +2967,17 @@ fn handle_configure_inner(
         }
     };
     ctx.begin_configure_ack_step("tier_merge");
+    use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let config_diagnostics = if recovery {
         crate::config_resolve::ResolveDiagnostics::default()
     } else {
-        use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
-        let connection = ctx.app().subc_connection_file();
         resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
             Some(&harness),
             &mut next_config,
-            ConfigMode::from_daemon_connection(connection.as_deref()),
+            mode,
         )
     };
     let config_dropped_keys = config_diagnostics.dropped;
@@ -3009,6 +3010,7 @@ fn handle_configure_inner(
             _ => crate::config::UserFormatting::resolve(
                 tiers.iter().find(|tier| tier.tier == "user"),
                 Some(&harness),
+                mode,
             ),
         };
         let sources = if let Some(snapshot) = bind_config.as_ref() {
@@ -3391,7 +3393,6 @@ fn handle_configure_inner(
                 callgraph: next_config.indexes.callgraph,
             },
         );
-    let parent_semantic = next_config.semantic.clone();
     if parent_folder {
         next_config.indexes.trigram = false;
         next_config.indexes.semantic = false;
@@ -3817,7 +3818,12 @@ fn handle_configure_inner(
     // spawns its worker.
     ctx.begin_configure_ack_step("views_parent");
     if cache_available && !root_too_broad && !identity_provisional {
-        crate::parent_search::activate(ctx, &canonical_cache_root, &storage_root, &parent_semantic);
+        crate::parent_search::activate(
+            ctx,
+            &canonical_cache_root,
+            &storage_root,
+            &ctx.config().semantic,
+        );
     }
     ctx.begin_configure_ack_step("warm_key");
     let warm_key = configure_warm_key(

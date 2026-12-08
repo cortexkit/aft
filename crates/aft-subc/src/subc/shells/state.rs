@@ -319,6 +319,21 @@ mod tests {
     }
 
     #[test]
+    fn shells_v1_finished_rows_stay_listed_for_sixty_minutes() {
+        // Finished Shells-pane rows stay in the feed for a full hour, so a
+        // row that ended 45 minutes ago is still listed while one that ended
+        // over an hour ago has expired; the window boundary is exact.
+        const MINUTE: u64 = 60_000;
+        let mut ended = row(9);
+        ended.state = "ended".into();
+        ended.ended_at_ms = Some(1_000_000);
+        assert!(retained(&ended, 1_000_000 + 45 * MINUTE));
+        assert!(retained(&ended, 1_000_000 + 60 * MINUTE - 1));
+        assert!(!retained(&ended, 1_000_000 + 60 * MINUTE));
+        assert!(!retained(&ended, 1_000_000 + 61 * MINUTE));
+    }
+
+    #[test]
     fn shells_v1_watch_split_resync_upsert_end_remove_and_cursor_resume() {
         let mut state = State::new("epoch".into());
         let status = state.status.clone();

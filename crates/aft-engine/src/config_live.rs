@@ -35,7 +35,9 @@ pub use crate::watcher_filter::config_events::{
 };
 
 use crate::config::Config;
-use crate::config_resolve::ConfigTier;
+use crate::config_resolve::{
+    resolve_config_onto_with_diagnostics_for_mode, ConfigMode, ConfigTier,
+};
 pub use crate::config_sources::{set_process_user_config_path, ConfigSources, TierSource};
 use crate::context::AppContext;
 
@@ -527,9 +529,10 @@ pub fn managed_index_update(
         return None;
     }
     let published = ctx.config_unpinned();
-    let resolved = crate::config_resolve::resolve_config_for_harness(
+    let resolved = crate::config_resolve::resolve_config_for_mode(
         &[source.snapshot()],
         published.harness.as_ref(),
+        ConfigMode::Subc(None),
     );
     let indexes = resolved.config.indexes;
     (resolved.errors.is_empty() && indexes != published.indexes).then_some(indexes)
@@ -597,9 +600,12 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .map(|approved| approved.user_snapshot())
         .or_else(|| tier_for(&user));
     let published = ctx.config_unpinned();
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let user_formatting = crate::config::UserFormatting::resolve(
         formatting_user.as_ref(),
         published.harness.as_ref(),
+        mode,
     );
     if !was_holding
         && user.text == sources.user.text
@@ -662,9 +668,6 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
 
     // A configure that publishes between the read and the swap wins; the
     // resolve is then repeated once against its snapshot.
-    use crate::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
-    let connection = ctx.app().subc_connection_file();
-    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let mut attempts = 0;
     let (applied, deferred, dropped, held) = loop {
         attempts += 1;
@@ -720,6 +723,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         live.next.user_formatting = crate::config::UserFormatting::resolve(
             formatting_user.as_ref(),
             published.harness.as_ref(),
+            mode,
         );
         if sources.approved_user.is_some()
             && published.experimental_bash_compress != candidate.experimental_bash_compress
@@ -936,6 +940,18 @@ pub fn reload_log_line(
 /// Call the setters that copy a changed live key into a component that keeps
 /// its own copy.
 fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
+    if before.semantic.api_key != after.semantic.api_key {
+        if let Some(checkout) = ctx.data_checkout() {
+            checkout.configure_meaning(ctx.data_meaning_config().as_ref());
+        }
+        if let Some(session) = after
+            .project_root
+            .as_deref()
+            .and_then(crate::parent_search::session_for_root)
+        {
+            session.update_embedding_key(&after.semantic);
+        }
+    }
     if before.experimental_bash_compress != after.experimental_bash_compress {
         ctx.sync_bash_compress_flag();
     }
@@ -1160,6 +1176,15 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Semantic search.
     live!("semantic.query_timeout_ms", semantic.query_timeout_ms);
     live!("semantic.query_instruction", semantic.query_instruction);
+    if published.semantic.base_url == candidate.semantic.base_url
+        && published.semantic.backend == candidate.semantic.backend
+    {
+        live!("semantic.api_key", semantic.api_key);
+    } else if published.semantic.api_key != candidate.semantic.api_key {
+        // A provider change waits for reconnect. Never give the old endpoint
+        // a credential the user meant for the new provider.
+        deferred.push("semantic.api_key");
+    }
     // Search reranking is read per request, so a change applies to the next
     // search.
     live!("search.rerank", search.rerank);
@@ -1302,6 +1327,7 @@ fn classification_is_exhaustive(config: &Config) {
         model: _,
         base_url: _,
         api_key_env: _,
+        api_key: _,
         timeout_ms: _,
         query_timeout_ms: _,
         query_instruction: _,

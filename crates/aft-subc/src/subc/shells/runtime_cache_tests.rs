@@ -381,7 +381,7 @@ pub(super) fn append(path: &std::path::Path, bytes: &[u8]) {
 }
 
 /// Registries keep finished tasks for a day, while the feed shows only the
-/// last thirty minutes of them. Neither the expired tasks nor unchanged
+/// last sixty minutes of them. Neither the expired tasks nor unchanged
 /// retained ones may cost a file open per collection, and new output must
 /// reopen only the task that wrote it.
 #[test]
