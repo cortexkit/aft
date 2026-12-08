@@ -51,7 +51,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
     let (dir, ctx, executor, app) = status_context();
     let root = dir.path().canonicalize().unwrap();
     let registry = ctx.bash_background();
-    let task = registry
+    let task_id = registry
         .spawn_with_shell_in_slot(
             crate::sandbox_spawn::SpawnPlan::Unsandboxed,
             "printf ready; exec sleep 30",
@@ -73,7 +73,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
         while !registry
             .shell_snapshots()
             .iter()
-            .any(|snapshot| snapshot.metadata.task_id == task.task_id && snapshot.stdout >= 5)
+            .any(|snapshot| snapshot.metadata.task_id == task_id && snapshot.stdout >= 5)
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -83,7 +83,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
     let service = Service::new(app, executor);
     let _stop = service.stop.clone().drop_guard();
     service.refresh(true).await;
-    let initial = service.state.read().await.rows[&task.task_id].clone();
+    let initial = service.state.read().await.rows[&task_id].clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterFrame>(4);
     let metrics = Arc::new(DispatchPathMetrics::new());
     let identity = ManagementIdentity {
@@ -106,7 +106,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
             &metrics,
             &frame,
             &identity,
-            &json!({"op":"shells.stop","task_id":task.task_id}),
+            &json!({"op":"shells.stop","task_id":task_id}),
         )
         .await
         .unwrap();
@@ -123,9 +123,9 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
     assert_eq!(row.stopped_by.as_deref(), Some("person"));
     assert_eq!(row.exit.as_ref().and_then(|exit| exit.code), Some(137));
     assert!(row.revision > initial.revision);
-    assert_eq!(service.state.read().await.rows[&task.task_id], row);
+    assert_eq!(service.state.read().await.rows[&task_id], row);
     assert_eq!(
-        service.stop_task(task.task_id).await,
+        service.stop_task(task_id).await,
         StopReply::AlreadyFinished { row }
     );
     let absent = "bash-0123456789abcdef".to_owned();
