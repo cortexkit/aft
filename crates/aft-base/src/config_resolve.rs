@@ -5,7 +5,7 @@
 //! flat [`Config`]. It intentionally performs no IO; callers supply the already
 //! read config documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::de;
@@ -105,6 +105,12 @@ pub struct ResolveResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDev {
+    pub text_overrides: Option<BTreeMap<String, PathBuf>>,
+}
+
 /// Strict raw shape for aft.jsonc. This mirrors the TypeScript Zod schema, not
 /// the flat runtime [`Config`]. Privileged process-state fields are deliberately
 /// absent and therefore rejected by `deny_unknown_fields`.
@@ -120,6 +126,8 @@ pub struct RawAftConfig {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     #[schemars(description = "Set how AFT makes sure its own files reach the disk.")]
     pub durability: Option<RawDurability>,
+    #[schemars(skip)]
+    pub dev: Option<RawDev>,
     #[schemars(description = "Set where AFT keeps its data on this machine.")]
     pub storage: Option<RawStorage>,
     #[serde(rename = "$schema")]
@@ -1287,8 +1295,7 @@ fn rejected_cache_config<'a>(
 
 /// Resolve raw config tiers into the core-domain config and RESET it onto an
 /// existing `base`, preserving only `base`'s process-state fields (storage_dir,
-/// harness, lsp_paths_extra, bash_permissions, …). This is the configure-path
-/// entry.
+/// harness, bash_permissions, …). This is the configure-path entry.
 ///
 /// RESET, not overlay: the core-domain config is rebuilt from DEFAULT + the
 /// supplied tiers, so a field absent from the tiers returns to its default —
@@ -1392,9 +1399,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.search_index_max_file_size = base.search_index_max_file_size;
     resolved.storage_dir = base.storage_dir.clone();
     resolved.storage_lease = base.storage_lease.clone();
-    resolved.lsp_paths_extra = base.lsp_paths_extra.clone();
-    resolved.lsp_auto_install_binaries = base.lsp_auto_install_binaries.clone();
-    resolved.lsp_inflight_installs = base.lsp_inflight_installs.clone();
 }
 
 /// Log, once per config file and set of retired and removed keys in this
@@ -2009,6 +2013,18 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .dev
+                .take()
+                .is_some_and(|dev| dev.text_overrides.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "dev.text_overrides",
+                    &tier.tier,
+                    "catalog overrides are process-wide; only the user-tier base may set them",
+                );
+            }
+            if override_config
                 .durability
                 .take()
                 .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -2077,6 +2093,9 @@ fn apply_harness_override(
 }
 
 fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) {
+    if let Some(text_overrides) = override_config.dev.and_then(|dev| dev.text_overrides) {
+        base.dev.get_or_insert_with(RawDev::default).text_overrides = Some(text_overrides);
+    }
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
     }
@@ -3014,6 +3033,13 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
+        .dev
+        .as_ref()
+        .is_some_and(|dev| dev.text_overrides.is_some())
+    {
+        push_drop(dropped, "dev.text_overrides", tier, USER_ONLY_REASON);
+    }
+    if raw
         .shell
         .as_ref()
         .is_some_and(|shell| shell.env_provider.is_some())
@@ -3257,6 +3283,11 @@ fn apply_resolved_config(
     mode: ConfigMode<'_>,
 ) -> Result<(), Vec<String>> {
     config.shell = raw.shell.clone().unwrap_or_default();
+    config.text_overrides = raw
+        .dev
+        .as_ref()
+        .and_then(|dev| dev.text_overrides.clone())
+        .unwrap_or_default();
     if let Some(provider) = &config.shell.env_provider {
         provider.validate().map_err(|error| vec![error])?;
     }
@@ -3728,12 +3759,18 @@ fn resolve_lsp_config(raw: &RawAftConfig, config: &mut Config) {
     config.lsp_idle_shutdown = lsp.and_then(|lsp| lsp.idle_shutdown).unwrap_or(true);
     config.lsp_max_servers = lsp.and_then(|lsp| lsp.max_servers).unwrap_or(8);
     config.lsp_worker_rust_analyzers = worker_rust_analyzer_limit(lsp);
-    let mut disabled: HashSet<String> = lsp
+    config.lsp_auto_install = lsp.and_then(|lsp| lsp.auto_install).unwrap_or(true);
+    config.lsp_grace_days = lsp
+        .and_then(|lsp| lsp.grace_days)
+        .unwrap_or(crate::config::DEFAULT_LSP_GRACE_DAYS);
+    config.lsp_versions = lsp.and_then(|lsp| lsp.versions.clone()).unwrap_or_default();
+    config.lsp_install_disabled = lsp
         .and_then(|lsp| lsp.disabled.as_ref())
         .into_iter()
         .flatten()
         .map(|value| value.to_ascii_lowercase())
         .collect();
+    let mut disabled = config.lsp_install_disabled.clone();
     let mut experimental_ty = raw
         .experimental
         .as_ref()
@@ -7047,6 +7084,90 @@ mod tests {
     }
 
     #[test]
+    fn config_text_overrides_only_resolve_from_the_user_base() {
+        let result = resolve_config(&[
+            tier(
+                "user",
+                r#"{"dev":{"text_overrides":{"bench":"user.json"}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"dev":{"text_overrides":{"bench":"project.json","other":"other.json"}}}"#,
+            ),
+        ]);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.text_overrides,
+            BTreeMap::from([("bench".into(), PathBuf::from("user.json"))])
+        );
+        assert!(result.dropped.iter().any(|drop| drop.tier == "project"
+            && drop.key == "dev.text_overrides"
+            && drop.reason == USER_ONLY_REASON));
+    }
+
+    #[test]
+    fn lsp_install_settings_are_user_only_and_reset_on_removal() {
+        let project = tier(
+            "project",
+            r#"{"lsp": {
+                "auto_install": false, "grace_days": 2,
+                "versions": {"clangd/clangd": "v9"}, "disabled": ["YAML"], "python": "ty"
+            }}"#,
+        );
+        let mut config = resolve_config(&[
+            tier(
+                "user",
+                r#"{"lsp": {
+                    "auto_install": false, "grace_days": 14,
+                    "versions": {"typescript": "5.9.3", "clangd/clangd": "v22"},
+                    "disabled": [" TypeScript "]
+                }}"#,
+            ),
+            project.clone(),
+        ])
+        .config;
+        assert!(!config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 14);
+        assert_eq!(
+            config.lsp_versions,
+            HashMap::from([
+                ("typescript".into(), "5.9.3".into()),
+                ("clangd/clangd".into(), "v22".into()),
+            ])
+        );
+        assert_eq!(
+            config.lsp_install_disabled,
+            std::collections::HashSet::from(["typescript".into()])
+        );
+        assert!(config.disabled_lsp.contains("python"));
+
+        // The serialized configure shape is shared with plugins, which do not
+        // provide the Rust installer's settings.
+        let serialized = serde_json::to_value(&config).unwrap();
+        for key in [
+            "lsp_auto_install",
+            "lsp_grace_days",
+            "lsp_versions",
+            "lsp_install_disabled",
+        ] {
+            assert!(
+                serialized.get(key).is_none(),
+                "unexpected configure key {key}"
+            );
+        }
+        let round_trip: Config = serde_json::from_value(serialized).unwrap();
+        assert!(round_trip.lsp_auto_install);
+        assert_eq!(round_trip.lsp_grace_days, 7);
+
+        resolve_config_onto(&[project], &mut config);
+        assert!(config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 7);
+        assert!(config.lsp_versions.is_empty());
+        assert!(config.lsp_install_disabled.is_empty());
+        assert!(config.disabled_lsp.contains("python"));
+    }
+
+    #[test]
     fn disabled_tools_resolve_into_runtime_config() {
         let result = resolve_config(&[tier(
             "user",
@@ -7434,7 +7555,6 @@ mod tests {
         // via flat configure params right after this call).
         let mut config = Config {
             storage_dir: Some(std::path::PathBuf::from("/tmp/aft-store")),
-            lsp_paths_extra: vec![std::path::PathBuf::from("/tmp/lsp-bin")],
             bash_permissions: true,
             project_root: Some(std::path::PathBuf::from("/tmp/proj")),
             ..Default::default()
@@ -7448,10 +7568,6 @@ mod tests {
         assert_eq!(
             config.storage_dir,
             Some(std::path::PathBuf::from("/tmp/aft-store"))
-        );
-        assert_eq!(
-            config.lsp_paths_extra,
-            vec![std::path::PathBuf::from("/tmp/lsp-bin")]
         );
         assert!(config.bash_permissions);
         assert_eq!(

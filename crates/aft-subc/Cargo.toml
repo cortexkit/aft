@@ -1,6 +1,6 @@
 [package]
 name = "aft-subc"
-version = "0.70.0"
+version = "0.71.0"
 edition = "2021"
 description = "Subconscious daemon integration for Agent Foundational Toolkit"
 license = "MIT"
@@ -22,11 +22,11 @@ test-hooks = ["aft-base/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks
 test-runner-notice-fixtures = []
 
 [dependencies]
-aft-tools = { path = "../aft-tools", version = "=0.70.0" }
-aft-engine = { path = "../aft-engine", version = "=0.70.0" }
-aft-base = { path = "../aft-base", version = "0.70.0" }
-aft-db = { path = "../aft-db", version = "0.70.0" }
-aft-store = { path = "../aft-store", version = "0.70.0" }
+aft-tools = { path = "../aft-tools", version = "=0.71.0" }
+aft-engine = { path = "../aft-engine", version = "=0.71.0" }
+aft-base = { path = "../aft-base", version = "0.71.0" }
+aft-db = { path = "../aft-db", version = "0.71.0" }
+aft-store = { path = "../aft-store", version = "0.71.0" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -42,9 +42,9 @@ regex = "1"
 sha2 = { version = "0.10", features = ["compress"] }
 blake3 = "1"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.70.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.71.0" }
 # Shared secret placeholder and audit record types.
-secret-rules = { path = "../secret-rules", version = "0.70.0", package = "aft-secret-rules" }
+secret-rules = { path = "../secret-rules", version = "0.71.0", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
 tokio-rustls.workspace = true
@@ -62,7 +62,7 @@ rustls.workspace = true
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.0"
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-provider = "=0.15.31"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
@@ -75,7 +75,7 @@ subc-protocol = "=0.39.3"
 subc-control = "=0.47.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"
-subc-config = "=0.1.21"
+subc-config = "=0.1.23"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
@@ -107,12 +107,12 @@ rustc-demangle = "0.1"
 # The app catalog checker belongs to view tests, not the shipped tool provider.
 cortexkit-occipital-lang = "=0.1.17"
 cortexkit-occipital-registry = "=0.1.9"
-aft-tools = { path = "../aft-tools", version = "=0.70.0", features = ["test-support"] }
-aft-engine = { path = "../aft-engine", version = "=0.70.0", features = ["test-support"] }
-aft-base = { path = "../aft-base", version = "0.70.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.70.0", features = ["test-support"] }
+aft-tools = { path = "../aft-tools", version = "=0.71.0", features = ["test-support"] }
+aft-engine = { path = "../aft-engine", version = "=0.71.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.71.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.71.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
-cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.31", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.2.0", features = ["test-vectors"] }
 tokio = { version = "1", features = ["test-util"] }

@@ -29,6 +29,19 @@ does not fall back to the file. A refusal from the daemon never permits file
 fallback. Standalone AFT and older daemons that do not advertise `config.gate`
 keep the existing file-based settings behavior.
 
+`dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
+it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
+example `{"dev":{"text_overrides":{"short-bash":"/srv/bench/short-bash.json"}}}`.
+Select one for a `tool.catalog` request with `params.text_override`, and check
+the reply's `text_override` for the name and SHA-256 digest of the loaded file.
+The file must have `"v": 1`; its optional `tools`, `system_text`, and `guides`
+objects replace catalog text. `system_text` accepts `code`, `commands`, and
+`scope`, and replaces only sections that would otherwise render. Tool parameter
+paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
+Files reload when changed; `aft.status` shows loaded and invalid overrides.
+Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
+an override that hides `read`, since the model can no longer get the line tags that edits need.
+
 For the removal order and harness-specific registration steps, see [Uninstall](../README.md#uninstall).
 
 OMP uses this same CortexKit user file; register its Pi-compatible plugin with `npx @cortexkit/aft@latest setup --harness omp`.
@@ -1173,7 +1186,7 @@ AFT sets `GIT_OPTIONAL_LOCKS=0` for every language server so Git status calls by
 | Dockerfile Language Server | `.dockerfile` | `docker-language-server start --stdio` (preferred); `docker-langserver --stdio` fallback |
 
 Docker's `docker-language-server` is preferred when available and runs with `start --stdio`.
-The npm `docker-langserver` server remains a fallback; AFT's plugins continue to auto-install
+The npm `docker-langserver` server remains a fallback; AFT can auto-install
 `dockerfile-language-server-nodejs` when `lsp.auto_install` is enabled.
 
 **TypeScript 7 and later** ship no `tsserver.js`, so `typescript-language-server` cannot
@@ -1253,11 +1266,15 @@ hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, tex
 GitHub releases. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
 
+AFT writes failed or skipped language-server installs to its log, with the server, project root,
+and reason. It doesn't send an install summary to the session. Configure can still warn that a
+server binary is missing.
+
 Configure via `lsp.*`:
 
 ```jsonc
 "lsp": {
-  // Auto-install relevant language servers on plugin startup. Default: true.
+  // Auto-install relevant language servers when AFT configures a project. Default: true.
   // Set false to require manual install (servers still work if on PATH).
   "auto_install": true,
 

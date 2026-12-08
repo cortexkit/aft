@@ -7,6 +7,10 @@ pub(super) fn log_spawn_failure(
     durability: FailureDurability,
     now: Instant,
 ) {
+    // Admission owns this warning because it can see which slots are held.
+    if durability == FailureDurability::Capacity && matches!(error, LspError::ServerNotReady(_)) {
+        return;
+    }
     let capacity = match error {
         LspError::Io(io) => io.get_ref().and_then(|cause| {
             cause.downcast_ref::<crate::lsp::client::RustAnalyzerCapacityExhausted>()

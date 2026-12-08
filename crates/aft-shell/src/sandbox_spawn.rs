@@ -413,7 +413,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -432,6 +432,7 @@ impl PartialEq for PreparedTask {
         self.0.paths.task_id == other.0.paths.task_id
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
+            && self.1 == other.1
     }
 }
 
@@ -539,6 +540,12 @@ pub enum SpawnPlan {
         mismatch_class: Option<&'static str>,
     },
 }
+
+#[cfg(unix)]
+#[path = "sandbox_spawn/launcher_argv.rs"]
+mod launcher_argv;
+#[cfg(unix)]
+use launcher_argv::{launcher_argv, LauncherWireMode};
 
 #[cfg(unix)]
 #[path = "sandbox_spawn/local_launch.rs"]
@@ -1319,19 +1326,22 @@ fn verify_payload(
     environment_file
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
-    Ok(PreparedTask(Arc::new(PreparedTaskInner {
-        secret_runtime: Mutex::new(None),
-        provider_preflight: Mutex::new(None),
-        paths: task.paths,
-        dirs: task.dirs,
-        digest,
-        environment,
-        command_bytes: Arc::new(command_bytes),
-        wrapper_bytes: Arc::new(wrapper_bytes),
-        _command_file: Arc::new(command),
-        _wrapper_file: Arc::new(wrapper),
-        _environment_file: Arc::new(environment_file),
-    })))
+    Ok(PreparedTask(
+        Arc::new(PreparedTaskInner {
+            secret_runtime: Mutex::new(None),
+            provider_preflight: Mutex::new(None),
+            paths: task.paths,
+            dirs: task.dirs,
+            digest,
+            environment,
+            command_bytes: Arc::new(command_bytes),
+            wrapper_bytes: Arc::new(wrapper_bytes),
+            _command_file: Arc::new(command),
+            _wrapper_file: Arc::new(wrapper),
+            _environment_file: Arc::new(environment_file),
+        }),
+        LauncherWireMode::Current,
+    ))
 }
 
 #[cfg(unix)]
@@ -6495,74 +6505,6 @@ pub(crate) fn probe_command_for_plan(
     crate::bash_background::process::start_new_session(&mut command);
     disclaim_command_for_plan(plan, &mut command, env)?;
     Ok(command)
-}
-
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn launcher_argv(
-    profile: &SandboxProfile,
-    launcher_path: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    _task_marker: &Path,
-    marker_fds: Option<(RawFd, RawFd)>,
-    _prepared: Option<&PreparedTask>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
-    let profile_json = serde_json::to_string(profile)
-        .map_err(|error| format!("failed to serialize sandbox profile: {error}"))?;
-    // With marker descriptors, a `/bin/sh` supervisor records an exit status
-    // when the launcher fails before the target runs. Exit status 78 alone
-    // cannot say who failed, because the target may legitimately exit 78
-    // after the launcher has exec'd it. The launcher therefore writes the
-    // `sandbox_unavailable` failure marker itself, through `--failure-fd`,
-    // only when confinement could not be applied; the supervisor reads that
-    // marker instead of guessing from the status.
-    let Some((exit_fd, failure_fd)) = marker_fds else {
-        let mut wrapped = vec![
-            OsString::from("sandbox-launch"),
-            OsString::from("--profile-json"),
-            OsString::from(profile_json),
-            OsString::from("--"),
-            program.to_os_string(),
-        ];
-        #[cfg(feature = "test-timing-hooks")]
-        if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-            wrapped.splice(1..1, [OsString::from("--test-start-gate"), gate]);
-        }
-        wrapped.extend_from_slice(args);
-        return Ok((launcher_path.as_os_str().to_os_string(), wrapped, None));
-    };
-
-    let mut wrapped = vec![
-        OsString::from("-c"),
-        OsString::from(
-            r#"launcher=$1
-profile_json=$2
-exit_fd=$3
-failure_fd=$4
-shift 4
-"$launcher" sandbox-launch --profile-json "$profile_json" --failure-fd "$failure_fd" "$@"
-code=$?
-if [ "$code" -eq 78 ] && [ -s "/dev/fd/$failure_fd" ]; then
-  if [ ! -s "/dev/fd/$exit_fd" ]; then
-    printf "%s" "$code" >&"$exit_fd"
-  fi
-fi
-exit "$code""#,
-        ),
-        OsString::from("aft-sandbox-supervisor"),
-        launcher_path.as_os_str().to_os_string(),
-        OsString::from(profile_json),
-        OsString::from(exit_fd.to_string()),
-        OsString::from(failure_fd.to_string()),
-    ];
-    #[cfg(feature = "test-timing-hooks")]
-    if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-        wrapped.extend([OsString::from("--test-start-gate"), gate]);
-    }
-    wrapped.extend([OsString::from("--"), program.to_os_string()]);
-    wrapped.extend_from_slice(args);
-    Ok((OsString::from("/bin/sh"), wrapped, None))
 }
 
 #[cfg(not(unix))]

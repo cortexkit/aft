@@ -74,6 +74,13 @@ impl DeadCodeSources {
             .and_then(Weak::upgrade)
     }
 
+    pub(crate) fn inspect_facts(&self, root: &Path) -> Option<aft_store::family::InspectFacts> {
+        if aft_db::read_fence::active() {
+            return None;
+        }
+        Some(self.checkout(root)?.checkout().inspect_facts())
+    }
+
     /// The inventory of `project_root` from its bound checkout's current
     /// view, when the view can stand in for a walk of the folder (see
     /// [`InspectInventory::from_checkout`]); `None` sends the caller to the

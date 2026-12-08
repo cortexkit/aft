@@ -142,7 +142,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         None
     };
     let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor));
+        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)

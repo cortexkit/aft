@@ -1029,7 +1029,7 @@ export function resolveLspConfigForConfigure(config: AftConfig): ConfigureLspOve
  * bridge inheriting whatever project was visible at plugin init.
  *
  * **DO NOT** put genuinely-global fields here. Things like `storage_dir`,
- * `_ort_dylib_dir`, `harness`, `lsp_paths_extra`, `bash_permissions` are set
+ * `_ort_dylib_dir`, `harness`, `bash_permissions` are set
  * at plugin init from process state (XDG dirs, ONNX download path, etc.) and
  * MUST NOT be re-derived per-bridge — they're identical across all bridges in
  * one OpenCode/Pi process.

@@ -8,6 +8,8 @@ mod credentials;
 mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod proc_metadata;
 mod socket;
 
 use aft_base::config::SandboxMode;
@@ -45,7 +47,7 @@ fn role_matrix_credentials_worker() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "run in the Mac mini sandbox acceptance CI lane"]
+#[ignore = "run in the macOS sandbox acceptance CI lane"]
 fn role_matrix_gh_keychain_head() {
     isolated("role_matrix_gh_keychain_head", false, |root| {
         let Some(fixture) = macos::GhItem::seed(root) else {
@@ -79,6 +81,17 @@ fn role_matrix_git_controls() {
     isolated("role_matrix_git_controls", false, |root| {
         linked_worktree_controls(root, false);
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lane with active bubblewrap"]
+fn role_matrix_process_metadata_isolation() {
+    isolated(
+        "role_matrix_process_metadata_isolation",
+        false,
+        proc_metadata::check,
+    );
 }
 
 #[cfg(target_os = "linux")]

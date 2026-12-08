@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod timing;
+
 /// How long a call may wait for its root's persistence before it is admitted
 /// anyway and answered by its ordinary refusal path.
 pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(10);
@@ -166,6 +168,9 @@ impl DatabaseWaits {
         let admission = AdmissionWait::from_decoded(&decoded, "tool.call")
             .with_unresolved_owner(decoded.phase_trace.arrival_order());
         let run = run.clone();
+        decoded
+            .phase_trace
+            .begin_pre_dispatch_wait("codemode_owner");
         let handle = self.tasks.spawn(async move {
             let read = async move {
                 if ctx.database_runtime_initializing() {
@@ -229,6 +234,9 @@ impl DatabaseWaits {
             .with_unresolved_owner(decoded.phase_trace.arrival_order());
         let launches_shell_task = codemode::launches_shell_task(decoded.body().ok());
         decoded.confinement = None;
+        decoded
+            .phase_trace
+            .begin_pre_dispatch_wait("codemode_policy");
         let handle = self.tasks.spawn(async move {
             for (identity, ctx) in &candidates {
                 if remote_policy::awaits_policy_store(ctx, identity) {
@@ -239,17 +247,28 @@ impl DatabaseWaits {
             let read = if deadline <= Instant::now() {
                 Err(remote_policy::policy_unavailable())
             } else {
-                tokio::time::timeout_at(
+                let result = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        codemode::SavedPolicies::read_for_call(candidates, launches_shell_task)
+                        timing::measure(|| {
+                            codemode::SavedPolicies::read_for_call(candidates, launches_shell_task)
+                        })
                     }),
                 )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(remote_policy::policy_unavailable)
+                .await;
+                match result {
+                    Ok(Ok((result, timing))) => {
+                        timing.record(
+                            &mut decoded.phase_trace,
+                            "codemode_policy_worker",
+                            "codemode_policy_db_slot",
+                            "codemode_policy_db_lock",
+                        );
+                        Ok(result)
+                    }
+                    _ => Err(remote_policy::policy_unavailable()),
+                }
             };
             decoded
                 .codemode_policies
@@ -330,6 +349,9 @@ impl DatabaseWaits {
         let progress = Arc::new(StdMutex::new(identity.project_root.clone()));
         let worker_progress = progress.clone();
         let key = (route, decoded.frame.header.corr);
+        decoded
+            .phase_trace
+            .begin_pre_dispatch_wait("launch_restore");
         let handle = self.tasks.spawn(async move {
             let worker_ctx = ctx.clone();
             let result = tokio::time::timeout_at(
@@ -338,11 +360,14 @@ impl DatabaseWaits {
                     // Retain the permit until even a timed-out database read
                     // exits, so stalled requests cannot grow the blocking pool.
                     let _permit = permit;
-                    access_grants::restore_launch_before(&identity, &worker_ctx, "worker", deadline, worker_progress)
+                    timing::measure(|| access_grants::restore_launch_before(&identity, &worker_ctx, "worker", deadline, worker_progress))
                 }),
             ).await;
             let restored = match result {
-                Ok(Ok(result)) => result,
+                Ok(Ok((result, timing))) => {
+                    timing.record(&mut decoded.phase_trace, "launch_restore_worker", "launch_restore_db_slot", "launch_restore_db_lock");
+                    result
+                }
                 Ok(Err(error)) => Err(access_grants::restore_refusal(
                     &progress.lock().unwrap_or_else(|e| e.into_inner()), "worker_failed", error)),
                 Err(_) => Err(access_grants::restore_refusal(
@@ -647,6 +672,7 @@ impl DatabaseWaits {
         if opening {
             crate::database_open::dispatch(&ctx);
         }
+        decoded.phase_trace.begin_pre_dispatch_wait("confinement");
         let handle = self.tasks.spawn(async move {
             // Keyed calls skip the general persistence wait because the ledger
             // owns admission, but their policy still needs a completed open.
@@ -664,12 +690,21 @@ impl DatabaseWaits {
                     // read. Count it until it finishes, including time queued
                     // in Tokio's blocking pool or waiting for the database slot.
                     let _permit = permit;
-                    remote_policy::CarriedConfinement::read(&ctx, &identity)
+                    timing::measure(|| remote_policy::CarriedConfinement::read(&ctx, &identity))
                 }),
             )
             .await
             .ok()
             .and_then(Result::ok)
+            .map(|(read, timing)| {
+                timing.record(
+                    &mut decoded.phase_trace,
+                    "confinement_worker",
+                    "confinement_db_slot",
+                    "confinement_db_lock",
+                );
+                read
+            })
             .unwrap_or_else(remote_policy::CarriedConfinement::unavailable);
             decoded.confinement = Some(read);
             decoded
@@ -687,7 +722,7 @@ impl DatabaseWaits {
     /// itself finishes, whatever tool `name` is.
     fn wait(
         &mut self,
-        decoded: DecodedFrame,
+        mut decoded: DecodedFrame,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: String,
@@ -720,6 +755,7 @@ impl DatabaseWaits {
             deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
         }
         let ctx = Arc::clone(ctx);
+        decoded.phase_trace.begin_pre_dispatch_wait("database_open");
         let handle = self.tasks.spawn(async move {
             if any_command {
                 ctx.wait_for_database_open(deadline).await;
@@ -1457,6 +1493,8 @@ mod tests {
 
     #[tokio::test]
     async fn confinement_read_runs_off_the_frame_loop_and_holds_admission_until_it_finishes() {
+        use crate::run_tool_call::ToolCallEgressTiming;
+
         let (dir, root) = test_support::test_root("confine-read-held-lock");
         let ctx = test_support::test_ctx();
         ctx.set_db(Arc::new(std::sync::Mutex::new(
@@ -1530,9 +1568,9 @@ mod tests {
             )
             .is_err());
         let bash = json!({"name": "bash", "preset": "worker", "arguments": {"command": "true"}});
-        assert!(waits
-            .read_confinement(frame(2, bash), &routes, &executor)
-            .is_ok());
+        let mut bash = frame(2, bash);
+        bash.phase_trace.mark_dispatch_poll();
+        assert!(waits.read_confinement(bash, &routes, &executor).is_ok());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "frame-loop admission waited {:?} for the held aft.db lock",
@@ -1554,6 +1592,49 @@ mod tests {
             resumed.confinement.as_ref().map(|read| &read.read),
             Some(&Ok(true))
         );
+        let mut trace = resumed.phase_trace;
+        trace.mark_dispatch_poll();
+        trace.mark_executor_submitted();
+        trace.mark_job_admitted();
+        trace.mark_provider_read_done();
+        let now = Instant::now();
+        let phases = trace
+            .finish(ToolCallEgressTiming {
+                enqueued: now,
+                dequeued: now,
+                write_started: now,
+                write_finished: now,
+                frame_bytes: 0,
+                queue_depth: 0,
+                writer_active_at_enqueue: false,
+                writer_queue_was_full: false,
+                reserve_timeouts: 0,
+                prepare_cpu: None,
+            })
+            .unwrap();
+        let _ = crate::logging::take_slow_tool_call_logs_for_test();
+        crate::logging::note_tool_call_trace(
+            "read",
+            "held-confinement",
+            root.as_path(),
+            43,
+            2,
+            phases,
+            crate::logging::ToolCallCaller::Agent,
+        );
+        let lines = crate::logging::take_slow_tool_call_logs_for_test();
+        let [line] = lines.as_slice() else {
+            panic!("expected one slow tool log, got {lines:?}");
+        };
+        let stages = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("pre_dispatch_stages_ms="))
+            .expect("slow call did not log its admission stages");
+        let confinement = stages
+            .split(',')
+            .find_map(|stage| stage.strip_prefix("confinement:"))
+            .expect("slow call did not name the held confinement read");
+        assert!(confinement.parse::<f64>().unwrap() >= 100.0, "{line}");
         assert_eq!(
             remote_policy::admit_confined_on_frame_loop(
                 &ctx,

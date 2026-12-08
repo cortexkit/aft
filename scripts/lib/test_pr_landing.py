@@ -539,6 +539,13 @@ class FleetMergeTests(PRFixture):
     def policy(self, **fields):
         self.write_state(config_by_ref={"refs/heads/main": fields})
 
+    def test_help_prints_usage_without_contacting_github(self):
+        result = self.run_script("merge-pr.sh", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Usage: scripts/merge-pr.sh [-R owner/repo] <pr-number>", result.stdout)
+        self.assertNotIn("set -euo pipefail", result.stdout)
+        self.assertFalse(self.state_path.with_suffix(".calls").exists())
+
     def test_explicit_repository_and_default_branch_policy_ignore_head(self):
         self.git("branch", "stable/v1", "main")
         self.write_state(repo="fleet/reviewed", default_branch="trunk", pr_base="stable/v1",

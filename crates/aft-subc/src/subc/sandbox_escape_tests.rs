@@ -323,6 +323,308 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
     .unwrap();
 }
 
+/// Submit a top-level head's bash call through the subc deferred path, with the
+/// real bash handler as the dispatch, and return the call's completion channel.
+#[cfg(unix)]
+fn submit_head_bash(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    request_id: &str,
+    arguments: Value,
+) -> (
+    mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+    mpsc::Receiver<ProjectRootId>,
+) {
+    use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
+
+    let (done, completed) = mpsc::channel(2);
+    let (touch, touched) = mpsc::channel(2);
+    let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+    bash::submit_deferred_bash(
+        false,
+        &f.executor,
+        &done,
+        &touch,
+        &Arc::new(DispatchPathMetrics::new()),
+        |req, ctx| crate::commands::bash::handle(&req, ctx),
+        identity.root.clone(),
+        identity.project_root.clone(),
+        identity.session.clone(),
+        request_id.into(),
+        RouteChannel {
+            channel: 201,
+            epoch: 1,
+        },
+        CORR.fetch_add(1, Ordering::SeqCst),
+        Flags::new(false, Priority::Interactive, false),
+        PROTOCOL_VERSION,
+        arguments,
+        Default::default(),
+        bash::BashWaitCancel {
+            keepalive: None,
+            speech_seed: None,
+            run_scope: None,
+            scope: identity.scope.clone(),
+            late_results: false,
+            ledger_carrier: None,
+            connection: f.connection_cancel.clone(),
+            route: PersistentCancelSignal::new(),
+            drain: drain::ModuleDrainWindow::default(),
+        },
+        BindTrust::FirstParty,
+        identity.spawn_principal.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        remote_policy::RemoteSource::None,
+        Instant::now(),
+    );
+    (completed, touched)
+}
+
+/// A head without a run owner answers the shell scanner's asks itself (its
+/// host applies the person's bash allow, ask and deny rules), while Cingulate
+/// answers the sandbox escape card. The scanner must ask first, before a card
+/// is filed, and the host's scanner approvals must survive the approved escape
+/// rerun. Otherwise the approved escape ends in a second permission error that
+/// nobody can answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approvals() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    let identity = head(&f);
+    assert!(identity.run_owner.is_none());
+    let marker = identity.project_root.join("head-escape-marker");
+    let command = format!("printf x >> {}", marker.display());
+    let arguments = json!({
+        "command": command,
+        "escape_sandbox": "Write the marker with the person's login.",
+        "permissions_requested": true,
+    });
+
+    let (mut completed, _touched) =
+        submit_head_bash(&f, &identity, "head-scanner-escape", arguments.clone());
+    let first = tokio::select! {
+        done = completed.recv() => done.expect("first head reply"),
+        card = wait_for_request(&f.fake) => {
+            f.fake.answer(
+                card["sandbox_escape"]["call_key"].as_str().unwrap(),
+                answer(&card, "answered", Some("run_once")),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(10), completed.recv())
+                .await
+                .expect("approved escape settled")
+                .expect("approved escape reply");
+            panic!(
+                "escape card filed before the shell scanner asked; after the person approved \
+                 it the call ended with {:?} (marker written: {})",
+                done.response_for_test(),
+                marker.exists(),
+            );
+        }
+    };
+    // The host sees the scanner's asks before any card is filed. A host whose
+    // deny rule matches stops here: nothing ran and no escape approval was spent.
+    let response = first.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "{response:?}"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(!marker.exists());
+
+    // The host approves and retries with the scanner's grants. A forged escape
+    // grant from the host is ignored: the escape still needs the person's card.
+    let asks: Vec<crate::bash_permissions::PermissionAsk> =
+        serde_json::from_value(response.data["asks"].clone()).unwrap();
+    let mut grants = super::super::bash::permission_grants_for_retry(&asks);
+    grants.push("esc_forged".into());
+    let mut retry = arguments;
+    retry["permissions_granted"] = json!(grants);
+    let (mut completed, _touched) =
+        submit_head_bash(&f, &identity, "head-scanner-escape-retry", retry);
+    let card = tokio::select! {
+        card = wait_for_request(&f.fake) => card,
+        done = completed.recv() => panic!(
+            "the approved retry ended before filing an escape card: {:?}",
+            done.as_ref().map(|done| done.response_for_test())
+        ),
+    };
+    assert_eq!(card["sandbox_escape"]["command"], command);
+    f.fake.answer(
+        card["sandbox_escape"]["call_key"].as_str().unwrap(),
+        answer(&card, "answered", Some("run_once")),
+    );
+    let done = tokio::time::timeout(Duration::from_secs(10), completed.recv())
+        .await
+        .expect("approved escape settled")
+        .expect("approved escape reply");
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+}
+
+/// The open card is saved in aft.db, but the one-shot host grant it was filed
+/// with lives only in the memory of the AFT process that minted it. After a
+/// restart the agent retries the same call while the person's card is still
+/// pending, and the retry mints a fresh grant. When the person approves the
+/// saved card, the command must run exactly once with the fresh grant, without
+/// a second card. Neither the dead process's grant nor the used fresh grant may
+/// run the command again afterwards.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    let identity = head(&f);
+    let marker = identity.project_root.join("restart-escape-marker");
+    let mut arguments = json!({
+        "command": format!("printf x >> {}", marker.display()),
+        "escape_sandbox": "Write the marker with the person's login.",
+        "permissions_requested": true,
+    });
+    // The head's host answers the shell scanner's own asks before the card.
+    let mut first = actual_bash(
+        bash_request(&identity, "restart-escape", arguments.clone()),
+        &identity,
+        &f.ctx,
+    );
+    if first.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED {
+        let asks: Vec<crate::bash_permissions::PermissionAsk> =
+            serde_json::from_value(first.data["asks"].clone()).unwrap();
+        arguments["permissions_granted"] =
+            json!(super::super::bash::permission_grants_for_retry(&asks));
+        first = actual_bash(
+            bash_request(&identity, "restart-escape-scanned", arguments.clone()),
+            &identity,
+            &f.ctx,
+        );
+    }
+    assert_eq!(
+        first.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+        "{first:?}"
+    );
+    let fresh = escape::requested_permission(&first).unwrap();
+    let Permission::SandboxEscape {
+        permissions: fresh_grants,
+        ..
+    } = &fresh
+    else {
+        unreachable!("the plan converts to an escape permission")
+    };
+    let fresh_grant = fresh_grants[0].clone();
+    let stale_grant = "esc_minted_before_restart";
+    assert_ne!(fresh_grant, stale_grant);
+
+    // The card the earlier process saved for the same call. Its grant id was
+    // never minted in this process, exactly as after a restart.
+    let mut before_restart = fresh.clone();
+    if let Permission::SandboxEscape { permissions, .. } = &mut before_restart {
+        *permissions = vec![stale_grant.into()];
+    }
+    let saved_call_key = {
+        let db = f.ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        let Prep::Ask(prep) =
+            escape::prepare(&conn, &identity, "bash", &arguments, &before_restart, None).unwrap()
+        else {
+            panic!("the saved card was not opened");
+        };
+        prep.call_key
+    };
+
+    let scanner_grants: Vec<String> = arguments["permissions_granted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let reruns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reruns);
+    let call = held_call(&f, &identity, arguments.clone());
+    let rerun_identity = identity.clone();
+    let ctx = f.ctx.clone();
+    let rerun_arguments = arguments.clone();
+    let rerun_scanner_grants = scanner_grants.clone();
+    let running = tokio::spawn(async move {
+        run_with_consent(call, (first, String::new()), move |_route, grants| {
+            seen.lock().unwrap().push(grants.clone());
+            let mut params = rerun_arguments.clone();
+            let mut presented = grants;
+            presented.extend(rerun_scanner_grants.iter().cloned());
+            params["permissions_granted"] = json!(presented);
+            let response = actual_bash(
+                bash_request(&rerun_identity, "restart-escape-rerun", params),
+                &rerun_identity,
+                &ctx,
+            );
+            async move { Some((response, String::new())) }
+        })
+        .await
+    });
+    let card = wait_for_request(&f.fake).await;
+    assert_eq!(card["sandbox_escape"]["call_key"], saved_call_key);
+    f.fake
+        .answer(&saved_call_key, answer(&card, "answered", Some("run_once")));
+    let response = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("approved escape settled")
+        .unwrap()
+        .expect("approved escape reply")
+        .0;
+    assert!(response.success, "{response:?}");
+    // Calling the bash handler directly only starts the task. Wait for the
+    // shell to exit before reading the marker.
+    let terminal = wait_task(&f, &identity, &response).await;
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
+    assert_eq!(
+        std::fs::read_to_string(&marker)
+            .as_deref()
+            .map_err(std::io::Error::kind),
+        Ok("x"),
+        "approved escape did not append to {}: {response:?}",
+        marker.display()
+    );
+    assert_eq!(*reruns.lock().unwrap(), [vec![fresh_grant.clone()]]);
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+
+    for (id, grant) in [("stale", stale_grant), ("used", fresh_grant.as_str())] {
+        let mut params = arguments.clone();
+        let mut presented = vec![grant.to_owned()];
+        presented.extend(scanner_grants.iter().cloned());
+        params["permissions_granted"] = json!(presented);
+        let response = actual_bash(
+            bash_request(&identity, &format!("restart-escape-{id}"), params),
+            &identity,
+            &f.ctx,
+        );
+        assert_eq!(
+            response.data["code"], "sandbox_escalation_denied",
+            "the {id} grant was not refused at launch: {response:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "x",
+            "the {id} grant ran the command again: {response:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
@@ -660,13 +962,15 @@ fn bash_request(identity: &RouteIdentity, id: &str, params: Value) -> RawRequest
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn wait_task(
     f: &Fixture,
     identity: &RouteIdentity,
     response: &Response,
 ) -> crate::bash_background::registry::BgTaskSnapshot {
-    let task_id = response.data["task_id"].as_str().expect("task id");
+    let task_id = response.data["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a bash task id: {response:?}"));
     let project = f.ctx.config().project_root.clone();
     let storage = f.ctx.config().storage_dir.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -686,7 +990,7 @@ async fn wait_task(
         }
     })
     .await
-    .expect("bash task reached a terminal state")
+    .unwrap_or_else(|_| panic!("bash task did not reach a terminal state: {response:?}"))
 }
 
 #[cfg(unix)]
