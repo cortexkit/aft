@@ -209,7 +209,7 @@ pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 44;
 // Reserved metadata category: its integer is an epoch, never a scan timestamp.
 const CACHE_VERSION_CATEGORY: &str = "__cache_version__";
 
-fn expected_facts_version(category: InspectCategory) -> i64 {
+pub(super) fn expected_facts_version(category: InspectCategory) -> i64 {
     match category {
         InspectCategory::Duplicates => 37,
         InspectCategory::DeadCode => {

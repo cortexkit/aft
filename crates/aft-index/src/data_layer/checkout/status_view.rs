@@ -15,6 +15,18 @@ impl CheckoutView {
 }
 
 impl Checkout {
+    /// Optional per-content inspect facts owned by this checkout's family.
+    pub fn inspect_facts(&self) -> aft_store::family::InspectFacts {
+        self.family.inspect_facts()
+    }
+
+    /// Whether a first build has a sibling publication to try seeding from.
+    pub(crate) fn has_sibling_seed_candidate(&self) -> bool {
+        self.planes.text
+            && self.planes.callgraph
+            && self.family.has_sibling_publication(self.checkout)
+    }
+
     /// The checkout's data as queries see it now: the last publication with
     /// the changes made since laid over it. `None` until the first build
     /// publishes.

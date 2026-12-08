@@ -2443,6 +2443,7 @@ pub(super) fn submit_deferred_bash(
         )
         .with_reply_clock(reply_budget),
     );
+    metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files
         != crate::config::BashChangedFiles::Off
         && (server_completion
