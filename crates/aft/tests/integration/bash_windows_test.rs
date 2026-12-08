@@ -121,8 +121,11 @@ fn windows_bash_detached_task_does_not_hold_standalone_pipes_open() {
 #[test]
 fn windows_bash_job_reopens_after_aft_restart() {
     use std::ffi::OsStr;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
 
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
@@ -163,7 +166,7 @@ fn windows_bash_job_reopens_after_aft_restart() {
         "detached job could not be reopened: {}",
         std::io::Error::last_os_error()
     );
-    unsafe { CloseHandle(job) };
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
     let mut aft = start();
     aft.configure(project.path());
     let killed = aft.send(
@@ -173,6 +176,23 @@ fn windows_bash_job_reopens_after_aft_restart() {
     );
     assert_eq!(killed["success"], true, "{killed}");
     assert_eq!(killed["status"], "killed", "{killed}");
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    assert_ne!(
+        unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(
+        accounting.ActiveProcesses, 0,
+        "kill reply preceded job settlement"
+    );
     drop(release);
     assert!(!project.path().join("finished").exists());
 }

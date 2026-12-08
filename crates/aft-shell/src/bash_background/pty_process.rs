@@ -120,7 +120,7 @@ fn reap_killed_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_pty_for_command(
+pub(super) fn spawn_pty_for_command(
     registry: &super::registry::BgTaskRegistry,
     spawn_plan: &SpawnPlan,
     task_id: &str,

@@ -5,6 +5,78 @@ use super::super::{
 use super::*;
 
 impl BgTaskRegistry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        &self,
+        spawn_plan: SpawnPlan,
+        command: &str,
+        session_id: String,
+        workdir: PathBuf,
+        env: HashMap<String, String>,
+        hard_kill: HardKill,
+        memory_limit_mib: Option<u64>,
+        storage_dir: PathBuf,
+        max_running: usize,
+        notify_on_completion: bool,
+        compressed: bool,
+        project_root: Option<PathBuf>,
+    ) -> Result<String, String> {
+        self.spawn_with_shell(
+            spawn_plan,
+            command,
+            BashShell::Bash,
+            PathBuf::from("cmd.exe"),
+            session_id,
+            workdir,
+            env,
+            hard_kill,
+            memory_limit_mib,
+            storage_dir,
+            max_running,
+            notify_on_completion,
+            compressed,
+            project_root,
+        )
+    }
+
+    /// Spawns a background launch: refused when `max_running` background
+    /// tasks already run in this registry. See [`Self::spawn_with_shell_in_slot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_shell(
+        &self,
+        spawn_plan: SpawnPlan,
+        command: &str,
+        shell: BashShell,
+        shell_path: PathBuf,
+        session_id: String,
+        workdir: PathBuf,
+        env: HashMap<String, String>,
+        hard_kill: HardKill,
+        memory_limit_mib: Option<u64>,
+        storage_dir: PathBuf,
+        max_running: usize,
+        notify_on_completion: bool,
+        compressed: bool,
+        project_root: Option<PathBuf>,
+    ) -> Result<String, String> {
+        self.spawn_with_shell_in_slot(
+            spawn_plan,
+            command,
+            shell,
+            shell_path,
+            session_id,
+            workdir,
+            env,
+            hard_kill,
+            memory_limit_mib,
+            storage_dir,
+            TaskSlot::Background { max: max_running },
+            notify_on_completion,
+            compressed,
+            project_root,
+        )
+    }
+
     /// Spawns a piped task. A [`TaskSlot::Foreground`] command always
     /// starts; a background launch is refused when its slots are all taken.
     #[allow(clippy::too_many_arguments)]

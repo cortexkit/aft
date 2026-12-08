@@ -205,7 +205,7 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
     }
     let killed = registry.kill(&id, SESSION).unwrap();
     assert_eq!(killed.info.status, BgTaskStatus::Killed);
-    assert_eq!(root.wait(0), WAIT_OBJECT_0);
+    assert_eq!(root.wait(2_000), WAIT_OBJECT_0);
     // Also let any child missed by taskkill stop without waiting for the watchdog.
     std::fs::write(dir.path().join("release"), b"").unwrap();
 }

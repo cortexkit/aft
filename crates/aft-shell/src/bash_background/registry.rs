@@ -5841,80 +5841,6 @@ impl BgTaskRegistry {
         error.into()
     }
 
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell(
-            spawn_plan,
-            command,
-            super::BashShell::Bash,
-            PathBuf::from("cmd.exe"),
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            max_running,
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
-    /// Spawns a background launch: refused when `max_running` background
-    /// tasks already run in this registry. See [`Self::spawn_with_shell_in_slot`].
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_shell(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        shell: super::BashShell,
-        shell_path: PathBuf,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell_in_slot(
-            spawn_plan,
-            command,
-            shell,
-            shell_path,
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            super::TaskSlot::Background { max: max_running },
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
     pub fn replay_session(&self, storage_dir: &Path, session_id: &str) -> Result<(), String> {
         self.replay_session_inner(storage_dir, session_id, None)
     }
@@ -11996,6 +11922,15 @@ impl BgTaskRegistry {
                     }
                 }
                 Ok(snapshot) => {
+                    #[cfg(windows)]
+                    if let Some(warning) = snapshot
+                        .kill_state_warning
+                        .as_deref()
+                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                    {
+                        errors.push(format!("{}: {warning}", task.task_id));
+                        continue;
+                    }
                     if let Some(cancel) = snapshot.remote_cancel.as_deref() {
                         crate::slog_info!(
                             "scope-end remote cancel task={}: {cancel}",

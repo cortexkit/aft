@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 
 /// Matches the existing watchdog tick: two samples per second, only for capped tasks.
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(unix)]
 const LINUX_WATCHER_KIND: &str =
     "Linux process-group RSS watcher; kernel memory controller unavailable";
+#[cfg(unix)]
 const LINUX_CGROUP_KIND: &str = "Linux cgroup v2 memory.max";
 #[cfg(unix)]
 const PID_BUDGET: usize = 4096;
