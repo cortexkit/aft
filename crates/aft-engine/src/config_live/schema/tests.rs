@@ -131,6 +131,15 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
 }
 
 #[test]
+fn config_settings_provider_api_keys_apply_live() {
+    let declaration = settings_declaration();
+    for path in ["/semantic/api_key", "/search/rerank/api_key"] {
+        let schema_path = format!("{}/x-ck-apply", path.replace('/', "/properties/"));
+        assert_eq!(declaration.pointer(&schema_path), Some(&json!("live")));
+    }
+}
+
+#[test]
 fn config_settings_editor_keeps_plugin_preferences() {
     let editor = editor_schema();
     for path in PLUGIN_ONLY_KEYS.iter().copied().chain([
@@ -174,12 +183,14 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [14, 73, 33]);
+    assert_eq!(counts, [14, 75, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
         ("indexes/properties/semantic", "simple"),
         ("shell/properties/env_provider", "advanced"),
+        ("semantic/properties/api_key", "advanced"),
+        ("search/properties/rerank/properties/api_key", "advanced"),
         ("lsp/properties/auto_install", "advanced"),
         ("lsp/properties/grace_days", "expert"),
         ("lsp/properties/versions", "expert"),

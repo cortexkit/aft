@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -433,7 +434,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
                 self.assertEqual(e2e["needs"], f"build-{platform}")
-                self.assertNotIn("if", e2e)
+                if platform == "darwin-arm64":
+                    self.assertEqual(e2e["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                else:
+                    self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -624,19 +628,76 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["gate"]["if"], "github.event_name == 'push'")
         self.assertEqual(
             self.rehearsal["if"],
-            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
+            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+            "needs.build-darwin-arm64.outputs.hold_granted == 'true' && "
+            "needs.build-darwin-x64.outputs.hold_granted == 'true'",
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
+        mac_mini_builds = {"build-darwin-arm64", "build-darwin-x64"}
+        self.assertTrue(mac_mini_builds <= required)
+        self.assertEqual(self.jobs["e2e-darwin-arm64"]["needs"], "build-darwin-arm64")
         for name in required:
             with self.subTest(job=name):
-                self.assertNotIn("if", self.jobs[name])
-                self.assertNotIn("continue-on-error", self.jobs[name])
+                job = self.jobs[name]
+                if name == "e2e-darwin-arm64":
+                    self.assertEqual(job["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                elif name not in mac_mini_builds:
+                    self.assertNotIn("if", job)
+                if name not in mac_mini_builds:
+                    self.assertNotIn("mac-mini-window", job.get("needs", ()))
+                self.assertNotIn("continue-on-error", job)
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
+
+    def test_scheduled_mac_hold_skips_after_0600_or_if_the_grant_has_not_arrived(self):
+        spec = importlib.util.spec_from_file_location("ci_mac_hold", ROOT / "scripts/ci/macos-hold.py")
+        hold = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hold)
+        cutoff = datetime(2026, 9, 1, 6, tzinfo=timezone.utc)
+        cases = (
+            ("schedule", cutoff, False, False),
+            ("schedule", cutoff - timedelta(seconds=1), False, True),
+            ("schedule", cutoff - timedelta(seconds=1), True, True),
+            ("push", cutoff, True, True),
+            ("workflow_dispatch", cutoff, True, True),
+        )
+        for event, start, expect_grant, expect_request in cases:
+            with self.subTest(event=event, start=start), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                now = start
+                wait_durations = []
+                env = dict(GITHUB_EVENT_NAME=event, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_JOB="build-darwin-arm64", GITHUB_OUTPUT=str(root / "output"),
+                           GITHUB_STEP_SUMMARY=str(root / "summary"))
+
+                def sleep(seconds):
+                    nonlocal now
+                    self.assertTrue((root / "hold.json").exists())
+                    wait_durations.append(seconds)
+                    now += timedelta(seconds=seconds)
+
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(sys, "argv", ["macos-hold.py", "acquire", "--release-window"]),
+                    mock.patch.object(hold.protocol, "HOLD_DIR", root),
+                    mock.patch.object(hold.protocol, "GRANT_DIR", root),
+                    mock.patch.object(hold.protocol, "utcnow", lambda: now),
+                    mock.patch.object(hold.protocol.time, "sleep", sleep),
+                    mock.patch.object(hold.protocol.Hold, "granted", return_value=expect_grant),
+                    mock.patch.object(hold.protocol.Hold, "request", autospec=True,
+                                      side_effect=hold.protocol.Hold.request) as request,
+                ):
+                    self.assertEqual(hold.main(), 0)
+                    self.assertEqual(request.call_count, int(expect_request))
+
+                self.assertEqual((root / "output").read_text(), f"granted={str(expect_grant).lower()}\n")
+                self.assertEqual((root / "hold.json").exists(), expect_grant)
+                self.assertEqual(wait_durations, [1.0] if expect_request and not expect_grant else [])
+                self.assertEqual((root / "summary").exists(), not expect_grant)
 
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
         external_jobs = set()

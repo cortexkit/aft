@@ -6,6 +6,26 @@ use serde::{Deserialize, Serialize};
 #[doc(hidden)]
 pub mod persisted_sandbox;
 
+#[path = "config_vault.rs"]
+mod vault;
+pub use vault::VaultApiKey;
+
+impl Config {
+    #[doc(hidden)]
+    pub fn attach_provider_vault(&mut self, vault: Option<&crate::provider_vault::ProviderVault>) {
+        if let Some(key) = self.semantic.api_key.as_mut() {
+            key.attach(
+                vault.filter(|_| self.semantic.backend == SemanticBackend::OpenAiCompatible),
+            );
+        }
+        if let Some(rerank) = self.search.rerank.as_mut() {
+            if let Some(key) = rerank.api_key.as_mut() {
+                key.attach(vault.filter(|_| rerank.backend == Some(RerankBackendKind::Remote)));
+            }
+        }
+    }
+}
+
 pub const DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS: u64 = 3_000;
 /// `auto`: on the production lane (Bionic / Qwen3-Embedding-0.6B) the model-card
 /// instruction on queries only left concept MRR and exact recall flat within noise,
@@ -268,6 +288,8 @@ pub struct SemanticBackendConfig {
     pub model: String,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<VaultApiKey>,
     /// Per-request floor for background index builds. HTTP batches scale this
     /// deadline from a successful per-item latency EMA; interactive queries use
     /// `query_timeout_ms` instead.
@@ -340,6 +362,7 @@ impl Default for SemanticBackendConfig {
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,
             api_key_env: None,
+            api_key: None,
             // Background HTTP batches treat this as a per-request floor and
             // scale it with measured per-item latency. Query requests have their
             // own short deadline below.
@@ -603,6 +626,8 @@ pub struct RerankConfig {
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<VaultApiKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,13 +978,17 @@ impl UserFormatting {
     pub fn resolve(
         user: Option<&crate::config_resolve::ConfigTier>,
         harness: Option<&crate::harness::Harness>,
+        mode: crate::config_resolve::ConfigMode<'_>,
     ) -> Self {
         let Some(user) = user else {
             return Self::default();
         };
-        let config =
-            crate::config_resolve::resolve_config_for_harness(std::slice::from_ref(user), harness)
-                .config;
+        let config = crate::config_resolve::resolve_config_for_mode(
+            std::slice::from_ref(user),
+            harness,
+            mode,
+        )
+        .config;
         Self {
             format_on_edit: config.format_on_edit,
             formatter: config.formatter,

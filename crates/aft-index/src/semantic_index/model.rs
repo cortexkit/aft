@@ -1,8 +1,100 @@
 //! Construct embedding models for fills and for queries of an existing index.
 
 use super::*;
+use aft_base::provider_vault::{send_with_vault_retry, sensitive_bearer, HeldKey};
+use reqwest::header::HeaderValue;
+use std::sync::Weak;
+
+#[derive(Debug, Clone)]
+pub(super) enum OpenAiApiKey {
+    Standalone(HeaderValue),
+    Vault(Weak<HeldKey>),
+}
+
+impl std::fmt::Debug for SemanticEmbeddingModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SemanticEmbeddingModel")
+            .field("backend", &self.backend)
+            .field("engine", &self.engine)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SemanticEmbeddingEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenAiCompatible { api_key, .. } => f
+                .debug_struct("OpenAiCompatible")
+                .field("api_key", api_key)
+                .finish_non_exhaustive(),
+            Self::Ollama { .. } => f.write_str("Ollama(..)"),
+            Self::Local(_) => f.write_str("Local(..)"),
+            Self::Synapse(_) => f.write_str("Synapse(..)"),
+        }
+    }
+}
+
+pub(super) fn send_authenticated_embedding(
+    mut send: impl FnMut(Option<HeaderValue>, Duration) -> Result<EmbeddingExchange, String>,
+    api_key: Option<&OpenAiApiKey>,
+    policy: EmbeddingRequestPolicy,
+) -> Result<(EmbeddingExchange, bool), String> {
+    let timeout = policy.request_timeout();
+    match api_key {
+        Some(OpenAiApiKey::Vault(key)) => {
+            let unavailable = || {
+                let query_marker = match policy {
+                    EmbeddingRequestPolicy::Query(budget) => {
+                        query_embedding_timeout_marker(budget.timeout_ms)
+                    }
+                    EmbeddingRequestPolicy::Build(_) => String::new(),
+                };
+                format!("{query_marker}{TRANSIENT_EMBEDDING_MARKER}CortexKit vault has no usable embedding API key within the request deadline")
+            };
+            let key = key.upgrade().ok_or_else(&unavailable)?;
+            send_with_vault_retry(
+                &key,
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(&unavailable)?,
+                unavailable,
+                |header, remaining| send(Some(header), remaining),
+                |exchange| {
+                    matches!(
+                        exchange,
+                        EmbeddingExchange::Response {
+                            status: reqwest::StatusCode::UNAUTHORIZED,
+                            ..
+                        }
+                    )
+                },
+            )
+        }
+        Some(OpenAiApiKey::Standalone(header)) => {
+            send(Some(header.clone()), timeout).map(|response| (response, false))
+        }
+        None => send(None, timeout).map(|response| (response, false)),
+    }
+}
 
 impl SemanticEmbeddingModel {
+    #[doc(hidden)]
+    pub fn uses_vault_key(&self, reference: Option<&aft_base::config::VaultApiKey>) -> bool {
+        match (&self.engine, reference) {
+            (
+                SemanticEmbeddingEngine::OpenAiCompatible {
+                    api_key: Some(OpenAiApiKey::Vault(key)),
+                    ..
+                },
+                reference,
+            ) => reference
+                .and_then(|reference| reference.held().ok())
+                .is_some_and(|current| key.ptr_eq(&current)),
+            (SemanticEmbeddingEngine::OpenAiCompatible { .. }, Some(_)) => false,
+            _ => true,
+        }
+    }
+
     pub fn from_config(config: &SemanticBackendConfig) -> Result<Self, String> {
         Self::from_config_with_timeout_ms(
             config,
@@ -74,11 +166,17 @@ impl SemanticEmbeddingModel {
                 })?;
                 let base_url = normalize_base_url(raw)?;
 
-                let api_key = match api_key_env {
-                    Some(var_name) => Some(env::var(&var_name).map_err(|_| {
+                let api_key = if let Some(reference) = &config.api_key {
+                    Some(OpenAiApiKey::Vault(reference.held()?))
+                } else if let Some(var_name) = api_key_env {
+                    let key = zeroize::Zeroizing::new(env::var(&var_name).map_err(|_| {
                         format!("missing api_key_env '{var_name}' for openai_compatible backend")
-                    })?),
-                    None => None,
+                    })?);
+                    let header = sensitive_bearer(key.as_bytes())
+                        .map_err(|_| "openai compatible API key cannot be sent as a header")?;
+                    Some(OpenAiApiKey::Standalone(header))
+                } else {
+                    None
                 };
 
                 SemanticEmbeddingEngine::OpenAiCompatible {
@@ -151,12 +249,218 @@ impl SemanticEmbeddingModel {
     }
 }
 
+pub(super) fn embed_openai(
+    client: &Client,
+    model: &str,
+    base_url: &str,
+    api_key: Option<&OpenAiApiKey>,
+    texts: &[String],
+    policy: EmbeddingRequestPolicy,
+) -> Result<Vec<Vec<f32>>, String> {
+    let endpoint = build_openai_embeddings_endpoint(base_url);
+    // Embed arbitrary source text as text even if the server accepts image inputs.
+    let sanitized_texts: Vec<Cow<'_, str>> = texts
+        .iter()
+        .map(|text| neutralize_image_data_uris(text))
+        .collect();
+    let body = serde_json::json!({"input": sanitized_texts, "model": model});
+    let raw = send_embedding_request(
+        // `.json()` sets Content-Type; OpenAI rejects a duplicate header.
+        || client.post(&endpoint).json(&body),
+        "openai compatible",
+        policy,
+        api_key,
+    )?;
+
+    #[derive(Deserialize)]
+    struct OpenAiResponse {
+        data: Vec<OpenAiEmbeddingResult>,
+    }
+
+    #[derive(Deserialize)]
+    struct OpenAiEmbeddingResult {
+        embedding: Vec<f32>,
+        index: Option<u32>,
+    }
+
+    let parsed: OpenAiResponse = serde_json::from_str(&raw).map_err(|error| {
+        if api_key.is_some() {
+            "invalid openai compatible response".into()
+        } else {
+            format!("invalid openai compatible response: {error}")
+        }
+    })?;
+    if parsed.data.len() != texts.len() {
+        return Err(format!(
+            "openai compatible response returned {} embeddings for {} inputs",
+            parsed.data.len(),
+            texts.len()
+        ));
+    }
+    let mut vectors = vec![Vec::new(); parsed.data.len()];
+    for (i, item) in parsed.data.into_iter().enumerate() {
+        let index = item.index.unwrap_or(i as u32) as usize;
+        if index >= vectors.len() {
+            return Err("openai compatible response contains invalid vector index".into());
+        }
+        vectors[index] = item.embedding;
+    }
+    if vectors.iter().any(Vec::is_empty) {
+        return Err("openai compatible response contained missing vectors".into());
+    }
+    Ok(vectors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::synapse_embed::pause_test_support::{
         models_list_default_sample, with_fake_synapse_catalog, START,
     };
+    use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
+
+    const FIRST: &str = "fixture-vault-token-first";
+    const SECOND: &str = "fixture-vault-token-second";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum VaultCall {
+        Read,
+        Report(u64),
+    }
+
+    struct StubVault {
+        calls: std::sync::mpsc::Sender<VaultCall>,
+        reads: AtomicUsize,
+    }
+
+    impl VaultSource for StubVault {
+        fn read_key<'a>(&'a self, id: &'a str) -> VaultFuture<'a, VaultCredential> {
+            Box::pin(async move {
+                assert_eq!(id, "apikey:example");
+                let version = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                self.calls.send(VaultCall::Read).unwrap();
+                let token = if version == 1 { FIRST } else { SECOND };
+                VaultCredential::from_payload(token.as_bytes(), version as u64)
+            })
+        }
+
+        fn report_auth_failure<'a>(&'a self, id: &'a str, version: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(id, "apikey:example");
+                self.calls.send(VaultCall::Report(version)).unwrap();
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn semantic_vault_authorization_header_is_reread_and_second_401_reports_that_version() {
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            for token in [FIRST, SECOND] {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "provider request never arrived");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("provider accept failed: {error}"),
+                    }
+                };
+                // Winsock inherits the listener's nonblocking mode on accept.
+                // Only accept should poll; wait for request bytes with a timeout.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut matched = false;
+                let mut content_length = None;
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            matched = value.trim() == format!("Bearer {token}");
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            content_length = Some(value.trim().parse().unwrap());
+                        }
+                    }
+                }
+                assert!(
+                    matched,
+                    "provider did not receive the expected vault credential"
+                );
+                // Closing with unread POST data can reset the socket and hide the 401.
+                // Drain through the same reader because it may already hold body bytes.
+                let content_length =
+                    content_length.expect("embedding POST must send Content-Length");
+                let drained = io::copy(&mut reader.take(content_length), &mut io::sink()).unwrap();
+                assert_eq!(
+                    drained, content_length,
+                    "embedding POST body was incomplete"
+                );
+                // A provider can reflect the credential in an error response.
+                write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", token.len(), token).unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (calls, events) = std::sync::mpsc::channel();
+        let source = Arc::new(StubVault {
+            calls,
+            reads: AtomicUsize::new(0),
+        });
+        let vault = ProviderVault::new(source, runtime.handle().clone());
+        let mut config = aft_base::config::Config::default();
+        config.semantic = SemanticBackendConfig {
+            backend: SemanticBackend::OpenAiCompatible,
+            model: "test-model".into(),
+            base_url: Some(format!("http://{address}/v1")),
+            api_key: Some(serde_json::from_str(r#""{vault:apikey:example}""#).unwrap()),
+            api_key_env: Some("AFT_SEMANTIC_TEST_UNSET_ENV_63CA0F".into()),
+            ..SemanticBackendConfig::default()
+        };
+        config.attach_provider_vault(Some(&vault));
+        let next_event = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(next_event(), VaultCall::Read);
+        let held = config.semantic.api_key.as_ref().unwrap().held().unwrap();
+        let read_deadline = Instant::now() + Duration::from_secs(5);
+        while held.upgrade().unwrap().current().is_none() {
+            assert!(
+                Instant::now() < read_deadline,
+                "read-ahead key was not installed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut model = SemanticEmbeddingModel::from_config_for_query(&config.semantic).unwrap();
+        let standalone = OpenAiApiKey::Standalone(sensitive_bearer(FIRST.as_bytes()).unwrap());
+        for value in [format!("{standalone:?}"), format!("{model:?}")] {
+            assert!(!value.contains(FIRST) && !value.contains(SECOND));
+        }
+        let budget = QueryBudget::from_config(&config.semantic);
+        let error = model.embed_query_cached("first query", budget).unwrap_err();
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(!error.contains(FIRST) && !error.contains(SECOND));
+        assert_eq!(next_event(), VaultCall::Read);
+        assert_eq!(next_event(), VaultCall::Report(2));
+        server.join().unwrap();
+        let error = model.embed_query_cached("next query", budget).unwrap_err();
+        assert!(error.contains("no usable embedding API key"), "{error}");
+        assert!(events.try_recv().is_err(), "another request read the vault");
+    }
 
     #[test]
     fn synapse_default_model_resolves_auto_query_instruction() {

@@ -232,6 +232,7 @@ fn openai_context(project_root: &Path, base_url: String) -> AppContext {
                 model: "test-embedding".to_string(),
                 base_url: Some(base_url),
                 api_key_env: None,
+                api_key: None,
                 timeout_ms: 5_000,
                 query_timeout_ms: 3_000,
                 max_batch_size: 64,
