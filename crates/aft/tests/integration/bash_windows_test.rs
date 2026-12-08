@@ -1,7 +1,8 @@
 //! Native Windows coverage for bash shell selection, spawn and transport
 //! latency, wrapper paths, and case-insensitive environment filtering.
 
-use super::helpers::{user_config, AftProcess};
+use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
+use crate::test_helpers::test_gate;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,39 @@ fn windows_bash_prefers_git_bash_for_posix_pipe() {
         output.lines().any(|line| line == "hello"),
         "expected a pipe output line of 'hello', got: {output}"
     );
+}
+
+#[test]
+fn windows_bash_detached_task_does_not_hold_standalone_pipes_open() {
+    let project = tempfile::tempdir().unwrap();
+    let release = ReleaseOnDrop::new(project.path().join("release"));
+    let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
+    aft.configure(project.path());
+
+    // Keep Git Bash alive until after shutdown. The gate also ends if the
+    // temp directory disappears during test cleanup or the watchdog expires.
+    let gate = test_gate::gate_with_limit("release", "sleep 0.1", 45, "-f");
+    let command = format!("printf started > started; {gate}; printf finished > finished");
+    let response = aft.send_with_timeout(
+        &json!({"id":"win-bash-detach","command":"bash",
+            "params":{"command":command,"workdir":project.path(),"background":true}})
+        .to_string(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let wait_for = |name| {
+        let path = project.path().join(name);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "Git Bash did not write {name}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_for("started");
+    assert!(aft.shutdown().success());
+    assert!(!project.path().join("finished").exists());
+    drop(release);
+    wait_for("finished");
 }
 
 /// Issue #26 protection: a 30-second sleep with a 60-second user-timeout

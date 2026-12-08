@@ -1061,17 +1061,7 @@ impl AftProcess {
     pub fn shutdown(mut self) -> std::process::ExitStatus {
         drop(self.child.stdin.take());
         let status = self.wait_for_child_exit(SHUTDOWN_TIMEOUT, "shutdown after stdin close");
-        if let Some(handle) = self.stdout_capture_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_capture_thread.take() {
-            // Join the stderr drain thread before returning so parallel test
-            // processes cannot leave detached stderr readers interleaving with
-            // later tests. This is now always present (stderr is always piped
-            // for the exit-timeout forensics tail), not just under
-            // AFT_TEST_DIAG=1.
-            let _ = handle.join();
-        }
+        self.finish_output_capture();
         status
     }
 
@@ -1094,17 +1084,46 @@ impl AftProcess {
     pub fn stderr_output(mut self) -> (std::process::ExitStatus, String) {
         drop(self.child.stdin.take());
         let status = self.wait_for_child_exit(SHUTDOWN_TIMEOUT, "stderr_output after stdin close");
+        (status, self.finish_output_capture())
+    }
+
+    fn finish_output_capture(&mut self) -> String {
+        // Waiting for AFT to exit does not guarantee EOF: a descendant can
+        // still hold a writer. Bound both readers together before joining.
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        loop {
+            let stdout_done = self
+                .stdout_capture_thread
+                .as_ref()
+                .is_none_or(|t| t.is_finished());
+            let stderr_done = self
+                .stderr_capture_thread
+                .as_ref()
+                .is_none_or(|t| t.is_finished());
+            if stdout_done && stderr_done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "AFT process {} exited, but {} capture did not finish in {}s; a descendant may still hold the pipe\n{}",
+                self.child.id(),
+                match (stdout_done, stderr_done) {
+                    (false, false) => "stdout and stderr",
+                    (false, true) => "stdout",
+                    _ => "stderr",
+                },
+                SHUTDOWN_TIMEOUT.as_secs(),
+                self.read_stderr_tail(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         if let Some(handle) = self.stdout_capture_thread.take() {
             let _ = handle.join();
         }
-        let mut stderr_content = String::new();
-        if let Some(stderr_capture_thread) = self.stderr_capture_thread.take() {
-            // The drain thread (DIAG log+tee or tail-only) returns the full
-            // captured stderr on join. child.stderr was already taken by the
-            // drain thread at spawn time, so there is no handle to read here.
-            stderr_content = stderr_capture_thread.join().unwrap_or_default();
-        }
-        (status, stderr_content)
+        self.stderr_capture_thread
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
     }
 
     fn wait_for_child_exit(
