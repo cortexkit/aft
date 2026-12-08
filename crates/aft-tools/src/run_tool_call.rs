@@ -2017,13 +2017,13 @@ mod tests {
             serde_json::json!({"path": file, "oldString": missing, "newString": replacement}),
         );
         let expected = format!(
-            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed root=/repo",
+            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed pre_dispatch_ms=",
             missing.len(),
             replacement.len()
         );
         assert!(
-            failed.contains(&expected),
-            "expected {expected:?}\nin full slow-call line {failed:?}"
+            failed.contains(&expected) && failed.ends_with(" root=/repo"),
+            "expected {expected:?} and a trailing root=/repo\nin full slow-call line {failed:?}"
         );
 
         let applied = slow_edit_line(
