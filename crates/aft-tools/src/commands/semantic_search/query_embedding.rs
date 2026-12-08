@@ -63,7 +63,10 @@ pub(super) fn embed_query_for_dimension(
     let semantic_config = ctx.config().semantic.clone();
     let query_budget = QueryBudget::from_config(&semantic_config);
     let needs_model = |model: Option<&EmbeddingModel>| {
-        model.is_none_or(|model| pin.is_some_and(|pin| !model.uses_synapse_default_pin(pin)))
+        model.is_none_or(|model| {
+            !model.uses_vault_key(semantic_config.api_key.as_ref())
+                || pin.is_some_and(|pin| !model.uses_synapse_default_pin(pin))
+        })
     };
     let mut unused_model = None;
     let mut model_ref = waits::timed(waits::SearchWait::ModelLock, || {

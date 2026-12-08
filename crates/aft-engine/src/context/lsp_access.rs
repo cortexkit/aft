@@ -28,6 +28,7 @@ impl App {
         Self {
             db: parking_lot::Mutex::new(None),
             subc_connection_file: parking_lot::RwLock::new(None),
+            provider_vault: std::sync::OnceLock::new(),
             route_delivery_sessions: Arc::default(),
             lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
             active_watchers: AtomicUsize::new(0),

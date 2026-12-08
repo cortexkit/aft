@@ -3391,7 +3391,6 @@ fn handle_configure_inner(
                 callgraph: next_config.indexes.callgraph,
             },
         );
-    let parent_semantic = next_config.semantic.clone();
     if parent_folder {
         next_config.indexes.trigram = false;
         next_config.indexes.semantic = false;
@@ -3817,7 +3816,12 @@ fn handle_configure_inner(
     // spawns its worker.
     ctx.begin_configure_ack_step("views_parent");
     if cache_available && !root_too_broad && !identity_provisional {
-        crate::parent_search::activate(ctx, &canonical_cache_root, &storage_root, &parent_semantic);
+        crate::parent_search::activate(
+            ctx,
+            &canonical_cache_root,
+            &storage_root,
+            &ctx.config().semantic,
+        );
     }
     ctx.begin_configure_ack_step("warm_key");
     let warm_key = configure_warm_key(
