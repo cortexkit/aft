@@ -45,7 +45,7 @@ fn role_matrix_credentials_worker() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "run in the Mac mini sandbox acceptance CI lane"]
+#[ignore = "run in the macOS sandbox acceptance CI lane"]
 fn role_matrix_gh_keychain_head() {
     isolated("role_matrix_gh_keychain_head", false, |root| {
         let Some(fixture) = macos::GhItem::seed(root) else {

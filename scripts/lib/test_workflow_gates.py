@@ -2110,6 +2110,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
         e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        acceptance_path = ".github/workflows/sandbox-acceptance.yml"
+        acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
+        caller = tests["jobs"]["sandbox-acceptance"]
+        self.assertEqual(caller["uses"], f"./{acceptance_path}")
+        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(acceptance["jobs"]["macos"]["runs-on"], "macos-26")
+        self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in jobs["unit-macos"]["needs"]}
         hosted["e2e-macos"] = e2e["jobs"]["e2e-macos"]
@@ -2119,7 +2126,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("steps.macos-hold", str(job))
-        for workflow in (tests, suite, e2e):
+        for workflow in (tests, suite, e2e, acceptance):
             for name, job in workflow["jobs"].items():
                 with self.subTest(job=name):
                     self.assertNotIn("mac-mini", str(job.get("runs-on", "")))
