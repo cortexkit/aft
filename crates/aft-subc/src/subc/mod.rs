@@ -16396,6 +16396,7 @@ mod tests {
 
     #[test]
     fn daemon_head_read_and_cancel_do_not_wait_for_worker_analyzer_exit() {
+        const WATCHDOG: Duration = Duration::from_secs(30);
         let (_dir, root, ctx, executor, mut roots, pid) =
             root_with_running_fake_server("head-promotion-liveness", true);
         let route = route_key(41, 1);
@@ -16436,10 +16437,7 @@ mod tests {
                         41,
                         1,
                         2,
-                        serde_json::to_vec(
-                            &json!({"op":"tool.call","name":"read","arguments":{"path":"lib.rs"}}),
-                        )
-                        .unwrap(),
+                        br#"{"name":"read","arguments":{"filePath":"lib.rs"}}"#.to_vec(),
                     )
                     .unwrap();
                     heap_module_future(|| async {
@@ -16468,7 +16466,7 @@ mod tests {
                             &mut HashMap::new(),
                             &mut HashMap::new(),
                             &mut HashMap::new(),
-                            crate::commands::read::handle_read,
+                            |request, ctx| crate::commands::read::handle_read(&request, ctx),
                             &DeferredResponseSender {
                                 entries,
                                 wake: Default::default(),
@@ -16486,16 +16484,16 @@ mod tests {
                         cancel_active_tool_call(&active, &executor, route, 1, "Cancel frame")
                             .is_some()
                     );
-                    let reply = tokio::time::timeout(DEFERRED_TEST_WATCHDOG, replies.recv())
+                    let reply = tokio::time::timeout(WATCHDOG, replies.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                    done_tx.send(reply).ok();
+                    let _ = done_tx.send(reply);
                 });
         });
         // Hold the manager with a live worker child so retirement cannot finish
         // until after both the read and the cancellation handler have run.
-        let reply = done_rx.recv_timeout(DEFERRED_TEST_WATCHDOG);
+        let reply = done_rx.recv_timeout(WATCHDOG);
         let head_claimed = !held.rust_cargo_disabled_for_worker();
         let still_running = crate::process_identity::is_process_alive(pid);
         drop(held);
@@ -16505,9 +16503,10 @@ mod tests {
         assert_eq!(reply.header.corr, 2);
         assert_eq!(reply.header.ty, FrameType::Response, "{body:#}");
         assert_ne!(body["isError"], true, "{body:#}");
+        assert!(body.to_string().contains("pub fn f()"), "{body:#}");
         assert!(head_claimed, "the head claim must not wait for retirement");
         assert!(still_running && cancellation.cancel_requested_before_commit());
-        let deadline = Instant::now() + DEFERRED_TEST_WATCHDOG;
+        let deadline = Instant::now() + WATCHDOG;
         while crate::process_identity::is_process_alive(pid) {
             assert!(Instant::now() < deadline, "worker analyzer was not retired");
             std::thread::sleep(Duration::from_millis(10));

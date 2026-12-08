@@ -46,20 +46,27 @@ impl StartSignal {
     }
 
     pub(super) fn cancel_before(&self, initialize_cutoff: Option<Instant>) {
-        if let Some(client) = self.cancel_and_take_client(initialize_cutoff) {
-            if self.initialize_cancellation.is_some() {
-                // A ready proxy may finish before the manager takes ownership.
-                std::thread::spawn(move || drop(client));
-            } else {
-                drop(client);
+        self.cancel_with_client(initialize_cutoff, |client| {
+            if let Some(client) = client {
+                if self.initialize_cancellation.is_some() {
+                    // A ready proxy may finish before the manager takes ownership.
+                    std::thread::spawn(move || drop(client));
+                } else {
+                    drop(client);
+                }
             }
-        }
+        });
     }
 
-    pub(super) fn cancel_and_take_client(
+    pub(super) fn cancel_and_take_client(&self) -> Option<LspClient> {
+        self.cancel_with_client(None, std::convert::identity)
+    }
+
+    fn cancel_with_client<T>(
         &self,
         initialize_cutoff: Option<Instant>,
-    ) -> Option<LspClient> {
+        handle_client: impl FnOnce(Option<LspClient>) -> T,
+    ) -> T {
         let _replay = self.replay_gate.lock();
         if let Some(cancellation) = &self.initialize_cancellation {
             cancellation.cancel(initialize_cutoff);
@@ -70,8 +77,9 @@ impl StartSignal {
         if let Some(Err(failure)) = completed.as_ref() {
             Self::log_cancelled_failure(failure);
         }
+        let result = handle_client(completed.and_then(Result::ok));
         self.finish();
-        completed.and_then(Result::ok)
+        result
     }
 
     fn log_cancelled_failure(failure: &SpawnFailure) {

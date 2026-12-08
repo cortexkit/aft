@@ -141,7 +141,7 @@ impl LspManager {
             // worker-only initialize options. Start fresh on a head claim.
             if promote_to_head {
                 if let Some(reservation) = self.starting.remove(&key) {
-                    if let Some(client) = reservation.signal.cancel_and_take_client(None) {
+                    if let Some(client) = reservation.signal.cancel_and_take_client() {
                         retired.push((key.clone(), client));
                     } else if reservation.signal.initialize_cancellation.is_none() {
                         self.child_registry.force_kill_server(&key.root, &key.kind);
