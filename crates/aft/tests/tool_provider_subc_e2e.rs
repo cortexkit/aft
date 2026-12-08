@@ -1454,6 +1454,9 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     let head = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
+    // A cold start can still be warming AFT, and route.open then refuses with
+    // module_warming instead of waiting.
+    wait_for_aft_ready(&head).await;
     let capture: Value = serde_json::from_slice(include_bytes!(
         "fixtures/basal-flow-head-read-v1/request.json"
     ))
