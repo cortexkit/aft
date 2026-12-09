@@ -335,17 +335,26 @@ fn scan_at_depth(
     };
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
+    // An outside working folder is a read only when every command in the
+    // line just reads; see `working_directory::operation`.
+    let cwd_operation = super::working_directory::operation(
+        root,
+        command_nodes.iter().map(|&node| {
+            let mut words: Vec<String> = command_parts(source, node)
+                .into_iter()
+                .map(|part| part.text)
+                .collect();
+            if let Some(args) = heredoc_args.get(&node) {
+                words.extend(args.iter().map(|arg| node_text(source, *arg).to_owned()));
+            }
+            (readable.head(node), words)
+        }),
+        names,
+        unquote,
+    );
     if let (Some(project_root), Some(cwd)) = (local_project, scan_cwd.as_deref()) {
-        // Using a directory as the shell's starting point is a read, not
-        // permission to write there or an exempt read of a task artifact.
-        push_external_path(
-            &mut asks,
-            &mut seen,
-            project_root,
-            cwd,
-            AccessOperation::Read,
-            None,
-        );
+        // The starting folder is never an exempt read of a task artifact.
+        push_external_path(&mut asks, &mut seen, project_root, cwd, cwd_operation, None);
     }
 
     // A signal trap's handler may `cd` between any two commands, so no
@@ -510,7 +519,7 @@ fn scan_at_depth(
                         &mut seen,
                         project_root,
                         cwd,
-                        AccessOperation::Read,
+                        cwd_operation,
                         None,
                     );
                 }
@@ -533,6 +542,7 @@ fn scan_at_depth(
                     head,
                     parts.iter().skip(1).map(|p| p.text.as_str()),
                     unquote,
+                    |arg| names_symbolic_link(arg, scan_cwd.as_deref()),
                 )
             } else if FILE_COMMANDS.contains(&head) {
                 let operation = if head == "cat" {
@@ -2100,7 +2110,41 @@ fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
             None => return PathArgTarget::None,
         }
     };
-    PathArgTarget::Path(resolve_existing(&resolved))
+    PathArgTarget::Path(resolve_through_links(&resolved))
+}
+
+/// Resolve every link on the path, including links in front of a last
+/// component that does not exist yet: `lnk/new` under a link to an outside
+/// folder creates the new file in that folder.
+fn resolve_through_links(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .ok()
+        .or_else(|| super::path_resolution::resolve(path, false))
+        .unwrap_or_else(|| super::normalize_path(path))
+}
+
+/// Whether the word, as the shell passes it to the program, names a
+/// symbolic link itself rather than the file the link leads to.
+fn names_symbolic_link(arg: &str, cwd: Option<&Path>) -> bool {
+    let unquoted = unquote(arg);
+    let text = if unquoted_tilde_prefix(arg) {
+        expand_tilde_prefix(&unquoted)
+    } else {
+        Some(unquoted)
+    };
+    let Some(text) = text.map(|text| home(&text, cwd)) else {
+        return false;
+    };
+    if dynamic(&text) {
+        return false;
+    }
+    let path = Path::new(&text);
+    let path = match cwd {
+        _ if path.is_absolute() => path.to_owned(),
+        Some(cwd) => cwd.join(path),
+        None => return false,
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
 }
 
 /// Remove shell quotes from one word, including words built from several
@@ -3538,7 +3582,9 @@ mod tests {
 
         let path = arg_path("$PWD/output.log", Some(&scan_cwd)).unwrap();
 
-        assert_eq!(path, normalize_path(&scan_cwd.join("output.log")));
+        // A missing file resolves through the links above it, such as
+        // macOS's `/var` link to `/private/var`.
+        assert_eq!(path, scan_cwd.canonicalize().unwrap().join("output.log"));
     }
 
     #[test]
@@ -3556,7 +3602,7 @@ mod tests {
 
         let path = arg_path("./file.log", Some(&scan_cwd)).unwrap();
 
-        assert_eq!(path, normalize_path(&scan_cwd.join("file.log")));
+        assert_eq!(path, scan_cwd.canonicalize().unwrap().join("file.log"));
     }
 
     #[test]
@@ -3747,8 +3793,9 @@ mod tests {
             ),
             ("install -m 755 /usr/aft-in /usr/aft-out", Read, Some(Write)),
             ("install -d /usr/aft-in /usr/aft-out", Write, Some(Write)),
-            ("ln -s /usr/aft-in /usr/aft-out", Read, Some(Write)),
-            ("ln -st/usr/aft-out /usr/aft-in", Read, Some(Write)),
+            // Writes through a new link change its source.
+            ("ln -s /usr/aft-in /usr/aft-out", Write, Some(Write)),
+            ("ln -st/usr/aft-out /usr/aft-in", Write, Some(Write)),
         ] {
             let asks = scan_with_syntax(
                 command,
@@ -3949,11 +3996,16 @@ mod tests {
             "benchmarks/aft-search/slice-descriptors/b.json"
         );
         assert_unknown_cwd_ask(command, project.path());
+        // The copy's relative operands follow an unknown `cd`, so they must
+        // not resolve to a target against the folder before it. The only
+        // target left is the first `cd` destination, written by git.
         let asks = scan_with_project_root(command, project.path(), project.path());
+        let targets: Vec<_> = asks.iter().flat_map(|ask| &ask.targets).collect();
         assert!(
-            asks.iter()
-                .flat_map(|ask| &ask.targets)
-                .all(|target| target.operation == AccessOperation::Read),
+            targets.iter().all(|target| {
+                target.path.ends_with("Work/Projects/CortexKit/aft")
+                    && target.operation == AccessOperation::Write
+            }),
             "{asks:?}"
         );
     }

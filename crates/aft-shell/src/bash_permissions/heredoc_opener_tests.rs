@@ -291,12 +291,19 @@ fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
                                     .map(|target| (target.path.clone(), target.operation))
                             })
                             .collect();
-                        let expected: HashMap<_, _> =
-                            [(">out.txt", "out.txt"), (">>log.txt", "log.txt")]
+                        let expected: HashMap<_, _> = [(">out.txt", "out.txt"), (">>log.txt", "log.txt")]
                                 .into_iter()
                                 .filter(|(redirect, _)| redirects.contains(redirect))
                                 .map(|(_, file)| (cwd.join(file), AccessOperation::Write))
-                                .chain([(cwd.clone(), AccessOperation::Read)])
+                                // Python may write in its working folder; cat only reads.
+                                .chain([(
+                                    cwd.clone(),
+                                    if head.starts_with("python3") {
+                                        AccessOperation::Write
+                                    } else {
+                                        AccessOperation::Read
+                                    },
+                                )])
                                 .collect();
                         assert_eq!(actual, expected, "{command:?}: {asks:?}");
                         checked += 1;
