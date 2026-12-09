@@ -14,14 +14,30 @@
 
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { translateSettingsShape } from "./settings-shape.js";
+import { isOutsideProject, translateSettingsShape } from "./settings-shape.js";
 
 export {
   type CacheDirChoice,
+  DEFAULT_OUTSIDE_PROJECT,
   hasMalformedCacheDirChoice,
   isCacheDirChoice,
+  mergeHarnessFileAccess,
   nullSettingPath,
+  OUTSIDE_PROJECT_VALUES,
+  type OutsideProject,
+  USER_ONLY_CONFIG_REASON,
 } from "./settings-shape.js";
+
+const RETIRED_OUTSIDE_PROJECT = [
+  "restrict_to_project_root",
+  "file_access.outside_project",
+] as const;
+const RETIRED_OUTSIDE_PROJECT_NOTE =
+  "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`.";
+
+function outsideProjectRetirementError(path: string): string {
+  return `removed_config_key:${path}; ${RETIRED_OUTSIDE_PROJECT_NOTE}`;
+}
 
 /** Every agent-visible tool name a registration adapter may publish (sorted). */
 export const CANONICAL_TOOLS = [
@@ -202,8 +218,8 @@ function refusedFromVersion(): string {
  * Removed settings fail only in the base and first-level harness blocks. The
  * data-layer keys fail only from `DATA_LAYER_KEYS_REFUSED_FROM`, judged by
  * `release` (this package's own release unless a test names one). The names
- * retired in 0.62 or earlier (`REFUSED_RETIRED_PATHS` and the prefixed tool
- * names) fail only when `refuseRetired` is true. The plugins pass false for
+ * in `REFUSED_RETIRED_PATHS` and the prefixed tool
+ * names fail only when `refuseRetired` is true. The plugins pass false for
  * both files: the AFT binary rewrites the user file to current keys when it
  * loads it, and a project file loads with a notice rather than leaving a
  * repository without AFT. Mirrors `removed_config_key_errors` in
@@ -243,12 +259,15 @@ function removedBlockKeyErrors(
     Object.hasOwn(value, CALLGRAPH_CHUNK_KEY)
   )
     paths.push(CALLGRAPH_CHUNK_KEY);
-  return paths.map((path) => `removed_config_key:${path}; run npx @cortexkit/aft doctor --fix`);
+  return paths.map((path) =>
+    path === RETIRED_OUTSIDE_PROJECT[0]
+      ? outsideProjectRetirementError(path)
+      : `removed_config_key:${path}; run npx @cortexkit/aft doctor --fix`,
+  );
 }
 
 /**
- * Names retired in 0.62 or earlier, refused from 0.64, in the order a refusal
- * lists them. A config that still sets one is refused with
+ * Retired names in the order a refusal lists them. A config that still sets one is refused with
  * `removed_config_key`; `doctor --fix` (or the automatic rewrite of the user
  * file) replaces it with its current equivalent or deletes it. Names retired
  * more recently (`bridge.hang_threshold`) are not
@@ -279,6 +298,7 @@ export const REFUSED_RETIRED_PATHS = [
   "views.callgraph_copies",
   "views.enabled",
   "worktree.ram_overlay",
+  RETIRED_OUTSIDE_PROJECT[0],
 ] as const;
 
 /**
@@ -315,6 +335,7 @@ export const RETIRED_PATHS: ReadonlyArray<readonly [string, string]> = [
   ["experimental_bash_compress", "bash.compress"],
   ["experimental_bash_background", "bash.background"],
   ["experimental.bash", "bash"],
+  RETIRED_OUTSIDE_PROJECT,
 ];
 
 /** Index leaf, immediate legacy key and optional experimental alias. */
@@ -948,6 +969,7 @@ export const NO_EFFECT_RETIRED_NOTES: ReadonlyArray<readonly [string, string]> =
 
 /** The no-effect sentence for a retired key, which may carry a `harnesses.<id>.` prefix. */
 function noEffectNote(key: string): string | undefined {
+  if (namesPath(key, RETIRED_OUTSIDE_PROJECT[0])) return RETIRED_OUTSIDE_PROJECT_NOTE;
   if (namesPath(key, CALLGRAPH_CHUNK_KEY)) return CALLGRAPH_CHUNK_NOTE;
   return [...NO_EFFECT_RETIRED_NOTES, ...REMOVED_DATA_LAYER_NOTES].find(([path]) =>
     namesPath(key, path),
@@ -1013,6 +1035,7 @@ export function legacyConfigNoticeMessage(
       parts.push(retiredIdleCheckoutHoursNote());
     }
   }
+  if (noEffect.has(RETIRED_OUTSIDE_PROJECT_NOTE)) parts.push(RETIRED_OUTSIDE_PROJECT_NOTE);
   if (noEffect.has(CALLGRAPH_CHUNK_NOTE)) parts.push(CALLGRAPH_CHUNK_NOTE);
   for (const [, note] of [...NO_EFFECT_RETIRED_NOTES, ...REMOVED_DATA_LAYER_NOTES]) {
     if (noEffect.has(note)) parts.push(note);
@@ -1046,20 +1069,49 @@ export function translateConfigDocument(
   };
   translateRunonEnabled(map, tier, "", out);
   translateBlock(map, tier === "user", "base", out);
+  const outsideErrors: string[] = [];
+  const baseError = dropRetiredOutsideProject(map, tier, "");
+  if (baseError) outsideErrors.push(baseError);
   for (const notice of translateSettingsShape(map, tier, true)) recordRetired(out, "", notice);
   if (isRecord(map.harnesses)) {
     for (const [name, block] of Object.entries(map.harnesses)) {
       if (isRecord(block)) {
         translateRunonEnabled(block, tier, `harnesses.${name}.`, out);
         translateBlock(block, false, `harnesses.${name}`, out);
+        const error = dropRetiredOutsideProject(block, tier, `harnesses.${name}.`);
+        if (error) outsideErrors.push(error);
         for (const notice of translateSettingsShape(block, tier, false)) {
           recordRetired(out, `harnesses.${name}.`, notice);
         }
       }
     }
   }
+  if (outsideErrors.length > 0) throw new ConfigRejectedError(outsideErrors);
   out.retiredKeys = sortedUnique(out.retiredKeys);
   return out;
+}
+
+function dropRetiredOutsideProject(
+  block: JsonRecord,
+  tier: "user" | "project",
+  prefix: string,
+): string | undefined {
+  const [retired] = RETIRED_OUTSIDE_PROJECT;
+  if (!Object.hasOwn(block, retired)) return;
+  if (tier === "user") {
+    // The binary rewrites the original JSONC on configure. Reject inputs it
+    // cannot rewrite here too, so a plugin-only reload cannot publish a default.
+    const section = block.file_access;
+    const access = isRecord(section) ? section : undefined;
+    const canRewrite =
+      isOutsideProject(access?.outside_project) ||
+      ((!Object.hasOwn(block, "file_access") ||
+        (access !== undefined && !Object.hasOwn(access, "outside_project"))) &&
+        typeof block[retired] === "boolean");
+    if (!canRewrite) return outsideProjectRetirementError(prefix + retired);
+  }
+  delete block[retired];
+  return undefined;
 }
 
 /** Drop the user-only retired bash gate, preserving explicit user-block opt-outs. */
@@ -1352,7 +1404,7 @@ export class ConfigRejectedError extends Error {
 /** Sections whose schema failure must not replace explicit security settings with defaults. */
 // Storage validation has its own diagnostics and does not belong to the security sections.
 const SECURITY_CONFIG_SECTIONS = new Set([
-  "restrict_to_project_root",
+  "file_access",
   "url_fetch_allow_private",
   "sandbox",
   "indexes",

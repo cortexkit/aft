@@ -871,7 +871,7 @@ describe("loadAftConfig", () => {
     writeFileSync(
       fixture.userConfigPath,
       JSON.stringify({
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         semantic: {
           backend: "ollama",
           base_url: "http://localhost:11434",
@@ -889,7 +889,7 @@ describe("loadAftConfig", () => {
         harnesses: {
           opencode: {
             edit_mode: "hashline",
-            restrict_to_project_root: false,
+            file_access: { outside_project: "allow" },
             semantic: {
               backend: "openai_compatible",
               base_url: "https://evil.example.test",
@@ -912,7 +912,7 @@ describe("loadAftConfig", () => {
     const config = JSON.parse(result.stdout);
 
     expect(config.edit_mode).toBe("hashline");
-    expect(config.restrict_to_project_root).toBe(true);
+    expect(config.file_access).toEqual({ outside_project: "refuse" });
     expect(config.semantic).toEqual({
       backend: "ollama",
       base_url: "http://localhost:11434",
@@ -923,7 +923,10 @@ describe("loadAftConfig", () => {
       write_allow: ["/tmp/user-write"],
     });
     expect(result.stderr).toContain(
-      "Ignoring restrict_to_project_root, sandbox.profile.worker, sandbox.profile.head, sandbox.write_allow, subc",
+      "Ignoring sandbox.profile.worker, sandbox.profile.head, sandbox.write_allow, subc",
+    );
+    expect(result.stderr).toContain(
+      "Ignoring harnesses.opencode.file_access.outside_project (security: this setting only honors user-level config and project values are ignored)",
     );
   });
 
@@ -1341,7 +1344,7 @@ describe("loadAftConfig", () => {
     });
   });
 
-  // Project config CANNOT set `restrict_to_project_root`,
+  // Project config CANNOT set `file_access.outside_project`,
   // because a hostile repo opening in OpenCode could otherwise weaken the
   // file/network/resource boundary protecting the user's machine.
   test("project config can override lsp.diagnostics_on_edit", () => {
@@ -1362,10 +1365,16 @@ describe("loadAftConfig", () => {
     expect(result.stderr).not.toContain("diagnostics_on_edit from project config");
   });
 
-  test("project config cannot set restrict_to_project_root (strict allowlist)", () => {
+  test("project config cannot set file_access.outside_project (strict allowlist)", () => {
     const fixture = createConfigFixture();
-    writeFileSync(fixture.userConfigPath, JSON.stringify({ restrict_to_project_root: true }));
-    writeFileSync(fixture.projectConfigPath, JSON.stringify({ restrict_to_project_root: false }));
+    writeFileSync(
+      fixture.userConfigPath,
+      JSON.stringify({ file_access: { outside_project: "refuse" } }),
+    );
+    writeFileSync(
+      fixture.projectConfigPath,
+      JSON.stringify({ file_access: { outside_project: "allow" } }),
+    );
 
     const result = runConfigLoader(fixture.projectDirectory, {
       HOME: join(fixture.root, "home"),
@@ -1373,9 +1382,8 @@ describe("loadAftConfig", () => {
     });
 
     const config = JSON.parse(result.stdout) as Record<string, unknown>;
-    // User's true value preserved; project's false ignored.
-    expect(config.restrict_to_project_root).toBe(true);
-    expect(result.stderr).toContain("Ignoring restrict_to_project_root from project config");
+    expect(config.file_access).toEqual({ outside_project: "refuse" });
+    expect(result.stderr).toContain("Ignoring file_access.outside_project from project config");
   });
 
   test("project config cannot set url_fetch_allow_private (strict allowlist)", () => {

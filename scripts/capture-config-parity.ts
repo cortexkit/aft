@@ -38,6 +38,8 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
+  // Only for a user file whose retired boolean is rewritten by the binary.
+  binaryOutsideProject?: "refuse";
 }
 
 function sortKeysDeep(value: unknown): unknown {
@@ -129,12 +131,22 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       expected = goldenParamsFromMerged(merged, harness);
+      if (caseDef.binaryOutsideProject) {
+        if (JSON.stringify(expected.file_access) !== '{"outside_project":"ask"}') {
+          throw new Error(`${caseDef.name}: the plugin must leave the retired key for the binary`);
+        }
+        expected = sortKeysDeep({
+          ...expected,
+          binary_outside_project: caseDef.binaryOutsideProject,
+        }) as Record<string, unknown>;
+      }
     } catch (err) {
       // A rejected load is captured as its sorted diagnostics; the Rust
       // resolver must reject the same candidate with the same codes.
       if (!(err instanceof ConfigRejectedError) && !(err instanceof PiConfigRejectedError)) {
         throw err;
       }
+      if (caseDef.binaryOutsideProject) throw err;
       expected = { rejected: err.errors };
     }
 
@@ -182,6 +194,53 @@ const ABSOLUTE_ROOT = "{ABSOLUTE_ROOT}";
 const USER_CACHE_DIR = `${ABSOLUTE_ROOT}/aft-cache`;
 
 const CASES: ParityCase[] = [
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    ...(["base", "harness"] as const).flatMap((placement) => {
+      const place = (block: Record<string, unknown>) =>
+        placement === "base" ? block : { harnesses: { [harness]: block } };
+      const suffix = `${harness}_${placement}`;
+      return [
+        {
+          name: `outside_project_retired_rewrite_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true }),
+          binaryOutsideProject: "refuse" as const,
+        },
+        {
+          name: `outside_project_retired_canonical_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true, file_access: { outside_project: "allow" } }),
+        },
+        {
+          name: `outside_project_retired_refused_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true, file_access: false }),
+        },
+      ];
+    }),
+    {
+      name: `outside_project_harness_inherits_${harness}`,
+      harness,
+      user: {
+        file_access: { outside_project: "refuse" },
+        harnesses: { [harness]: { file_access: {} } },
+      },
+    },
+    {
+      name: `outside_project_retired_project_${harness}`,
+      harness,
+      project: {
+        restrict_to_project_root: true,
+        revision_reads: true,
+        harnesses: { [harness]: { restrict_to_project_root: true, format_on_edit: true } },
+      },
+    },
+    {
+      name: `outside_project_invalid_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { file_access: { outside_project: "typo" } } } },
+    },
+  ]),
   ...(["opencode", "pi"] as const).flatMap((harness) => [
     ...(["lean", "balanced"] as const).map((memory) => ({ name: `memory_user_${memory}_${harness}`, harness, user: { memory } })),
     { name: `memory_invalid_fast_${harness}`, harness, user: { memory: "fast" } },
@@ -457,7 +516,8 @@ const CASES: ParityCase[] = [
     name: "harness_project_privileged_stripped",
     harness: "opencode",
     user: {
-      restrict_to_project_root: true,
+      file_access: { outside_project: "ask" },
+      harnesses: { opencode: { file_access: { outside_project: "refuse" } } },
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
@@ -469,7 +529,7 @@ const CASES: ParityCase[] = [
       harnesses: {
         opencode: {
           edit_mode: "hashline",
-          restrict_to_project_root: false,
+          file_access: { outside_project: "allow" },
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
@@ -485,7 +545,8 @@ const CASES: ParityCase[] = [
     name: "harness_pi_project_privileged_stripped",
     harness: "pi",
     user: {
-      restrict_to_project_root: true,
+      file_access: { outside_project: "ask" },
+      harnesses: { pi: { file_access: { outside_project: "refuse" } } },
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
@@ -497,7 +558,7 @@ const CASES: ParityCase[] = [
       harnesses: {
         pi: {
           edit_mode: "hashline",
-          restrict_to_project_root: false,
+          file_access: { outside_project: "allow" },
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
@@ -525,8 +586,8 @@ const CASES: ParityCase[] = [
   },
   {
     name: "drop_restrict",
-    user: { restrict_to_project_root: true },
-    project: { restrict_to_project_root: false },
+    user: { file_access: { outside_project: "refuse" } },
+    project: { file_access: { outside_project: "allow" } },
   },
   {
     name: "drop_url_fetch",

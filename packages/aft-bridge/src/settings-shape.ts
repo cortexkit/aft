@@ -1,5 +1,26 @@
 type ConfigObject = Record<string, unknown>;
 
+export const OUTSIDE_PROJECT_VALUES = ["allow", "ask", "refuse"] as const;
+export type OutsideProject = (typeof OUTSIDE_PROJECT_VALUES)[number];
+export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask";
+export const USER_ONLY_CONFIG_REASON =
+  "security: this setting only honors user-level config and project values are ignored";
+
+export function isOutsideProject(value: unknown): value is OutsideProject {
+  return OUTSIDE_PROJECT_VALUES.some((mode) => mode === value);
+}
+
+export function outsideProjectRank(value: unknown): number {
+  return OUTSIDE_PROJECT_VALUES.indexOf(isOutsideProject(value) ? value : DEFAULT_OUTSIDE_PROJECT);
+}
+
+export function mergeHarnessFileAccess(
+  base: { outside_project?: OutsideProject } | undefined,
+  override: { outside_project?: OutsideProject } | undefined,
+): { outside_project?: OutsideProject } | undefined {
+  return override?.outside_project !== undefined ? override : base;
+}
+
 function object(value: unknown): ConfigObject | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as ConfigObject)

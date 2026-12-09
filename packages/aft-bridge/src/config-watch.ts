@@ -25,6 +25,7 @@ import {
   watch,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { outsideProjectRank } from "./settings-shape.js";
 
 /** How long a burst of file events must be quiet before the files are read. */
 export const CONFIG_WATCH_DEBOUNCE_MS = 150;
@@ -125,7 +126,7 @@ export function aftLiveConfigKeys<C>(
 ): LiveConfigKey<C>[] {
   return [
     pathKey<C>("configure_warnings_delivery"),
-    pathKey<C>("restrict_to_project_root"),
+    pathKey<C>("file_access.outside_project"),
     pathKey<C>("revision_reads"),
     pathKey<C>("durability.macos_full_sync"),
     pathKey<C>("inspect.diagnostics_timeout_ms"),
@@ -597,8 +598,8 @@ export function aftLiveSecurityKeys<C>(keys: readonly LiveConfigKey<C>[]): LiveS
   };
   return [
     {
-      key: pick("restrict_to_project_root"),
-      loosens: (current, next) => current === true && next !== true,
+      key: pick("file_access.outside_project"),
+      loosens: (current, next) => outsideProjectRank(next) < outsideProjectRank(current),
     },
     {
       key: pick("remote_exec.enabled"),

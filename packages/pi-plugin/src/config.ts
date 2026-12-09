@@ -9,6 +9,7 @@ import {
   type ConfigTier,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
+  DEFAULT_OUTSIDE_PROJECT,
   DEFAULT_SANDBOX_PROFILES,
   DEFAULT_WORKER_WAIT_MAX_MS,
   deliverMigrationNoticeOnce,
@@ -23,12 +24,15 @@ import {
   legacyProjectConfigLocationNotice,
   MIN_WORKER_WAIT_MAX_MS,
   malformedSecurityConfigErrors,
+  mergeHarnessFileAccess,
   mergeIndexes,
   migrateAftConfigFile as migrateLegacyAftConfigFile,
   noticeDigest,
   noticeProjection,
   nullSettingPath,
   OPENCODE_ONLY_KEYS,
+  OUTSIDE_PROJECT_VALUES,
+  type OutsideProject,
   partitionProjectDisables,
   type RawIndexesConfig,
   REMOVED_DATA_LAYER_PATHS,
@@ -48,6 +52,7 @@ import {
   stripJsoncSymbols,
   suppliesSemanticIndexInput,
   translateConfigDocument,
+  USER_ONLY_CONFIG_REASON,
   unionDisabledTools,
   validateResolvedConfig,
 } from "@cortexkit/aft-bridge";
@@ -499,6 +504,8 @@ export interface AftConfig {
    * names and cannot disable aft_safety or a host tool slot.
    */
   disabled_tools?: string[];
+  file_access?: { outside_project?: OutsideProject };
+  // The host permission readers still accept this in-memory field; it is not read from files.
   restrict_to_project_root?: boolean;
   /** Background indexes. Each defaults on; a project config can only turn one off. */
   indexes?: RawIndexesConfig;
@@ -1161,7 +1168,10 @@ const AftConfigFieldsSchema = z.object({
   checker: z.record(z.string(), CheckerEnum).optional(),
   configure_warnings_delivery: ConfigureWarningsDeliveryEnum.optional(),
   disabled_tools: z.array(z.string()).optional(),
-  restrict_to_project_root: z.boolean().optional(),
+  file_access: z
+    .object({ outside_project: z.enum(OUTSIDE_PROJECT_VALUES).optional() })
+    .strict()
+    .optional(),
   indexes: IndexesConfigSchema.optional(),
   /** User-configured filesystem roots for indexed search; project config cannot change them. */
   index: IndexConfigSchema.optional(),
@@ -1221,6 +1231,17 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
   const merged = { ...base, ...override } as AftConfigFields;
+  if (!trusted && override.file_access?.outside_project !== undefined) {
+    warn(
+      `Ignoring harnesses.${ACTIVE_HARNESS}.file_access.outside_project (${USER_ONLY_CONFIG_REASON})`,
+    );
+  }
+  const fileAccess = mergeHarnessFileAccess(
+    base.file_access,
+    trusted ? override.file_access : undefined,
+  );
+  if (fileAccess === undefined) delete merged.file_access;
+  else merged.file_access = fileAccess;
   if (base.storage) merged.storage = base.storage;
   else delete merged.storage;
   if (base.memory !== undefined) merged.memory = base.memory;
@@ -1348,7 +1369,9 @@ export function resolveProjectOverridesForConfigure(config: AftConfig): Record<s
   if (config.checker !== undefined) overrides.checker = config.checker;
   if (config.shell !== undefined) overrides.shell = config.shell;
 
-  overrides.restrict_to_project_root = config.restrict_to_project_root ?? false;
+  overrides.file_access = {
+    outside_project: config.file_access?.outside_project ?? DEFAULT_OUTSIDE_PROJECT,
+  };
 
   overrides.indexes = resolvedIndexes(config);
   if (config.index !== undefined) overrides.index = config.index;
@@ -2241,7 +2264,7 @@ const PROJECT_SAFE_TOP_LEVEL_FIELDS = new Set<keyof AftConfig>([
   // "inspect" is handled separately — deep-merged.
   // "backup" — USER ONLY (project config cannot disable or shrink undo backups).
   // "index" — USER ONLY (a repository must not mint machine standing roots).
-  // "restrict_to_project_root" — USER ONLY (security boundary).
+  // "file_access.outside_project" — USER ONLY (security boundary).
   // "url_fetch_allow_private" — USER ONLY (SSRF surface).
   // "bridge" — USER ONLY (governs bridge safety/restart + per-machine transport budget).
   // "github" and its deprecated aliases are USER ONLY because they change
@@ -2281,7 +2304,8 @@ function mergePiConfig(base?: PiConfig, override?: PiConfig): PiConfig | undefin
 
 function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[] {
   const stripped: string[] = [];
-  if (override.restrict_to_project_root !== undefined) stripped.push("restrict_to_project_root");
+  if (override.file_access?.outside_project !== undefined)
+    stripped.push("file_access.outside_project");
   if (override.url_fetch_allow_private !== undefined) stripped.push("url_fetch_allow_private");
   if (override.bridge !== undefined) stripped.push("bridge");
   if (override.shell?.env_provider !== undefined) stripped.push("shell.env_provider");

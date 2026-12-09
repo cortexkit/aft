@@ -195,9 +195,24 @@
         "type": "string"
       }
     },
-    "restrict_to_project_root": {
-      "description": "Refuse file changes outside the project folder; off by default.",
-      "type": "boolean"
+    "file_access": {
+      "description": "Settings for how AFT tools access files and folders.",
+      "type": "object",
+      "properties": {
+        "outside_project": {
+          "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+          "type": "string",
+          "enum": [
+            "allow",
+            "ask",
+            "refuse"
+          ],
+          "default": "ask",
+          "title": "Access outside the project"
+        }
+      },
+      "additionalProperties": false,
+      "title": "File access"
     },
     "indexes": {
       "description": "Choose which search indexes AFT builds in the background.",
@@ -1129,9 +1144,24 @@
               "type": "string"
             }
           },
-          "restrict_to_project_root": {
-            "description": "Refuse file changes outside the project folder; off by default.",
-            "type": "boolean"
+          "file_access": {
+            "description": "Settings for how AFT tools access files and folders.",
+            "type": "object",
+            "properties": {
+              "outside_project": {
+                "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+                "type": "string",
+                "enum": [
+                  "allow",
+                  "ask",
+                  "refuse"
+                ],
+                "default": "ask",
+                "title": "Access outside the project"
+              }
+            },
+            "additionalProperties": false,
+            "title": "File access"
           },
           "indexes": {
             "description": "Choose which search indexes AFT builds in the background.",

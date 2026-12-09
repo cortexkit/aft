@@ -1,0 +1,10 @@
+{
+  "file_access": {
+    "outside_project": "refuse"
+  },
+  "harnesses": {
+    "pi": {
+      "file_access": {}
+    }
+  }
+}

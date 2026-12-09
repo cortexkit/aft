@@ -188,6 +188,7 @@ describe("feature-config policy", () => {
       ["views.enabled", { views: { enabled: true } }],
       ["views.callgraph_copies", { views: { callgraph_copies: 2 } }],
       ["worktree.ram_overlay", { worktree: { ram_overlay: false } }],
+      ["restrict_to_project_root", { restrict_to_project_root: true }],
       ...Object.keys(LEGACY_TOOL_ALIASES).map((name): [string, Record<string, unknown>] => [
         name,
         { disabled_tools: [name] },
@@ -201,8 +202,12 @@ describe("feature-config policy", () => {
         ["harnesses.pi.", { harnesses: { pi: structuredClone(base) } }],
       ] as const) {
         const label = JSON.stringify(doc);
+        const note =
+          name === "restrict_to_project_root"
+            ? "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`."
+            : "run npx @cortexkit/aft doctor --fix";
         expect(removedConfigKeyErrors(doc), label).toEqual([
-          `removed_config_key:${prefix}${name}; run npx @cortexkit/aft doctor --fix`,
+          `removed_config_key:${prefix}${name}; ${note}`,
         ]);
         // False keeps project files loadable; plugin user checks are stricter.
         expect(removedConfigKeyErrors(doc, getRunningRelease(), false), label).toEqual([]);
