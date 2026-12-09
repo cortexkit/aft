@@ -311,12 +311,12 @@ fn links_inside_a_tree_copy_are_written_where_they_lead() {
         "tar --directory=sub -cf - deep",
     ] {
         let mut found = targets(command, &project_path, &project_path);
-        found.sort();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
         let mut expected = vec![(lib.clone(), Write), (missing.clone(), Write)];
         if command.ends_with("deep") {
             expected.pop();
         }
-        expected.sort();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(found, expected, "{command}");
     }
 
@@ -334,13 +334,13 @@ fn links_inside_a_tree_copy_are_written_where_they_lead() {
     // A glob source is walked from the folder in front of the glob, here the
     // project itself, so the link in `dst` counts as well.
     let mut found = targets("cp -a s?b copy", &project_path, &project_path);
-    found.sort();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut expected = vec![
         (lib.clone(), Write),
         (missing.clone(), Write),
         (outside().join("share"), Write),
     ];
-    expected.sort();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(found, expected);
 
     // A source outside the project is still only read; a missing one holds

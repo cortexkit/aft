@@ -256,7 +256,10 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
 
 /// The next word as an option's value. It may start with a dash, but must
 /// stay one word, or start with a fixed character other than a dash.
-fn next_value<'s>(source: &'s str, words: &mut impl Iterator<Item = Node<'_>>) -> Option<&'s str> {
+fn next_value<'tree, 's>(
+    source: &'s str,
+    words: &mut impl Iterator<Item = Node<'tree>>,
+) -> Option<&'s str> {
     let word = words.next()?;
     (scalar_word(source, word) || operand(source, word)).then(|| text(source, word))
 }
