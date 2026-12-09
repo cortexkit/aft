@@ -30,10 +30,16 @@ pub(super) enum Created {
 }
 
 /// [`resolve`] with stream folders allowed, where the `created` links exist
-/// as well; one of them takes the place of anything at its location.
-pub(super) fn resolve_with_created(path: &Path, created: &[CreatedLink]) -> Created {
+/// as well; one of them takes the place of anything at its location. A
+/// path that reaches anything below one of the `regions` folders, where
+/// links the scan can't see may appear, is unknown.
+pub(super) fn resolve_with_created(
+    path: &Path,
+    created: &[CreatedLink],
+    regions: &[PathBuf],
+) -> Created {
     let mut unknown = false;
-    match resolve_walk(path, None, created, &mut unknown) {
+    match resolve_walk(path, None, created, regions, &mut unknown) {
         Some(resolved) => Created::Resolved(resolved),
         None if unknown => Created::Unknown,
         None => Created::Failed,
@@ -43,21 +49,23 @@ pub(super) fn resolve_with_created(path: &Path, created: &[CreatedLink]) -> Crea
 /// `streams` is `None` when stream folders are allowed, and otherwise holds
 /// the project folder for [`stream_path_in`].
 fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> {
-    resolve_walk(path, streams, &[], &mut false)
+    resolve_walk(path, streams, &[], &[], &mut false)
 }
 
 /// `unknown` is set when the walk stops at a created link with no known
-/// target.
+/// target or below a region.
 fn resolve_walk(
     path: &Path,
     streams: Option<Option<&Path>>,
     created: &[CreatedLink],
+    regions: &[PathBuf],
     unknown: &mut bool,
 ) -> Option<PathBuf> {
     struct Walk<'a> {
         links: usize,
         streams: Option<Option<&'a Path>>,
         created: &'a [CreatedLink],
+        regions: &'a [PathBuf],
         unknown: &'a mut bool,
     }
     fn walk(path: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>) -> Option<()> {
@@ -78,6 +86,14 @@ fn resolve_walk(
                 if is_stream(resolved, project) {
                     return None;
                 }
+            }
+            if state
+                .regions
+                .iter()
+                .any(|root| resolved.starts_with(root) && resolved != root)
+            {
+                *state.unknown = true;
+                return None;
             }
             let created = state
                 .created
@@ -116,6 +132,7 @@ fn resolve_walk(
         links: 40,
         streams,
         created,
+        regions,
         unknown,
     };
     walk(path, &mut resolved, &mut state)?;

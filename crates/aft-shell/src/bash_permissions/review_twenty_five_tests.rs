@@ -274,11 +274,65 @@ fn a_link_the_line_creates_is_followed() {
         "ln -s sub/inner l2 && x > l2/w",
         "cd sub && ln -s inner up && x > up/w",
         "ln -s ../other l2 && x > w",
-        "cp -r sub copy && x > copy/w",
+        "cp sub/f copy && x > copy/w",
     ] {
         let asks = scan(line);
         assert!(reads_inside(&asks), "{line:?}: {asks:?}");
     }
+}
+
+/// Extracting an archive, a git checkout and a recursive copy may create
+/// any symlinks below their destination, so paths there after them are
+/// unknown.
+#[test]
+fn paths_after_a_command_that_may_create_symlinks_are_unknown() {
+    let rows = [
+        ("tar", "tar xf a.tar && rm -r up/../other"),
+        ("tar -C", "tar -xzf a.tgz -C out && x > out/up/../w"),
+        ("old style", "tar xzf a.tgz; x > w"),
+        ("unzip", "unzip a.zip -d out && cp rc out/l/"),
+        ("7z", "7z x a.7z -oout && x > out/l/w"),
+        ("checkout", "git checkout feature && rm -r up/../other"),
+        ("git -C", "git -C sub merge x && x > sub/up/w"),
+        ("reset", "git reset --hard x && x > w"),
+        ("stash", "git stash pop && x > w"),
+        ("clone", "git clone u c && x > c/up/w"),
+        ("worktree", "git worktree add ../wt && x > w"),
+        ("cp -r", "cp -r sub copy && x > copy/w"),
+        ("cp -a", "cp -a sub copy && rm -r copy/up/../other"),
+        ("rsync", "rsync -a sub/ copy/ && x > copy/w"),
+        // A loop may run the path again after the extraction.
+        ("loop", "for f in a b; do x > w; tar xf a.tar; done"),
+        ("function", "f() { x > w; }; tar xf a.tar; f"),
+    ];
+    let wrong = failures(&rows, scan, asks);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for line in [
+        // Only paths after the command are affected.
+        "x > w && tar xf a.tar",
+        "tar cf a.tar sub && x > w",
+        "tar tf a.tar && x > w",
+        "git status && x > w",
+        "git log --oneline && x > w",
+        "git reset HEAD~ && x > w",
+        "rsync -a sub/ host:copy/ && x > w",
+        "unzip a.zip -d out && x > /tmp/w",
+    ] {
+        let asks = scan(line);
+        assert!(reads_inside(&asks), "{line:?}: {asks:?}");
+    }
+}
+
+/// Moving a folder or a symlink moves the relative links in it.
+#[cfg(unix)]
+#[test]
+fn paths_after_moving_a_folder_are_unknown() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let asks = scan("mv sub moved && x > moved/w");
+    assert!(!reads_inside(&asks), "{asks:?}");
+    let asks = scan("mv rc rc2 && x > w");
+    assert!(reads_inside(&asks), "{asks:?}");
 }
 
 /// Git Bash on Windows reads `/c/x` as `C:\x`, not as a folder `c` on the
