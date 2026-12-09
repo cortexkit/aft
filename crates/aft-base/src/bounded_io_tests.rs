@@ -905,6 +905,7 @@ fn shared_probe_waiter_keeps_shorter_request_deadline_after_owner_starts() {
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
+    let watchdog = Duration::from_secs(30);
     for running in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -913,30 +914,52 @@ fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
         } else {
             stall_helper(&path)
         };
-        let budget =
-            Budget::after(Duration::from_secs(5)).with_access_budget(Duration::from_millis(200));
+        let queued_at = Instant::now();
+        let access_budget = Duration::from_millis(200);
+        let budget = Budget::after(Duration::from_secs(5)).with_access_budget(access_budget);
+        let (waiting, waits) = channel();
+        let clock = Arc::new(ResultWaitClock {
+            time: Mutex::new(queued_at),
+            waiting,
+        });
+        let limiter = Limiter::new(1);
+        assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
         let owner_path = path.clone();
         let owner_budget = budget.clone();
+        let owner_limiter = Arc::clone(&limiter);
         let (owner_tx, owner_rx) = channel();
         let owner = std::thread::spawn(move || {
-            let result = with_budget(Some(owner_budget), || probe_directory(&owner_path, None));
+            let result = with_budget(Some(owner_budget), || {
+                directory_with_limiter(&owner_path, None, || owner_limiter).map(|_| ())
+            });
             owner_tx.send(result).unwrap();
         });
-        gate.reached.recv_timeout(IO_BUDGET).unwrap();
+        gate.reached
+            .recv_timeout(watchdog)
+            .expect("the helper must reach the requested probe phase");
+        let (owner_deadline, check_owner) = waits
+            .recv_timeout(watchdog)
+            .expect("the owner must begin waiting for the helper result");
+        assert_eq!(owner_deadline, queued_at + access_budget);
+
+        // Expire the probe with the helper still gated. Keep the owner paused
+        // so the waiter classifies the pending probe, not the owner's error.
+        *clock.time.lock().unwrap() = queued_at + access_budget;
         let (result_tx, result_rx) = channel();
+        let waiter_budget = budget.clone();
         let waiter = std::thread::spawn(move || {
-            with_budget(Some(budget), || {
-                result_tx.send(probe_directory(&path, None)).unwrap();
+            with_budget(Some(waiter_budget), || {
+                result_tx
+                    .send(directory_with_limiter(&path, None, || limiter).map(|_| ()))
+                    .unwrap();
             });
         });
-        // A loaded runner can delay the test thread past an arbitrary short
-        // grace period while the timed-out helpers are still waiting at this gate.
-        // Observe both deadline results before releasing the helper.
         let result = result_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(watchdog)
             .expect("the shared-probe waiter must observe its deadline");
+        check_owner.send(()).unwrap();
         let owner_result = owner_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(watchdog)
             .expect("the shared-probe owner must observe its deadline");
         drop(gate);
         owner.join().unwrap();
@@ -950,6 +973,10 @@ fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
         };
         assert_eq!(timeout_code(&owner_error), expected, "{owner_error}");
         assert_eq!(timeout_code(&waiter_error), expected, "{waiter_error}");
+        assert_eq!(
+            budget.measurements.directory_probes.load(Ordering::Relaxed),
+            1
+        );
     }
 }
 
