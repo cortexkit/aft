@@ -6974,10 +6974,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
     let restored_elapsed = started.elapsed();
     assert!(
-        restored_errors["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
         "{restored_errors:#}"
     );
     assert_eq!(

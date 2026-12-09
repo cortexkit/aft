@@ -227,6 +227,32 @@ fn inspect_does_not_suggest_retry_when_a_checker_cannot_answer() {
 }
 
 #[test]
+fn inspect_clean_summary_omits_a_language_with_uncovered_files() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let mut report = diagnostics(
+        Vec::new(),
+        vec![serde_json::json!({
+            "kind": "uncovered_file", "file": "src/main.rs",
+            "reason": "no LSP producer has a current diagnostic report for this file",
+            "cause": {"producer": "rust", "root": ".", "reason": "running, but has not published diagnostics for these files"}
+        })],
+    );
+    report["by_producer"]["rust"] =
+        serde_json::json!({"errors": 0, "warnings": 0, "info": 0, "hints": 0});
+    payloads.insert(InspectCategory::Diagnostics, report);
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    assert!(
+        text.contains("Errors and warnings: none in Bash."),
+        "{text}"
+    );
+    assert!(
+        text.contains("- Rust errors: 1 file; the checker gave no answer."),
+        "{text}"
+    );
+}
+
+#[test]
 fn inspect_shows_the_cached_result_with_age_without_certifying_it() {
     let mut payloads = fresh_payloads_for_all_categories();
     let last = serde_json::json!({

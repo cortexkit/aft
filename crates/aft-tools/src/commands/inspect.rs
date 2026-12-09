@@ -7325,7 +7325,10 @@ mod deferred_terminal_tests {
                 config,
             ));
             ctx.set_harness(crate::harness::Harness::Opencode);
-            let mut req = inspect_request("inspect-timeout-mixed-scope");
+            // A direct inspect can reach the same checkpoint without sharing
+            // the deferred request's timeout payload. Give each fixture its own gate ID.
+            let fixture_id = root.path().file_name().unwrap().to_string_lossy();
+            let mut req = inspect_request(&format!("inspect-timeout-mixed-scope-{fixture_id}"));
             req.params = serde_json::json!({
                 "scope": ["document", "reader/tests.rs"], "sections": "diagnostics", "topK": 2,
             });

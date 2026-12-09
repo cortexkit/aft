@@ -204,6 +204,16 @@ fn render_default_diagnostics(lines: &mut Vec<String>, summary: &Value, items: &
             *coverage.entry(language).or_insert(true) &=
                 counts["errors"] == 0 && counts["warnings"] == 0;
         }
+        // A saved compiler result can be clean while the language server has
+        // not checked some files. Do not turn that narrower result into an all-clear.
+        for gap in summary["gaps"].as_array().into_iter().flatten() {
+            let producer = gap["producer"]
+                .as_str()
+                .or_else(|| gap.pointer("/cause/producer").and_then(Value::as_str));
+            if let Some(producer) = producer {
+                coverage.remove(&text_gaps::diagnostic_language(producer));
+            }
+        }
         let checked = coverage
             .into_iter()
             .filter_map(|(language, clean)| clean.then_some(language))
