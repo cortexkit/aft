@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Run the Rust analyzer lock-isolation fixture with offline Cargo and without loading sysroot sources. Search ranking and routing are unchanged."
+}
