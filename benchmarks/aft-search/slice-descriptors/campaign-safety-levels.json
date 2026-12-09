@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Safety levels control outside-project file access, Bash project filters, approval card checks, and sandbox escape. Settings schema marks describe those controls. No search ranking changes."
+}

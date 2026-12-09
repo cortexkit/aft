@@ -1440,7 +1440,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         action = workflow_gates.parse_workflow(str(path))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
-        self.assertEqual(len(steps), 1)
+        self.assertEqual(len(steps), 2)
         self.assertEqual(steps[0]["shell"], "pwsh")
         self.assertEqual(steps[0]["if"], "runner.environment == 'github-hosted'")
         script = steps[0]["run"]
@@ -1453,6 +1453,11 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         self.assertIn("Set-MpPreference -DisableRealtimeMonitoring $true", script)
         self.assertIn("Get-MpComputerStatus", script)
         self.assertNotIn("SilentlyContinue", script)
+        # The second step starts Windows PowerShell once on hosted runners so
+        # tests that launch powershell.exe don't pay the image's first start.
+        warm = steps[1]
+        self.assertEqual(warm["if"], "runner.environment == 'github-hosted'")
+        self.assertIn("powershell.exe -NoProfile -NonInteractive", warm["run"])
 
     def test_every_windows_ci_lane_retains_the_hosted_only_defender_action(self) -> None:
         root = Path(__file__).resolve().parents[2]
