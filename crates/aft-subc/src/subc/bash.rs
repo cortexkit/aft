@@ -10355,7 +10355,7 @@ mod grant_path_tests {
         let mut rx = deadline_test_call(
             &executor,
             &root,
-            |req, _| Response::ok(req.id, json!({"output":"admitted"})),
+            |req, _| Response::success(req.id, json!({"output":"admitted"})),
             json!({"command":"printf admitted"}),
         );
         // Keep the lock held through the synchronous probe, but release it before
