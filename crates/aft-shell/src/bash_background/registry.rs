@@ -25152,6 +25152,7 @@ mod tests {
         };
         let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
         let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
+        let rust_started_ms = witness_start_ms("AFT_RUST_WITNESS_STARTED_MS=");
         let record = match read_task(&paths.json) {
             Ok(record) => format!(
                 "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
@@ -25186,7 +25187,7 @@ mod tests {
              persisted task record ({}): {record}\n\
              pending exit marker (exit.tmp): {pending}\n\
              spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
-             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}, Rust={rust_started_ms:?}\n\
              {} (last {TAIL_BYTES} bytes): {}\n\
              {} (last {TAIL_BYTES} bytes): {}",
             paths.json.display(),
@@ -25246,14 +25247,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn windows_bash_witness_command(probe: &str) -> String {
+        // A builtin marks Bash startup before the probe launches another process or reads stdin.
+        format!(
+            r#"printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "$(( ${{EPOCHREALTIME/./}} / 1000 ))" >&2; {probe}"#,
+        )
+    }
+
+    #[cfg(windows)]
     fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
-        // Mark entry to the payload without reading or redirecting stdin.
-        let command = format!(
-            r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
-        );
         assert_windows_piped_command_stdout(
             crate::bash_background::BashShell::Bash,
-            &command,
+            &windows_bash_witness_command(probe),
             HashMap::new(),
             expected_stdout,
         );
@@ -25363,30 +25368,26 @@ mod tests {
             with_configured_daemon_environment,
         };
         use std::collections::BTreeSet;
+        use std::io::Write as _;
 
         const TEST: &str = "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment";
-        const WITNESS_ENV: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
-        const WITNESS_PREFIX: &str = "AFT_WINDOWS_PIPE_ENV=";
-        if std::env::var(WITNESS_ENV).as_deref() == Ok("1") {
-            let environment: HashMap<_, _> = std::env::vars_os()
-                .map(|(key, value)| {
-                    (
-                        key.to_string_lossy().to_ascii_uppercase(),
-                        value.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect();
-            let json = serde_json::to_string(&environment).unwrap();
-            // Start the JSON record on its own line, away from libtest output.
-            println!("\n{WITNESS_PREFIX}{json}");
+        const WITNESS: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
+        if std::env::var_os(WITNESS).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            eprintln!("AFT_RUST_WITNESS_STARTED_MS={}", unix_millis());
+            let mut stdout = std::io::stdout().lock();
+            // Frame the native environment separately from libtest's status text.
+            stdout.write_all(b"\0").unwrap();
+            for (key, value) in std::env::vars() {
+                write!(stdout, "{key}\0{value}\0").unwrap();
+            }
             return;
         }
 
         with_configured_daemon_environment(
             TEST,
             |command| {
-                // Keep Git Bash discoverable on a controlled PATH. Put a unique
-                // directory at each end so a reset or truncation cannot pass.
+                // Put a unique directory at each end of the controlled PATH
+                // so a reset or truncation cannot pass the membership check.
                 let fixture = tempfile::tempdir().unwrap();
                 let first = fixture.path().join("first tools");
                 let last = fixture.path().join("last tools");
@@ -25394,9 +25395,16 @@ mod tests {
                 fs::create_dir(&last).unwrap();
                 let system =
                     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-                let mut entries = vec![first.join(""), PathBuf::new(), system.clone()];
-                if let Ok(path) = which::which("git.exe") {
-                    entries.extend(path.parent().map(Path::to_path_buf));
+                let mut entries = vec![
+                    first.join(""),
+                    PathBuf::new(),
+                    system.join("WindowsPowerShell").join("v1.0"),
+                    system.clone(),
+                ];
+                for binary in ["git.exe", "pwsh.exe"] {
+                    if let Ok(path) = which::which(binary) {
+                        entries.extend(path.parent().map(Path::to_path_buf));
+                    }
                 }
                 entries.extend(
                     (0..160).map(|i| {
@@ -25413,14 +25421,14 @@ mod tests {
                 fixture
             },
             || {
-                // A native executable sees PATH after Git Bash converts it back
-                // to Windows form. Reuse this test binary to avoid cmd.exe's
-                // PATH limit and cold PowerShell startup on hosted runners.
+                // Read the native environment after Git Bash converts PATH back
+                // to Windows form. Re-enter the test binary to avoid PowerShell's
+                // cold start and cmd.exe's 8191-character environment limit.
                 let exe = std::env::current_exe().unwrap();
                 let exe = exe.to_str().unwrap().replace('\'', "'\\''");
-                let probe = format!(
-                    r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {WITNESS_ENV}=1 '{exe}' --exact {TEST} --nocapture"#,
-                );
+                let probe = windows_bash_witness_command(&format!(
+                    "{WITNESS}=1 '{exe}' --exact {TEST} --nocapture"
+                ));
                 let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::Unenforced {
@@ -25448,12 +25456,18 @@ mod tests {
                 let stdout = registry
                     .read_artifact(&task_id, "session", TaskArtifact::Stdout)
                     .unwrap();
+                // NUL separates exact key and value fields, including multiline values.
                 let stdout = String::from_utf8(stdout).unwrap();
-                let json = stdout
-                    .lines()
-                    .find_map(|line| line.strip_prefix(WITNESS_PREFIX))
-                    .expect("native witness did not report an environment");
-                let environment = serde_json::from_str(json).unwrap();
+                let (_, dump) = stdout.split_once('\0').expect("missing environment dump");
+                let (dump, _) = dump
+                    .rsplit_once('\0')
+                    .expect("unterminated environment dump");
+                let mut fields = dump.split('\0');
+                let mut environment = HashMap::new();
+                while let Some(key) = fields.next() {
+                    let value = fields.next().expect("environment key without a value");
+                    environment.insert(key.to_ascii_uppercase(), value.to_owned());
+                }
                 assert_stripped_environment_with_path_check(environment, true, |path, expected| {
                     // Shells may add their own bins. MSYS can also drop empty
                     // list fields and normalize the spelling of directory paths.
