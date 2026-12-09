@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use super::path_resolution::{resolve_with_created, Created, CreatedLink};
+use super::path_resolution::{resolve_with_created, Created, CreatedLink, Region as RegionRoot};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Links {
@@ -36,8 +36,9 @@ struct Links {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Region {
-    /// The folder (a physical path), `None` for anywhere.
-    root: Option<PathBuf>,
+    /// The folder (a physical path) and whether it may itself become a
+    /// link; `None` for anywhere.
+    root: Option<RegionRoot>,
     /// Whether a path written before the command may run after it: the
     /// command is in a loop or a function body, or in code another command
     /// runs. Otherwise only paths after it in the line are affected.
@@ -149,7 +150,7 @@ pub(super) fn resolve(path: &Path) -> Resolved {
         if links.anywhere {
             return Resolved::Unknown;
         }
-        let mut roots = Vec::new();
+        let mut roots: Vec<RegionRoot> = Vec::new();
         for region in regions {
             match &region.root {
                 Some(root) => roots.push(root.clone()),
@@ -164,13 +165,17 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// Notes the links the command `head args…` makes when run in `cwd`.
-/// `whole_line` tells whether a path written before it may run after it.
-pub(super) fn record(head: &str, args: &[&str], cwd: Option<&Path>, whole_line: bool) {
-    let created = match head {
-        "ln" => ln_links(args, cwd),
-        "cp" => cp_links(args, cwd),
-        _ => Some(Vec::new()),
-    };
+/// `whole_line` tells whether a path written before it may run after it;
+/// `settled` whether a name (given in its spellings) is on disk when the
+/// command runs as it is now.
+pub(super) fn record(
+    head: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    whole_line: bool,
+    settled: Settled<'_>,
+) {
+    let created = links(head, args, cwd, settled);
     let regions = super::link_regions::regions(head, args, cwd);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -200,6 +205,54 @@ pub(super) fn record(head: &str, args: &[&str], cwd: Option<&Path>, whole_line: 
     })
 }
 
+/// The links `head args…` makes when run in `cwd` (see [`record`]).
+/// Whether a name, given in its spellings, is on disk when a command runs
+/// as it is now (see `line_order`).
+pub(super) type Settled<'a> = &'a dyn Fn(&[&Path]) -> bool;
+
+fn links(
+    head: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    settled: Settled<'_>,
+) -> Option<Vec<CreatedLink>> {
+    match head {
+        "ln" => ln_links(args, cwd, settled),
+        // `link FILE1 FILE2` makes the hard link FILE2, always at that name.
+        "link" => {
+            let mut words = vec!["-T", "--"];
+            words.extend(args.iter().filter(|arg| **arg != "--"));
+            ln_links(&words, cwd, settled)
+        }
+        "cmake" => cmake_links(args, cwd, settled),
+        "cp" => cp_links(args, cwd, settled),
+        _ => Some(Vec::new()),
+    }
+}
+
+/// `cmake -E create_symlink OLD NEW` and `create_hardlink OLD NEW` make the
+/// link NEW, at that name.
+fn cmake_links(
+    args: &[&str],
+    cwd: Option<&Path>,
+    settled: Settled<'_>,
+) -> Option<Vec<CreatedLink>> {
+    let words = literal_words(args)?;
+    let Some(at) = words.iter().position(|word| word == "-E") else {
+        return Some(Vec::new());
+    };
+    let option = match words.get(at + 1).map(String::as_str) {
+        Some("create_symlink") => "-sT",
+        Some("create_hardlink") => "-T",
+        _ => return Some(Vec::new()),
+    };
+    let mut ln = vec![option.to_owned(), "--".to_owned()];
+    ln.extend(words[at + 2..].iter().cloned());
+    let ln: Vec<String> = ln.iter().map(|word| super::indirect::quote(word)).collect();
+    let ln: Vec<&str> = ln.iter().map(String::as_str).collect();
+    ln_links(&ln, cwd, settled)
+}
+
 /// The words of a command as bash passes them; `None` when one has an
 /// expansion, which may give any number of words.
 fn literal_words(args: &[&str]) -> Option<Vec<String>> {
@@ -212,9 +265,53 @@ fn literal_words(args: &[&str]) -> Option<Vec<String>> {
 /// BSD `ln` read the same options for these forms: `ln [opts] target`,
 /// `ln [opts] target name`, `ln [opts] target… folder` and
 /// `ln [opts] -t folder target…`.
-fn ln_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
+fn ln_links(args: &[&str], cwd: Option<&Path>, settled: Settled<'_>) -> Option<Vec<CreatedLink>> {
+    let ln = parse_ln(args)?;
+    // A symbolic link's relative target is read from the link's folder;
+    // a hard link, or `-r`, names its file from the working directory. A
+    // hard link to a symlink is a copy of that symlink where GNU `ln` (and
+    // BSD `ln -P`) makes it, and its relative target then reads from the
+    // new folder; the scan doesn't follow such a link.
+    let target = |text: &str| {
+        if ln.symbolic && !ln.relative {
+            Some(PathBuf::from(text))
+        } else if !ln.symbolic && !ln.logical && may_be_symlink(text, cwd) {
+            None
+        } else {
+            super::scan::joined_path(text, cwd)
+        }
+    };
+    let names = placements(
+        &ln.operands,
+        ln.folder.as_deref(),
+        ln.no_target_directory,
+        ln.no_dereference,
+        settled,
+        cwd,
+    )?;
+    names
+        .into_iter()
+        .map(|(location, source)| Some((location, target(source))))
+        .collect()
+}
+
+/// An `ln` call, read the way GNU and BSD `ln` both read it.
+struct Ln {
+    symbolic: bool,
+    logical: bool,
+    relative: bool,
+    no_target_directory: bool,
+    no_dereference: bool,
+    /// The `-t` folder.
+    folder: Option<String>,
+    operands: Vec<String>,
+}
+
+/// `None` when the scan can't tell how `ln` reads `args`.
+fn parse_ln(args: &[&str]) -> Option<Ln> {
     let words = literal_words(args)?;
     let mut symbolic = false;
+    let mut logical = false;
     let mut relative = false;
     let mut no_target_directory = false;
     let mut no_dereference = false;
@@ -252,8 +349,9 @@ fn ln_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
                         "suffix" => {
                             words.next()?;
                         }
-                        "force" | "interactive" | "verbose" | "backup" | "logical" | "physical"
-                        | "directory" => {}
+                        "logical" => logical = true,
+                        "physical" => logical = false,
+                        "force" | "interactive" | "verbose" | "backup" | "directory" => {}
                         _ => return None,
                     },
                 }
@@ -264,7 +362,9 @@ fn ln_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
                     's' => symbolic = true,
                     'r' => relative = true,
                     'T' => no_target_directory = true,
-                    'f' | 'i' | 'v' | 'b' | 'F' | 'd' | 'L' | 'P' | 'w' => {}
+                    'L' => logical = true,
+                    'P' => logical = false,
+                    'f' | 'i' | 'v' | 'b' | 'F' | 'd' | 'w' => {}
                     'n' | 'h' => no_dereference = true,
                     't' | 'S' => {
                         let rest = &word[index + 1..];
@@ -286,26 +386,71 @@ fn ln_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
         options = false;
         operands.push(word);
     }
-    // A symbolic link's relative target is read from the link's folder;
-    // a hard link, or `-r`, names its file from the working directory.
-    let target = |text: &str| {
-        if symbolic && !relative {
-            Some(PathBuf::from(text))
-        } else {
-            super::scan::joined_path(text, cwd)
-        }
-    };
-    let names = placements(
-        &operands,
-        folder.as_deref(),
+    Some(Ln {
+        symbolic,
+        logical,
+        relative,
         no_target_directory,
         no_dereference,
+        folder,
+        operands,
+    })
+}
+
+/// What an `ln`-like command (`ln`, `link`, `cmake -E create_symlink` or
+/// `create_hardlink`) writes and reads, for the folder check: every place
+/// it may put a link, and the files a hard link reads (as written). A
+/// symbolic link's target is only text and isn't checked. `None` when the
+/// scan can't tell how the command reads its words.
+pub(super) fn link_paths(
+    head: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let ln = match head {
+        "ln" => parse_ln(args)?,
+        "link" => {
+            let mut words = vec!["-T", "--"];
+            words.extend(args.iter().filter(|arg| **arg != "--"));
+            parse_ln(&words)?
+        }
+        _ => return Some((Vec::new(), Vec::new())),
+    };
+    let mut locations: Vec<PathBuf> = placements(
+        &ln.operands,
+        ln.folder.as_deref(),
+        ln.no_target_directory,
+        ln.no_dereference,
+        &|_| true,
         cwd,
-    )?;
-    names
-        .into_iter()
-        .map(|(location, source)| Some((location, target(source))))
-        .collect()
+    )?
+    .into_iter()
+    .map(|(location, _)| location)
+    .collect();
+    // With two operands the link goes into the second one when that is a
+    // folder (or a link to one) by the time `ln` runs, which a command
+    // before it may change: check that place too, as the folder on disk
+    // leads now (a link this command makes there doesn't count).
+    if let (None, [source, name], false) =
+        (&ln.folder, ln.operands.as_slice(), ln.no_target_directory)
+    {
+        let file = Path::new(source).file_name()?;
+        let joined = super::scan::joined_path(name, cwd)?;
+        let parent = super::scan::resolve_physical(joined.parent()?)?;
+        let itself = parent.join(joined.file_name()?);
+        locations.push(super::scan::resolve_on_disk(&itself).join(file));
+    }
+    let reads = if ln.symbolic {
+        Vec::new()
+    } else {
+        let sources: &[String] = match (&ln.folder, ln.operands.as_slice()) {
+            (None, [source]) => std::slice::from_ref(source),
+            (None, [sources @ .., _]) => sources,
+            (_, sources) => sources,
+        };
+        sources.to_vec()
+    };
+    Some((locations, reads))
 }
 
 /// The links `cp -s` (symbolic) or `cp -l` (hard) makes; none for another
@@ -313,7 +458,7 @@ fn ln_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
 /// links, so every path into it is unknown. Only a literal option word asks
 /// for links; a word with an expansion or a pattern counts as a file name,
 /// and makes the links' place unknown when there are links.
-fn cp_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
+fn cp_links(args: &[&str], cwd: Option<&Path>, settled: Settled<'_>) -> Option<Vec<CreatedLink>> {
     let mut links = false;
     let mut no_target_directory = false;
     let mut folder = None;
@@ -395,6 +540,7 @@ fn cp_links(args: &[&str], cwd: Option<&Path>) -> Option<Vec<CreatedLink>> {
         folder.as_deref(),
         no_target_directory,
         false,
+        settled,
         cwd,
     )?;
     Some(
@@ -421,12 +567,14 @@ fn option_value(
 /// are several sources), else at the last operand itself; a single operand
 /// goes into the working directory. With `no_dereference` (`ln -n`), a
 /// last operand that is a symlink is replaced rather than entered. `None`
-/// when the scan can't tell.
+/// when the scan can't tell: among others when a command run before may
+/// change what the last of two operands is (see [`Settled`]).
 fn placements<'a>(
     operands: &'a [String],
     folder: Option<&str>,
     no_target_directory: bool,
     no_dereference: bool,
+    settled: Settled<'_>,
     cwd: Option<&Path>,
 ) -> Option<Vec<(PathBuf, &'a str)>> {
     let into = |folder: &str, source: &'a str| {
@@ -442,6 +590,13 @@ fn placements<'a>(
             let joined = super::scan::joined_path(name, cwd)?;
             let parent = super::scan::resolve_physical(joined.parent()?)?;
             let itself = parent.join(joined.file_name()?);
+            // Whether the name is a folder (or a link to one) when the
+            // command runs decides where the link goes. A command run
+            // before it may remove, rename or create that name, and the
+            // line may make a link there itself; the scan reads neither.
+            if !no_target_directory && !settled(&[&itself, &super::normalize_path(&joined)]) {
+                return None;
+            }
             let replaced = no_dereference
                 && itself
                     .symlink_metadata()
@@ -460,4 +615,27 @@ fn placements<'a>(
             sources.iter().map(|source| into(folder, source)).collect()
         }
     }
+}
+
+/// Whether the operand `text` (read from `cwd`) may name a symlink when the
+/// command runs: it is one now, or a link the line makes, or below a folder
+/// where the line may make links, or the scan can't place it.
+pub(super) fn may_be_symlink(text: &str, cwd: Option<&Path>) -> bool {
+    let Some(joined) = super::scan::joined_path(text, cwd) else {
+        return true;
+    };
+    let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
+        return true;
+    };
+    let Some(parent) = super::scan::resolve_physical(parent) else {
+        return true;
+    };
+    let itself = parent.join(name);
+    // A link, existing or made by the line, leads somewhere else.
+    if super::scan::resolve_physical(&joined).is_none_or(|resolved| resolved != itself) {
+        return true;
+    }
+    itself
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_symlink())
 }

@@ -423,13 +423,28 @@ fn flatten<'tree>(node: Node<'tree>, links: &mut Vec<Link<'tree>>) {
 /// process substitutions, each stage of a pipeline, and each job started
 /// with `&`.
 fn child_shells(root: Node<'_>) -> HashSet<usize> {
+    child_processes(root, true)
+}
+
+/// The nodes bash runs at the same time as the code after them, by id:
+/// each stage of a pipeline, each job started with `&`, and each process
+/// substitution.
+pub(super) fn concurrent_jobs(root: Node<'_>) -> HashSet<usize> {
+    child_processes(root, false)
+}
+
+/// [`child_shells`], with subshells and command substitutions (which the
+/// shell waits for) only when `waited` is set.
+fn child_processes(root: Node<'_>, waited: bool) -> HashSet<usize> {
     let mut out = HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if matches!(
-            node.kind(),
-            "subshell" | "command_substitution" | "process_substitution"
-        ) {
+        let child = match node.kind() {
+            "subshell" | "command_substitution" => waited,
+            "process_substitution" => true,
+            _ => false,
+        };
+        if child {
             out.insert(node.id());
         }
         let is_root = node

@@ -9,12 +9,16 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 use super::{arity, PermissionAsk, PermissionKind};
 
 const FILE_COMMANDS: &[&str] = &[
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".",
+    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".", "install",
 ];
+/// Commands that make links, whose folder check reads where each link goes
+/// (see `created_links::link_paths`) rather than every word as a path.
+const LINK_MAKERS: &[&str] = &["ln", "link"];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 /// Commands that can create symlinks (see `created_links`).
 const LINK_COMMANDS: &[&str] = &[
-    "ln", "cp", "mv", "tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "git", "rsync",
+    "ln", "link", "cp", "mv", "tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "git",
+    "rsync", "cmake", "cpio", "pax", "ditto", "unar", "jar",
 ];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
@@ -328,24 +332,28 @@ fn scan_with_cdpath(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(project_root);
     let cwd = resolve_existing(cwd);
-    super::created_links::scan_line(
-        || {
-            scan_at_depth(
-                command,
-                Some(&project_root),
-                Some(cwd.clone()),
-                read_exemption,
-                0,
-                false,
-                false,
-                syntax,
-                names,
-                launch_names,
-                cdpath,
-            )
-        },
-        || vec![parse_failed_ask(true)],
-    )
+    // Listing the folders that the line's patterns match has one budget for
+    // the whole scan (see `glob_matches`).
+    super::glob_matches::with_scan_budget(|| {
+        super::created_links::scan_line(
+            || {
+                scan_at_depth(
+                    command,
+                    Some(&project_root),
+                    Some(cwd.clone()),
+                    read_exemption,
+                    0,
+                    false,
+                    false,
+                    syntax,
+                    names,
+                    launch_names,
+                    cdpath,
+                )
+            },
+            || vec![parse_failed_ask(true)],
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +497,26 @@ fn scan_at_depth(
         _ => runs_unseen_code(&readable, source, node),
     };
     let mut scopes = super::tracked_cwd::Scopes::new(root, &changes_dir);
+    // Which commands may run before which: a command that removes, renames
+    // or creates names changes where a later `cd` through `..` or `ln` goes.
+    let all_commands = command_nodes.clone();
+    let mut line_order = super::line_order::LineOrder::new(
+        root,
+        command_nodes.iter().map(|&node| {
+            let changes = match readable.head(node) {
+                None => true,
+                Some(head) => {
+                    let program = program_name(basename(head), names);
+                    super::line_order::NAME_CHANGERS.contains(&program.as_ref())
+                        || runs_unseen_code(&readable, source, node)
+                        || !readable.delegated(node).is_empty()
+                        || !readable.code_files(node).is_empty()
+                }
+            };
+            (node, changes)
+        }),
+        depth > 0,
+    );
     // The directories the shell may be in at each command, with the
     // directories pushed by `pushd` earlier in this command line. The bash
     // tool starts a new shell for the line, so its stack starts empty; code
@@ -536,7 +564,11 @@ fn scan_at_depth(
             });
         }
     };
+    // What the command before may have changed, noted once the scan has
+    // read it (and before the next command is checked).
+    let mut changed_by_previous = Vec::new();
     for node in command_nodes {
+        line_order.record(std::mem::take(&mut changed_by_previous));
         while let Some((statement, subject)) =
             compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
         {
@@ -599,6 +631,16 @@ fn scan_at_depth(
         // name. Decide that before following any directory change.
         let function_call = functions.contains(decoded);
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
+        if (!function_call && super::line_order::NAME_CHANGERS.contains(&head))
+            || runs_unseen_code(&readable, source, node)
+            || !readable.delegated(node).is_empty()
+            || !readable.code_files(node).is_empty()
+        {
+            changed_by_previous = changed_names(head, &parts, &tracked.bases());
+        }
+        // Whether a place, in its spellings, is on disk when this command
+        // runs as it is now.
+        let settled = |targets: &[&Path]| line_order.settled(node, targets);
         if cwd_builtin {
             if let Some(project_root) = local_project {
                 for cwd in tracked.bases() {
@@ -617,7 +659,15 @@ fn scan_at_depth(
                 if !signal_trap {
                     let outcome = super::tracked_cwd::outcome(node, &exits);
                     tracked.change(outcome, |cwd, stack| {
-                        track_cwd_change(head, &parts, home.as_deref(), cdpath, cwd, stack)
+                        track_cwd_change(
+                            head,
+                            &parts,
+                            home.as_deref(),
+                            cdpath,
+                            &settled,
+                            cwd,
+                            stack,
+                        )
                     });
                 }
             }
@@ -641,23 +691,81 @@ fn scan_at_depth(
         if !function_call && LINK_COMMANDS.contains(&head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A function the line defines may run its body, written
-            // earlier, after this command.
-            let whole_line = depth > 0 || !functions.is_empty() || runs_again(node);
+            // earlier, after this command, and so may a job started with
+            // `&` or a pipeline stage written before it.
+            let whole_line = depth > 0
+                || !functions.is_empty()
+                || super::line_order::runs_again(node)
+                || line_order.earlier_may_run_after(node, &all_commands);
             for cwd in tracked.bases() {
-                super::created_links::record(head, &args, cwd, whole_line);
+                super::created_links::record(head, &args, cwd, whole_line, &settled);
             }
         }
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
-            if FILE_COMMANDS.contains(&head) {
+            let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // A link maker's folder check: where each link goes, and the
+            // files a hard link reads. Words it can't read are checked like
+            // any file command's.
+            let mut link_maker = false;
+            if !function_call && LINK_MAKERS.contains(&head) {
+                for cwd in tracked.bases() {
+                    match super::created_links::link_paths(head, &words, cwd) {
+                        Some((locations, reads)) => {
+                            for location in locations {
+                                push_external_path(
+                                    &mut asks,
+                                    &mut seen,
+                                    project_root,
+                                    &location,
+                                    None,
+                                );
+                            }
+                            for read in reads {
+                                match literal_path_target(&read, cwd) {
+                                    PathArgTarget::Path(path) => push_external_path(
+                                        &mut asks,
+                                        &mut seen,
+                                        project_root,
+                                        &path,
+                                        None,
+                                    ),
+                                    PathArgTarget::RelativeToUnknown => unknown_cwd = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        None => link_maker = true,
+                    }
+                }
+            }
+            if FILE_COMMANDS.contains(&head) || link_maker {
                 let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
                     read_exemption
                 } else {
                     None
                 };
-                for (arg, cwd) in path_args(&parts)
-                    .flat_map(|arg| tracked.bases().into_iter().map(move |cwd| (arg, cwd)))
+                // Paths inside option words (`cp -t../other`) as well.
+                let option_paths = super::option_paths::option_paths(head, &words)
+                    .into_iter()
+                    .map(|path| match path {
+                        super::option_paths::OptionPath::Raw(raw) => PathWord::Raw(raw),
+                        super::option_paths::OptionPath::Literal(text) => PathWord::Literal(text),
+                        super::option_paths::OptionPath::Unknown => PathWord::Unknown,
+                    });
+                let path_words: Vec<PathWord<'_>> = path_args(&parts)
+                    .map(PathWord::Raw)
+                    .chain(option_paths)
+                    .collect();
+                for (word, cwd) in path_words
+                    .iter()
+                    .flat_map(|word| tracked.bases().into_iter().map(move |cwd| (word, cwd)))
                 {
-                    match path_arg_target(arg, cwd) {
+                    let target = match word {
+                        PathWord::Raw(raw) => path_arg_target(raw, cwd),
+                        PathWord::Literal(text) => literal_path_target(text, cwd),
+                        PathWord::Unknown => PathArgTarget::RelativeToUnknown,
+                    };
+                    match target {
                         PathArgTarget::Path(path) => {
                             push_external_path(
                                 &mut asks,
@@ -727,7 +835,7 @@ fn scan_at_depth(
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let outcome = super::tracked_cwd::outcome(node, &exits);
             tracked.change(outcome, |cwd, stack| {
-                track_command_cwd_change(&parts, home.as_deref(), cdpath, cwd, stack)
+                track_command_cwd_change(&parts, home.as_deref(), cdpath, &settled, cwd, stack)
             });
         }
 
@@ -1327,13 +1435,17 @@ fn walk_shell_commands_with_effects(
         }
         (change, parts.len() > 1)
     }
+    /// The folder `cd` or `pushd` names and the `$PWD` it leaves (`None`
+    /// when the scan can't tell). `settled` tells that nothing run before
+    /// it in the line can have changed the folders on disk.
     fn resolve_target(
         head: &str,
         parts: &[Part],
         cwd: Option<&Path>,
         inherited_home: Option<&Path>,
         default_physical: bool,
-    ) -> Option<(DirectoryTarget, PathBuf)> {
+        settled: bool,
+    ) -> Option<(DirectoryTarget, Option<PathBuf>)> {
         let mut physical = default_physical;
         let mut options = true;
         let mut operand = None;
@@ -1398,13 +1510,20 @@ fn walk_shell_commands_with_effects(
             Some(crate::system_temp::resolve_with_existing_ancestors(path))
         })?;
         let path = crate::system_temp::resolve_with_existing_ancestors(&next_cwd);
+        // Bash falls back to the operand as written, which the kernel
+        // follows physically, when the folded folder can't be entered: so
+        // where the two differ, the folded one holds only when it exists
+        // now and nothing before the change can have removed it.
+        let follows_fold = physical
+            || path == crate::system_temp::resolve_with_existing_ancestors(&joined)
+            || (settled && next_cwd.is_dir());
         Some((
             DirectoryTarget {
                 path,
                 alternate_path: None,
                 literal_absolute,
             },
-            next_cwd,
+            follows_fold.then_some(next_cwd),
         ))
     }
     fn directory_change(
@@ -1431,17 +1550,30 @@ fn walk_shell_commands_with_effects(
             .filter(|_| incoming.options().inherited_home);
         let mut resolve = |cwd, options: ShellOptions, snapshot_unchanged| {
             let resolved = match options.physical {
-                Some(physical) => resolve_target(head, parts, cwd, inherited_home, physical)
-                    .map(|(target, next_cwd)| (target, Some(next_cwd))),
-                None => resolve_target(head, parts, cwd, inherited_home, false)
-                    .zip(resolve_target(head, parts, cwd, inherited_home, true))
+                Some(physical) => resolve_target(
+                    head,
+                    parts,
+                    cwd,
+                    inherited_home,
+                    physical,
+                    snapshot_unchanged,
+                ),
+                None => resolve_target(head, parts, cwd, inherited_home, false, snapshot_unchanged)
+                    .zip(resolve_target(
+                        head,
+                        parts,
+                        cwd,
+                        inherited_home,
+                        true,
+                        snapshot_unchanged,
+                    ))
                     .map(|((mut logical, logical_cwd), (physical, physical_cwd))| {
                         if logical.path != physical.path {
                             logical.alternate_path = Some(physical.path);
                         }
                         // A divergent logical/physical walk cannot establish the
                         // next folder, even if one candidate is allowed remotely.
-                        let next_cwd = (logical_cwd == physical_cwd).then_some(logical_cwd);
+                        let next_cwd = logical_cwd.filter(|cwd| Some(cwd) == physical_cwd.as_ref());
                         (logical, next_cwd)
                     }),
             };
@@ -2356,31 +2488,17 @@ fn is_dynamic_node(node: Node<'_>) -> bool {
     )
 }
 
-/// Whether a command may run again after commands written after it: it
-/// sits in a loop or a function body.
-fn runs_again(node: Node<'_>) -> bool {
-    let mut parent = node.parent();
-    while let Some(node) = parent {
-        if matches!(
-            node.kind(),
-            "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
-        ) {
-            return true;
-        }
-        parent = node.parent();
-    }
-    false
-}
-
 /// Follow directory changes, marking an unknowable destination as unknown
 /// until an absolute literal change (or bare `cd` to HOME) restores the base.
 /// `cdpath` tells whether the shell may search `CDPATH` for a relative
-/// operand.
+/// operand. `settled` tells whether a folder is on disk when the change
+/// runs as it is now (see [`cd_destination`]).
 fn track_cwd_change(
     head: &str,
     parts: &[Part],
     home: Option<&Path>,
     cdpath: bool,
+    settled: super::created_links::Settled<'_>,
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
@@ -2401,7 +2519,7 @@ fn track_cwd_change(
                     .ok()
                     .filter(|text| !text.contains(['*', '?', '['])),
             })
-            .and_then(|text| cd_text_destination(&text, cwd, false))
+            .and_then(|text| cd_text_destination(&text, cwd, false, settled))
     };
     match head {
         "cd" => {
@@ -2415,20 +2533,25 @@ fn track_cwd_change(
             let cwd = scan_cwd.as_deref();
             match cd_operands(&words) {
                 // A bare `cd` goes to the home directory.
-                [] => *scan_cwd = home.and_then(|home| cd_destination(home.to_owned(), physical)),
-                // Bash refuses more than one operand ("too many arguments")
-                // and stays where it was.
-                [_, _, ..] => {}
-                // `cd -` goes to OLDPWD, which the scan doesn't follow.
-                [CdWord::Literal(word)] if word == "-" => *scan_cwd = None,
-                [CdWord::Literal(word)] if cdpath && searches_cdpath(word) => *scan_cwd = None,
-                [CdWord::Literal(word)] => {
-                    *scan_cwd = cd_text_destination(word, cwd, physical);
+                [] => {
+                    *scan_cwd =
+                        home.and_then(|home| cd_destination(home.to_owned(), physical, settled))
                 }
-                [CdWord::Expanded(raw)] => {
+                // With more than one operand bash 5 refuses ("too many
+                // arguments") and stays where it was, while bash 3.2 (macOS's
+                // `/bin/bash`) enters the first one. Reading it as a `cd` to
+                // the first operand covers both: the caller keeps the old
+                // directory wherever a failed `cd` lets the line go on.
+                // `cd -` goes to OLDPWD, which the scan doesn't follow.
+                [CdWord::Literal(word), ..] if word == "-" => *scan_cwd = None,
+                [CdWord::Literal(word), ..] if cdpath && searches_cdpath(word) => *scan_cwd = None,
+                [CdWord::Literal(word), ..] => {
+                    *scan_cwd = cd_text_destination(word, cwd, physical, settled);
+                }
+                [CdWord::Expanded(raw), ..] => {
                     *scan_cwd = expanded_text(raw, cwd)
                         .ok()
-                        .and_then(|text| cd_text_destination(&text, cwd, physical));
+                        .and_then(|text| cd_text_destination(&text, cwd, physical, settled));
                 }
             }
         }
@@ -2495,6 +2618,7 @@ fn track_command_cwd_change(
     parts: &[Part],
     home: Option<&Path>,
     cdpath: bool,
+    settled: super::created_links::Settled<'_>,
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
@@ -2512,6 +2636,7 @@ fn track_command_cwd_change(
                     &parts[index..],
                     home,
                     cdpath,
+                    settled,
                     scan_cwd,
                     directory_stack,
                 );
@@ -2655,7 +2780,12 @@ fn cd_physical(words: &[CdWord<'_>]) -> bool {
 }
 
 /// [`cd_destination`] for an operand after quote removal and expansion.
-fn cd_text_destination(text: &str, cwd: Option<&Path>, physical: bool) -> Option<PathBuf> {
+fn cd_text_destination(
+    text: &str,
+    cwd: Option<&Path>,
+    physical: bool,
+    settled: super::created_links::Settled<'_>,
+) -> Option<PathBuf> {
     let text = match super::msys_path::to_native(text) {
         super::msys_path::Native::Same => text.to_owned(),
         super::msys_path::Native::Mapped(native) => native,
@@ -2664,7 +2794,11 @@ fn cd_text_destination(text: &str, cwd: Option<&Path>, physical: bool) -> Option
     if drive_relative(&text) {
         return None;
     }
-    cd_destination(joined_path(&text, cwd)?, physical)
+    let joined = joined_path(&text, cwd)?;
+    if super::msys_path::leaves_root(&joined) {
+        return None;
+    }
+    cd_destination(joined, physical, settled)
 }
 
 /// `$PWD` after `cd` to `joined`, the operand joined to the old `$PWD`.
@@ -2687,12 +2821,22 @@ fn cd_pwd(
 
 /// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
 /// [`cd_pwd`]); `None` when the scan can't tell. When the folded path
-/// doesn't exist, bash passes the operand to `chdir` unchanged, which
-/// follows links as the kernel does, so where the two readings differ and
-/// the folded folder isn't there now, either may happen.
-fn cd_destination(joined: PathBuf, physical: bool) -> Option<PathBuf> {
+/// can't be entered (it doesn't exist, or the line removed, renamed or
+/// locked it first), bash passes the operand to `chdir` unchanged, which
+/// follows links as the kernel does. So where the two readings differ,
+/// the folded one counts only when that folder exists now and `settled`
+/// tells that nothing in the line can change it before the `cd` runs.
+fn cd_destination(
+    joined: PathBuf,
+    physical: bool,
+    settled: super::created_links::Settled<'_>,
+) -> Option<PathBuf> {
     let pwd = cd_pwd(&joined, physical, resolve_physical)?;
-    if physical || pwd.is_dir() || resolve_physical(&pwd)? == resolve_physical(&joined)? {
+    if physical {
+        return Some(pwd);
+    }
+    let folded = resolve_physical(&pwd)?;
+    if folded == resolve_physical(&joined)? || (pwd.is_dir() && settled(&[&pwd, &folded])) {
         Some(pwd)
     } else {
         None
@@ -2705,6 +2849,68 @@ fn cd_destination(joined: PathBuf, physical: bool) -> Option<PathBuf> {
 fn searches_cdpath(word: &str) -> bool {
     let first = word.split('/').next().unwrap_or("");
     !word.is_empty() && !word.starts_with('/') && first != "." && first != ".."
+}
+
+/// What the command `head` (with its words `parts`), which may change names,
+/// changes when run in one of `bases`: the names its path operands give,
+/// when they say (see `line_order::operand_changes`), else anything.
+fn changed_names(
+    head: &str,
+    parts: &[Part],
+    bases: &[Option<&Path>],
+) -> Vec<super::line_order::Changed> {
+    use super::line_order::Changed;
+    let Some(around) = super::line_order::operand_changes(head) else {
+        return vec![Changed::Anything];
+    };
+    let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+    let mut texts: Vec<Option<String>> = path_args(parts)
+        .map(crate::bash_parse::decode_literal_word)
+        .collect();
+    texts.extend(
+        super::option_paths::option_paths(head, &words)
+            .into_iter()
+            .map(|path| match path {
+                super::option_paths::OptionPath::Literal(text) => Some(text),
+                _ => None,
+            }),
+    );
+    let mut out = Vec::new();
+    for text in texts {
+        for cwd in bases {
+            let joined = text.as_deref().and_then(|text| joined_path(text, *cwd));
+            // The name itself, not where a link at it leads: `rm lnk`
+            // removes the link.
+            let entry = joined.as_deref().and_then(|joined| {
+                let parent = resolve_physical(joined.parent()?)?;
+                Some(parent.join(joined.file_name()?))
+            });
+            match (joined, entry) {
+                (Some(joined), Some(entry)) => {
+                    out.push(Changed::Path {
+                        path: super::normalize_path(&joined),
+                        around,
+                    });
+                    out.push(Changed::Path {
+                        path: entry,
+                        around,
+                    });
+                }
+                _ => return vec![Changed::Anything],
+            }
+        }
+    }
+    out
+}
+
+/// A word a file command reads as a path.
+enum PathWord<'a> {
+    /// A word as written.
+    Raw(&'a str),
+    /// A path after quote removal, taken from an option word.
+    Literal(String),
+    /// A path in an option word the scan can't separate.
+    Unknown,
 }
 
 /// The words bash's commands may read as paths: every word not spelled as
@@ -2777,7 +2983,15 @@ pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBu
             text: (*word).to_owned(),
         })
         .collect();
-    track_cwd_change(words[0], &parts, None, false, cwd, &mut Default::default());
+    track_cwd_change(
+        words[0],
+        &parts,
+        None,
+        false,
+        &|_| true,
+        cwd,
+        &mut Default::default(),
+    );
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
@@ -2871,6 +3085,9 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     let Some(joined) = joined_path(fixed, cwd) else {
         return PathArgTarget::None;
     };
+    if super::msys_path::leaves_root(&joined) {
+        return PathArgTarget::RelativeToUnknown;
+    }
     let Some(prefix) = resolve_physical(&joined) else {
         return PathArgTarget::RelativeToUnknown;
     };
@@ -2936,7 +3153,7 @@ fn drive_relative(text: &str) -> bool {
 /// holds for Git Bash on Windows too, where an unquoted `C:\dir` is `C:dir`.
 /// Expansions (`$x`, `$'…'`, backquotes) and glob characters are kept as
 /// written, so a caller can still tell a dynamic word or a pattern.
-fn unquote(text: &str) -> String {
+pub(super) fn unquote(text: &str) -> String {
     #[derive(Clone, Copy, PartialEq)]
     enum Quote {
         Single,
@@ -3104,30 +3321,11 @@ fn glob_prefix(text: &str) -> Option<&str> {
     };
     let start = text[..index].rfind('/').map_or(0, |slash| slash + 1);
     let leaves = text[start..].split('/').any(|component| {
-        component == ".." || (component.contains(['?', '*', '[']) && matches_dot_dot(component))
+        component == ".."
+            || (component.contains(['?', '*', '['])
+                && super::glob_matches::matches_dot_dot(component))
     });
     (!leaves).then(|| &text[..index])
-}
-
-/// Whether the glob pattern `component` can match the name `..`. A name
-/// starting with `.` matches only a pattern starting with a literal `.`. A
-/// bracket expression counts as matching any one character.
-fn matches_dot_dot(component: &str) -> bool {
-    fn matches(pattern: &[u8], name: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => name.is_empty(),
-            Some((b'*', rest)) => (0..=name.len()).any(|skip| matches(rest, &name[skip..])),
-            Some((b'?', rest)) => !name.is_empty() && matches(rest, &name[1..]),
-            Some((b'[', rest)) => match rest.iter().skip(1).position(|&byte| byte == b']') {
-                Some(close) => !name.is_empty() && matches(&rest[close + 2..], &name[1..]),
-                None => name.first() == Some(&b'[') && matches(rest, &name[1..]),
-            },
-            Some((byte, rest)) => name.first() == Some(byte) && matches(rest, &name[1..]),
-        }
-    }
-    component
-        .strip_prefix('.')
-        .is_some_and(|rest| matches(rest.as_bytes(), b"."))
 }
 
 fn dynamic(text: &str) -> bool {
@@ -3147,6 +3345,12 @@ fn resolve_existing(path: &Path) -> PathBuf {
         let resolved = super::path_resolution::resolve(path, false);
         super::normalize_path(resolved.as_deref().unwrap_or(path))
     })
+}
+
+/// [`resolve_existing`]: `path` as the folders on disk lead now, without
+/// the links the line itself creates.
+pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
+    resolve_existing(path)
 }
 
 /// [`resolve_existing`] for a path the line uses, which also follows the
@@ -4638,6 +4842,7 @@ mod tests {
             &parts(&["cd", "-P"]),
             Some(&home),
             false,
+            &|_| true,
             &mut scan_cwd,
             &mut stack,
         );
@@ -4647,6 +4852,7 @@ mod tests {
             &parts(&["cd", "-"]),
             Some(&home),
             false,
+            &|_| true,
             &mut scan_cwd,
             &mut stack,
         );
@@ -4676,6 +4882,7 @@ mod tests {
                 &parts,
                 Some(&home),
                 false,
+                &|_| true,
                 &mut cwd,
                 &mut Default::default(),
             );

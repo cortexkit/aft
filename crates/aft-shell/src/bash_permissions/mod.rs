@@ -34,9 +34,11 @@ mod indirect_tests;
 mod indirect_word;
 #[cfg(test)]
 mod line_join_fuzz_tests;
+mod line_order;
 mod link_regions;
 pub(crate) mod locale;
 mod msys_path;
+mod option_paths;
 mod parse_coverage;
 mod path_resolution;
 mod readability;
@@ -73,6 +75,8 @@ mod review_twenty_four_precision_tests;
 mod review_twenty_four_tests;
 #[cfg(test)]
 mod review_twenty_one_tests;
+#[cfg(test)]
+mod review_twenty_six_tests;
 #[cfg(test)]
 mod review_twenty_tests;
 #[cfg(test)]
