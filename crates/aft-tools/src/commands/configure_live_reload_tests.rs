@@ -554,6 +554,118 @@ fn invalid_edits_keep_the_last_good_config() {
 }
 
 #[test]
+fn outside_project_retirement_cold_configure_rewrites_or_refuses() {
+    use crate::config::OutsideProject;
+    use crate::harness::Harness;
+    use crate::subc_config::{with_prepared_bind_config, PreparedBindConfig};
+
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    for (block, expected) in [
+        (
+            json!({"restrict_to_project_root": true}),
+            Some(OutsideProject::Refuse),
+        ),
+        (
+            json!({"restrict_to_project_root": true, "file_access":{"outside_project":"allow"}}),
+            Some(OutsideProject::Allow),
+        ),
+        (
+            json!({"restrict_to_project_root": true, "file_access": false}),
+            None,
+        ),
+    ] {
+        for (prefix, document) in [
+            ("", block.clone()),
+            (
+                "harnesses.opencode.",
+                json!({"harnesses": {"opencode": block}}),
+            ),
+        ] {
+            let key = format!("removed_config_key:{prefix}restrict_to_project_root;");
+            for prepared in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("project");
+                std::fs::create_dir(&root).unwrap();
+                let user = temp.path().join("user.jsonc");
+                let text = document.to_string();
+                write(&user, &text);
+                let ctx = crate::test_context(
+                    Box::new(TreeSitterProvider::new()),
+                    Config {
+                        storage_dir: Some(temp.path().join("storage")),
+                        ..Config::default()
+                    },
+                );
+                let req: RawRequest = serde_json::from_value(json!({
+                    "id":"outside-project-retirement", "command":"configure", "harness":"opencode", "project_root": root,
+                    "cortexkit_user_config_path": user,
+                    // A plugin can forward the still-retired bytes before
+                    // the binary has read and attempted to rewrite the file.
+                    "config":[{"tier":"user","source":user,"doc":text}],
+                })).unwrap();
+                let configure = || crate::commands::configure::handle_configure(&req, &ctx);
+                let response = if prepared {
+                    match PreparedBindConfig::read(Some(&user), &root, &Harness::Opencode) {
+                        Ok(snapshot) => with_prepared_bind_config(snapshot, configure),
+                        Err(error) => {
+                            assert_eq!(expected, None, "{error:?}");
+                            assert_eq!(error.code, "config_rejected");
+                            let message = error.to_string();
+                            assert!(message.contains(&key), "{message}");
+                            assert!(
+                                message.contains("use `file_access.outside_project` instead"),
+                                "{message}"
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    configure()
+                };
+                if let Some(expected) = expected {
+                    assert!(response.success, "{response:?}");
+                    assert_eq!(ctx.config().file_access.outside_project, expected);
+                } else {
+                    assert!(!response.success, "{response:?}");
+                    assert_eq!(response.data["code"], "config_rejected");
+                    let message = response.data["message"].as_str().unwrap();
+                    assert!(message.contains(&key), "{message}");
+                    assert!(
+                        message.contains("use `file_access.outside_project` instead"),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_project_retirement_rejected_reload_keeps_published_allow_for_next_request() {
+    let fixture = Fixture::new(r#"{"file_access":{"outside_project":"allow"}}"#, None);
+    write(
+        &fixture.user_path,
+        r#"{"restrict_to_project_root":true,"file_access":false}"#,
+    );
+    let ReloadOutcome::Kept { reason } = fixture.reload() else {
+        panic!("the invalid edit must keep the last valid configuration");
+    };
+    assert!(
+        reason.contains("removed_config_key:restrict_to_project_root;"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("use `file_access.outside_project` instead"),
+        "{reason}"
+    );
+    let _next_request = fixture.ctx.pin_config();
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        crate::config::OutsideProject::Allow
+    );
+}
+
+#[test]
 fn deleted_config_file_keeps_the_last_good_config() {
     let fixture = Fixture::new(r#"{ "file_access": {"outside_project": "refuse"} }"#, None);
     assert_eq!(

@@ -97,6 +97,11 @@ impl PreparedBindConfig {
             ConfigMode::Subc(None),
         );
         if !resolution.errors.is_empty() {
+            // A rejected bind has no configure response in which to report
+            // the outcome of the automatic rewrite.
+            if let Some(outcome) = &migration {
+                crate::slog_warn!("config user: {}", outcome.notice());
+            }
             return Err(ConfigObservationError {
                 code: "config_rejected",
                 detail: format!("configuration rejected: {}", resolution.errors.join(", ")),

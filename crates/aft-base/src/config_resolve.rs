@@ -1088,9 +1088,9 @@ fn resolve_parsed_config<'a>(
     let mut dropped = Vec::new();
     let mut warnings = Vec::new();
 
-    // A name retired two or more releases ago refuses only the user config,
-    // which AFT rewrites itself; a project config's old names are translated
-    // below with a notice (see `removed_config_key_errors_for_file`).
+    // User-only refusals apply after the file loader has attempted its rewrite.
+    // Project files keep loading: their retired names are translated or dropped
+    // with a notice (see `removed_config_key_errors_for_file`).
     let errors = tiers
         .clone()
         .find_map(|(_, doc)| (!doc.removed_keys.is_empty()).then(|| doc.removed_keys.clone()))
@@ -5458,6 +5458,10 @@ mod tests {
                 "worktree.ram_overlay",
                 serde_json::json!({"worktree": {"ram_overlay": false}}),
             ),
+            (
+                "restrict_to_project_root",
+                serde_json::json!({"restrict_to_project_root": true}),
+            ),
         ];
         for (alias, _) in feature_config::LEGACY_TOOL_ALIASES {
             documents.push((alias, serde_json::json!({"disabled_tools": [alias]})));
@@ -5491,11 +5495,14 @@ mod tests {
                     let resolved =
                         resolve_config_for_harness(&[tier(tier_name, &text)], Some(&Harness::Pi));
                     if tier_name == "user" {
+                        let note = if name == "restrict_to_project_root" {
+                            feature_config::RETIRED_OUTSIDE_PROJECT_NOTE
+                        } else {
+                            "run npx @cortexkit/aft doctor --fix"
+                        };
                         assert_eq!(
                             resolved.errors,
-                            [format!(
-                                "removed_config_key:{prefix}{name}; run npx @cortexkit/aft doctor --fix"
-                            )],
+                            [format!("removed_config_key:{prefix}{name}; {note}")],
                             "{tier_name}: {text}"
                         );
                         assert!(

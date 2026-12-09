@@ -1,11 +1,10 @@
 //! The retired-key configuration migration behind `aft doctor --fix` and the
 //! automatic rewrite of the user config file.
 //!
-//! Ordinary loading refuses the names retired in 0.62 or earlier
-//! ([`feature_config::REFUSED_RETIRED_PATHS`] and the prefixed `aft_*` host
-//! names) with `removed_config_key`, and translates the more recently retired
-//! `bridge.hang_threshold` and `views.idle_checkout_hours` in memory. This
-//! module rewrites a config file so that it states the same intent with
+//! Ordinary loading refuses [`feature_config::REFUSED_RETIRED_PATHS`] and the
+//! prefixed `aft_*` host names with `removed_config_key`, and handles some
+//! retired names, such as `bridge.hang_threshold`, in memory. This module
+//! rewrites a config file so that it states the same intent with
 //! canonical keys, whichever of those groups its retired names belong to, and
 //! splices the changes into the original text so comments, formatting and
 //! unrelated keys survive.
@@ -31,7 +30,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::feature_config::{self, INDEX_INPUTS, RETIRED_PATHS};
+use crate::feature_config::{self, INDEX_INPUTS, RETIRED_OUTSIDE_PROJECT, RETIRED_PATHS};
 use crate::fs_lock::AdvisoryLockGuard;
 use crate::jsonc_edit;
 use crate::pinned_dir::PinnedDir;
@@ -49,8 +48,7 @@ pub enum FixTier {
 pub struct Migration {
     pub text: String,
     pub changed: bool,
-    /// Human-readable notes: conflicts resolved by precedence and ignored
-    /// protected project disables.
+    /// Human-readable notes about repairs and settings left in place.
     pub notes: Vec<String>,
 }
 
@@ -157,6 +155,58 @@ fn lookup<'a>(value: &'a Value, prefix: &[String]) -> Option<&'a Map<String, Val
 
 fn get_bool(block: &Map<String, Value>, container: &str, leaf: &str) -> Option<bool> {
     block.get(container)?.as_object()?.get(leaf)?.as_bool()
+}
+
+/// Repair the retired outside-project setting before the other repairs. False
+/// means this user block needs a manual fix and must be left alone.
+fn repair_outside_project(
+    doc: &mut Document,
+    prefix: &[String],
+    raw: &Map<String, Value>,
+    tier: FixTier,
+    notes: &mut Vec<String>,
+) -> Result<bool, String> {
+    let (old, new) = RETIRED_OUTSIDE_PROJECT;
+    let Some(legacy) = raw.get(old) else {
+        return Ok(true);
+    };
+    let old_path = path_of(prefix, &[old]);
+    let old_key = old_path.join(".");
+    if tier == FixTier::Project {
+        doc.remove(&old_path)?;
+        notes.push(format!(
+            "Removed {old_key}. This setting had no effect in a project file."
+        ));
+        return Ok(true);
+    }
+
+    let (container, leaf) = new.split_once('.').expect("outside-project leaf path");
+    let canonical = raw.get(container).and_then(|object| object.get(leaf));
+    let chosen = match (raw.get(container), canonical, legacy.as_bool()) {
+        (_, Some(Value::String(value)), _)
+            if matches!(value.as_str(), "allow" | "ask" | "refuse") =>
+        {
+            Some(value.as_str())
+        }
+        (None | Some(Value::Object(_)), None, Some(restricted)) => {
+            Some(if restricted { "refuse" } else { "ask" })
+        }
+        _ => None,
+    };
+    let new_path = path_of(prefix, &[container, leaf]);
+    let new_key = new_path.join(".");
+    let Some(value) = chosen else {
+        notes.push(format!(
+            "AFT did not change {old_key}. Set {new_key} to `allow`, `ask` or `refuse`, then remove {old_key}."
+        ));
+        return Ok(false);
+    };
+    if canonical.is_none() {
+        doc.set(&new_path, &Value::from(value))?;
+    }
+    doc.remove(&old_path)?;
+    notes.push(format!("Removed {old_key}. {new_key} is set to {value}."));
+    Ok(true)
 }
 
 /// Repair the already-retired GitHub enable aliases of one block. Precedence:
@@ -425,6 +475,7 @@ fn remove_retired_members(
     };
     for (path, _) in RETIRED_PATHS
         .into_iter()
+        .filter(|entry| *entry != RETIRED_OUTSIDE_PROJECT)
         .chain(feature_config::REMOVED_INSPECT_LSP_PATHS)
         .chain(feature_config::REMOVED_NO_EFFECT_PATHS)
         .chain(feature_config::REMOVED_OPENCODE_PATHS)
@@ -481,8 +532,8 @@ fn migrate_config_text_with(
     let mut doc = Document(text.to_string());
     let mut notes = Vec::new();
 
-    let harness_names: Vec<String> = doc
-        .value()?
+    let original = doc.value()?;
+    let harness_names: Vec<String> = original
         .get("harnesses")
         .and_then(Value::as_object)
         .map(|harnesses| {
@@ -500,8 +551,13 @@ fn migrate_config_text_with(
             .map(|name| vec!["harnesses".to_string(), name.clone()]),
     );
 
-    for prefix in &prefixes {
-        repair_github_aliases(&mut doc, prefix, &mut notes)?;
+    let mut repairable = Vec::new();
+    for prefix in prefixes {
+        let raw_block = lookup(&original, &prefix).expect("object prefix from the original config");
+        if repair_outside_project(&mut doc, &prefix, raw_block, tier, &mut notes)? {
+            repair_github_aliases(&mut doc, &prefix, &mut notes)?;
+            repairable.push(prefix);
+        }
     }
 
     let raw = doc.value()?;
@@ -512,7 +568,7 @@ fn migrate_config_text_with(
     };
     feature_config::translate_document(&mut translated, document_tier);
     let translated = Value::Object(translated);
-    for prefix in &prefixes {
+    for prefix in &repairable {
         let (Some(raw_block), Some(translated_block)) =
             (lookup(&raw, prefix), lookup(&translated, prefix))
         else {
@@ -615,8 +671,8 @@ pub enum UserConfigMigration {
         notice: String,
     },
     /// The file still uses retired keys because it could not be rewritten.
-    /// Loading translates the recently retired ones in memory and refuses the
-    /// names retired in 0.62 or earlier.
+    /// Loading translates the keys that still have an in-memory mapping and
+    /// refuses the keys that require a rewrite.
     NotMigrated {
         path: PathBuf,
         reason: String,
@@ -891,9 +947,8 @@ fn auto_migrate_user_config_with_reader(
     }
     let not_migrated =
         |reason: String, translation: Option<&feature_config::DocumentTranslation>, text: &str| {
-            // Loading refuses a file that still names a key retired in 0.62 or
-            // earlier, and that refusal names the key and `doctor --fix`. A notice
-            // saying AFT applied the current equivalents would be wrong for it.
+            // Loading names any refused key in its error. A notice saying AFT
+            // applied its current equivalent would be wrong for that file.
             let notice = translation
                 .filter(|_| !names_refused_key(text))
                 .map_or_else(String::new, |translation| {
@@ -994,8 +1049,22 @@ fn auto_migrate_user_config_with_reader(
     if !relocating && translation.is_none() {
         return None;
     }
+    let has_outside_project = translation.as_ref().is_some_and(|translation| {
+        translation
+            .retired_keys
+            .iter()
+            .any(|key| feature_config::names_path(key, RETIRED_OUTSIDE_PROJECT.0))
+    });
     let migration = match migrate_user_config_text(&text) {
         Ok(migration) if migration.changed || relocating => migration,
+        Ok(migration) if has_outside_project => {
+            let notice = migration.notes.join(" ");
+            return Some(UserConfigMigration::NotMigrated {
+                path: source.to_path_buf(),
+                reason: notice.clone(),
+                notice,
+            });
+        }
         Ok(_) => return None,
         Err(error) => return not_migrated(error, translation.as_ref(), &text),
     };
@@ -1042,7 +1111,19 @@ fn auto_migrate_user_config_with_reader(
             crate::slog_warn!("config user: could not finish removing legacy settings {} after publishing {}: {error}", source.display(), target.display());
         }
     }
-    let notice = translation
+    let mut translation = translation;
+    if has_outside_project {
+        // An unrepairable block can coexist with a repaired one. Only describe
+        // the keys actually removed as having been migrated.
+        if let (Some(before), Some(after)) =
+            (&mut translation, retired_key_translation(&migration.text))
+        {
+            before
+                .retired_keys
+                .retain(|key| !after.retired_keys.contains(key));
+        }
+    }
+    let mut notice = translation
         .as_ref()
         .map_or_else(String::new, |translation| {
             feature_config::user_config_migrated_notice(
@@ -1051,6 +1132,12 @@ fn auto_migrate_user_config_with_reader(
                 translation,
             )
         });
+    if has_outside_project && !migration.notes.is_empty() {
+        if !notice.is_empty() {
+            notice.push(' ');
+        }
+        notice.push_str(&migration.notes.join(" "));
+    }
     Some(UserConfigMigration::Migrated {
         path: destination.to_path_buf(),
         notice,
