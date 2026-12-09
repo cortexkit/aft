@@ -227,20 +227,27 @@ async fn card_check_remote_tightening_separates_groups_and_refuses_all_old_answe
                 CardCheck::Tap
             })
         });
-        let call = if worker {
-            f.worker("remote-worker", Mode::Read)
-        } else {
-            f.call("read", Mode::Read)
+        let call = |f: &Fixture| {
+            if worker {
+                f.worker("remote-worker", Mode::Read)
+            } else {
+                f.call("read", Mode::Read)
+            }
         };
-        let first = f.request(call.clone()).await;
-        let second = f.request(call.clone()).await;
+        let first = f.request(call(&f)).await;
+        let second = f.request(call(&f)).await;
         let (old_card, old_answer) = f.card().await;
         assert!(old_card.params.get("require_presence").is_none());
 
         strict.store(true, Ordering::SeqCst);
-        let third = f.request(call.clone()).await;
+        let third = f.request(call(&f)).await;
         let (new_card, new_answer) = f.card().await;
-        assert_eq!(new_card.params["require_presence"], true);
+        let wire = consent::encode(new_card.method, &new_card.params).unwrap();
+        let wire = std::str::from_utf8(&wire).unwrap();
+        assert!(
+            wire.contains("\"require_presence\":true,\"tool\":"),
+            "{wire}"
+        );
         assert_ne!(old_card.params["call_key"], new_card.params["call_key"]);
 
         allow(old_answer, true);
@@ -262,9 +269,8 @@ async fn card_check_remote_tightening_separates_groups_and_refuses_all_old_answe
 #[tokio::test]
 async fn card_check_remote_next_waiter_after_once_reads_the_new_setting() {
     let mut f = Fixture::new();
-    let call = f.call("read", Mode::Read);
-    let first = f.request(call.clone()).await;
-    let next = f.request(call).await;
+    let first = f.request(f.call("read", Mode::Read)).await;
+    let next = f.request(f.call("read", Mode::Read)).await;
     let (old_card, old_answer) = f.card().await;
     assert!(old_card.params.get("require_presence").is_none());
 

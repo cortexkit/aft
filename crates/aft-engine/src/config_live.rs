@@ -1265,6 +1265,7 @@ fn classification_is_exhaustive(config: &Config) {
         bash,
         shell,
         sandbox,
+        approvals,
         semantic,
         search: _,
         inspect,
@@ -1327,6 +1328,7 @@ fn classification_is_exhaustive(config: &Config) {
         write_allow: _,
         read_deny: _,
     } = sandbox;
+    let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {
         backend: _,
         model: _,

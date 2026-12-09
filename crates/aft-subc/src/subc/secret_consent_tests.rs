@@ -1895,7 +1895,7 @@ async fn lost_or_garbled_secret_filing_is_refiled_identically_once_then_withdraw
                 for call in &calls[..2] {
                     assert_eq!(
                         super::super::consent::encode(call.method, &call.params).unwrap(),
-                        expected
+                        expected.as_slice()
                     );
                 }
                 assert!(calls.iter().all(|call| call.scope == calls[0].scope

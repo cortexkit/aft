@@ -69,6 +69,15 @@ fn bytes(body: &Value) -> Vec<u8> {
     encode("consent.request", body).unwrap()
 }
 
+fn tighten_live(f: &Fixture) {
+    let before = f.ctx.config_unpinned();
+    let mut candidate = (*before).clone();
+    candidate.approvals.card_check = CardCheck::TapAndCheck;
+    let applied = crate::config_live::apply_live_config(&before, &candidate, &before);
+    assert!(applied.applied.contains(&"approvals.card_check"));
+    f.ctx.set_config(applied.next);
+}
+
 #[tokio::test]
 async fn card_check_file_retry_reuses_only_matching_body_and_rejects_old_scope_answer() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -84,11 +93,14 @@ async fn card_check_file_retry_reuses_only_matching_body_and_rejects_old_scope_a
     assert_eq!(bytes(&cards.request(1).await), bytes(&old_body));
     assert_eq!(cards.checks.load(Ordering::SeqCst), 0);
 
-    f.ctx
-        .update_config(|cfg| cfg.approvals.card_check = CardCheck::TapAndCheck);
+    tighten_live(&f);
     let third = f.send_read(&f.worker, &path, 3).await;
     let new_body = cards.request(2).await;
-    assert_eq!(new_body["require_presence"], true);
+    let wire = String::from_utf8(bytes(&new_body)).unwrap();
+    assert!(
+        wire.contains("\"require_presence\":true,\"tool\":\"read\""),
+        "{wire}"
+    );
     assert_eq!(old_body["args_hash"], new_body["args_hash"]);
     assert_ne!(old_body["call_key"], new_body["call_key"]);
     let fourth = f.send_read(&f.worker, &path, 4).await;
@@ -138,9 +150,7 @@ async fn card_check_shell_pending_retry_changes_card_and_old_answer_cannot_run()
     held(&mut first).await;
     let tap = cards.request(0).await;
     let legacy = format!(
-        concat!(
-            r#"{{"method":"consent.request","params":{{"args_hash":{},"call_key":{},"command":{},"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"bash command requires permission","tool":"bash"}}}}"#
-        ),
+        r#"{{"method":"consent.request","params":{{"args_hash":{},"call_key":{},"command":{},"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"bash command requires permission","tool":"bash"}}}}"#,
         tap["args_hash"],
         tap["call_key"],
         json!(command),
@@ -148,12 +158,16 @@ async fn card_check_shell_pending_retry_changes_card_and_old_answer_cannot_run()
         json!(command)
     );
     assert_eq!(bytes(&tap), legacy.as_bytes());
+    let mut matching = f
+        .send_tool(&run, "bash", arguments.clone(), 9062, dispatch)
+        .await;
+    held(&mut matching).await;
+    assert_eq!(bytes(&cards.request(1).await), legacy.as_bytes());
 
-    f.ctx
-        .update_config(|cfg| cfg.approvals.card_check = CardCheck::TapAndCheck);
+    tighten_live(&f);
     let mut next = f.send_tool(&run, "bash", arguments, 9061, dispatch).await;
     held(&mut next).await;
-    let checked = cards.request(1).await;
+    let checked = cards.request(2).await;
     assert_eq!(checked["args_hash"], tap["args_hash"]);
     assert_ne!(checked["call_key"], tap["call_key"]);
     let checked_wire = String::from_utf8(bytes(&checked)).unwrap();
@@ -171,6 +185,11 @@ async fn card_check_shell_pending_retry_changes_card_and_old_answer_cannot_run()
         "{refused}"
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "not written");
+    let retry_refused = late(&f, &run, 9062).await;
+    assert!(
+        retry_refused.to_string().contains(presence::ANSWER_REFUSAL),
+        "{retry_refused}"
+    );
 
     answer_card(&f, &checked, "allow_once", true);
     let approved = late(&f, &run, 9061).await;

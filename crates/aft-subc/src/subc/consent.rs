@@ -32,9 +32,10 @@
 //! `{"method", "params"}` and each reply `{"result"}`; refusals arrive as
 //! module error frames carrying a code and message.
 //! - `consent.request {kind, call_key, tool, operation, paths, reason,
-//!   args_hash, pattern, head_policy?}` returns `{elicitation_id}`; repeating a
+//!   args_hash, pattern, head_policy?, require_presence?}` returns `{elicitation_id}`; repeating a
 //!   call key returns the same id. `head_policy` is sent on worker-scope asks
-//!   only, and unknown fields are refused.
+//!   only. AFT sends `require_presence: true` only when the daemon's catalog
+//!   lists `card-presence/v1` for Cingulate.
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
@@ -1416,14 +1417,6 @@ impl SettlementOwner {
     }
 }
 
-impl HeldCall {
-    fn card_check(&self) -> Option<CardCheck> {
-        self.executor
-            .actor_context(&self.identity.root)
-            .map(|ctx| ctx.config_unpinned().approvals.card_check)
-    }
-}
-
 impl Drop for SettlementOwner {
     fn drop(&mut self) {
         if self.0.owns_group() && self.0.group.done.borrow().is_none() {
@@ -1873,6 +1866,15 @@ fn operation_name(operation: AccessOperation) -> &'static str {
     match operation {
         AccessOperation::Read => "read",
         AccessOperation::Write => "write",
+    }
+}
+
+impl HeldCall {
+    fn card_check(&self) -> Option<CardCheck> {
+        // A held call can outlive the configuration it was dispatched with.
+        self.executor
+            .actor_context(&self.identity.root)
+            .map(|ctx| ctx.config_unpinned().approvals.card_check)
     }
 }
 
@@ -2654,6 +2656,8 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
 }
 
 async fn discard(call: &HeldCall, prep: &Prepared) {
+    // A retry after changing approvals.card_check can replace an open card for
+    // the same arguments. Settling the old card must not delete its replacement.
     let key = prep.key.clone();
     let call_key = prep.call_key.clone();
     let _ = with_db(call, move |conn, _| {
@@ -2897,6 +2901,7 @@ async fn hold(
                                 &receipt_prep,
                                 settled,
                                 &record,
+                                check,
                                 receipt_retry,
                                 &ask_id,
                             )
@@ -2978,6 +2983,7 @@ async fn hold(
                     &prep,
                     settled,
                     &record,
+                    call.card_check().unwrap_or_default(),
                     retry_after_deadline,
                     &elicitation,
                 )
@@ -3023,10 +3029,10 @@ async fn finish(
     prep: &Prepared,
     settled: Settlement,
     record: &Value,
+    check: CardCheck,
     retry_after_deadline: Arc<AtomicBool>,
     elicitation: &str,
 ) -> Hold {
-    let check = call.card_check().unwrap_or_default();
     let unchecked_allow = matches!(settled, Settlement::Allow { .. })
         && !presence::accepts(&prep.request, record, check);
     let obsolete_decline = check == CardCheck::TapAndCheck
