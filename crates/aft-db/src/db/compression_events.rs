@@ -1319,8 +1319,7 @@ pub fn maybe_spawn_retention(
             if heavy_retention_due(&db, now_ms) {
                 match prune_retention_sweep(&db, now_ms, &guard) {
                 Ok(RetentionSweepOutcome::Completed(sweep)) => {
-                    RETENTION_CONSECUTIVE_SKIPS.store(0, Ordering::Relaxed);
-                    log_completed_retention_sweep(&sweep);
+                    note_completed_sweep(&sweep, retention_next_due());
                 }
                 Ok(RetentionSweepOutcome::Skipped(skip)) => {
                     if note_skipped_sweep() {
@@ -1489,6 +1488,13 @@ fn log_completed_retention_sweep(sweep: &RetentionSweep) {
             RETENTION_LOCK_BUDGET_MICROS
         );
     }
+}
+
+fn note_completed_sweep(sweep: &RetentionSweep, _next_due: &Mutex<Option<std::time::Instant>>) {
+    use std::sync::atomic::Ordering;
+
+    RETENTION_CONSECUTIVE_SKIPS.store(0, Ordering::Relaxed);
+    log_completed_retention_sweep(sweep);
 }
 
 /// Count a sweep skipped at its opening count and bring the next attempt
@@ -2103,6 +2109,60 @@ pub mod tests {
                 "{plan:?}"
             );
         }
+    }
+
+    #[test]
+    fn compression_retention_full_batches_retry_early_until_partial() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let now = RETENTION_AGE_MS + 100;
+        for i in 0..(2 * RETENTION_BATCH + 1) {
+            let task = format!("old-{i}");
+            let event = row("project-a", &task, 100, 40, 1);
+            insert_compression_event(&conn, &event).unwrap();
+        }
+        insert_compression_event(&conn, &row("project-a", "watermark", 100, 40, now)).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let guard = RetentionGuard {
+            hooks: crate::db::bash_tasks::RetentionHooks {
+                write_order_is_live: |_, _| false,
+                process_alive: |_, _| false,
+                layout_is_gone: |_, _| true,
+            },
+            has_active_watch: None,
+        };
+
+        for expected_removed in [RETENTION_BATCH as usize, RETENTION_BATCH as usize, 1] {
+            let normal_due = Instant::now() + Duration::from_secs(60);
+            let next_due = Mutex::new(Some(normal_due));
+            let RetentionSweepOutcome::Completed(sweep) =
+                prune_retention_sweep(&db, now, &guard).unwrap()
+            else {
+                panic!("uncontended sweep was skipped");
+            };
+            assert_eq!(sweep.passes, 1);
+            assert_eq!(sweep.bash_tasks_removed, 0);
+            assert_eq!(sweep.compression_events_removed, expected_removed);
+            note_completed_sweep(&sweep, &next_due);
+            let due = next_due.into_inner().unwrap();
+            if expected_removed == 1 {
+                assert_eq!(due, normal_due, "partial batches must use normal cadence");
+            } else {
+                assert!(
+                    due <= Instant::now() + Duration::from_secs(5),
+                    "a full compression batch must schedule an early retry even with no Bash backlog"
+                );
+            }
+        }
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            aggregate_for_project(&conn, "opencode", "project-a")
+                .unwrap()
+                .events,
+            2 * RETENTION_BATCH as u64 + 2
+        );
     }
 
     #[test]
