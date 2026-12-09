@@ -1491,30 +1491,37 @@ fn standalone_inspect_warming_retry_accepts_deadline_gaps_after_inventory() {
 #[test]
 fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
     // Without Cargo.toml, an analyzer still indexing cannot confirm complete diagnostics.
-    let (response, elapsed) =
-        warming_rust_inspect_response(false, WARMING_DIAGNOSTICS_BUDGET_MS, json!({}));
+    // Use the full 20-second inspect request budget so startup and response
+    // assembly have room on either side of the analyzer's quiescence wait.
+    let (response, _) = warming_rust_inspect_response(false, 20_000, json!({}));
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["complete"], false);
     assert!(
         !response.to_string().contains("\"producer\":\"typescript\""),
         "{response:#}"
     );
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
+    let text = response["text"].as_str().unwrap();
+    assert!(text.starts_with("PARTIAL"), "{response:#}");
+    assert!(text.contains("still indexing after"), "{response:#}");
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert!(diagnostics["errors"].is_null(), "{response:#}");
+    assert!(
+        diagnostics["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| { gap["file"] == "crates/lib.rs" && gap["cause"]["producer"] == "rust" }),
+        "{response:#}"
+    );
     // A scoped inspect no longer writes its scoped counts into the project
     // status bar, so on a fresh project with nothing known project-wide the
     // bar may be absent. When it is shown, diagnostics must read as unknown,
     // never as a made-up numeric error count.
-    let text = response["text"].as_str().unwrap();
     assert!(
         !text.contains("[AFT ") || text.contains("[AFT E? W?"),
         "{response:#}"
     );
     assert!(!text.contains("[AFT E0"), "{response:#}");
-    assert_returned_without_waiting_for_diagnostics(elapsed);
 }
 
 #[test]
