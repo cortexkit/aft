@@ -5322,14 +5322,7 @@ async fn drive_bash_worker_wait_limit_daemon(input: FakeDaemonInput) {
             "{mode}: {text:?}"
         );
         assert!(text.contains("it was not killed"), "{mode}: {text:?}");
-        assert!(
-            text.contains("AFT kills this task at "),
-            "{mode} should name its kill deadline: {text:?}"
-        );
-        assert!(
-            text.contains("(its current deadline). Keep watching to extend it"),
-            "{mode} should explain how to extend the deadline: {text:?}"
-        );
+        assert!(text.contains("AFT kills this task at "), "{mode}: {text:?}");
         // The wait cap starts at request receipt, not at shell startup. A slow
         // shell can legitimately hand back before producing its first output.
         // Check that output causally via status below, without moving the cap.
@@ -5380,6 +5373,13 @@ async fn drive_bash_worker_wait_limit_daemon(input: FakeDaemonInput) {
                 break status;
             }
         };
+        // The handoff has no structured deadline; bash_status reports its source.
+        let expected_deadline = match status["hard_kill"]["source"].as_str() {
+            Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",
+            Some("default") => "(its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command.",
+            source => panic!("{mode}: unexpected default deadline source {source:?}: {status}"),
+        };
+        assert!(text.contains(expected_deadline), "{mode}: {text:?}");
         let child = WorkerBashChild::observe(
             status["child_pid"].as_u64().expect("worker bash child pid") as u32,
         );
