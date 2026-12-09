@@ -11,6 +11,7 @@ const LINUX_WATCHER_KIND: &str =
     "Linux process-group RSS watcher; kernel memory controller unavailable";
 #[cfg(unix)]
 const LINUX_CGROUP_KIND: &str = "Linux cgroup v2 memory.max";
+pub(super) const WINDOWS_JOB_KIND: &str = "Windows job-object memory limit";
 #[cfg(unix)]
 const PID_BUDGET: usize = 4096;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -257,7 +258,7 @@ impl Monitor {
         } else if cfg!(target_os = "macos") {
             "macOS process-group physical-footprint watcher"
         } else {
-            "Windows job-object memory limit"
+            WINDOWS_JOB_KIND
         };
         let _ = task_id;
         Ok(Self {
@@ -297,7 +298,7 @@ impl Monitor {
     pub(super) fn windows_policy(mib: u64) -> MemoryPolicy {
         MemoryPolicy {
             mib,
-            kind: "Windows job-object memory limit".into(),
+            kind: WINDOWS_JOB_KIND.into(),
             cgroup: None,
         }
     }

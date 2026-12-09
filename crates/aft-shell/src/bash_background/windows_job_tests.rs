@@ -1,4 +1,4 @@
-use super::super::persistence::read_task;
+use super::super::persistence::{create_task_layout, read_task};
 use super::*;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -435,6 +435,155 @@ fn windows_job_git_bash_exit_status_survives_registry_restart() {
         .status(&task_id, SESSION, None, None, 8192)
         .unwrap();
     assert_eq!(done.exit_code, Some(42), "{done:?}");
+}
+
+enum RecoveryJob {
+    Legacy { keep_handle: bool },
+    MissingNew,
+}
+
+fn replay_capped_windows_task(
+    dir: &Path,
+    job: RecoveryJob,
+) -> (BgTaskRegistry, Arc<BgTask>, Process) {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    };
+
+    let task_id = random_slug();
+    let storage = dir.join("tasks");
+    let layout = create_task_layout(&storage, SESSION, &task_id).unwrap();
+    let mut child = std::process::Command::new("ping.exe")
+        .args(["-n", "60", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let root = Process::open(child.id());
+    let mut metadata = PersistedTask::starting(
+        task_id.clone(),
+        SESSION.into(),
+        "ping.exe -n 60 127.0.0.1".into(),
+        dir.into(),
+        None,
+        None,
+        false,
+        false,
+    );
+    metadata.status = BgTaskStatus::Running;
+    metadata.child_pid = Some(child.id());
+    metadata.record_child_identity(child.id());
+    metadata.memory_policy = Some(super::super::memory_limit::MemoryPolicy {
+        mib: 128,
+        kind: "Windows job-object memory limit".into(),
+        cgroup: None,
+    });
+    metadata.windows_job = matches!(job, RecoveryJob::MissingNew);
+    let _legacy_handle = if let RecoveryJob::Legacy { keep_handle } = job {
+        // The previous launcher named the capped job AFT-memory and did not
+        // duplicate a handle into the child.
+        let name: Vec<u16> = format!("Local\\AFT-memory-{task_id}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
+        assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = 128 * 1024 * 1024;
+        assert_ne!(
+            unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of_val(&limits) as u32,
+                )
+            },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        keep_handle.then_some(job)
+    } else {
+        None
+    };
+    assert!(child.try_wait().unwrap().is_none());
+    write_task_at(&layout, &metadata).unwrap();
+    if !metadata.windows_job {
+        let json = std::fs::read_to_string(&layout.paths.json).unwrap();
+        assert!(!json.contains("\"windows_job\""));
+    }
+    let registry = BgTaskRegistry::default();
+    // The test drives the memory check directly; the scheduler must not race
+    // it by acting on the broken-job result first.
+    registry
+        .inner
+        .watchdog_started
+        .store(true, Ordering::SeqCst);
+    registry.replay_session(&storage, SESSION).unwrap();
+    let task = registry.task(&task_id).unwrap();
+    assert!(!task.is_terminal());
+    (registry, task, root)
+}
+
+#[test]
+fn windows_memory_recovery_reopens_legacy_job_by_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task, root) =
+        replay_capped_windows_task(dir.path(), RecoveryJob::Legacy { keep_handle: true });
+    assert_eq!(registry.memory_limit_exceeded(&task), None);
+    assert_eq!(
+        task.windows_job
+            .as_ref()
+            .unwrap()
+            .active_processes()
+            .unwrap(),
+        1
+    );
+    assert!(registry
+        .inner
+        .memory_monitors
+        .lock()
+        .unwrap()
+        .contains_key(&task.task_id));
+    assert_eq!(root.wait(0), WAIT_TIMEOUT);
+}
+
+#[test]
+fn windows_memory_recovery_keeps_capped_legacy_process_without_job_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task, root) =
+        replay_capped_windows_task(dir.path(), RecoveryJob::Legacy { keep_handle: false });
+    assert_eq!(registry.memory_limit_exceeded(&task), None);
+    assert!(task.windows_job.is_none());
+    assert!(task
+        .lock_state()
+        .unwrap()
+        .pending_terminal_override
+        .is_none());
+    assert_eq!(root.wait(0), WAIT_TIMEOUT);
+}
+
+#[test]
+fn windows_memory_recovery_fails_closed_for_missing_new_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task, _root) = replay_capped_windows_task(dir.path(), RecoveryJob::MissingNew);
+    assert_eq!(
+        registry.memory_limit_exceeded(&task).as_deref(),
+        Some("Command stopped: memory monitor recovery failed.")
+    );
+    assert_eq!(
+        task.lock_state().unwrap().pending_terminal_override,
+        Some(BgTaskStatus::Failed)
+    );
 }
 
 #[test]

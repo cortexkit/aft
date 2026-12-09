@@ -12033,7 +12033,7 @@ impl BgTaskRegistry {
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
             #[cfg(windows)]
-            windows_job: scope_spawn::reopen_windows_job(&metadata).ok().flatten(),
+            windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),

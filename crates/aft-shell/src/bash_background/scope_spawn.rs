@@ -397,6 +397,43 @@ pub(super) fn reopen_windows_job(
 }
 
 #[cfg(windows)]
+pub(super) fn legacy_windows_memory_mib(metadata: &PersistedTask) -> Option<u64> {
+    if metadata.windows_job {
+        return None;
+    }
+    let policy = metadata.memory_policy.as_ref()?;
+    (policy.kind == super::super::memory_limit::WINDOWS_JOB_KIND
+        && policy.cgroup.is_none()
+        && policy.mib != 0)
+        .then_some(policy.mib)
+}
+
+#[cfg(windows)]
+pub(super) fn reopen_windows_job_on_replay(
+    metadata: &PersistedTask,
+) -> Option<Arc<super::super::memory_limit::windows::Job>> {
+    if metadata.windows_job {
+        return reopen_windows_job(metadata).ok().flatten();
+    }
+    if metadata.is_terminal() {
+        return None;
+    }
+    let mib = legacy_windows_memory_mib(metadata)?;
+    let task_id = &metadata.task_id;
+    match super::super::memory_limit::windows::Job::open_legacy_memory_job(task_id, mib) {
+        Ok(job) => Some(Arc::new(job)),
+        Err(error) => {
+            // The old launcher did not keep a handle in the child. Losing
+            // the name prevents accounting but does not remove the kernel cap.
+            crate::slog_info!(
+                "Windows task {task_id} will continue without legacy job memory accounting: {error}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn windows_memory_monitor(
     mib: Option<u64>,
     job: Option<&Arc<super::super::memory_limit::windows::Job>>,

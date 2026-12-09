@@ -551,17 +551,16 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             let recovered = super::super::memory_limit::Monitor::recover(policy, &task.task_id);
             #[cfg(windows)]
-            let recovered = task
-                .windows_job
-                .as_ref()
-                .map(|job| {
-                    super::super::memory_limit::Monitor::for_windows_job(
-                        policy.mib,
-                        Arc::clone(job),
-                    )
-                })
-                .map(Some)
-                .ok_or("cannot reopen the Windows memory job");
+            let recovered = match &task.windows_job {
+                Some(job) => Ok(Some(super::super::memory_limit::Monitor::for_windows_job(
+                    policy.mib,
+                    Arc::clone(job),
+                ))),
+                None if scope_spawn::legacy_windows_memory_mib(&state.metadata).is_some() => {
+                    Ok(None)
+                }
+                None => Err("cannot reopen the Windows memory job"),
+            };
             match recovered {
                 Ok(Some(monitor)) => {
                     #[cfg(target_os = "linux")]

@@ -120,8 +120,16 @@ impl Job {
     }
 
     pub fn open(task_id: &str, mib: Option<u64>) -> Result<Self, String> {
+        Self::open_named(Self::name(task_id), mib)
+    }
+
+    pub fn open_legacy_memory_job(task_id: &str, mib: u64) -> Result<Self, String> {
+        Self::open_named(format!("Local\\AFT-memory-{task_id}"), Some(mib))
+    }
+
+    fn open_named(name: String, mib: Option<u64>) -> Result<Self, String> {
         let limit = mib.map(memory_bytes).transpose()?;
-        let name: Vec<u16> = Self::name(task_id).encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let handle = unsafe { owned(OpenJobObjectW(JOB_QUERY | JOB_TERMINATE, 0, name.as_ptr())) }
             .map_err(|error| format!("OpenJobObjectW: {error}"))?;
         Ok(Self {
