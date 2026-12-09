@@ -1195,12 +1195,16 @@ async fn status_snapshot_does_not_panic_during_a_second_roots_first_bind() {
 
     // Hold the real RouteBind configure after it publishes the project root.
     // Background status publication may see that root while configure is held.
+    // The gate uses the canonical cache path, including the verbatim prefix on Windows.
+    let gate_root = std::fs::canonicalize(second.as_path()).expect("canonical second root");
     let (published, release) =
-        crate::tools_test_support::gate_configure_commit_for_test(second.as_path().into());
+        crate::tools_test_support::gate_configure_commit_for_test(gate_root);
     let executor = daemon.executor.clone();
     let root = second.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
-        published.recv_timeout(Duration::from_secs(20)).unwrap();
+        published
+            .recv_timeout(Duration::from_secs(20))
+            .expect("second-root configure must publish");
         let binding = executor.actor_context(&root).expect("binding root actor");
         assert!(
             binding.db().is_some(),
