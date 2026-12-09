@@ -624,12 +624,26 @@ pub struct AccessPolicy {
     linked_worktrees: Option<linked_worktree::Project>,
 }
 
-fn worker_checkout_identity(path: &Path) -> Option<PathBuf> {
-    crate::bounded_io::run(path, None, |path| {
-        // Resolve aliases above missing components, but do not treat a dangling
-        // symlink as a missing checkout folder.
-        Ok(aft_base::policy_path::canonicalize_lenient(&path)
-            .map(|path| crate::path_identity::normalize_path(&path)))
+fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let bases = bases.to_vec();
+    crate::bounded_io::run(path, None, move |path| {
+        // Find the checkouts base before resolving anything below it. A checkout
+        // entry can be a symlink whose target is at a different depth.
+        let ancestors: Vec<_> = path.ancestors().collect();
+        Ok(ancestors.into_iter().rev().find_map(|ancestor| {
+            let base = bases
+                .iter()
+                .find(|base| base.as_path() == ancestor)
+                .or_else(|| {
+                    let resolved = aft_base::policy_path::canonicalize_lenient(ancestor)?;
+                    let resolved = crate::path_identity::normalize_path(&resolved);
+                    bases
+                        .iter()
+                        .find(|base| base.as_path() == resolved.as_path())
+                })?;
+            let relative = path.strip_prefix(ancestor).ok()?;
+            Some((base.clone(), relative.to_path_buf()))
+        }))
     })
     .ok()
     .flatten()
@@ -851,8 +865,9 @@ impl AccessPolicy {
         self.grants = stored;
     }
 
-    /// Return the worker's configured checkout and the resolved checkout folder
-    /// named by an outside path. The path must be absolute and normalized.
+    /// Return the worker's configured checkout and the checkout entry named by
+    /// an outside path, without following links below the checkouts base.
+    /// The path must be absolute and normalized.
     pub fn outside_worker_checkout(&self, path: &Path) -> Option<(&Path, PathBuf)> {
         if !self.worker || !path.is_absolute() {
             return None;
@@ -861,30 +876,23 @@ impl AccessPolicy {
         if !checkout.is_absolute() {
             return None;
         }
-        let own_identity = worker_checkout_identity(checkout)?;
+        let (own_base, own_relative) =
+            worker_checkout_location(checkout, &self.private_store_carveouts)?;
         // Use the worker's checkout depth instead of assuming a folder name
         // or a fixed number of grouping directories under worktrees.
-        let depth = self
-            .private_store_carveouts
-            .iter()
-            .find_map(|base| own_identity.strip_prefix(base).ok())?
-            .components()
-            .count();
+        let depth = own_relative.components().count();
         if depth == 0 {
             return None;
         }
-        let path = worker_checkout_identity(path)?;
-        if path.starts_with(&own_identity) {
+        let (base, relative) = worker_checkout_location(path, &self.private_store_carveouts)?;
+        if base == own_base && relative.starts_with(&own_relative) {
             return None;
         }
-        let requested_depth = self
-            .private_store_carveouts
-            .iter()
-            .find_map(|base| path.strip_prefix(base).ok())?
-            .components()
-            .count();
-        let requested_checkout = path.ancestors().nth(requested_depth.checked_sub(depth)?)?;
-        Some((checkout, requested_checkout.to_path_buf()))
+        let requested_depth = relative.components().count();
+        let requested_checkout = relative
+            .ancestors()
+            .nth(requested_depth.checked_sub(depth)?)?;
+        Some((checkout, base.join(requested_checkout)))
     }
 
     pub fn decide(
