@@ -72,11 +72,21 @@ fn render_profile(profile: &SandboxProfile) -> Result<String, String> {
             escape_path(file)?
         ));
     }
-    for path in profile.write_deny.iter().chain(&profile.write_deny_nested) {
+    for path in &profile.write_deny {
         source.push_str(&format!(
             "(deny file-write* (subpath \"{}\"))\n",
             escape_path(path)?
         ));
+    }
+    for path in &profile.write_deny_nested {
+        // Worker checkout controls must also catch a case alias of a name
+        // that is still absent when the launcher resolves the path.
+        let filter = if profile.worker_jail {
+            relaxed_filter(path, false)?
+        } else {
+            format!("(subpath \"{}\")", escape_path(path)?)
+        };
+        source.push_str(&format!("(deny file-write* {filter})\n"));
     }
     render_data_denies(
         &mut source,
@@ -1315,6 +1325,64 @@ mod macos_native_tests {
 
 #[cfg(test)]
 mod tests {
+    // Seatbelt profiles only run on macOS, and the rendered path patterns use `/`
+    // separators; Windows paths can't be checked against them.
+    #[cfg(unix)]
+    #[test]
+    fn project_controls_render_case_insensitive_write_denies() {
+        use aft::config::SandboxMode;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let project = base.join("checkout");
+        let temp = base.join("temp");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&temp).unwrap();
+        for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+            let controls = [project.join(".mcp.json"), project.join(".vscode")];
+            let mut profile = SandboxProfile::build(
+                vec![project.clone()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                temp.clone(),
+            )
+            .unwrap();
+            profile.mode = mode;
+            profile.worker_jail = true;
+            if mode == SandboxMode::Standard {
+                profile.write_deny.extend(controls);
+            } else {
+                profile.write_deny_nested.extend(controls);
+            }
+            let source = super::render_profile(&profile).unwrap();
+            let denies: Vec<_> = source
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("(deny file-write* (regex #\"")?
+                        .strip_suffix("\"))")
+                })
+                .map(|pattern| regex::Regex::new(pattern).unwrap())
+                .collect();
+            for path in [".Mcp.JSON", ".VSCode", ".VSCode/tasks.json"] {
+                let path = project.join(path);
+                assert!(
+                    denies
+                        .iter()
+                        .any(|deny| deny.is_match(path.to_str().unwrap())),
+                    "{mode} did not deny writes to {path:?}: {source}"
+                );
+            }
+            let unrelated = project.join(".vscode-backup/tasks.json");
+            assert!(!denies
+                .iter()
+                .any(|deny| deny.is_match(unrelated.to_str().unwrap())));
+        }
+    }
+
     // Seatbelt rendering is macOS-only in production, and this fixture builds
     // the /var -> /private/var alias with a Unix symlink.
     #[cfg(unix)]

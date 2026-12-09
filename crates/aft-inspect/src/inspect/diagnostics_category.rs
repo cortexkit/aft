@@ -95,7 +95,7 @@ pub fn start_inspect_rust_checks(
                         None => (Err(EXPLICIT_CHECK_RUNNING_REASON.to_string()), Vec::new()),
                         Some(mut check) => {
                             let result = check.run_for_inspect(deadline, || {
-                                worker_policy.load(std::sync::atomic::Ordering::Acquire)
+                                worker_policy.is_worker()
                                     || crate::executor::current_job_cancellation()
                                         .is_some_and(|token| token.cancel_requested_before_commit())
                             });

@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::manager::RustAnalyzerSession;
 use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle};
 
 impl App {
@@ -141,22 +142,46 @@ impl AppContext {
         lsp
     }
 
-    /// Keep Cargo-driven rust-analyzer checks off for this root from the first
-    /// worker call on (see [`LspManager::disable_rust_cargo_for_worker`]).
-    ///
-    /// Every worker tool call asks for this, so the flag is read without the
-    /// manager lock first: once it is set the call returns at once instead of
-    /// waiting behind a language-server start or a diagnostics request that
-    /// holds the lock. After one call sets the flag, later calls never take
-    /// the lock; only calls racing that first one may still contend for it.
+    /// Use worker rust-analyzer policy unless a head has claimed the root.
     pub fn disable_rust_cargo_for_worker(&self) {
-        if self
-            .lsp_rust_worker_policy
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
+        self.note_rust_analyzer_session(RustAnalyzerSession::Worker);
+    }
+
+    pub fn note_rust_analyzer_session(&self, session: RustAnalyzerSession) {
+        let policy = &self.lsp_rust_worker_policy;
+        if session == RustAnalyzerSession::Head {
+            policy.claim_head();
         }
-        self.lsp_manager.lock().disable_rust_cargo_for_worker();
+        // Inspect must not reuse worker diagnostics after a head claim, even
+        // if the background job has not acquired the manager yet.
+        if !policy.is_claimed() || policy.head_promotion_pending() {
+            let mut manager = self.lsp_manager.lock();
+            if session == RustAnalyzerSession::Worker {
+                manager.note_rust_analyzer_session(session);
+            }
+            manager.finish_rust_analyzer_promotion();
+        }
+    }
+
+    /// Record the caller's policy at admission without waiting for a worker
+    /// analyzer to be replaced.
+    pub fn note_rust_analyzer_session_on_request_loop(&self, session: RustAnalyzerSession) {
+        let policy = &self.lsp_rust_worker_policy;
+        match session {
+            RustAnalyzerSession::Head if policy.claim_head() => {
+                let manager = Arc::clone(&self.lsp_manager);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("aft-lsp-head-policy".into())
+                    .spawn(move || manager.lock().finish_rust_analyzer_promotion())
+                {
+                    crate::slog_error!("could not queue rust-analyzer head promotion: {error}");
+                }
+            }
+            RustAnalyzerSession::Worker if !policy.is_claimed() => {
+                self.lsp_manager.lock().note_rust_analyzer_session(session);
+            }
+            _ => {}
+        }
     }
 
     /// The LSP manager if no other thread holds it right now. For callers on

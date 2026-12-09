@@ -288,7 +288,10 @@ fn allocate_past_cap(
 fn windows_memory_job_diagnostic(id: &str) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::*;
-    let name: Vec<u16> = format!("Local\\AFT-memory-{id}\0").encode_utf16().collect();
+    let name: Vec<u16> = super::super::memory_limit::windows::Job::name(&id)
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let job = unsafe { OpenJobObjectW(0x0004, 0, name.as_ptr()) };
     if job.is_null() {
         return format!("job_query_error={}", std::io::Error::last_os_error());
@@ -364,6 +367,44 @@ fn memory_limit_stops_pty_command() {
 #[cfg(windows)]
 #[test]
 fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
+    assert_memory_waiter_contains_and_kills_tree(super::super::BashShell::Powershell);
+}
+
+#[cfg(windows)]
+#[test]
+fn memory_limit_job_contains_and_kills_git_bash_tree() {
+    const CHILD: &str = "AFT_TEST_GIT_BASH_MEMORY_WAITER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert_memory_waiter_contains_and_kills_tree(super::super::BashShell::Bash);
+        return;
+    }
+    use crate::windows_shell::{shell_candidates_with, WindowsShell};
+    let candidates = shell_candidates_with(|name| which::which(name).ok(), || None);
+    let Some(WindowsShell::Posix(git_bash)) = candidates.first() else {
+        panic!("the Windows memory cap test requires Git Bash: {candidates:?}");
+    };
+    // Shell discovery is cached per process. Isolate the override so the test
+    // exercises the bundled redirector regardless of the host's $SHELL.
+    let (_, test_name) = concat!(
+        module_path!(),
+        "::memory_limit_job_contains_and_kills_git_bash_tree"
+    )
+    .split_once("::")
+    .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "1")
+        .env("SHELL", git_bash)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "native Git Bash memory job test failed: {status}"
+    );
+}
+
+#[cfg(windows)]
+fn assert_memory_waiter_contains_and_kills_tree(shell: super::super::BashShell) {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
     use windows_sys::Win32::System::Threading::{
@@ -409,17 +450,38 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
             ));
         };
         let registry = BgTaskRegistry::default();
-        let shell_ready = temp.path().join("powershell-pid");
+        let shell_ready = temp.path().join("shell-pid");
         let child_ready = temp.path().join("allocator-pid");
         let release = temp.path().join("allocate");
         let quote = |path: &Path| path.display().to_string().replace('\'', "''");
-        // The allocator uses the PowerShell identity to query every process's job membership.
-        let command = format!(
-            "[IO.File]::WriteAllText('{}', ([string]$PID + ' at_ms=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); [IO.File]::WriteAllText('{}', [string]$PID); & '{}' --exact {ALLOCATOR} --nocapture",
-            quote(&trace_path.with_extension("pwsh")),
-            quote(&shell_ready),
-            quote(&std::env::current_exe().unwrap())
-        );
+        let test_exe = std::env::current_exe().unwrap();
+        let (command, shell_path) = if shell.is_powershell() {
+            (
+                format!(
+                    "[IO.File]::WriteAllText('{}', ([string]$PID + ' at_ms=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); [IO.File]::WriteAllText('{}', [string]$PID); & '{}' --exact {ALLOCATOR} --nocapture",
+                    quote(&trace_path.with_extension("pwsh")), quote(&shell_ready), quote(&test_exe),
+                ),
+                PathBuf::from("pwsh.exe"),
+            )
+        } else {
+            let quote = |path: &Path| {
+                format!(
+                    "'{}'",
+                    path.to_string_lossy()
+                        .replace('\\', "/")
+                        .replace('\'', "'\\''")
+                )
+            };
+            // MSYS PIDs differ from Win32 PIDs. Keep Bash alive while the
+            // allocator blocks so both can be queried by Win32 before release.
+            (
+                format!(
+                    "cat \"/proc/$BASHPID/winpid\" > {}; {} --exact {ALLOCATOR} --nocapture; exit $?",
+                    quote(&shell_ready), quote(&test_exe),
+                ),
+                PathBuf::from(std::env::var_os("SHELL").unwrap()),
+            )
+        };
         let mut env = HashMap::from([
             ("AFT_TEST_ALLOCATE_MIB".into(), "512".into()),
             (
@@ -440,7 +502,6 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
                 env.insert(key.into(), value);
             }
         }
-        let shell = super::super::BashShell::Powershell;
         let timeout = super::super::HardKill::After(Duration::from_secs(45));
         trace_step("prepare", "");
         let id = if form == "pty" {
@@ -449,7 +510,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
                     SpawnPlan::Unsandboxed,
                     &command,
                     shell,
-                    "pwsh.exe".into(),
+                    shell_path,
                     "memory-waiter".into(),
                     temp.path().into(),
                     env,
@@ -470,7 +531,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
                     SpawnPlan::Unsandboxed,
                     &command,
                     shell,
-                    "pwsh.exe".into(),
+                    shell_path,
                     "memory-waiter".into(),
                     temp.path().into(),
                     env,
@@ -497,7 +558,7 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
         let read_pid = |path: &Path| -> u32 {
             loop {
                 if let Ok(text) = std::fs::read_to_string(path) {
-                    if let Ok(pid) = text.parse() {
+                    if let Ok(pid) = text.trim().parse() {
                         return pid;
                     }
                 }
@@ -511,12 +572,15 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        let powershell = read_pid(&shell_ready);
-        trace_step("powershell_ready", "");
+        let shell_pid = read_pid(&shell_ready);
+        trace_step("shell_ready", "");
         let allocator = read_pid(&child_ready);
         trace_step("allocator_ready", "");
-        let pids = [root, powershell, allocator];
-        let name: Vec<u16> = format!("Local\\AFT-memory-{id}\0").encode_utf16().collect();
+        let pids = [root, shell_pid, allocator];
+        let name: Vec<u16> = super::super::memory_limit::windows::Job::name(&id)
+            .encode_utf16()
+            .chain([0])
+            .collect();
         const JOB_OBJECT_QUERY_RIGHT: u32 = 0x0004;
         let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY_RIGHT, 0, name.as_ptr()) };
         assert!(
@@ -553,9 +617,18 @@ fn memory_limit_cmd_waiter_contains_and_kills_powershell_tree() {
             unsafe { QueryFullProcessImageNameW(handles.0[1], 0, image.as_mut_ptr(), &mut length) },
             0
         );
-        assert!(String::from_utf16_lossy(&image[..length as usize])
-            .to_ascii_lowercase()
-            .ends_with("\\cmd.exe"));
+        // Piped Git Bash starts suspended and directly joins the job. The
+        // other forms still use a cmd.exe waiter for gating or exit recording.
+        let expected = if form != "pty" && !shell.is_powershell() {
+            "\\bash.exe"
+        } else {
+            "\\cmd.exe"
+        };
+        let image = String::from_utf16_lossy(&image[..length as usize]);
+        assert!(
+            image.to_ascii_lowercase().ends_with(expected),
+            "{form}: expected {expected} as memory job root, got {image}"
+        );
         trace_step("membership_verified", "");
         std::fs::write(&release, b"allocate").unwrap();
         trace_step("release", "");
@@ -747,7 +820,7 @@ fn memory_limit_pty_job_kill_finishes_before_conpty_eof() {
         assert!(
             std::fs::read_to_string(trace_path.with_extension("kill"))
                 .unwrap()
-                .contains("ok=true"),
+                .contains("job_kill_result Ok(())"),
             "Job Object termination was not successful"
         );
         if !keep_marker {

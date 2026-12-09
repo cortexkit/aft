@@ -47,26 +47,18 @@ async fn exec_remote_v1_bash_runs_through_real_route_without_invalid_selector() 
         made_tool_call: AtomicBool::new(false),
         run_owner: None,
     }));
-    // The bash tool runs PowerShell on Windows, where `printf` does not exist.
-    // Each command writes the proof text with no trailing newline, so the
-    // exact output comparison below holds on every platform.
-    let command = if cfg!(windows) {
-        "[Console]::Out.Write('v1-bash-proof')"
-    } else {
-        "printf v1-bash-proof"
-    };
-    let done = call_v1_bash(&executor, identity, command, None).await;
+    // Echo works across the default shell and the Windows discovery fallbacks.
+    let done = call_v1_bash(&executor, identity, "echo v1-bash-proof", None).await;
     let response = done.response_for_test();
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["exit_code"], 0, "{response:?}");
     // A command that finishes within the call still names its task, so the
     // caller can find it again with bash_status.
     let task_id = response.data["task_id"].as_str().unwrap();
-    assert_eq!(
-        response.data["output"],
-        format!("v1-bash-proof\n[task {task_id}]"),
-        "{response:?}"
-    );
+    let output = response.data["output"].as_str().unwrap();
+    let (proof, footer) = output.rsplit_once('\n').unwrap();
+    assert_eq!(proof.trim_end_matches(['\r', '\n']), "v1-bash-proof");
+    assert_eq!(footer, format!("[task {task_id}]"));
 }
 
 pub(super) async fn call_v1_bash(

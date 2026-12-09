@@ -77,42 +77,22 @@ fn spawn(aft: &mut AftProcess, command: &str) -> String {
     spawn["task_id"].as_str().unwrap().to_string()
 }
 
-#[cfg(windows)]
-fn print_ready_after_complete_command() -> &'static str {
-    "Write-Host -NoNewline READY-AFTER-COMPLETE"
-}
-
-#[cfg(not(windows))]
 fn print_ready_after_complete_command() -> &'static str {
     "printf READY-AFTER-COMPLETE"
 }
 
-#[cfg(not(windows))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[cfg(windows)]
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-#[cfg(not(windows))]
 fn release_gate_command(release: &Path, text: &str) -> String {
     const MAX_POLLS: usize = 6_000;
-    let release = shell_quote(&release.display().to_string());
+    let path = release.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    let release = shell_quote(&path);
     format!(
         "polls=0; while [ ! -f {release} ] && [ \"$polls\" -lt {MAX_POLLS} ]; do sleep 0.05; polls=$((polls + 1)); done; if [ -f {release} ]; then printf '%s\\n' {}; else printf '%s\\n' 'gate-timeout'; fi",
-        shell_quote(text)
-    )
-}
-
-#[cfg(windows)]
-fn release_gate_command(release: &Path, text: &str) -> String {
-    const MAX_POLLS: usize = 6_000;
-    let release = shell_quote(&release.display().to_string());
-    format!(
-        "$polls = 0; while ((-not (Test-Path -LiteralPath {release})) -and ($polls -lt {MAX_POLLS})) {{ Start-Sleep -Milliseconds 50; $polls++ }}; if (Test-Path -LiteralPath {release}) {{ Write-Output {} }} else {{ Write-Output 'gate-timeout' }}",
         shell_quote(text)
     )
 }

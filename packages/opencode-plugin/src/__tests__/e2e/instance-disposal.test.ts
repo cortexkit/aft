@@ -41,16 +41,13 @@ function onlyNewCleanup(before: ReadonlySet<RegisteredCleanup>): RegisteredClean
 }
 
 function shellCommand(marker: string, seconds: number, output: string): string {
-  if (process.platform === "win32") {
-    const path = marker.replaceAll("'", "''");
-    return `Set-Content -Path '${path}' -Value started; Start-Sleep -Seconds ${seconds}; Write-Output ${output}`;
-  }
-  const path = marker.replaceAll("'", "'\\''");
+  const shellPath = process.platform === "win32" ? marker.replaceAll("\\", "/") : marker;
+  const path = shellPath.replaceAll("'", "'\\''");
   return `printf started > '${path}'; sleep ${seconds}; printf ${output}`;
 }
 
 function warmCommand(output: string): string {
-  return process.platform === "win32" ? `Write-Output ${output}` : `printf ${output}`;
+  return `printf ${output}`;
 }
 
 async function waitForFile(path: string): Promise<void> {

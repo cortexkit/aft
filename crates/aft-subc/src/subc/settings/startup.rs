@@ -15,16 +15,23 @@ pub(in crate::subc) struct LegacySettings {
 impl LegacySettings {
     pub(in crate::subc) fn watch(
         path: Option<&Path>,
+        ctx: &Arc<AppContext>,
         executor: &Arc<Executor>,
         control: &readiness::DaemonControl,
     ) -> Self {
         let _watch = path.map(|path| {
+            let ctx = ctx.clone();
             let executor = Arc::downgrade(executor);
             let registry = control.metrics.text_overrides.clone();
             let watched = path.to_path_buf();
             let reload = move || {
                 match crate::subc_config::catalog_user_config(Some(&watched)) {
-                    Ok(config) => registry.configure(&config),
+                    Ok(config) => {
+                        registry.configure(&config);
+                        if ctx.config_unpinned().index.roots != config.index.roots {
+                            publish_process_roots(&ctx, &config);
+                        }
+                    }
                     Err(reason) => {
                         log::warn!("subc catalog: user config reload rejected ({reason})")
                     }
@@ -256,6 +263,7 @@ pub(super) async fn drive_first_view(
             report(control, &view, Ok(())).await?;
             Ok::<_, &'static str>(Arc::new(Session::new(
                 schema.clone(),
+                ctx.clone(),
                 tier,
                 view,
                 project_views,

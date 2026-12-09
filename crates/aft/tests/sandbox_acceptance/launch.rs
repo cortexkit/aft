@@ -55,7 +55,7 @@ impl Shell {
     }
 
     pub(super) fn run(&self, mode: SandboxMode, script: &str, check_call_socket: bool) -> String {
-        let transcript = self.run_task(mode, script, check_call_socket);
+        let transcript = self.run_task(mode, script, check_call_socket, None);
         #[cfg(target_os = "linux")]
         if mode != SandboxMode::Off {
             let backend = if mode == SandboxMode::Strict {
@@ -78,7 +78,7 @@ impl Shell {
 
     #[cfg(target_os = "linux")]
     pub(super) fn run_stock_landlock(&self, mode: SandboxMode, script: &str) -> String {
-        let transcript = self.run_task(mode, script, false);
+        let transcript = self.run_task(mode, script, false, None);
         let prefix = format!("sandbox-launch: profile={mode} unenforced=[");
         let report = transcript.lines().find(|line| {
             line.starts_with(&prefix)
@@ -93,6 +93,11 @@ impl Shell {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn check_refusal(&self, mode: SandboxMode, script: &str, reason: &str) {
+        self.run_task(mode, script, false, Some(reason));
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn deny_read(&self, path: PathBuf) {
         self.ctx
             .update_config(|config| config.sandbox.read_deny.push(path));
@@ -103,6 +108,7 @@ impl Shell {
         mode: SandboxMode,
         script: &str,
         check_call_socket: bool,
+        expected_refusal: Option<&str>,
     ) -> String {
         // A distinct level on the other role makes a wrong selection observable.
         let other = if mode == SandboxMode::Off {
@@ -218,6 +224,14 @@ impl Shell {
                 if line.starts_with("PROBE ") || line.starts_with("sandbox-launch:") {
                     eprintln!("{role} {mode}: {line}");
                 }
+            }
+            if let Some(reason) = expected_refusal {
+                assert!(
+                    snapshot.sandbox_unavailable && transcript.contains(reason),
+                    "worker={} {mode}: expected {reason}: {snapshot:?}\n{transcript}",
+                    self.worker
+                );
+                return transcript;
             }
             assert!(
                 snapshot.exit_code == Some(0)

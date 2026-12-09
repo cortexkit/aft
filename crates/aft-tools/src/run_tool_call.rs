@@ -1060,8 +1060,16 @@ fn run_tool_call_with_origin(
                 && fetches_urls(&prepared.request.command))
             .then(crate::url_fetch::timing::begin);
             let outline_handler_started = outline_started.map(|_| Instant::now());
-            let mut response = if prepared.request.command == "inspect" {
-                crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx)
+            let is_inspect = prepared.request.command == "inspect";
+            let mut response = if is_inspect {
+                let mut response =
+                    crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx);
+                crate::commands::inspect::attach_tool_call_watcher_gap(
+                    &prepared.request,
+                    &mut response,
+                    watcher_pending,
+                );
+                response
             } else {
                 dispatch(prepared.request, app_ctx)
             };
@@ -1075,7 +1083,9 @@ fn run_tool_call_with_origin(
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            if !is_inspect {
+                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
                     &mut response,
@@ -1375,6 +1385,65 @@ fn refusal_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_inspect_updates_status_for_pending_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("note.rs");
+        std::fs::write(&file, "// TODO: edit the note\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(root.join("storage")),
+            ..Default::default()
+        };
+        // Isolate watcher freshness from whether the TODO scanner has warmed up.
+        config.inspect.categories.todos = false;
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_harness(crate::harness::Harness::Opencode);
+        let inspect = |request_id: &str| {
+            let args = json!({"scope":"note.rs", "sections":["todos"]});
+            let tool_ctx = ToolCallContext {
+                project_root: root.clone(),
+                request_id: request_id.into(),
+                ..Default::default()
+            };
+            let ToolCallOutcome::Unary(result) = run_tool_call(
+                "inspect",
+                args.clone(),
+                &crate::subc_format::FormatContext::from_tool_call("inspect", &args, &root),
+                &tool_ctx,
+                &ctx,
+                &|_, _| panic!("expected the synchronous inspect handler"),
+                None,
+                None,
+            );
+            assert!(result.response.success, "{:?}", result.response);
+            result
+        };
+        let fresh = inspect("watcher-current");
+        assert_eq!(fresh.text.lines().next(), Some("FRESH"), "{}", fresh.text);
+
+        let counters = ctx.watcher_counters();
+        let _arrival = counters.directory_arrival_guard();
+        assert!(ctx.watcher_query_has_pending_changes());
+        let pending = inspect("watcher-pending");
+        let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
+        assert_eq!(pending.response.data["complete"], false);
+        assert_eq!(pending.response.data["inspect_terminal"], "partial");
+        assert_eq!(
+            pending.text.lines().next(),
+            Some(format!("PARTIAL: {gap}").as_str()),
+            "{}",
+            pending.text
+        );
+        let (_, gaps) = pending.text.split_once("\nNot checked:\n").unwrap();
+        assert!(
+            gaps.lines().any(|line| line == format!("- {gap}")),
+            "{}",
+            pending.text
+        );
+    }
 
     #[test]
     fn refusal_delivers_pending_notice_without_rewording() {
