@@ -1,7 +1,7 @@
 : all
 /$schema: all
 /approvals: user
-/approvals/card_check: user
+/approvals/card_check: user raise_only ["tap","tap_and_check"]
 /auto_update: user
 /backup: all
 /backup/enabled: user
@@ -25,7 +25,7 @@
 /bash/long_running_reminder_interval_ms: all
 /bash/memory_limit_mib: lower_only null
 /bash/powershell_tool: all
-/bash/project_filters: user
+/bash/project_filters: user raise_only ["always","trusted_only"]
 /bash/rewrite: all
 /bash/runon_env: user
 /bash/runon_env/*: user
@@ -47,7 +47,7 @@
 /experimental: all
 /experimental/lsp_ty: all
 /file_access: all
-/file_access/outside_project: user
+/file_access/outside_project: user raise_only ["allow","ask","refuse"]
 /format_on_edit: all
 /formatter: all
 /formatter/*: all
@@ -58,7 +58,7 @@
 /git/co_author: all
 /github: user
 /github/read: user
-/github/shim: user
+/github/shim: user raise_only [false,true]
 /github/write: user
 /harnesses: all
 /harnesses/*: all
@@ -127,7 +127,7 @@
 /remote_exec/enabled: lower_only [false,true]
 /revision_reads: all
 /sandbox: all
-/sandbox/escape: user
+/sandbox/escape: user raise_only ["allow","ask"]
 /sandbox/profile: all
 /sandbox/profile/head: raise_only ["off","credentials","standard","strict"]
 /sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]

@@ -73,6 +73,55 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn config_settings_safety_marks_match_intent_and_survive_validation() {
+    fn collect(node: &Value, pointer: &str, marks: &mut serde_json::Map<String, Value>) {
+        if let Some(safety) = node.get("x-ck-safety") {
+            marks.insert(
+                pointer.into(),
+                json!({
+                    "x-ck-bound": node["x-ck-bound"],
+                    "x-ck-ordering": node["x-ck-ordering"],
+                    "x-ck-safety": safety,
+                }),
+            );
+        }
+        match node {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    let segment = key.replace('~', "~0").replace('/', "~1");
+                    collect(child, &format!("{pointer}/{segment}"), marks);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    collect(child, &format!("{pointer}/{i}"), marks);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/settings_wire/safety_marks.json"
+    ))
+    .expect("valid safety marks fixture");
+    let declaration = settings_declaration();
+    let validated = Schema::new(declaration.clone()).expect("Subconscious accepts safety marks");
+    for (name, schema) in [
+        ("declaration", &declaration),
+        ("normalized declaration", validated.normalized()),
+    ] {
+        let mut marks = serde_json::Map::new();
+        collect(schema, "", &mut marks);
+        assert_eq!(Value::Object(marks), expected, "{name}");
+    }
+    let harness_outside = &declaration["properties"]["harnesses"]["patternProperties"][MAP_KEY]
+        ["properties"]["file_access"]["properties"]["outside_project"];
+    assert_eq!(harness_outside["x-ck-layers"], json!(["user"]));
+    assert!(harness_outside.get("x-ck-ordering").is_none());
+}
+
+#[test]
 fn config_settings_dependencies_validate_and_survive_normalization() {
     let declaration = settings_declaration();
     let schema = Schema::new(declaration.clone()).expect("Subconscious accepts dependency marks");
@@ -542,12 +591,17 @@ fn config_settings_optional_fields_remain_absent_and_maps_are_typed() {
 fn config_settings_layer_policy_golden() {
     fn walk(node: &Value, path: &str, output: &mut std::collections::BTreeMap<String, String>) {
         let layers = &node["x-ck-layers"];
+        let user_only = layers == &json!(["user"]);
         let rule = match node["x-ck-bound"].as_str() {
+            Some(kind) if user_only => {
+                assert!(node.get("x-ck-safety").is_some(), "{path}");
+                format!("user {kind} {}", node["x-ck-ordering"])
+            }
             Some(kind) => format!("{kind} {}", node["x-ck-ordering"]),
-            None if layers == &json!(["user"]) => "user".into(),
+            None if user_only => "user".into(),
             None => "all".into(),
         };
-        if rule != "user" {
+        if !user_only {
             assert_eq!(layers, &json!(["user", "workspace", "project"]), "{path}");
         }
         output.insert(path.to_owned(), rule);
@@ -568,7 +622,14 @@ fn config_settings_layer_policy_golden() {
     walk(&declaration, "", &mut policy);
     for (path, rule) in &policy {
         if let Some(path) = path.strip_prefix("/harnesses/*/") {
-            assert_eq!(policy.get(&format!("/{path}")), Some(rule), "{path}");
+            let top = &policy[&format!("/{path}")];
+            // User-only bounds compare safety levels at the top level, not harness overrides.
+            let expected = if top.starts_with("user raise_only ") {
+                "user"
+            } else {
+                top.as_str()
+            };
+            assert_eq!(rule, expected, "{path}");
         }
     }
     let actual: String = policy
