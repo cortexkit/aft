@@ -135,10 +135,22 @@ mod program_approvals {
             controlled.answer(&card, "deny");
             assert_eq!(late(&f, &run, 9053).await["isError"], true);
 
-            let bad_env = json!({"command":"printf should-not-run", "env":{"BASH_ENV":"blocked"}});
-            let mut replies = f.send_tool(&run, "bash", bad_env, 9054, dispatch).await;
-            let refused = receive(&mut replies).await;
-            assert!(refused.to_string().contains("blocked_env_var"), "{refused}");
+            let invalid =
+                json!({"command":"printf should-not-run", "wait":true, "background":true});
+            for (setting, corr) in [(OutsideProject::Allow, 9054), (OutsideProject::Ask, 9057)] {
+                f.ctx
+                    .update_config(|config| config.file_access.outside_project = setting);
+                let mut replies = f
+                    .send_tool(&run, "bash", invalid.clone(), corr, dispatch)
+                    .await;
+                let refused = receive(&mut replies).await;
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("wait:true cannot be used with background:true"),
+                    "{refused}"
+                );
+            }
             assert_eq!(f.fake.calls("consent.request").len(), 2);
         }
     }
