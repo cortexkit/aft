@@ -124,12 +124,12 @@ pub(in crate::subc) fn submit_deferred_bash(
         }
         (claim, spawn_cancel)
     });
-    let submit = |state: Option<Option<Arc<AppContext>>>,
-                  retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
-                  executor: &Arc<Executor>,
-                  completion_tx: &mpsc::Sender<BashDeferredCompletion>,
-                  poll_touch_tx: &mpsc::Sender<ProjectRootId>,
-                  metrics: &Arc<DispatchPathMetrics>| {
+    let submit = move |state: Option<Option<Arc<AppContext>>>,
+                       retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
+                       executor: &Arc<Executor>,
+                       completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+                       poll_touch_tx: &mpsc::Sender<ProjectRootId>,
+                       metrics: &Arc<DispatchPathMetrics>| {
         let cancelled = retry.as_ref().is_some_and(|(claim, token)| {
             claim.cancel_requested()
                 || token.cancel_requested_before_commit()
