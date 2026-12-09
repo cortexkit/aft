@@ -238,6 +238,11 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
         killed.info.status_reason
     );
     assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0);
+    assert_eq!(
+        sleep.wait(PROCESS_EXIT_WAIT_MS),
+        WAIT_OBJECT_0,
+        "taskkill fallback left the Git Bash child alive"
+    );
 }
 
 #[test]
