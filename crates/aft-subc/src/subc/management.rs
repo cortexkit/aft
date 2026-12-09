@@ -10,6 +10,13 @@ const OPERATOR_CARRIER_MESSAGE: &str =
 
 pub(super) mod copy_session;
 
+pub(super) fn desktop_operator_required(method: &str) -> ErrorBody {
+    ErrorBody::new(
+        "operator_carrier_required",
+        format!("{method} {OPERATOR_CARRIER_MESSAGE}"),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct ManagementIdentity {
     pub(super) principal: Option<Principal>,
@@ -37,10 +44,7 @@ impl ManagementIdentity {
         {
             Ok(())
         } else {
-            Err(ErrorBody::new(
-                "operator_carrier_required",
-                format!("{method} {OPERATOR_CARRIER_MESSAGE}"),
-            ))
+            Err(desktop_operator_required(method))
         }
     }
 }

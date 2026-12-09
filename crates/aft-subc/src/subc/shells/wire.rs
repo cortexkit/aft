@@ -75,6 +75,8 @@ pub(super) struct Row {
     pub exit: Option<Exit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,6 +115,22 @@ pub(super) struct OutputParams {
     pub ansi: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chunk_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StopParams {
+    pub task_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(super) enum StopReply {
+    Stopped { row: Row },
+    AlreadyFinished { row: Row },
+    StopPending { row: Row },
+    StopUnconfirmed { row: Row },
+    NotFound { task_id: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
