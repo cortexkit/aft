@@ -438,7 +438,7 @@ fn kept_graph_links_existing_projection_and_each_name_can_be_removed() {
     drop(view);
     drop(checkout);
     let mut writer = family.try_write().unwrap().unwrap();
-    writer
+    let _ = writer
         .publish(&Publication {
             remove_segments: vec![id],
             retire_checkouts: vec![checkout_id],

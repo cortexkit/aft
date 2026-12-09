@@ -57,7 +57,7 @@ fn disk_usage_counts_a_current_segment_and_its_kept_graph_once() {
     let family = open(dir.path());
     let mut writer = family.try_write().unwrap().unwrap();
     let id = segment(&mut writer, b"projection on disk").unwrap();
-    writer
+    let _ = writer
         .publish(&Publication {
             add_segments: vec![id],
             ..Publication::default()
@@ -77,7 +77,7 @@ fn disk_usage_counts_the_kept_graph_when_its_segment_is_retired_and_reclaimed() 
     let family = open(dir.path());
     let mut writer = family.try_write().unwrap().unwrap();
     let id = segment(&mut writer, b"projection on disk").unwrap();
-    writer
+    let _ = writer
         .publish(&Publication {
             add_segments: vec![id],
             ..Publication::default()
@@ -88,7 +88,7 @@ fn disk_usage_counts_the_kept_graph_when_its_segment_is_retired_and_reclaimed() 
     std::fs::create_dir_all(&kept).unwrap();
     let graph = kept.join("graph.seg");
     let canonical = family.layout.segment(id);
-    writer
+    let _ = writer
         .publish(&Publication {
             remove_segments: vec![id],
             ..Publication::default()
