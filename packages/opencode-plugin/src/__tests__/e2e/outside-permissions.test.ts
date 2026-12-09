@@ -80,15 +80,19 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
         storageDir: h.path(".aft-storage"),
       } as unknown as PluginContext;
       const asks: string[] = [];
-      const result = await hoistedTools(ctx).read.execute({ filePath: file }, {
+      const readContext: ToolContext = {
         directory: h.tempDir,
         worktree: h.tempDir,
         sessionID: "outside-cutover",
         messageID: "message",
+        agent: "build",
+        abort: new AbortController().signal,
+        metadata: () => {},
         ask: async ({ permission }) => {
           asks.push(permission);
         },
-      } as ToolContext);
+      };
+      const result = await hoistedTools(ctx).read.execute({ path: file }, readContext);
       expect(JSON.parse(String(result))).toMatchObject({
         success: false,
         code: "permission_denied",
