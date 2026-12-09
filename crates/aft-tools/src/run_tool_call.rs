@@ -1378,8 +1378,6 @@ mod tests {
 
     #[test]
     fn synchronous_inspect_updates_status_for_pending_file_changes() {
-        use aft_engine::test_bridge::search_misc::watcher::note_unflushed_paths;
-
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let file = root.join("note.rs");
@@ -1392,6 +1390,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        ctx.set_harness(crate::harness::Harness::Opencode);
         let inspect = |request_id: &str| {
             let args = json!({"scope":"note.rs", "sections":["todos"]});
             let tool_ctx = ToolCallContext {
@@ -1417,7 +1416,8 @@ mod tests {
         let fresh = inspect("watcher-current");
         assert_eq!(fresh.text.lines().next(), Some("FRESH"), "{}", fresh.text);
 
-        note_unflushed_paths(&ctx.watcher_counters(), [&file]);
+        let counters = ctx.watcher_counters();
+        let _arrival = counters.directory_arrival_guard();
         assert!(ctx.watcher_query_has_pending_changes());
         let pending = inspect("watcher-pending");
         let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
