@@ -412,6 +412,10 @@ fn scan_at_depth(
 
     // Unknown directory changes must not resolve later paths against a stale base.
     let initially_known_cwd = scan_cwd.is_some();
+    // A function's redirects open in the directory it is called from. That
+    // is the starting one when nothing in the line can change directory;
+    // otherwise the scan can't tell.
+    let call_cwd = scan_cwd.clone().filter(|_| !readable.changes_cwd());
     let mut unknown_cwd = false;
     // Directories pushed by `pushd` earlier in this command line. The shell's
     // own stack from before the command is unknown, so a `popd` past these
@@ -505,34 +509,39 @@ fn scan_at_depth(
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
-        if CWD_COMMANDS.contains(&decoded) {
-            let Some(project_root) = local_project else {
-                continue;
-            };
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
-                push_redirect_target(
-                    &mut asks,
-                    &mut seen,
-                    project_root,
-                    read_exemption,
-                    &mut unknown_cwd,
-                    target,
-                )
-            });
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            if !signal_trap {
-                track_cwd_change(
-                    head,
-                    &parts,
-                    home.as_deref(),
-                    &mut scan_cwd,
-                    &mut directory_stack,
-                );
+        let cwd_builtin = CWD_COMMANDS.contains(&decoded);
+        if cwd_builtin {
+            if let Some(project_root) = local_project {
+                collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown_cwd,
+                        target,
+                    )
+                });
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                if !signal_trap {
+                    track_cwd_change(
+                        head,
+                        &parts,
+                        home.as_deref(),
+                        &mut scan_cwd,
+                        &mut directory_stack,
+                    );
+                }
             }
-            continue;
+            // Alone, these change only the directory the scan follows, so
+            // like OpenCode they get no ask. A redirect that creates or
+            // truncates a file makes the command a write that rules must see.
+            if !redirect_writes(source, node) {
+                continue;
+            }
+        } else {
+            unknown_cwd |= initially_known_cwd && scan_cwd.is_none();
         }
-
-        unknown_cwd |= initially_known_cwd && scan_cwd.is_none();
         // macOS and Windows match names with Unicode case folding, so a
         // non-ASCII name such as `ſh` can run `sh`. Which program it runs
         // can't be told from the spelling, so the line is unreadable. The
@@ -540,7 +549,7 @@ fn scan_at_depth(
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
-        if let Some(project_root) = local_project {
+        if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             if FILE_COMMANDS.contains(&head) {
                 let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
                     read_exemption
@@ -684,6 +693,26 @@ fn scan_at_depth(
         &mut seen,
         &mut unknown_cwd,
     );
+
+    if let Some(project_root) = local_project {
+        for redirect in super::redirect_args::function_redirects(root) {
+            collect_redirection_targets_from_node(
+                source,
+                redirect,
+                call_cwd.as_deref(),
+                &mut |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown_cwd,
+                        target,
+                    )
+                },
+            );
+        }
+    }
 
     for (node, head) in builtins {
         let mut patterns =
@@ -1859,13 +1888,16 @@ fn command_patterns(
     host_patterns(text, head, names)
 }
 
-/// Patterns that keep a redirect from hiding the words a rule is keyed on.
+/// Patterns that keep the spelling of a command from hiding the words a rule
+/// is keyed on.
 ///
-/// A redirect splits a command's words in its raw text, so `git > /dev/null
-/// push --force` would not match a rule on `git push *`. When a redirect
-/// comes before any of the command's words, add its argv without the
-/// redirects, each word spelled as written. A redirect after the last word
-/// leaves the raw text starting with that argv, so nothing is added.
+/// Rules match the raw text, and the host's matcher reads a space in a rule
+/// as exactly one space. So anything else between two words hides them: a
+/// redirect (`git > /dev/null push --force`), a line continuation
+/// (`git \⏎push`), repeated blanks or a tab. Add the argv without
+/// redirects, joined by single spaces, each word spelled as written. When a
+/// raw pattern already starts with that argv, as it does for a redirect after
+/// the last word, nothing is added.
 ///
 /// A rule keyed on a redirect must also see it. The raw text of the last
 /// command of a redirected list, pipeline or `!` leaves out the redirect, so
@@ -1896,25 +1928,24 @@ fn redirect_patterns(
             },
         );
     }
-    if !super::redirect_args::owned(node).is_empty() {
-        let argv = std::iter::once(head)
-            .chain(args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let argv = match without_argv_time_quotes(&argv, quoted_argv_time && node.start_byte() == 0)
-        {
-            Some(text) => host_patterns(&text, Some(0.."time".len()), names),
-            None => host_patterns(&argv, Some(0..head.len()), names),
-        };
-        let covered: Vec<_> = raw.iter().chain(&extra).cloned().collect();
-        extra.extend(argv.into_iter().filter(|argv| {
-            !covered.iter().any(|pattern| {
-                pattern
-                    .strip_prefix(argv.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-            })
-        }));
-    }
+    let argv = std::iter::once(head)
+        .chain(args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let argv = match without_argv_time_quotes(&argv, quoted_argv_time && node.start_byte() == 0) {
+        Some(text) => host_patterns(&text, Some(0.."time".len()), names),
+        None => host_patterns(&argv, Some(0..head.len()), names),
+    };
+    // A rule's trailing ` *` matches only after a space, so a tab or a line
+    // continuation after the argv still needs the argv on its own.
+    let covered: Vec<_> = raw.iter().chain(&extra).cloned().collect();
+    extra.extend(argv.into_iter().filter(|argv| {
+        !covered.iter().any(|pattern| {
+            pattern
+                .strip_prefix(argv.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+    }));
     let suffix = compound_suffix(command, node);
     if !suffix.is_empty() {
         extra.extend(raw.iter().map(|pattern| format!("{pattern} {suffix}")));
@@ -1991,6 +2022,49 @@ fn push_redirect_target(
         // external_directory ask, same rationale as dynamic path args — match
         // native OpenCode and rely on the bash approval.
         RedirectTarget::Dynamic => {}
+    }
+}
+
+/// Whether a redirect bash applies to `command`, its own or one on an
+/// enclosing compound command or function, can create or change a file: an
+/// output redirect to anything but a device such as /dev/null, including a
+/// target the scan can't spell out. Copying, moving or closing a descriptor
+/// (`2>&1`, `>&2-`, `>&-`) and reading input write nothing.
+fn redirect_writes(source: &str, command: Node<'_>) -> bool {
+    super::redirect_args::owned(command)
+        .into_iter()
+        .chain(super::redirect_args::compound_redirects(command))
+        .any(|redirect| writes_file(source, redirect))
+}
+
+fn writes_file(source: &str, redirect: Node<'_>) -> bool {
+    let mut cursor = redirect.walk();
+    if redirect.kind() == "heredoc_redirect" {
+        let redirects: Vec<_> = redirect
+            .children_by_field_name("redirect", &mut cursor)
+            .collect();
+        return redirects
+            .into_iter()
+            .any(|inner| writes_file(source, inner));
+    }
+    if redirect.kind() != "file_redirect" {
+        return false;
+    }
+    let operator = redirect
+        .children(&mut cursor)
+        .find(|child| !child.is_named())
+        .map(|child| child.kind());
+    let target = redirect
+        .child_by_field_name("destination")
+        .map(|target| unquote(node_text(source, target)));
+    let descriptor = |target: &str| {
+        let digits = target.strip_suffix('-').unwrap_or(target);
+        target == "-" || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match operator {
+        None | Some("<" | "<&" | ">&-" | "<&-") => false,
+        Some(">&") => target.is_none_or(|target| !descriptor(&target)),
+        Some(_) => target.is_none_or(|target| !is_device_file(&target)),
     }
 }
 

@@ -130,12 +130,18 @@ pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
 }
 
 /// The redirects of compound commands that enclose `command`, innermost
-/// first. They apply to every command the compound command runs.
+/// first, including those of an enclosing function definition. They apply
+/// to every command the compound command or function runs.
 pub(super) fn compound_redirects(command: Node<'_>) -> Vec<Node<'_>> {
     let mut out = Vec::new();
     let mut child = command;
     while let Some(parent) = child.parent() {
-        if parent.kind() == "redirected_statement"
+        if parent.kind() == "function_definition"
+            && parent.child_by_field_name("body") == Some(child)
+        {
+            let mut cursor = parent.walk();
+            out.extend(parent.children_by_field_name("redirect", &mut cursor));
+        } else if parent.kind() == "redirected_statement"
             && parent.child_by_field_name("body") == Some(child)
             && owner(parent).is_none()
             && subject(parent).is_some_and(|subject| {
@@ -148,6 +154,24 @@ pub(super) fn compound_redirects(command: Node<'_>) -> Vec<Node<'_>> {
         }
         child = parent;
     }
+    out
+}
+
+/// Redirects written after a function definition's body, as in
+/// `f() { …; } > file`. Bash opens them each time the function is called,
+/// in the working directory of that moment, not where it is defined.
+pub(super) fn function_redirects(root: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_definition" {
+            let mut cursor = node.walk();
+            out.extend(node.children_by_field_name("redirect", &mut cursor));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    out.sort_by_key(Node::start_byte);
     out
 }
 

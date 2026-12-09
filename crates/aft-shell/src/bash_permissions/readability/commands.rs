@@ -220,11 +220,12 @@ impl Checker<'_> {
             }
         }
         self.readable.heads.insert(node.id(), head.clone());
-        self.may_change_cwd |= self.functions.contains(head.as_str())
-            || matches!(
-                head.as_str(),
-                "cd" | "pushd" | "popd" | "source" | "." | "trap" | "command"
-            );
+        let shell_builtin = matches!(
+            head.as_str(),
+            "cd" | "pushd" | "popd" | "source" | "." | "trap" | "command"
+        );
+        self.readable.changes_cwd |= shell_builtin;
+        self.may_change_cwd |= self.functions.contains(head.as_str()) || shell_builtin;
 
         // An explicit path invokes a program, not the similarly named Bash builtin.
         match head.as_str() {
@@ -451,10 +452,12 @@ impl Checker<'_> {
         }
         if !result.scripts.is_empty() {
             self.may_change_cwd = true;
+            self.readable.changes_cwd = true;
             self.readable.delegated.insert(node.id(), result.scripts);
         }
         if !result.code_files.is_empty() {
             self.may_change_cwd = true;
+            self.readable.changes_cwd = true;
             self.readable
                 .code_files
                 .insert(node.id(), result.code_files);

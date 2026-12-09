@@ -29,6 +29,8 @@ mod indirect;
 #[cfg(test)]
 mod indirect_tests;
 mod indirect_word;
+#[cfg(test)]
+mod line_join_fuzz_tests;
 pub(crate) mod locale;
 mod parse_coverage;
 mod path_resolution;
@@ -58,6 +60,8 @@ mod review_six_tests;
 mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
+#[cfg(test)]
+mod review_twenty_tests;
 #[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]
