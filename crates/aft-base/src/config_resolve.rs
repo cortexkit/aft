@@ -15,13 +15,14 @@ use serde_json::{Map, Value};
 use crate::config::{
     expand_index_root_path, normalize_git_co_author, BackupConfig, Config, GhShimConfig, GitConfig,
     GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
-    InspectCategories, InspectConfig, OutsideProject, RemoteExecConfig, RerankBackendKind,
-    RerankConfig, SandboxConfig, SearchConfig, SemanticBackend, SemanticBackendConfig,
-    UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-    DEFAULT_IDLE_ROOT_TTL_MINUTES, DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
-    MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
-    MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS, MIN_BASH_WORKER_WAIT_MAX_MS,
-    MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_SEMANTIC_QUERY_TIMEOUT_MS,
+    InspectCategories, InspectConfig, OutsideProject, ProjectFilters, RemoteExecConfig,
+    RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig, SemanticBackend,
+    SemanticBackendConfig, UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS,
+    DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
+    DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
+    MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
+    MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MIN_SEMANTIC_QUERY_TIMEOUT_MS,
 };
 use crate::feature_config;
 use crate::harness::Harness;
@@ -42,6 +43,8 @@ const MAX_SEMANTIC_BATCH_SIZE: usize = 1_024;
 
 const USER_ONLY_REASON: &str =
     "security: this setting only honors user-level config and project values are ignored";
+const TOP_LEVEL_ONLY_REASON: &str =
+    "This setting must be at the top level of the user settings file.";
 const SEMANTIC_SECRET_REASON: &str =
     "security: semantic backend credentials and endpoints must come from user-level config";
 const PROTECTED_TOOL_REASON: &str =
@@ -650,6 +653,10 @@ pub struct RawBashFeatures {
         description = "Shorten the output of common build, test and Git commands so agents read less noise."
     )]
     pub compress: Option<bool>,
+    #[schemars(
+        description = "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`."
+    )]
+    pub project_filters: Option<ProjectFilters>,
     #[schemars(description = "Let agents run long shell commands in the background.")]
     pub background: Option<bool>,
     #[schemars(
@@ -2170,6 +2177,23 @@ fn apply_harness_override(
                     USER_ONLY_REASON,
                 );
             }
+            if override_config
+                .bash
+                .as_mut()
+                .and_then(|bash| bash.project_filters.take())
+                .is_some()
+            {
+                push_drop(
+                    dropped,
+                    "bash.project_filters",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
@@ -2750,6 +2774,7 @@ fn merge_experimental_config(
 
 fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures> {
     project.map(|mut features| {
+        features.project_filters = None;
         features.changed_files = features
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
@@ -2936,6 +2961,7 @@ fn merge_bash_config(
                 enabled: override_features.enabled.or(base.enabled),
                 rewrite: override_features.rewrite.or(base.rewrite),
                 compress: override_features.compress.or(base.compress),
+                project_filters: override_features.project_filters.or(base.project_filters),
                 background: override_features.background.or(base.background),
                 host_fallback: override_features.host_fallback.or(base.host_fallback),
                 subagent_background: override_features
@@ -3206,6 +3232,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
     // `project_env`, then applied only while the project is trusted.
     if matches!(&raw.bash, Some(features) if features.runon_env.is_some()) {
         push_drop(dropped, "bash.runon_env", tier, USER_ONLY_REASON);
+    }
+    if matches!(&raw.bash, Some(features) if features.project_filters.is_some()) {
+        push_drop(dropped, "bash.project_filters", tier, USER_ONLY_REASON);
     }
     if raw
         .file_access
@@ -4057,6 +4086,11 @@ fn resolve_bash_fields(raw: &RawAftConfig, config: &mut Config, warnings: &mut V
     let _plugin_only = bash.subagent_background;
     config.bash.enabled = bash.enabled;
     config.bash.changed_files = bash.changed_files;
+    config.bash.project_filters = raw
+        .bash
+        .as_ref()
+        .and_then(|bash| bash.project_filters)
+        .unwrap_or_default();
     config.bash.host_fallback = bash.host_fallback;
     config.bash.detach_on_user_message = bash.detach_on_user_message;
     config.bash.db_schema_hints = bash.db_schema_hints;
@@ -7380,6 +7414,86 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn project_filters_are_user_top_level_only() {
+        let harness = Some(&Harness::Opencode);
+        let project_base = tier("project", r#"{"bash":{"project_filters":"always"}}"#);
+        let project_harness = tier(
+            "project",
+            r#"{"harnesses":{"opencode":{"bash":{"project_filters":"always","compress":true}}}}"#,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let filters = crate::compress::project_filter_dir(root.path());
+        std::fs::create_dir_all(&filters).unwrap();
+        std::fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+        for project in [project_base.clone(), project_harness] {
+            let result = resolve_config_for_harness(&[project], harness);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.config.experimental_bash_compress);
+            assert_eq!(
+                result.config.bash.project_filters,
+                ProjectFilters::TrustedOnly
+            );
+            assert!(result
+                .dropped
+                .iter()
+                .any(|drop| drop.key == "bash.project_filters"
+                    && drop.tier == "project"
+                    && drop.reason == USER_ONLY_REASON));
+            let registry = crate::compress::build_registry_for_paths(
+                Harness::Opencode,
+                Some(storage.path()),
+                Some(root.path()),
+                result.config.bash.project_filters,
+            );
+            assert!(registry.lookup("project-fixture").is_none());
+        }
+
+        let user = tier(
+            "user",
+            r#"{"bash":{"project_filters":"always"},"harnesses":{"opencode":{"bash":{"project_filters":"trusted_only","compress":false}}}}"#,
+        );
+        let result = resolve_config_for_harness(&[user, project_base], harness);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.bash.project_filters, ProjectFilters::Always);
+        assert!(!result.config.experimental_bash_compress);
+        assert!(result
+            .dropped
+            .iter()
+            .any(|drop| drop.key == "bash.project_filters"
+                && drop.tier == "user"
+                && drop.reason == TOP_LEVEL_ONLY_REASON));
+
+        let raw: RawBashFeatures = serde_json::from_str(r#"{"project_filters":"always"}"#).unwrap();
+        assert_eq!(project_safe_bash(Some(raw)).unwrap().project_filters, None);
+    }
+
+    #[test]
+    fn project_filters_always_keeps_explicit_boolean_compression_off() {
+        let resolved = resolve_config(&[tier(
+            "user",
+            r#"{"bash":{"compress":false,"project_filters":"always"}}"#,
+        )]);
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        assert_eq!(resolved.config.bash.project_filters, ProjectFilters::Always);
+        assert!(!resolved.config.experimental_bash_compress);
+        let output = "\x1b[31moutput\x1b[0m\n";
+        assert_eq!(
+            crate::compress::compress(
+                "project-fixture",
+                output.into(),
+                resolved.config.experimental_bash_compress,
+                &crate::compress::toml_filter::FilterRegistry::default(),
+            ),
+            output
+        );
     }
 
     #[test]

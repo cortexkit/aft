@@ -750,11 +750,23 @@ pub enum BashChangedFiles {
     Diff,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectFilters {
+    Always,
+    #[default]
+    TrustedOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BashConfig {
     /// Optional watcher-based reporting after shell commands. Disabled by default.
     pub changed_files: BashChangedFiles,
+    /// Which projects may supply output filters when compression is enabled.
+    pub project_filters: ProjectFilters,
     /// Runtime gate for every bash-execution operation, including the
     /// background companions. When false those operations report
     /// `bash_disabled`; registration is decided by `disabled_tools` alone.
@@ -892,6 +904,7 @@ impl Default for BashConfig {
     fn default() -> Self {
         Self {
             changed_files: BashChangedFiles::Off,
+            project_filters: ProjectFilters::default(),
             enabled: true,
             host_fallback: false,
             detach_on_user_message: default_bash_detach_on_user_message(),

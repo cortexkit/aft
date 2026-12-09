@@ -50,6 +50,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
                 "long_running_reminder_enabled"
                     | "long_running_reminder_interval_ms"
                     | "powershell_tool"
+                    | "project_filters"
             )
         });
     result

@@ -14,6 +14,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "lsp.servers",
         "lsp.versions",
         "lsp.disabled",
+        "bash.project_filters",
         "bash.runon_env",
         "storage",
         "durability",

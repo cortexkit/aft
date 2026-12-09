@@ -23,6 +23,7 @@
 /bash/long_running_reminder_interval_ms: all
 /bash/memory_limit_mib: lower_only null
 /bash/powershell_tool: all
+/bash/project_filters: user
 /bash/rewrite: all
 /bash/runon_env: user
 /bash/runon_env/*: user

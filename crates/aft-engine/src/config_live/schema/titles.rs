@@ -71,6 +71,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "bash.enabled" => Some("Allow shell commands"),
         "bash.rewrite" => Some("Rewrite common commands"),
         "bash.compress" => Some("Shorten command output"),
+        "bash.project_filters" => Some("Project output filters"),
         "bash.background" => Some("Allow background commands"),
         "bash.host_fallback" => Some("Fall back to host shell"),
         "bash.subagent_background" => Some("Subagent background commands"),

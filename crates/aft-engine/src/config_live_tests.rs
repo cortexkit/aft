@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
-use crate::config::{Config, OutsideProject};
+use crate::config::{Config, OutsideProject, ProjectFilters};
 use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
 
@@ -97,6 +97,117 @@ fn outside_project_reload_holds_all_concurrent_project_loosenings() {
                 "{outcome:?}"
             );
             assert_eq!(f.ctx.config().file_access.outside_project, after);
+        }
+    }
+}
+
+#[test]
+fn project_filters_change_the_next_compression_after_reload_or_configure() {
+    use crate::compress::{compress, compress_with_registry_exit_code, project_filter_dir};
+
+    const COMMAND: &str = "project-filter-fixture";
+    const RAW: &str = "fixture chatter\nkeep this line\n";
+    let doc = |policy| json!({"bash": {"compress": true, "project_filters": policy}});
+    let resolve =
+        |policy| crate::config_resolve::resolve_config(&[approved_tier(doc(policy))]).config;
+
+    for subc in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        let storage = dir.path().join("store");
+        let filters = project_filter_dir(&root);
+        std::fs::create_dir_all(&filters).unwrap();
+        std::fs::write(
+            filters.join("fixture.toml"),
+            "[filter]\nmatches = [\"project-filter-fixture\"]\n[strip]\npatterns = ['^fixture chatter$']\n",
+        )
+        .unwrap();
+        let mut initial = resolve(ProjectFilters::Always);
+        initial.project_root = Some(root.clone());
+        initial.storage_dir = Some(storage.clone());
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), initial.clone());
+        if subc {
+            let user_doc = doc(ProjectFilters::Always).to_string();
+            std::fs::write(&user, &user_doc).unwrap();
+            *ctx.config_live().sources.lock() = Some(ConfigSources {
+                prepared_bind_snapshot_id: None,
+                approved_user: None,
+                user: TierSource {
+                    tier: "user",
+                    path: Some(user.clone()),
+                    text: Some(user_doc),
+                    from_file: true,
+                },
+                project: TierSource {
+                    tier: "project",
+                    path: None,
+                    text: None,
+                    from_file: false,
+                },
+                connected: initial,
+                owns_user_watch: false,
+            });
+        }
+
+        let foreground = || {
+            compress(
+                COMMAND,
+                RAW.into(),
+                ctx.config().experimental_bash_compress,
+                &ctx.filter_registry(),
+            )
+            .text
+        };
+        // The watchdog captures the shared handle once; it never asks the
+        // context to load filters when it compresses a completion.
+        let shared = ctx.shared_filter_registry();
+        let enabled = ctx.bash_compress_flag();
+        let watchdog = move || {
+            assert!(enabled.load(std::sync::atomic::Ordering::Relaxed));
+            compress_with_registry_exit_code(COMMAND, RAW, Some(0), &shared.read().unwrap()).text
+        };
+        assert!(!watchdog().contains("fixture chatter"));
+        for policy in [ProjectFilters::TrustedOnly, ProjectFilters::Always] {
+            let rebuilds = ctx.filter_registry_rebuild_count_for_test();
+            if subc {
+                std::fs::write(&user, doc(policy).to_string()).unwrap();
+                let outcome = reload_config_now(&ctx);
+                assert!(
+                    matches!(&outcome, ReloadOutcome::Reloaded { applied, .. }
+                    if applied == &["bash.project_filters"]),
+                    "{outcome:?}"
+                );
+            } else {
+                let _pin = ctx.pin_config();
+                let mut next = (*ctx.config()).clone();
+                next.bash.project_filters = resolve(policy).bash.project_filters;
+                // Plugin configure publishes on a pinned request before
+                // it enqueues deferred maintenance.
+                ctx.set_config(next);
+            }
+            let published = ctx.config();
+            assert_eq!(published.bash.project_filters, policy);
+            assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
+            assert!(!crate::compress::trust::is_project_trusted(
+                published.storage_dir.as_deref(),
+                &root
+            ));
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds);
+            assert!(!ctx.filter_registry_loaded());
+
+            // Read the captured handle first, with no foreground or
+            // maintenance call to warm the registry for the watchdog.
+            let expected_chatter = policy == ProjectFilters::TrustedOnly;
+            for output in [watchdog(), foreground()] {
+                assert!(output.contains("keep this line"), "{output:?}");
+                assert_eq!(
+                    output.contains("fixture chatter"),
+                    expected_chatter,
+                    "{output:?}"
+                );
+            }
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds + 1);
         }
     }
 }

@@ -2616,17 +2616,8 @@ pub struct AppContext {
     output_files: Arc<crate::output_store::OutputFiles>,
     #[cfg(unix)]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
-    /// Thread-safe registry of TOML output filters. Lazy-built on first
-    /// access; populated atomically via `RwLock`. Shared between command
-    /// handlers (which use it through `filter_registry()` -> read guard) and
-    /// the `BgTaskRegistry` watchdog thread (which uses it through
-    /// `compress::compress_with_registry`). Reloaded when configure changes
-    /// the project root or storage_dir; see [`AppContext::reset_filter_registry`].
+    /// TOML output filters shared by command handlers and the Bash watchdog.
     filter_registry: crate::compress::SharedFilterRegistry,
-    filter_registry_rebuild_count: AtomicU64,
-    /// Set to true once the filter_registry has been populated. Avoids
-    /// double-loading on hot paths without holding a write lock.
-    filter_registry_loaded: std::sync::atomic::AtomicBool,
     /// Set when idle eviction cleared the shared registry slot, until a
     /// background bash spawn has loaded it again (see
     /// [`AppContext::reload_released_filter_registry`]).
@@ -3077,11 +3068,7 @@ impl AppContext {
             output_files: crate::output_store::OutputFiles::shared(),
             #[cfg(unix)]
             escalation_grants: Arc::default(),
-            filter_registry: Arc::new(std::sync::RwLock::new(
-                crate::compress::toml_filter::FilterRegistry::default(),
-            )),
-            filter_registry_rebuild_count: AtomicU64::new(0),
-            filter_registry_loaded: std::sync::atomic::AtomicBool::new(false),
+            filter_registry: Default::default(),
             filter_registry_released: std::sync::atomic::AtomicBool::new(false),
             filter_release_deferred: AtomicBool::new(false),
             bash_compress_flag: Arc::new(std::sync::atomic::AtomicBool::new(bash_compress_enabled)),
@@ -3778,99 +3765,56 @@ impl AppContext {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Read-only access to the TOML filter registry, building it lazily on
-    /// first use. Returns an `RwLockReadGuard` that callers can `lookup`
-    /// against directly.
-    pub fn filter_registry(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, crate::compress::toml_filter::FilterRegistry> {
-        self.ensure_filter_registry_loaded();
-        match self.filter_registry.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// Read-only snapshot of the TOML filter registry, loaded on demand.
+    pub fn filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        self.request_filter_registry_load(false);
+        self.filter_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns the shared `Arc<RwLock<FilterRegistry>>` handle so threads
+    /// Returns the shared filter registry handle so threads
     /// outside `AppContext` (notably the bash watchdog) can read it without
     /// touching the rest of the context.
     pub fn shared_filter_registry(&self) -> crate::compress::SharedFilterRegistry {
-        self.ensure_filter_registry_loaded();
-        Arc::clone(&self.filter_registry)
+        drop(self.filter_registry());
+        self.filter_registry.clone()
     }
 
     /// Force a fresh load of the TOML filter registry. Called when configure
     /// changes the project root, storage_dir, or trust state so subsequent
     /// `compress::compress` calls pick up new filters.
     pub fn reset_filter_registry(&self) {
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = new_registry;
-        self.filter_registry_loaded
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.request_filter_registry_load(true);
+        drop(self.filter_registry.read());
     }
 
-    fn ensure_filter_registry_loaded(&self) {
-        use std::sync::atomic::Ordering;
-        if self.filter_registry_loaded.load(Ordering::Acquire) {
-            return;
+    fn request_filter_registry_load(&self, eager: bool) {
+        if let Some(generation) = self.filter_registry.generation_needing_paths(eager) {
+            let config = self.config_unpinned();
+            self.filter_registry
+                .reset(self.filter_registry_paths(&config), Some(generation));
         }
-        // Build outside the lock to avoid blocking other readers during a
-        // multi-file TOML parse.
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, Ordering::SeqCst);
-        self.install_lazy_filter_registry(new_registry);
     }
 
-    fn install_lazy_filter_registry(
-        &self,
-        new_registry: crate::compress::toml_filter::FilterRegistry,
-    ) {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A reset may have installed newer filters while the lazy build was parsing.
-        // Test and publish under the same lock as reset's loaded flag.
-        if !self.filter_registry_loaded.load(Ordering::Acquire) {
-            *slot = new_registry;
-            self.filter_registry_loaded.store(true, Ordering::Release);
+    fn filter_registry_paths(&self, config: &Config) -> crate::compress::FilterRegistryPaths {
+        crate::compress::FilterRegistryPaths {
+            harness: self.harness().unwrap_or(Harness::Opencode),
+            storage_dir: config.storage_dir.clone(),
+            project_root: config.project_root.clone(),
+            project_filters: config.bash.project_filters,
         }
     }
 
     #[cfg(test)]
     pub fn filter_registry_rebuild_count_for_test(&self) -> u64 {
-        self.filter_registry_rebuild_count.load(Ordering::SeqCst)
+        self.filter_registry.rebuild_count_for_test()
     }
 
     /// Whether the compiled filter registry is resident.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn filter_registry_loaded(&self) -> bool {
-        self.filter_registry_loaded.load(Ordering::Acquire)
+        self.filter_registry.is_loaded()
     }
 
     /// Take the compiled filters of an idle root out of the shared slot. They
@@ -3879,26 +3823,19 @@ impl AppContext {
     /// by [`Self::reload_released_filter_registry`] when a background bash
     /// task is spawned. This releases private tables and overrides; immutable
     /// compiled builtin regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(&self) -> crate::compress::toml_filter::FilterRegistry {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Cleared under the same write lock that publishes the flag
-        // everywhere else, so the slot and the flag never disagree.
-        self.filter_registry_loaded.store(false, Ordering::Release);
+    pub(crate) fn take_filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
         self.filter_registry_released.store(true, Ordering::Release);
-        std::mem::take(&mut *slot)
+        self.filter_registry.release()
     }
 
     /// Load the filters again if idle eviction took them. A background bash
     /// task's output is compressed on the watchdog thread through the shared
-    /// handle, which reads the registry as it is and cannot load it. A root
+    /// handle, which cannot discover the inputs for a released registry. A root
     /// whose registry was never released keeps the cost of its first load
     /// where it was (configure, or the first compression).
     pub(crate) fn reload_released_filter_registry(&self) {
         if self.filter_registry_released.swap(false, Ordering::AcqRel) {
-            self.ensure_filter_registry_loaded();
+            drop(self.filter_registry());
         }
     }
 
@@ -5630,6 +5567,12 @@ impl AppContext {
             // that spelling is the memo key for containment-root resolution.
             let changed = guard.project_root.as_ref().map(|root| root.as_os_str())
                 != next.project_root.as_ref().map(|root| root.as_os_str());
+            if guard.bash.project_filters != next.bash.project_filters {
+                // Configure and live reload both publish here. Defer file reads
+                // to the next foreground or background compression.
+                self.filter_registry
+                    .reset(self.filter_registry_paths(&next), None);
+            }
             *guard = Arc::clone(&next);
             // This policy is process-wide and user-only. Constructors must not
             // reset it when another root starts with a default config. Before
@@ -7856,7 +7799,7 @@ impl AppContext {
                     .try_lock()
                     .and_then(|mut model| model.take());
                 // Background task output is compressed through the shared
-                // filter handle, which cannot load a released registry. A
+                // filter handle, which does not know the paths after release. A
                 // root that still holds task records keeps its filters, so a
                 // later render of that output compresses exactly as it would
                 // have without the eviction.
@@ -9508,11 +9451,12 @@ impl AppContext {
             .gap("tree_sitter_parser_bytes");
         let pending_install = self.pending_install_estimate();
         let exact_memo = self.search_exact_memo.estimated_memory();
-        let compression_filters = match self.filter_registry.try_read() {
-            Ok(registry) => registry.estimated_memory(),
-            Err(TryLockError::Poisoned(error)) => error.into_inner().estimated_memory(),
-            Err(TryLockError::WouldBlock) => crate::memory::MemoryEstimate::busy(),
-        };
+        let compression_filters = self
+            .filter_registry
+            .try_read_cached()
+            .map_or_else(crate::memory::MemoryEstimate::busy, |registry| {
+                registry.estimated_memory()
+            });
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / parser and pending install");
         [
@@ -9775,27 +9719,13 @@ mod core_regressions {
         )
     }
 
-    #[test]
-    fn lazy_filter_install_does_not_overwrite_reset() {
-        let ctx = context();
-        let stale = crate::compress::toml_filter::build_registry(
-            &[("stale", "[filter]\nmatches = [\"stale-command\"]\n")],
-            None,
-            None,
-        );
-        assert!(stale.lookup("stale-command").is_some());
-        ctx.reset_filter_registry();
-        ctx.install_lazy_filter_registry(stale);
-        assert!(ctx.filter_registry().lookup("stale-command").is_none());
-    }
-
     /// Idle eviction takes the compiled filters; the background bash spawn
     /// path loads them again, because the watchdog's shared handle cannot.
     #[test]
     fn released_filter_registry_is_reloaded_for_background_bash() {
         let ctx = context();
         ctx.reset_filter_registry();
-        let handle = Arc::clone(&ctx.filter_registry);
+        let handle = ctx.shared_filter_registry();
         let builtin = handle.read().unwrap().all().len();
         assert!(builtin > 0, "builtin filters are compiled at reset");
 
@@ -9854,18 +9784,6 @@ mod core_regressions {
             !finished.contains("index_loading_state=0ms("),
             "steps belong to the phase that marked them: {finished}"
         );
-    }
-
-    #[test]
-    fn lazy_filter_load_recovers_poison_once() {
-        let ctx = context();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ctx.filter_registry.write().unwrap();
-            panic!("poison registry");
-        }));
-        let _ = ctx.shared_filter_registry();
-        let _ = ctx.shared_filter_registry();
-        assert_eq!(ctx.filter_registry_rebuild_count_for_test(), 1);
     }
 
     #[test]

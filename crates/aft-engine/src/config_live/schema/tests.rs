@@ -652,6 +652,40 @@ fn outside_project_declaration_is_simple_live_and_user_only() {
 }
 
 #[test]
+fn project_filters_declaration_is_advanced_live_and_user_only() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"]["bash"]["properties"];
+    let setting = &fields["project_filters"];
+    assert_eq!(setting["title"], "Project output filters");
+    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.");
+    assert_eq!(setting["default"], "trusted_only");
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+
+    let context = ValidationContext::default();
+    for (policy, compress) in [("always", false), ("trusted_only", true)] {
+        let value = json!({"bash": {"project_filters": policy, "compress": compress}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &value, &context).is_err());
+        }
+    }
+    for value in [
+        json!({"bash": {"project_filters": "unknown"}}),
+        json!({"bash": {"compress": {"project_filters": "always"}}}),
+        json!({"harnesses": {"opencode": {"bash": {"project_filters": "always"}}}}),
+    ] {
+        assert!(
+            schema
+                .validate_layer(Layer::User, &value, &context)
+                .is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn config_settings_harness_overrides_are_closed_and_inherit() {
     let schema = validated();
     fn has_default(node: &Value) -> bool {

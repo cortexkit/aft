@@ -1153,6 +1153,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("bash.worker_wait_max_ms", bash.worker_wait_max_ms);
     live!("bash.db_schema_hints", bash.db_schema_hints);
     live!("bash.changed_files", bash.changed_files);
+    live!("bash.project_filters", bash.project_filters);
     live!("bash.env", bash.env);
     live!("shell.env_provider", shell.env_provider);
     // A project's `bash.env` values and the user's runon allowlist apply to
@@ -1298,6 +1299,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = indexes;
     let crate::config::BashConfig {
         changed_files: _,
+        project_filters: _,
         enabled: _,
         host_fallback: _,
         detach_on_user_message: _,
