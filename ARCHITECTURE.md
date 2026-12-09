@@ -156,8 +156,13 @@ those tags as a two-phase transaction.
 **Bash.** `aft-shell` owns rewrite rules, permission scans, spawn policy, and
 foreground, background, and PTY execution. The engine dispatches accepted
 rewrites to AFT tools without falling back to native bash. The native launcher
-enforces the sandbox with Seatbelt on macOS or Landlock on Linux; a required
-sandbox that cannot be enforced fails closed. The child environment strips
+enforces the sandbox with Seatbelt on macOS. On Linux it uses bubblewrap mount
+isolation, layering Landlock in `strict` mode and falling back to direct
+Landlock when bubblewrap or user namespaces are unavailable. A required
+sandbox that cannot be enforced fails closed. Head agents in subc mode can pass
+`escape_sandbox` to ask, through Cingulate, to run one command outside the
+sandbox (`crates/aft-subc/src/subc/sandbox_escape.rs`,
+`crates/aft-db/src/db/sandbox_escape_records.rs`). The child environment strips
 daemon credentials and puts the `gh` shim and managed git hooks on `PATH`.
 Foreground commands that outlast their wait window become background tasks.
 `aft-base` compresses finished output, using project filters only for trusted
