@@ -192,7 +192,8 @@ fn commands_in_function_redirect_words_make_the_line_unreadable() {
             "R28",
             "f() { (( 1 )); } > \"$(x > wR28; echo /dev/null)\"; (cd .. && f)",
         ),
-        // The split form keeps the command in the definition's wrapper.
+        // With two redirects, tree-sitter puts the heredoc on a statement
+        // that wraps the definition; bash still runs its body at each call.
         (
             "split-heredoc",
             "f() { (( 1 )); } 2>&1 <<E\n$(x > w)\nE\ncd ..; f",
