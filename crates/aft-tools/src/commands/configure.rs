@@ -1187,6 +1187,7 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Php => "php",
         LangId::Lua => "lua",
         LangId::Luau => "luau",
+        LangId::SystemVerilog => "systemverilog",
         LangId::Perl => "perl",
         LangId::Html => "html",
         LangId::Markdown => "markdown",
@@ -1396,7 +1397,8 @@ fn formatter_candidates_with_pyproject(
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => Vec::new(),
+        | LangId::Nix
+        | LangId::SystemVerilog => Vec::new(),
         LangId::Html | LangId::Markdown | LangId::Yaml => Vec::new(),
     }
 }
@@ -1476,7 +1478,8 @@ fn checker_candidates(
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => Vec::new(),
+        | LangId::Nix
+        | LangId::SystemVerilog => Vec::new(),
         LangId::Html | LangId::Markdown | LangId::Yaml => Vec::new(),
     }
 }

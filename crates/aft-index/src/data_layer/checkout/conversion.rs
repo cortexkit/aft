@@ -46,7 +46,8 @@ pub(super) fn extract_recorded(source: &RecordedSource, stored: &StoredRecords) 
             return extracted;
         }
     }
-    let mut extracted = match grammar::extract(&source.bytes, &source.language) {
+    let path = crate::data_layer::vectors::native_path(&source.path).unwrap_or_default();
+    let mut extracted = match grammar::extract(&source.bytes, &source.language, &path) {
         Ok(record) => record,
         Err(error) => {
             return grammar::reason(&error).map_or(Extracted::Nothing, Extracted::GrammarGap)
