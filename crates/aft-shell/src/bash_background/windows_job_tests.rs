@@ -230,10 +230,14 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
         std::thread::sleep(Duration::from_millis(25));
     }
     let killed = registry.kill(&id, SESSION).unwrap();
-    assert_eq!(killed.info.status, BgTaskStatus::Killed);
-    assert_eq!(root.wait(2_000), WAIT_OBJECT_0);
+    let root_exited = root.wait(2_000);
     // Also let any child missed by taskkill stop without waiting for the watchdog.
     std::fs::write(dir.path().join("release"), b"").unwrap();
+    assert_eq!(root_exited, WAIT_OBJECT_0);
+    assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
+    let note = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
+    assert_eq!(killed.info.status_reason.as_deref(), Some(note));
+    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
 }
 
 #[test]
