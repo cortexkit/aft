@@ -269,21 +269,25 @@ async fn card_check_remote_tightening_separates_groups_and_refuses_all_old_answe
 #[tokio::test]
 async fn card_check_remote_next_waiter_after_once_reads_the_new_setting() {
     let mut f = Fixture::new();
+    // Keep Tap while receiving and applying the Once answer, then require a check
+    // before preparing the next waiter's card.
+    let answering = Arc::new(AtomicBool::new(false));
+    let live = Arc::clone(&answering);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    f.auth.card_check = Arc::new(move |_| {
+        Some(
+            if live.load(Ordering::SeqCst) && reads.fetch_add(1, Ordering::SeqCst) >= 2 {
+                CardCheck::TapAndCheck
+            } else {
+                CardCheck::Tap
+            },
+        )
+    });
     let first = f.request(f.call("read", Mode::Read)).await;
     let next = f.request(f.call("read", Mode::Read)).await;
     let (old_card, old_answer) = f.card().await;
     assert!(old_card.params.get("require_presence").is_none());
-
-    // Keep Tap while receiving and applying the Once answer, then require a check
-    // before preparing the next waiter's card.
-    let reads = std::sync::atomic::AtomicUsize::new(0);
-    f.auth.card_check = Arc::new(move |_| {
-        Some(if reads.fetch_add(1, Ordering::SeqCst) < 2 {
-            CardCheck::Tap
-        } else {
-            CardCheck::TapAndCheck
-        })
-    });
+    answering.store(true, Ordering::SeqCst);
     allow(old_answer, false);
     f.finish().await;
     assert_eq!(authority(first).await, Authorization::Once);
