@@ -214,6 +214,22 @@ fn is_function(node: Node<'_>) -> bool {
     node.kind() == "function_definition"
 }
 
+/// Whether a redirect's words hold a command: a command substitution
+/// (`$( )` or backticks) or a process substitution (`<( )`, `>( )`) in its
+/// target, here-string word or heredoc body. On a function definition those
+/// commands run at every call, in the directory of the call.
+pub(super) fn runs_commands(redirect: Node<'_>) -> bool {
+    let mut stack = vec![redirect];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "command_substitution" | "process_substitution") {
+            return true;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    false
+}
+
 /// The simple command that owns a statement's redirects: the statement's
 /// body, or the last command of a list, pipeline or `!` that is its body.
 fn owner(statement: Node<'_>) -> Option<Node<'_>> {
