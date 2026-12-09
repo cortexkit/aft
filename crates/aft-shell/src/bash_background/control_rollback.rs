@@ -796,14 +796,18 @@ fn set_mode(dir: &PinnedDir, mode: u32) -> io::Result<()> {
 fn rename_new(dir: &PinnedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     let from = os_cstring(from)?;
     let to = os_cstring(to)?;
+    // The glibc wrapper was added in 2.28. Use the syscall and report ENOSYS
+    // as an error rather than falling back to an overwrite-capable rename.
+    // SAFETY: dir holds an open descriptor and both names are C strings.
     result_from_syscall(unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             dir.as_raw_fd(),
             from.as_ptr(),
             dir.as_raw_fd(),
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
-        )
+        ) as libc::c_int // The syscall returns only 0 or -1.
     })
 }
 
