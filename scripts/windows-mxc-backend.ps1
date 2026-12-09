@@ -88,15 +88,6 @@ foreach ($test in @(
         throw 'MXC could not start the existing-path baseline.'
     }
 }
-try {
-    $ErrorActionPreference = 'Continue'
-    & ./scripts/windows-mxc-nested-probe.ps1 -Launcher $launcher
-} catch {
-    Write-Host "MXC nest probe failed: $_"
-} finally {
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandUseErrorActionPreference = $true
-}
 $guest = Join-Path $PWD "target/$target/debug/mxc-test-guest.exe"
 rustup run $toolchain rustc --edition 2021 --target $target crates/aft/tests/fixtures/windows_mxc_guest.rs -o $guest
 $env:AFT_TEST_WINDOWS_MXC_GUEST = $guest

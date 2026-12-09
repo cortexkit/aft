@@ -35,12 +35,12 @@ pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
     Ok(())
 }
 
-/// ProcessContainer keeps an explicit grant beneath a denied directory usable
-/// only when the deny names that directory with the grant's own spelling. A deny
-/// spelled through an 8.3 short name (`C:\Users\RUNNER~1\...`) is not treated
-/// as the parent of a long-spelled grant, so it denies the whole subtree,
-/// including a worker checkout granted back inside it. Spell each deny by its
-/// resolved path. A symbolic link or junction keeps its own spelling: it is a
+/// Spell each deny by its resolved path. Policy comparisons match spellings, not
+/// 8.3 aliases, so a deny spelled through a short name (`C:\Users\RUNNER~1\...`)
+/// would not be recognized as the parent of a long-spelled grant beneath it, and
+/// `mxc_policy::open_denied_cwd_ancestors` would leave the working directory's
+/// ancestor denied. Both spellings name the same object, which ProcessContainer
+/// denies either way. A symbolic link or junction keeps its own spelling: it is a
 /// separate object, and its deny stops a worker from replacing it.
 fn resolved_deny_spelling(path: &Path) -> io::Result<PathBuf> {
     match std::fs::symlink_metadata(path) {

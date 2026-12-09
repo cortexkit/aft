@@ -208,6 +208,10 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
     let control = project.join(".mcp.json");
     let missing = project.join(".envrc");
     std::fs::write(&control, "{}").unwrap();
+    // The rest of the store must stay unreadable beside the checkout.
+    std::fs::write(storage.join("private.txt"), "private").unwrap();
+    std::fs::create_dir(storage.join("peer")).unwrap();
+    std::fs::write(storage.join("peer/private.txt"), "private").unwrap();
     let ctx = AppContext::new(
         Box::new(TreeSitterProvider::new()),
         Config {
@@ -258,6 +262,8 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
                         ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
                         ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
                         ".\\guest.exe write .envrc\nif ($LASTEXITCODE -ne 31) { exit 4 }\n",
+                        ".\\guest.exe read ..\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 5 }\n",
+                        ".\\guest.exe read ..\\peer\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 6 }\n",
                         "exit 0",
                     ),
                     BashShell::Powershell,
@@ -299,7 +305,7 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
             std::fs::read_to_string(project.join("allowed.txt")).unwrap(),
             "changed"
         );
-        eprintln!("MXC worker {mode}: ordinary write allowed; control write and creation refused");
+        eprintln!("MXC worker {mode}: ordinary write allowed; control write and creation refused; store kept private");
     }
 }
 
