@@ -6,6 +6,7 @@ import {
   CALLGRAPH_CHUNK_KEY,
   type CacheDirChoice,
   CARD_CHECK_VALUES,
+  type CardCheck,
   cardCheckDropReason,
   ConfigRejectedError,
   type ConfigTier,
@@ -513,6 +514,7 @@ export interface AftConfig {
    */
   disabled_tools?: string[];
   file_access?: { outside_project?: OutsideProject };
+  approvals?: { card_check?: CardCheck };
   /** Background indexes. Each defaults on; a project config can only turn one off. */
   indexes?: RawIndexesConfig;
   /** User-tier standing roots; project config cannot configure this machine state. */

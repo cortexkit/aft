@@ -494,6 +494,24 @@
         }
       }
     },
+    "approvals": {
+      "description": "Settings for AFT approval cards.",
+      "type": "object",
+      "properties": {
+        "card_check": {
+          "description": "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
+          "type": "string",
+          "enum": [
+            "tap",
+            "tap_and_check"
+          ],
+          "default": "tap",
+          "title": "Approval card check"
+        }
+      },
+      "additionalProperties": false,
+      "title": "Approvals"
+    },
     "bash": {
       "description": "Control how agents run shell commands and how AFT handles their output.",
       "type": "object",
