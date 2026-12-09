@@ -610,6 +610,117 @@ mod bash_background {
         worker_promotion(false, Answer::Refuse).await;
     }
 
+    fn start_deadline_promotion(
+        f: &Fixture,
+        service: Arc<Service>,
+    ) -> (
+        Arc<bash::BashTimingForTest>,
+        mpsc::Receiver<bash::BashDeferredCompletion>,
+        mpsc::UnboundedReceiver<PushFrame>,
+    ) {
+        // Drive the deadline explicitly before the foreground poll can promote.
+        f.ctx.update_config(|config| config.foreground_wait_window_ms = 8_000);
+        let (legacy, legacy_rx) = mpsc::unbounded_channel();
+        f.ctx
+            .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+                if matches!(frame, PushFrame::BashCompleted(_)) {
+                    let _ = legacy.send(frame);
+                }
+            }))));
+        let timing = bash::BashTimingForTest::new(Instant::now());
+        let rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
+            f.start_with_args(Some(service), true, json!({}))
+        });
+        (timing, rx, legacy_rx)
+    }
+
+    async fn assert_legacy_promotion_completion(
+        f: &Fixture,
+        legacy: &mut mpsc::UnboundedReceiver<PushFrame>,
+        key: &str,
+    ) {
+        f.release();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), legacy.recv()).await,
+            Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key
+        ));
+        assert!(!f.ctx.bash_background().has_awaited_open_pending(key));
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_deadline_bypasses_locked_task() {
+        let f = Fixture::new();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        let registry = f.ctx.bash_background();
+        let key = registry.list(0)[0].info.task_id.clone();
+        let task = registry.test_task(&key).unwrap();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (unlock_tx, unlock_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = task.test_state().lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = unlock_rx.blocking_recv();
+        });
+        locked_rx.await.unwrap();
+        timing.reply.fire.notify_one();
+        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv()).await;
+        drop(unlock_tx);
+        holder.await.unwrap();
+        let promotion = promotion.expect("promotion reply waited for the task lock").unwrap();
+        assert_eq!(promotion.response_for_test().data["task_id"], key);
+        assert_legacy_promotion_completion(&f, &mut legacy, &key).await;
+        no_more(&mut calls).await;
+        assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
+        assert!(rx.try_recv().is_err(), "duplicate promotion reply");
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_deadline_bypasses_stalled_open() {
+        let f = Fixture::new();
+        let (service, fake, mut calls) = fake(Answer::Open, Vec::new());
+        fake.replay_offline.store(true, Ordering::SeqCst);
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        timing.reply.fire.notify_one();
+        let (Request::Open(open), Some(_)) = call(&mut calls).await else {
+            panic!("missing scoped Open");
+        };
+        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv())
+            .await
+            .expect("promotion reply waited for the unanswered Open")
+            .unwrap();
+        assert_eq!(promotion.response_for_test().data["task_id"], open.key);
+        assert!(matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key));
+        assert_legacy_promotion_completion(&f, &mut legacy, &open.key).await;
+
+        // The original request commits after the reply, with no acknowledgement.
+        // Recovery must cancel that item, not deliver a second completion.
+        fake.listed.lock().push(open.key.clone());
+        fake.replay_offline.store(false, Ordering::SeqCst);
+        service.cleanup_wake.send_replace(());
+        loop {
+            match call(&mut calls).await {
+                (Request::Open(replay), Some(_)) => assert_eq!(replay.key, open.key),
+                (Request::Cancel(cancel), None) => {
+                    assert_eq!(cancel.key, open.key);
+                    break;
+                }
+                _ => panic!("expected cleanup, not a second completion"),
+            }
+        }
+        no_more(&mut calls).await;
+        assert!(fake.sealed.lock().contains(&open.key));
+        assert_eq!(fake.existing_open_replies.load(Ordering::SeqCst), 1);
+        assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
+        assert!(rx.try_recv().is_err(), "duplicate promotion reply");
+    }
+
     #[tokio::test]
     async fn subc_bash_head_promotion_does_not_open_awaited_work() {
         let f = promotion_fixture();

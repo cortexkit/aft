@@ -5117,9 +5117,9 @@ pub(super) fn bash_denied_untrusted_response(request_id: impl Into<String>) -> R
 // another startup's clock or release its deadline.
 #[cfg(test)]
 #[derive(Default)]
-struct BashTestDeadline {
-    armed: tokio::sync::Notify,
-    fire: tokio::sync::Notify,
+pub(super) struct BashTestDeadline {
+    pub(super) armed: tokio::sync::Notify,
+    pub(super) fire: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -5131,13 +5131,13 @@ impl BashTestDeadline {
 }
 
 #[cfg(test)]
-struct BashTimingForTest {
+pub(super) struct BashTimingForTest {
     commit_time: Instant,
     capture_wait: Option<Duration>,
     capture_registered: tokio::sync::Notify,
     startup: BashTestDeadline,
     inline_settle: BashTestDeadline,
-    reply: BashTestDeadline,
+    pub(super) reply: BashTestDeadline,
     reply_uses_clock: bool,
     committed: tokio::sync::Notify,
     task_id: std::sync::Mutex<Option<String>>,
@@ -5154,7 +5154,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn with_bash_timing_for_test<T>(
+pub(super) fn with_bash_timing_for_test<T>(
     timing: Option<Arc<BashTimingForTest>>,
     run: impl FnOnce() -> T,
 ) -> T {
@@ -11430,7 +11430,7 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        pub(super) fn new(commit_time: Instant) -> Arc<Self> {
+        pub(in crate::subc) fn new(commit_time: Instant) -> Arc<Self> {
             Arc::new(Self {
                 commit_time,
                 capture_wait: None,
