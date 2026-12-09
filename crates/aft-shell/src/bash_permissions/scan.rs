@@ -324,18 +324,23 @@ fn scan_with_cdpath(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(project_root);
     let cwd = resolve_existing(cwd);
-    scan_at_depth(
-        command,
-        Some(&project_root),
-        Some(cwd),
-        read_exemption,
-        0,
-        false,
-        false,
-        syntax,
-        names,
-        launch_names,
-        cdpath,
+    super::created_links::scan_line(
+        || {
+            scan_at_depth(
+                command,
+                Some(&project_root),
+                Some(cwd.clone()),
+                read_exemption,
+                0,
+                false,
+                false,
+                syntax,
+                names,
+                launch_names,
+                cdpath,
+            )
+        },
+        || vec![parse_failed_ask(true)],
     )
 }
 
@@ -628,6 +633,13 @@ fn scan_at_depth(
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
+        // Links this command makes change where later paths lead.
+        if !function_call && matches!(head, "ln" | "cp") {
+            let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            for cwd in tracked.bases() {
+                super::created_links::record(head, &args, cwd);
+            }
+        }
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             if FILE_COMMANDS.contains(&head) {
                 let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
@@ -647,6 +659,17 @@ fn scan_at_depth(
                                 &path,
                                 exemption,
                             );
+                        }
+                        PathArgTarget::Paths(paths) => {
+                            for path in paths {
+                                push_external_path(
+                                    &mut asks,
+                                    &mut seen,
+                                    project_root,
+                                    &path,
+                                    exemption,
+                                );
+                            }
                         }
                         PathArgTarget::RelativeToUnknown => {
                             unknown_cwd = true;
@@ -1362,18 +1385,12 @@ fn walk_shell_commands_with_effects(
                 (cwd?.join(text), false)
             }
         };
-        let (path, next_cwd) = if physical {
-            let resolved = crate::system_temp::resolve_with_existing_ancestors(&joined);
-            (resolved.clone(), resolved)
-        } else {
-            // Default cd follows logical PWD: fold .. before resolving symlinks
-            // for the containment check, and retain that logical spelling to walk.
-            let logical = super::normalize_path(&joined);
-            (
-                crate::system_temp::resolve_with_existing_ancestors(&logical),
-                logical,
-            )
-        };
+        // Default cd follows logical PWD: fold .. before resolving symlinks
+        // for the containment check, and retain that logical spelling to walk.
+        let next_cwd = cd_pwd(&joined, physical, |path| {
+            Some(crate::system_temp::resolve_with_existing_ancestors(path))
+        })?;
+        let path = crate::system_temp::resolve_with_existing_ancestors(&next_cwd);
         Some((
             DirectoryTarget {
                 path,
@@ -2128,6 +2145,8 @@ enum RedirectTarget {
 
 enum PathArgTarget {
     Path(PathBuf),
+    /// A pattern's fixed part and the matches that lead through a symlink.
+    Paths(Vec<PathBuf>),
     RelativeToUnknown,
     Dynamic,
     None,
@@ -2293,13 +2312,18 @@ fn collect_redirection_targets_from_node(
             }
             if matches!(
                 child.kind(),
-                "word" | "file" | "raw_string" | "string" | "concatenation"
+                "word" | "file" | "raw_string" | "string" | "concatenation" | "ansi_c_string"
             ) || (number_is_path && child.kind() == "number")
             {
                 let text = node_text(source, child);
                 match path_arg_target(text, cwd) {
                     PathArgTarget::Path(path) => {
                         on_target(RedirectTarget::Path { path, input_only })
+                    }
+                    PathArgTarget::Paths(paths) => {
+                        for path in paths {
+                            on_target(RedirectTarget::Path { path, input_only })
+                        }
                     }
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
@@ -2343,10 +2367,18 @@ fn track_cwd_change(
         .map(unquote)
         .all(|arg| arg.starts_with('-') && arg != "-");
     let target = |cwd: &Option<PathBuf>| {
+        let cwd = cwd.as_deref();
         path_args(parts)
             .next()
             .filter(|arg| !(cdpath && searches_cdpath(&unquote(arg))))
-            .and_then(|arg| arg_path(arg, cwd.as_deref()))
+            .and_then(|arg| match crate::bash_parse::decode_literal_word(arg) {
+                Some(text) => Some(text),
+                // A pattern may match no folder or several.
+                None => expanded_text(arg, cwd)
+                    .ok()
+                    .filter(|text| !text.contains(['*', '?', '['])),
+            })
+            .and_then(|text| cd_text_destination(&text, cwd, false))
     };
     match head {
         "cd" => {
@@ -2356,9 +2388,11 @@ fn track_cwd_change(
                 *scan_cwd = None;
                 return;
             };
+            let physical = cd_physical(&words);
+            let cwd = scan_cwd.as_deref();
             match cd_operands(&words) {
                 // A bare `cd` goes to the home directory.
-                [] => *scan_cwd = home.map(resolve_existing),
+                [] => *scan_cwd = home.and_then(|home| cd_destination(home.to_owned(), physical)),
                 // Bash refuses more than one operand ("too many arguments")
                 // and stays where it was.
                 [_, _, ..] => {}
@@ -2366,12 +2400,13 @@ fn track_cwd_change(
                 [CdWord::Literal(word)] if word == "-" => *scan_cwd = None,
                 [CdWord::Literal(word)] if cdpath && searches_cdpath(word) => *scan_cwd = None,
                 [CdWord::Literal(word)] => {
-                    *scan_cwd = match literal_path_target(word, scan_cwd.as_deref()) {
-                        PathArgTarget::Path(path) => Some(path),
-                        _ => None,
-                    }
+                    *scan_cwd = cd_text_destination(word, cwd, physical);
                 }
-                [CdWord::Expanded(raw)] => *scan_cwd = arg_path(raw, scan_cwd.as_deref()),
+                [CdWord::Expanded(raw)] => {
+                    *scan_cwd = expanded_text(raw, cwd)
+                        .ok()
+                        .and_then(|text| cd_text_destination(&text, cwd, physical));
+                }
             }
         }
         "pushd" => {
@@ -2572,6 +2607,75 @@ fn cd_operands<'w, 'a>(words: &'w [CdWord<'a>]) -> &'w [CdWord<'a>] {
     &[]
 }
 
+/// Whether a `cd` with these words follows symlinks physically: its last
+/// `-L` or `-P` option, logical by default. The line can't turn on
+/// `set -o physical` (that `set` is unreadable), and the bash tool's shell
+/// can't inherit it (`SHELLOPTS` is refused).
+fn cd_physical(words: &[CdWord<'_>]) -> bool {
+    let mut physical = false;
+    for word in words {
+        match word {
+            CdWord::Literal(word) if word == "--" => break,
+            CdWord::Literal(word) if word.starts_with('-') && word.len() > 1 => {
+                for flag in word.chars().skip(1) {
+                    match flag {
+                        'L' => physical = false,
+                        'P' => physical = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    physical
+}
+
+/// [`cd_destination`] for an operand after quote removal and expansion.
+fn cd_text_destination(text: &str, cwd: Option<&Path>, physical: bool) -> Option<PathBuf> {
+    let text = match super::msys_path::to_native(text) {
+        super::msys_path::Native::Same => text.to_owned(),
+        super::msys_path::Native::Mapped(native) => native,
+        super::msys_path::Native::Unknown => return None,
+    };
+    if drive_relative(&text) {
+        return None;
+    }
+    cd_destination(joined_path(&text, cwd)?, physical)
+}
+
+/// `$PWD` after `cd` to `joined`, the operand joined to the old `$PWD`.
+/// Bash's default `cd -L` folds `..` against `$PWD` as text before any
+/// symlink is followed: with `deep -> sub/inner`, `cd deep/..` enters the
+/// project folder, not `sub`, and after `cd deep` a `cd ..` does the same.
+/// `cd -P` follows links the way the kernel does, and `$PWD` gets the
+/// physical path. `resolve` follows the links.
+fn cd_pwd(
+    joined: &Path,
+    physical: bool,
+    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if physical {
+        resolve(joined)
+    } else {
+        Some(super::normalize_path(joined))
+    }
+}
+
+/// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
+/// [`cd_pwd`]); `None` when the scan can't tell. When the folded path
+/// doesn't exist, bash passes the operand to `chdir` unchanged, which
+/// follows links as the kernel does, so where the two readings differ and
+/// the folded folder isn't there now, either may happen.
+fn cd_destination(joined: PathBuf, physical: bool) -> Option<PathBuf> {
+    let pwd = cd_pwd(&joined, physical, resolve_physical)?;
+    if physical || pwd.is_dir() || resolve_physical(&pwd)? == resolve_physical(&joined)? {
+        Some(pwd)
+    } else {
+        None
+    }
+}
+
 /// Whether bash searches `CDPATH` for the `cd` or `pushd` operand `word`
 /// (after quote removal): any relative operand whose first component is
 /// not `.` or `..`.
@@ -2580,30 +2684,56 @@ fn searches_cdpath(word: &str) -> bool {
     !word.is_empty() && !word.starts_with('/') && first != "." && first != ".."
 }
 
-/// The words bash reads as paths in a command's arguments: every word not
-/// spelled as an option (after quote removal), and every word after `--`.
+/// The words bash's commands may read as paths: every word not spelled as
+/// an option (after quote removal), every word after `--`, and every word
+/// after the first operand. The BSD tools on macOS, and GNU ones under
+/// `POSIXLY_CORRECT`, stop reading options at the first operand, so
+/// `rm -r a -/../x` removes `-/../x` there; GNU reads such a word as
+/// options, so on Linux this may check a word that names no file.
 fn path_args(parts: &[Part]) -> impl Iterator<Item = &str> {
     let head = parts.first().map(|part| part.text.as_str()).unwrap_or("");
     let mut operands = false;
     parts.iter().skip(1).filter_map(move |part| {
-        let word = unquote(&part.text);
         if operands {
-            Some(part.text.as_str())
-        } else if word == "--" {
+            return Some(part.text.as_str());
+        }
+        let word = crate::bash_parse::decode_literal_word(&part.text)
+            .unwrap_or_else(|| unquote(&part.text));
+        if word == "--" {
             operands = true;
             None
-        } else if word.starts_with('-') || (head == "chmod" && word.starts_with('+')) {
+        } else if word == "-" || (head == "chmod" && chmod_mode(&word)) {
+            // `-` is an operand (standard input for most tools), and the
+            // mode is chmod's first operand, even when spelled `-w`.
+            operands = true;
+            None
+        } else if word.starts_with('-') {
             None
         } else {
+            operands = true;
             Some(part.text.as_str())
         }
     })
 }
 
+/// Whether `word` is a symbolic chmod mode that starts with `-` or `+`
+/// (`+x`, `-w`, `+rwx,-s`): letters no chmod option uses.
+fn chmod_mode(word: &str) -> bool {
+    word.len() > 1
+        && word.starts_with(['-', '+'])
+        && word[1..]
+            .chars()
+            .all(|ch| "rwxXstugoa=+-,01234567".contains(ch))
+}
+
+#[cfg(test)]
 fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     match path_arg_target(arg, cwd) {
         PathArgTarget::Path(path) => Some(path),
-        PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic | PathArgTarget::None => None,
+        PathArgTarget::Paths(_)
+        | PathArgTarget::RelativeToUnknown
+        | PathArgTarget::Dynamic
+        | PathArgTarget::None => None,
     }
 }
 
@@ -2613,11 +2743,42 @@ pub(super) fn path_target_for_tests(word: &str, cwd: &Path) -> Option<PathBuf> {
     arg_path(word, Some(cwd))
 }
 
+/// Follows the `cd`, `pushd` or `popd` call `words` (unquoted words) from
+/// `cwd`, with no HOME and no CDPATH.
+#[cfg(test)]
+pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBuf>) {
+    let parts: Vec<Part> = words
+        .iter()
+        .map(|word| Part {
+            text: (*word).to_owned(),
+        })
+        .collect();
+    track_cwd_change(words[0], &parts, None, false, cwd, &mut Default::default());
+}
+
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
-    let unquoted = unquote(arg);
+    // A word without expansions or glob characters is exactly its decoded
+    // text, whatever quoting spells it (`$'\x2e\x2e'`, `'$x'`).
+    if let Some(text) = crate::bash_parse::decode_literal_word(arg) {
+        return literal_path_target(&text, cwd);
+    }
+    match expanded_text(arg, cwd) {
+        Ok(text) => path_text_target(&text, cwd, true),
+        Err(target) => target,
+    }
+}
+
+/// The text bash makes of the argument word `arg` before globbing: quotes
+/// removed (ANSI-C quotes decoded), and a tilde prefix, `$HOME` and `$PWD`
+/// expanded. Any other expansion makes it `Dynamic`; a word whose start
+/// the scan can't tell is `RelativeToUnknown`.
+fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, PathArgTarget> {
+    // An escape the scan doesn't decode may give any text.
+    let arg = crate::bash_parse::requote_ansi_c(arg).ok_or(PathArgTarget::RelativeToUnknown)?;
+    let unquoted = unquote(&arg);
     // Bash expands a tilde prefix only when it is unquoted; `'~root/f'` names
     // a folder called `~root` in the working directory.
-    let tilde_expands = unquoted_tilde_prefix(arg);
+    let tilde_expands = unquoted_tilde_prefix(&arg);
     let expanded = if tilde_expands {
         expand_tilde_prefix(&unquoted)
     } else if unquoted.starts_with('~') {
@@ -2629,13 +2790,13 @@ fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
     let Some(text) = expanded else {
         // The word names a directory the scanner cannot determine, so its
         // location is unknown in the same way as a path after a dynamic cd.
-        return PathArgTarget::RelativeToUnknown;
+        return Err(PathArgTarget::RelativeToUnknown);
     };
     let text = home(&text, cwd);
     if dynamic(&text) {
-        return PathArgTarget::Dynamic;
+        return Err(PathArgTarget::Dynamic);
     }
-    path_text_target(&text, cwd, true)
+    Ok(text)
 }
 
 /// The target of a word bash passes as exactly `text`, with no expansion
@@ -2647,22 +2808,6 @@ fn literal_path_target(text: &str, cwd: Option<&Path>) -> PathArgTarget {
 /// Resolves a path after quote removal and expansion. `pattern` is true when
 /// `*`, `?` and `[` in `text` may be glob characters.
 fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTarget {
-    if cwd.is_none() && !text.is_empty() && !Path::new(text).is_absolute() && !is_device_file(text)
-    {
-        return PathArgTarget::RelativeToUnknown;
-    }
-
-    let text = if pattern {
-        let Some(prefix) = glob_prefix(text) else {
-            // The matches may lie anywhere, inside the project or not, so
-            // this asks like a path in an unknown directory.
-            return PathArgTarget::RelativeToUnknown;
-        };
-        prefix
-    } else {
-        text
-    };
-
     // Check the raw string BEFORE PathBuf construction/canonicalization:
     // - on Linux /dev/stderr etc. are symlinks (/proc/self/fd/2 -> /dev/pts/0)
     //   that no longer match the allowlist once resolved;
@@ -2673,20 +2818,73 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     if is_device_file(text) {
         return PathArgTarget::None;
     }
-    if drive_relative(text) {
+    let text = match super::msys_path::to_native(text) {
+        super::msys_path::Native::Same => std::borrow::Cow::Borrowed(text),
+        super::msys_path::Native::Mapped(native) => std::borrow::Cow::Owned(native),
+        super::msys_path::Native::Unknown => return PathArgTarget::RelativeToUnknown,
+    };
+    let text = text.as_ref();
+    if cwd.is_none() && !text.is_empty() && !Path::new(text).is_absolute() {
         return PathArgTarget::RelativeToUnknown;
     }
 
-    let path = PathBuf::from(text);
-    let resolved = if path.is_absolute() {
-        path
+    let (fixed, has_glob) = if pattern {
+        let Some(prefix) = glob_prefix(text) else {
+            // The matches may lie anywhere, inside the project or not, so
+            // this asks like a path in an unknown directory.
+            return PathArgTarget::RelativeToUnknown;
+        };
+        (prefix, prefix.len() < text.len())
     } else {
-        match cwd {
-            Some(cwd) => cwd.join(path),
-            None => return PathArgTarget::None,
-        }
+        (text, false)
     };
-    PathArgTarget::Path(resolve_existing(&resolved))
+    if is_device_file(fixed) {
+        return PathArgTarget::None;
+    }
+    if drive_relative(fixed) {
+        return PathArgTarget::RelativeToUnknown;
+    }
+    let Some(joined) = joined_path(fixed, cwd) else {
+        return PathArgTarget::None;
+    };
+    let Some(prefix) = resolve_physical(&joined) else {
+        return PathArgTarget::RelativeToUnknown;
+    };
+    if !has_glob {
+        return PathArgTarget::Path(prefix);
+    }
+    // The pattern's matches can't be listed while a link the line creates
+    // may be among them.
+    if super::created_links::active() {
+        return PathArgTarget::RelativeToUnknown;
+    }
+    // A match that is a symlink leads wherever the link points, so check
+    // the names the pattern matches now as well as its fixed part.
+    let Some(pattern) = joined_path(text, cwd) else {
+        return PathArgTarget::None;
+    };
+    let Some(matches) = super::glob_matches::linked_matches(&pattern) else {
+        return PathArgTarget::RelativeToUnknown;
+    };
+    let mut paths = vec![prefix];
+    for path in matches {
+        let Some(resolved) = resolve_physical(&path) else {
+            return PathArgTarget::RelativeToUnknown;
+        };
+        paths.push(resolved);
+    }
+    PathArgTarget::Paths(paths)
+}
+
+/// `text` as an absolute path, read from `cwd`; `None` when it is relative
+/// and `cwd` is unknown.
+pub(super) fn joined_path(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = PathBuf::from(text);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        cwd.map(|cwd| cwd.join(path))
+    }
 }
 
 /// Whether `text` is a Windows path such as `C:dir`, relative to the current
@@ -2925,6 +3123,18 @@ fn resolve_existing(path: &Path) -> PathBuf {
         let resolved = super::path_resolution::resolve(path, false);
         super::normalize_path(resolved.as_deref().unwrap_or(path))
     })
+}
+
+/// [`resolve_existing`] for a path the line uses, which also follows the
+/// symlinks and hard links that commands earlier in the line create (see
+/// `created_links`). `None` when it leads through one whose target the
+/// scan can't tell.
+pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
+    match super::created_links::resolve(path) {
+        super::created_links::Resolved::Unaffected => Some(resolve_existing(path)),
+        super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
+        super::created_links::Resolved::Unknown => None,
+    }
 }
 
 fn display_path(path: &Path) -> String {
