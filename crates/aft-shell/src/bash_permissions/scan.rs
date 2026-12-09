@@ -3,22 +3,19 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
 const FILE_COMMANDS: &[&str] = &[
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".",
+    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "source", ".",
 ];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
-/// File commands whose path arguments are only read. Only these (and `<`
-/// input redirects) may use a read exemption; a command that can modify,
-/// move or delete its arguments always gets the normal external-directory ask.
-const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
-
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
 /// registry's exact, session-scoped artifact check here, so a session can read
@@ -335,6 +332,21 @@ fn scan_at_depth(
     else {
         return vec![parse_failed_ask(true)];
     };
+    let mut asks = Vec::new();
+    let mut seen = HashSet::new();
+    if let (Some(project_root), Some(cwd)) = (local_project, scan_cwd.as_deref()) {
+        // Using a directory as the shell's starting point is a read, not
+        // permission to write there or an exempt read of a task artifact.
+        push_external_path(
+            &mut asks,
+            &mut seen,
+            project_root,
+            cwd,
+            AccessOperation::Read,
+            None,
+        );
+    }
+
     // A signal trap's handler may `cd` between any two commands, so no
     // relative path in the line has a known base. Any path that needs one
     // makes the line unreadable below.
@@ -366,8 +378,6 @@ fn scan_at_depth(
         );
     }
 
-    let mut asks = Vec::new();
-    let mut seen = HashSet::new();
     for (path, at) in readable.write_dirs() {
         let path = Path::new(path);
         let absolute = if path.is_absolute() {
@@ -386,7 +396,14 @@ fn scan_at_depth(
             return vec![parse_failed_ask(true)];
         };
         if let Some(project_root) = local_project {
-            push_external_path(&mut asks, &mut seen, project_root, &resolved, false, None);
+            push_external_path(
+                &mut asks,
+                &mut seen,
+                project_root,
+                &resolved,
+                AccessOperation::Write,
+                None,
+            );
         }
     }
 
@@ -400,11 +417,8 @@ fn scan_at_depth(
     // `if !permission_asks.is_empty()` skips the permission check
     // entirely and the user's `bash: { "*": deny }` rule is bypassed.
     //
-    // Pure `cd` does NOT trigger this branch because tree-sitter still
-    // produces a `command` node for it; the cd handling above just
-    // chooses not to push an ask for that node, which matches OpenCode
-    // and is intentional (cd has no externally visible effect beyond
-    // updating scan_cwd, already handled).
+    // Pure `cd` does not trigger this branch because tree-sitter still
+    // produces a `command` node for it.
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
         asks.push(parse_failed_ask(false));
         return asks;
@@ -466,14 +480,13 @@ fn scan_at_depth(
             };
             collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
                 RedirectTarget::Path { path, input_only } => {
-                    let exemption = if input_only { read_exemption } else { None };
                     push_external_path(
                         &mut asks,
                         &mut seen,
                         project_root,
                         &path,
-                        input_only,
-                        exemption,
+                        redirect_operation(input_only),
+                        read_exemption,
                     );
                 }
                 RedirectTarget::RelativeToUnknown => {
@@ -490,6 +503,16 @@ fn scan_at_depth(
                     &mut scan_cwd,
                     &mut directory_stack,
                 );
+                if let Some(cwd) = scan_cwd.as_deref() {
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        cwd,
+                        AccessOperation::Read,
+                        None,
+                    );
+                }
             }
             continue;
         }
@@ -504,8 +527,11 @@ fn scan_at_depth(
         unreadable_head |= non_ascii_head;
         if let Some(project_root) = local_project {
             if FILE_COMMANDS.contains(&head) {
-                let read_only = READ_ONLY_FILE_COMMANDS.contains(&head);
-                let exemption = if read_only { read_exemption } else { None };
+                let operation = if head == "cat" {
+                    AccessOperation::Read
+                } else {
+                    AccessOperation::Write
+                };
                 for arg in path_args(&parts) {
                     match path_arg_target(arg, scan_cwd.as_deref()) {
                         PathArgTarget::Path(path) => {
@@ -514,8 +540,8 @@ fn scan_at_depth(
                                 &mut seen,
                                 project_root,
                                 &path,
-                                read_only,
-                                exemption,
+                                operation,
+                                read_exemption,
                             );
                         }
                         PathArgTarget::RelativeToUnknown => {
@@ -536,16 +562,13 @@ fn scan_at_depth(
 
             collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
                 RedirectTarget::Path { path, input_only } => {
-                    // Only a plain `<` input redirect reads its target; `>`, `>>`,
-                    // `&>`, `<>` and friends can create or truncate it.
-                    let exemption = if input_only { read_exemption } else { None };
                     push_external_path(
                         &mut asks,
                         &mut seen,
                         project_root,
                         &path,
-                        input_only,
-                        exemption,
+                        redirect_operation(input_only),
+                        read_exemption,
                     );
                 }
                 RedirectTarget::RelativeToUnknown => {
@@ -559,8 +582,7 @@ fn scan_at_depth(
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
-        // skip `cd`/`pushd`/`popd` (they have no externally visible effect
-        // beyond updating scan_cwd, already handled above). Every other
+        // skip `cd`/`pushd`/`popd` (their path checks are handled above). Every other
         // command — including `echo` — must produce a bash ask so the
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
@@ -2257,21 +2279,31 @@ fn is_device_file(s: &str) -> bool {
         .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn redirect_operation(input_only: bool) -> AccessOperation {
+    // Only a plain `<` input redirect reads its target; `>`, `>>`,
+    // `&>`, `<>` and friends can create or truncate it.
+    if input_only {
+        AccessOperation::Read
+    } else {
+        AccessOperation::Write
+    }
+}
+
 fn push_external_path(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     project_root: &Path,
     path: &Path,
-    read_only: bool,
+    operation: AccessOperation,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
     if path.starts_with(project_root) || super::is_system_temp_path(path) {
         return;
     }
-    if read_exemption.is_some_and(|is_exempt| is_exempt(path)) {
+    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
+    {
         return;
     }
-    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     let grant = AccessGrant {
         path: path.to_path_buf(),
         kind: if path.is_dir() {
@@ -2279,12 +2311,7 @@ fn push_external_path(
         } else {
             GrantKind::File
         },
-        // The operation is used for policy checks, not scanner retry matching.
-        operation: if read_only {
-            AccessOperation::Read
-        } else {
-            AccessOperation::Write
-        },
+        operation,
     };
     let scope = crate::access_policy::directory_scope(&grant);
     let pattern = match scope.kind {
@@ -3359,7 +3386,10 @@ mod tests {
                 "cd \"$TARGET\" && cd /usr && rm aft-scan-probe",
                 project.path()
             ),
-            usr
+            [
+                (vec!["/usr/*".to_string()], vec!["/usr/*".to_string()]),
+                usr[0].clone()
+            ]
         );
         assert_eq!(
             external_ask_shapes("cd \"$TARGET\" && rm /usr/aft-scan-probe", project.path()),
@@ -3385,13 +3415,21 @@ mod tests {
             ),
             ("echo hi | cat > /usr/aft-scan-probe", "/usr/aft-scan-probe"),
         ] {
+            let mut expected = Vec::new();
+            if command.starts_with("cd ") {
+                expected.push((vec!["/usr/*".to_string()], vec!["/usr/*".to_string()]));
+            }
+            expected.push((vec![target.to_string()], vec![target.to_string()]));
             assert_eq!(
                 external_ask_shapes(command, project.path()),
-                vec![(vec![target.to_string()], vec![target.to_string()])],
+                expected,
                 "{command}"
             );
         }
-        assert!(external_ask_shapes("echo hi > out.txt && cd /usr", project.path()).is_empty());
+        assert_eq!(
+            external_ask_shapes("echo hi > out.txt && cd /usr", project.path()),
+            [(vec!["/usr/*".to_string()], vec!["/usr/*".to_string()])]
+        );
     }
     use crate::bash_permissions::normalize_path;
 
@@ -3640,12 +3678,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn outside_workdir_reads_do_not_use_the_artifact_exemption() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = Path::new("/usr").canonicalize().unwrap();
+        for (command, cwd) in [("cd /usr && ls", project.path()), ("ls", outside.as_path())] {
+            let asks = scan_with_syntax(
+                command,
+                project.path(),
+                cwd,
+                Some(&|_| true),
+                ShellSyntax::Bash,
+            );
+            let targets: Vec<_> = asks.into_iter().flat_map(|ask| ask.targets).collect();
+            assert_eq!(
+                targets,
+                [AccessGrant {
+                    path: outside.clone(),
+                    kind: GrantKind::Subtree,
+                    operation: AccessOperation::Read,
+                }],
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pushd_and_popd_move_the_scan_directory() {
         let project = tempfile::tempdir().unwrap();
         let asks = external_asks("pushd /usr && rm aft-scan-probe", project.path());
-        assert_eq!(asks, vec!["/usr/aft-scan-probe".to_string()]);
+        assert_eq!(asks, ["/usr/*", "/usr/aft-scan-probe"]);
         let asks = external_asks("pushd /usr && popd && rm aft-scan-probe", project.path());
-        assert!(asks.is_empty(), "{asks:?}");
+        assert_eq!(asks, ["/usr/*"]);
     }
 
     #[test]
@@ -3804,6 +3868,8 @@ mod tests {
 
     #[test]
     fn variable_directory_change_in_worktree_command_keeps_paths_unknown() {
+        use crate::access_policy::AccessOperation;
+
         let project = tempfile::tempdir().unwrap();
         let command = concat!(
             "cd ~/Work/Projects/CortexKit/aft || exit 1; ",
@@ -3818,7 +3884,8 @@ mod tests {
         let asks = scan_with_project_root(command, project.path(), project.path());
         assert!(
             asks.iter()
-                .all(|ask| ask.kind != PermissionKind::ExternalDirectory),
+                .flat_map(|ask| &ask.targets)
+                .all(|target| target.operation == AccessOperation::Read),
             "{asks:?}"
         );
     }

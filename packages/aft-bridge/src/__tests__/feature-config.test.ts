@@ -50,7 +50,10 @@ test("retired sandbox values get a notice identity distinct from current values"
 test("approvals.card_check reports why each override is ignored", () => {
   for (const [tier, reason] of [
     ["user_harness", "This setting must be at the top level of the user settings file."],
-    ["project", "security: this setting only honors user-level config and project values are ignored"],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
   ] as const) {
     expect(cardCheckDropReason({ card_check: "tap_and_check" }, tier)).toBe(reason);
     expect(cardCheckDropReason({}, tier)).toBeUndefined();
@@ -62,7 +65,10 @@ test("approvals.card_check reports why each override is ignored", () => {
 test("bash.project_filters overrides drop only the filter policy and report why", () => {
   for (const [tier, reason] of [
     ["user", "This setting must be at the top level of the user settings file."],
-    ["project", "security: this setting only honors user-level config and project values are ignored"],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
   ] as const) {
     const bash = { compress: false, project_filters: "always" as const };
     expect(dropProjectFiltersOverride(bash, tier)).toBe(reason);
@@ -74,7 +80,10 @@ test("bash.project_filters overrides drop only the filter policy and report why"
 test("sandbox.escape overrides drop only the escape policy and report why", () => {
   for (const [tier, reason] of [
     ["user_harness", "This setting must be at the top level of the user settings file."],
-    ["project", "security: this setting only honors user-level config and project values are ignored"],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
   ] as const) {
     const sandbox = { escape: "allow" as const, profile: { head: "strict" } };
     expect(resolveSandboxEscape(sandbox)).toBe("allow");

@@ -1190,7 +1190,10 @@ const AftConfigFieldsSchema = z.object({
     .object({ outside_project: z.enum(OUTSIDE_PROJECT_VALUES).optional() })
     .strict()
     .optional(),
-  approvals: z.object({ card_check: z.enum(CARD_CHECK_VALUES).optional() }).strict().optional(),
+  approvals: z
+    .object({ card_check: z.enum(CARD_CHECK_VALUES).optional() })
+    .strict()
+    .optional(),
   indexes: IndexesConfigSchema.optional(),
   /** User-configured filesystem roots for indexed search; project config cannot change them. */
   index: IndexConfigSchema.optional(),

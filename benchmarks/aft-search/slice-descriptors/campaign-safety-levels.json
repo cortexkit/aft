@@ -1,9 +1,13 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "Safety levels control outside-project file access, Bash project filters, approval card checks, and sandbox escape. Settings schema marks describe those controls. No search ranking changes."
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "note": "The fenced changes add an outside-project permission test and update a test fixture to use the new setting. Neither changes search ranking or routing."
 }
