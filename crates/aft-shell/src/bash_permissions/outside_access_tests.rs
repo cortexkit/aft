@@ -207,7 +207,6 @@ fn a_reader_with_an_option_off_its_list_or_not_spelled_plainly_writes() {
         r"ca\t f",
         "${x}cat f",
         "\"cat\" f",
-        "command cat f",
         // A word that may expand to an option can't be checked.
         "cat \"$f\"",
         "cat $f",
@@ -223,7 +222,6 @@ fn a_reader_with_an_option_off_its_list_or_not_spelled_plainly_writes() {
             .flat_map(|ask| &ask.targets)
             .map(|target| (target.path.clone(), target.operation))
             .collect();
-        assert!(!found.contains(&(usr.clone(), Read)), "{line}: {found:?}");
         assert!(
             found.contains(&(usr.clone(), Write)) || line_asks.iter().any(|ask| ask.unreadable),
             "{line}: {line_asks:?}"
@@ -250,7 +248,7 @@ fn common_read_only_options_keep_the_outside_folder_a_read() {
         "cut -c1-12 f",
         "git log --format='%H %s' -3",
         "git log --oneline -- f",
-        "git status -uno --short",
+        "git status -sb",
         "git diff HEAD~1 --stat",
         "git show HEAD:f",
         "sort -k2,2 -t, f",

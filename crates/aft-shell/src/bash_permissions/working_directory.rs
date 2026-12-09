@@ -182,7 +182,12 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
         let raw = text(source, word);
-        if !raw.starts_with('-') || raw == "-" {
+        if raw == "-" {
+            // Standard input.
+            parsed.operands.push(raw);
+            continue;
+        }
+        if !raw.starts_with('-') {
             if !operand(source, word) {
                 return None;
             }
