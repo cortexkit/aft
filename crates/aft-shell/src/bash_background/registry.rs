@@ -25362,58 +25362,64 @@ mod tests {
             assert_stripped_environment_with_path_check, request_environment,
             with_configured_daemon_environment,
         };
-        use base64::Engine as _;
         use std::collections::BTreeSet;
 
+        const TEST: &str = "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment";
+        const WITNESS_ENV: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
+        const WITNESS_PREFIX: &str = "AFT_WINDOWS_PIPE_ENV=";
+        if std::env::var(WITNESS_ENV).as_deref() == Ok("1") {
+            let environment: HashMap<_, _> = std::env::vars_os()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().to_ascii_uppercase(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            let json = serde_json::to_string(&environment).unwrap();
+            // Start the JSON record on its own line, away from libtest output.
+            println!("\n{WITNESS_PREFIX}{json}");
+            return;
+        }
+
         with_configured_daemon_environment(
-            "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
+            TEST,
             |command| {
-                // Use a controlled PATH while keeping the installed shell and
-                // native probe discoverable. Put a unique directory at each end
-                // so a reset or truncation cannot pass the membership check.
+                // Keep Git Bash discoverable on a controlled PATH. Put a unique
+                // directory at each end so a reset or truncation cannot pass.
                 let fixture = tempfile::tempdir().unwrap();
                 let first = fixture.path().join("first tools");
                 let last = fixture.path().join("last tools");
                 fs::create_dir(&first).unwrap();
                 fs::create_dir(&last).unwrap();
-                let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-                let mut entries = vec![
-                    first.join(""),
-                    PathBuf::new(),
-                    system.join("WindowsPowerShell").join("v1.0"),
-                    system.clone(),
-                ];
-                for binary in ["git.exe", "pwsh.exe"] {
-                    if let Ok(path) = which::which(binary) {
-                        entries.extend(path.parent().map(Path::to_path_buf));
-                    }
+                let system =
+                    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+                let mut entries = vec![first.join(""), PathBuf::new(), system.clone()];
+                if let Ok(path) = which::which("git.exe") {
+                    entries.extend(path.parent().map(Path::to_path_buf));
                 }
-                entries.extend((0..160).map(|i| {
-                    system.join(format!("unused tool directory with long name {i:03}"))
-                }));
+                entries.extend(
+                    (0..160).map(|i| {
+                        system.join(format!("unused tool directory with long name {i:03}"))
+                    }),
+                );
                 entries.push(last);
-                let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+                let path = std::env::join_paths(entries)
+                    .unwrap()
+                    .into_string()
+                    .unwrap();
                 assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
                 command.env("PATH", path);
                 fixture
             },
             || {
-                // Read the native environment after Git Bash converts PATH back
-                // to Windows form. cmd.exe's SET is not a reliable witness for
-                // an inherited PATH longer than cmd.exe's 8191-character limit.
-                // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
-                let script = concat!(
-                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
-                    "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
-                    "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
-                    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
-                    "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
-                );
-                // EncodedCommand preserves the script across Git Bash argument conversion.
-                let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                // A native executable sees PATH after Git Bash converts it back
+                // to Windows form. Reuse this test binary to avoid cmd.exe's
+                // PATH limit and cold PowerShell startup on hosted runners.
+                let exe = std::env::current_exe().unwrap();
+                let exe = exe.to_str().unwrap().replace('\'', "'\\''");
                 let probe = format!(
-                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
-                    base64::engine::general_purpose::STANDARD.encode(utf16le),
+                    r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {WITNESS_ENV}=1 '{exe}' --exact {TEST} --nocapture"#,
                 );
                 let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
@@ -25425,6 +25431,7 @@ mod tests {
                     &probe,
                     request_environment(),
                 );
+                let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
                 let task = registry.task_for_session(&task_id, "session").unwrap();
                 let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
                 assert_eq!(
@@ -25441,17 +25448,12 @@ mod tests {
                 let stdout = registry
                     .read_artifact(&task_id, "session", TaskArtifact::Stdout)
                     .unwrap();
-                // NUL separates exact key and value fields, including multiline values.
                 let stdout = String::from_utf8(stdout).unwrap();
-                let mut fields = stdout
-                    .strip_suffix('\0')
-                    .expect("unterminated environment dump")
-                    .split('\0');
-                let mut environment = HashMap::new();
-                while let Some(key) = fields.next() {
-                    let value = fields.next().expect("environment key without a value");
-                    environment.insert(key.to_ascii_uppercase(), value.to_owned());
-                }
+                let json = stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix(WITNESS_PREFIX))
+                    .expect("native witness did not report an environment");
+                let environment = serde_json::from_str(json).unwrap();
                 assert_stripped_environment_with_path_check(environment, true, |path, expected| {
                     // Shells may add their own bins. MSYS can also drop empty
                     // list fields and normalize the spelling of directory paths.
@@ -25460,7 +25462,10 @@ mod tests {
                             .filter(|entry| !entry.as_os_str().is_empty())
                             .map(|entry| {
                                 PathBuf::from(
-                                    entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                    entry
+                                        .to_string_lossy()
+                                        .replace('/', "\\")
+                                        .to_ascii_lowercase(),
                                 )
                             })
                             .collect()
