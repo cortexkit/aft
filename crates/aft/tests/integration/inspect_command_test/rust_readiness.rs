@@ -33,7 +33,7 @@ pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u6
     assert!(has_saved_compiler_check(diagnostics), "{response:#}");
 }
 
-fn has_saved_compiler_check(diagnostics: &Value) -> bool {
+pub(super) fn has_saved_compiler_check(diagnostics: &Value) -> bool {
     diagnostics["notes"]
         .as_array()
         .into_iter()

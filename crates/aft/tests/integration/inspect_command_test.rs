@@ -6912,10 +6912,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let started = std::time::Instant::now();
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
-        cold["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
         "{cold:#}"
     );
     // A clean saved check adds no rows; rust-analyzer may still be indexing.
