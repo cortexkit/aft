@@ -66,11 +66,14 @@ mod review_twenty_one_tests;
 #[cfg(test)]
 mod review_twenty_tests;
 #[cfg(test)]
+mod review_twenty_three_tests;
+#[cfg(test)]
 mod review_twenty_two_tests;
 #[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
+mod tracked_cwd;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 

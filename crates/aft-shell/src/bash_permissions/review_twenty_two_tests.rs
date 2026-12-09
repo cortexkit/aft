@@ -111,8 +111,9 @@ fn the_command_builtin_moves_the_tracked_directory() {
         assert!(!unreadable(&asks), "{line:?}: {asks:?}");
         assert!(reports(&asks, "workspace/w"), "{line:?}: {asks:?}");
     }
-    // Bash writes inside the project.
-    let asks = scan("true; command cd sub; x > ../w");
+    // Bash writes inside the project. The line stops if the change fails;
+    // after `;` a failed change would leave `x` in the project folder.
+    let asks = scan("true; command cd sub && x > ../w");
     assert!(!unknown_cwd(&asks), "{asks:?}");
     assert!(!reports(&asks, "workspace/w"), "{asks:?}");
     // A `popd` past the line's own `pushd` entries leaves the directory
