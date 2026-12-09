@@ -719,8 +719,8 @@ fn unreadable_git_bind_serves_tools_without_saving_an_identity_and_retries() {
     let text = inspect["text"].as_str().unwrap();
     assert!(text.starts_with("PARTIAL: "), "{text}");
     assert!(
-        text.lines()
-            .any(|line| line == "- Dead code: no result for this project."),
+        text.lines().any(|line| line
+            == "- Dead code: no result for this project (Git can't read the repository: dubious ownership)."),
         "{text}"
     );
     assert!(!text.contains("enable it"), "{text}");

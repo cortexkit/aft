@@ -1392,14 +1392,14 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let file = root.join("note.rs");
         std::fs::write(&file, "// TODO: edit the note\n").unwrap();
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config {
-                project_root: Some(root.clone()),
-                storage_dir: Some(root.join("storage")),
-                ..Default::default()
-            },
-        );
+        let mut config = crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(root.join("storage")),
+            ..Default::default()
+        };
+        // Isolate watcher freshness from whether the TODO scanner has warmed up.
+        config.inspect.categories.todos = false;
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_harness(crate::harness::Harness::Opencode);
         let inspect = |request_id: &str| {
             let args = json!({"scope":"note.rs", "sections":["todos"]});
@@ -1437,8 +1437,9 @@ mod tests {
             "{}",
             pending.text
         );
+        let (_, gaps) = pending.text.split_once("\nNot checked:\n").unwrap();
         assert!(
-            pending.text.contains(&format!("\nNot checked:\n- {gap}")),
+            gaps.lines().any(|line| line == format!("- {gap}")),
             "{}",
             pending.text
         );

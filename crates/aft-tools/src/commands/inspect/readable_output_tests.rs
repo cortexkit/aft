@@ -331,3 +331,29 @@ fn inspect_discloses_a_capped_page_of_cached_findings() {
         "{text}"
     );
 }
+
+#[test]
+fn inspect_reports_the_short_fixable_git_refusal_without_echoing_git_output() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let reason = "identity provisional: git_identity_unavailable: fatal: detected dubious ownership in repository at '/private/repo'; if you trust this repository, run git config --global --add safe.directory '/private/repo'";
+    payloads.insert(
+        InspectCategory::DeadCode,
+        serde_json::json!({
+            "callgraph_available": false, "callgraph_unavailable_reason": reason
+        }),
+    );
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    let gap =
+        "Dead code: no result for this project (Git can't read the repository: dubious ownership).";
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("PARTIAL: {gap}").as_str())
+    );
+    assert!(text.contains(&format!("\nNot checked:\n- {gap}")), "{text}");
+    assert!(
+        !text.contains("git config") && !text.contains("/private/repo"),
+        "{text}"
+    );
+    assert_eq!(response.data["summary"]["dead_code"]["reason"], reason);
+}

@@ -394,8 +394,17 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
             && !unsupported
             && !rows(value, "gaps").any(|gap| gap["kind"] == "view_pending")
         {
+            let dubious_ownership = value["reason"].as_str().is_some_and(|reason| {
+                crate::feature_status::is_git_identity_unavailable(reason)
+                    && reason.contains("dubious ownership")
+            });
+            let suffix = if dubious_ownership {
+                " (Git can't read the repository: dubious ownership)"
+            } else {
+                ""
+            };
             gaps.push(Gap::missing_result(format!(
-                "{category}: no result for this project."
+                "{category}: no result for this project{suffix}."
             )));
         }
     }
