@@ -274,12 +274,11 @@ fn bracket_len(chars: &[char]) -> Option<usize> {
     None
 }
 
-/// Whether the glob pattern `component` can match the name `..`, which a
-/// pattern can only match when it starts with a `.` (or, to stay on the
-/// safe side, with a bracket expression). Every bracket expression counts
-/// as matching any one character.
+/// Whether the glob pattern `component` can match the name `..`, which
+/// bash matches only with a pattern that starts with a literal `.`. Every
+/// bracket expression counts as matching any one character.
 pub(super) fn matches_dot_dot(component: &str) -> bool {
-    component.starts_with(['.', '[']) && matches(&tokens(component), &['.', '.'])
+    component.starts_with('.') && matches(&tokens(component), &['.', '.'])
 }
 
 /// Wildcard matching with the usual backtrack to the last `*`, so the time

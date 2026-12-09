@@ -434,11 +434,14 @@ pub(super) fn link_paths(
     if let (None, [source, name], false) =
         (&ln.folder, ln.operands.as_slice(), ln.no_target_directory)
     {
-        let file = Path::new(source).file_name()?;
-        let joined = super::scan::joined_path(name, cwd)?;
-        let parent = super::scan::resolve_physical(joined.parent()?)?;
-        let itself = parent.join(joined.file_name()?);
-        locations.push(super::scan::resolve_on_disk(&itself).join(file));
+        // A source such as `..` has no name to put in a folder, and `ln`
+        // refuses to make one there.
+        if let Some(file) = Path::new(source).file_name() {
+            let joined = super::scan::joined_path(name, cwd)?;
+            let parent = super::scan::resolve_physical(joined.parent()?)?;
+            let itself = parent.join(joined.file_name()?);
+            locations.push(super::scan::resolve_on_disk(&itself).join(file));
+        }
     }
     let reads = if ln.symbolic {
         Vec::new()
