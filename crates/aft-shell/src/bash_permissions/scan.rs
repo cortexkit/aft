@@ -339,18 +339,12 @@ fn scan_at_depth(
     // line just reads; see `working_directory::operation`.
     let cwd_operation = super::working_directory::operation(
         root,
+        source,
         command_nodes.iter().map(|&node| {
-            let mut words: Vec<String> = command_parts(source, node)
-                .into_iter()
-                .map(|part| part.text)
-                .collect();
-            if let Some(args) = heredoc_args.get(&node) {
-                words.extend(args.iter().map(|arg| node_text(source, *arg).to_owned()));
-            }
-            (readable.head(node), words)
+            let extra = heredoc_args.get(&node).map_or(&[][..], Vec::as_slice);
+            (node, readable.head(node), extra)
         }),
         names,
-        unquote,
     );
     if let (Some(project_root), Some(cwd)) = (local_project, scan_cwd.as_deref()) {
         // The starting folder is never an exempt read of a task artifact.
@@ -442,6 +436,7 @@ fn scan_at_depth(
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
     let mut unreadable_head = false;
+    let mut copy_budget = super::copied_links::Budget::new();
     for node in command_nodes {
         let mut parts = command_parts(source, node);
         let recovered = heredoc_args.get(&node);
@@ -581,6 +576,40 @@ fn scan_at_depth(
                     // granted blanket external-directory access.
                     PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
+            }
+
+            // Links inside a tree the command copies lead where the copies
+            // will lead, so those places count as written.
+            let links = super::copied_links::link_targets(
+                head,
+                &tokens[1..],
+                scan_cwd.as_deref(),
+                &mut copy_budget,
+                unquote,
+                &super::copied_links::Paths {
+                    resolve: &|word, cwd| match path_arg_target(word, cwd) {
+                        PathArgTarget::Path(path) => Ok(Some(path)),
+                        PathArgTarget::RelativeToUnknown => Err(()),
+                        PathArgTarget::Dynamic | PathArgTarget::None => Ok(None),
+                    },
+                    names_link: &names_symbolic_link,
+                },
+            );
+            match links {
+                Ok(links) => {
+                    for link in links {
+                        push_external_path(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            &link,
+                            AccessOperation::Write,
+                            None,
+                        );
+                    }
+                }
+                Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                Err(super::copied_links::Unknown::Tree) => return vec![parse_failed_ask(true)],
             }
 
             collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {

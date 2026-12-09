@@ -376,4 +376,32 @@ fn refuse_applies_to_shells_that_keep_their_outside_asks() {
             }
         }
     }
+
+    // An untrusted call (its route forces restriction) keeps its outside asks
+    // for the host under `ask` and `allow`, and is refused under `refuse`
+    // like any other shell rather than asking the host.
+    let _forced = f.ctx.force_restrict_guard("outside");
+    for local_shell in [true, false] {
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            f.set(setting);
+            let mut asks = vec![ask.clone()];
+            let result = f
+                .ctx
+                .filter_bash_outside_asks("outside", &mut asks, local_shell);
+            if setting == OutsideProject::Refuse {
+                assert_eq!(
+                    result.unwrap_err().data["code"],
+                    "path_outside_root",
+                    "forced, local {local_shell}"
+                );
+            } else {
+                assert!(result.is_ok(), "forced {setting:?} local {local_shell}");
+                assert_eq!(asks.len(), 1, "forced {setting:?} local {local_shell}");
+            }
+        }
+    }
 }

@@ -1,9 +1,14 @@
 //! The access a command line needs to a working directory outside the project.
 
+mod reader_options;
+
 use tree_sitter::Node;
 
 use super::executable_case::{program_name, ExecutableNames};
+use super::indirect_word::scalar_word;
 use crate::access_policy::AccessOperation;
+use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
+use reader_options::Options;
 
 /// The access a line needs to each outside folder it works in: its starting
 /// folder and every `cd`, `pushd` or `popd` destination.
@@ -16,26 +21,32 @@ use crate::access_policy::AccessOperation;
 /// failed `cd`s and `||` branches can run any command in any of the line's
 /// folders.
 ///
-/// `commands` holds each command's program word as the readability check
-/// decoded it (`None` when it could not) and the command's words as written.
-pub(super) fn operation<'a>(
-    root: Node<'_>,
-    commands: impl IntoIterator<Item = (Option<&'a str>, Vec<String>)>,
+/// `commands` holds each command node, its program word as the readability
+/// check decoded it (`None` when it could not), and the words a heredoc
+/// opener moved after the command.
+pub(super) fn operation<'a, 'tree: 'a>(
+    root: Node<'tree>,
+    source: &str,
+    commands: impl IntoIterator<Item = (Node<'tree>, Option<&'a str>, &'a [Node<'tree>])>,
     names: ExecutableNames,
-    unquote: impl Fn(&str) -> String,
 ) -> AccessOperation {
     let only_reads = !changes_shell_state(root)
-        && commands.into_iter().all(|(decoded, words)| {
-            let Some(decoded) = decoded else {
+        && commands.into_iter().all(|(command, decoded, extra)| {
+            let Some(name) = command.child_by_field_name("name") else {
                 return false;
             };
-            // `./cat` or `bin/ls` runs a file from the folder itself.
-            if decoded.contains(['/', '\\']) {
+            // The program word must be spelled plainly, as the shell passes
+            // it: quotes, escapes and expansions (`\cat`, `ca\t`, `${x}cat`)
+            // are not read as a reader's name.
+            let raw = text(source, name);
+            if decoded != Some(raw) || !plain_program(raw) {
                 return false;
             }
-            let program = program_name(decoded, names);
-            let args: Vec<String> = words.iter().skip(1).map(|word| unquote(word)).collect();
-            matches!(program.as_ref(), "cd" | "pushd" | "popd") || reads_only(&program, &args)
+            let program = program_name(raw, names);
+            let mut words = argument_words(command);
+            words.extend_from_slice(extra);
+            matches!(program.as_ref(), "cd" | "pushd" | "popd")
+                || reads_only(&program, source, &words)
         });
     if only_reads {
         AccessOperation::Read
@@ -60,117 +71,251 @@ fn changes_shell_state(node: Node<'_>) -> bool {
     found
 }
 
+/// A program name with no quoting, escaping, expansion or folder: `./cat`
+/// or `bin/ls` runs a file from the folder itself.
+fn plain_program(raw: &str) -> bool {
+    raw == "["
+        || (!raw.is_empty()
+            && raw.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+')
+            }))
+}
+
+/// The words after the program name, in order, without redirects.
+fn argument_words(command: Node<'_>) -> Vec<Node<'_>> {
+    let mut words = Vec::new();
+    let mut cursor = command.walk();
+    let mut after_name = false;
+    if !cursor.goto_first_child() {
+        return words;
+    }
+    loop {
+        let node = cursor.node();
+        match cursor.field_name() {
+            Some("name") => after_name = true,
+            Some("argument") if after_name => words.push(node),
+            Some("redirect") => {}
+            _ if !after_name || !node.is_named() => {}
+            _ if node.kind() == "command_elements" => {
+                let mut items = node.walk();
+                words.extend(
+                    node.named_children(&mut items).filter(|item| {
+                        !matches!(item.kind(), "command_argument_sep" | "redirection")
+                    }),
+                );
+            }
+            _ if node.kind().ends_with("redirect")
+                || matches!(node.kind(), "redirection" | "comment") => {}
+            // Anything else is kept as a word, so a shape the checks below
+            // do not know is not a reader's operand.
+            _ => words.push(node),
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    words
+}
+
 /// Programs that read files and print, and never create, change or delete a
 /// file or run another program, given these arguments.
-fn reads_only(program: &str, args: &[String]) -> bool {
+fn reads_only(program: &str, source: &str, words: &[Node<'_>]) -> bool {
     match program {
-        "basename" | "cat" | "cksum" | "cmp" | "cut" | "diff" | "dirname" | "du" | "echo"
-        | "egrep" | "false" | "fgrep" | "grep" | "head" | "ls" | "md5sum" | "printf" | "pwd"
-        | "readlink" | "realpath" | "sha1sum" | "sha256sum" | "sha512sum" | "shasum" | "stat"
-        | "tail" | "test" | "tr" | "true" | "uname" | "wc" | "which" | "[" => true,
-        // `file -C` writes a compiled magic file.
-        "file" => !args.iter().any(|arg| {
-            arg == "--compile"
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('C'))
-        }),
-        "find" => !args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "-delete"
-                    | "-exec"
-                    | "-execdir"
-                    | "-ok"
-                    | "-okdir"
-                    | "-fprint"
-                    | "-fprint0"
-                    | "-fprintf"
-                    | "-fls"
-            )
-        }),
+        // These print or ignore every argument: no spelling of one can write,
+        // change a variable or run anything.
+        "echo" | "true" | "false" => true,
         // Only a subcommand right after `git`: options before it (`-c`, `-C`)
         // can run other programs or change the folder.
-        "git" => {
-            matches!(
-                args.first().map(String::as_str),
-                Some("status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "blame")
-            ) && !args.iter().any(|arg| arg.starts_with("--output"))
-        }
-        "sed" => sed_reads_only(args),
-        // `sort -o` writes its output file; a compress program runs.
-        "sort" => !args.iter().any(|arg| {
-            arg.starts_with("--output")
-                || arg.starts_with("--compress-program")
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('o'))
+        "git" => words.split_first().is_some_and(|(subcommand, rest)| {
+            let subcommand = text(source, *subcommand);
+            plain_program(subcommand)
+                && reader_options::GIT_SUBCOMMANDS.contains(&subcommand)
+                && parse(source, rest, &reader_options::GIT).is_some()
         }),
+        "sed" => reader_options::for_program("sed")
+            .and_then(|options| parse(source, words, &options))
+            .is_some_and(|parsed| sed_reads_only(&parsed)),
+        _ => reader_options::for_program(program)
+            .is_some_and(|options| parse(source, words, &options).is_some()),
+    }
+}
+
+/// `sed` without a script that can write (`w`, `W`) or run a command (`e`).
+/// Any script holding one of those letters anywhere counts, which also
+/// refuses some harmless text. A script whose text is not fixed (`"$s"`)
+/// counts as well.
+fn sed_reads_only(parsed: &Parsed<'_>) -> bool {
+    let mut scripts: Vec<&str> = parsed
+        .values
+        .iter()
+        .filter(|(option, _)| matches!(*option, "e" | "expression"))
+        .map(|(_, value)| *value)
+        .collect();
+    if scripts.is_empty() {
+        match parsed.operands.first() {
+            Some(script) => scripts.push(script),
+            None => return false,
+        }
+    }
+    scripts.iter().all(|script| {
+        decode_literal_word(script).is_some_and(|script| !script.contains(['w', 'W', 'e']))
+    })
+}
+
+/// A reader's words split into option values and operands, as written.
+#[derive(Default)]
+struct Parsed<'s> {
+    values: Vec<(&'s str, &'s str)>,
+    operands: Vec<&'s str>,
+}
+
+/// Read the words the way GNU tools do, with options anywhere before `--`;
+/// BSD tools read fewer words as options, so every word they read as one is
+/// checked here too. `None` when a word is, or may be, an option that is not
+/// on the reader's list, or an option is not spelled plainly.
+///
+/// An option's own spelling (`-n`, `--lines`) must be plain letters, digits
+/// and dashes: a quote, escape or expansion in it is read differently by the
+/// shell than here (`--outpu\t`, `-'o'`, `${x}-o`). A value may be quoted.
+fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<Parsed<'s>> {
+    let mut parsed = Parsed::default();
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        let raw = text(source, word);
+        if !raw.starts_with('-') || raw == "-" {
+            if !operand(source, word) {
+                return None;
+            }
+            parsed.operands.push(raw);
+            continue;
+        }
+        if raw == "--" && options.double_dash {
+            // Every later word is an operand, however it expands.
+            parsed.operands.extend(words.map(|word| text(source, word)));
+            break;
+        }
+        if let Some(long) = raw.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if !plain_option(name) || (value.is_some() && !keeps_prefix(source, word)) {
+                return None;
+            }
+            if options.long_optional.contains(&name)
+                || (value.is_none() && options.long_flags.contains(&name))
+            {
+                continue;
+            }
+            if !options.long_valued.contains(&name) {
+                return None;
+            }
+            let value = match value {
+                Some(value) => value,
+                None => next_value(source, &mut words)?,
+            };
+            parsed.values.push((name, value));
+            continue;
+        }
+        if options.words.contains(&raw) {
+            continue;
+        }
+        if options.valued_words.contains(&raw) {
+            next_value(source, &mut words)?;
+            continue;
+        }
+        if !options.words.is_empty() || !options.valued_words.is_empty() {
+            return None;
+        }
+        let letters = &raw[1..];
+        for (index, letter) in letters.char_indices() {
+            if !letter.is_ascii_alphanumeric() {
+                return None;
+            }
+            if options.flags.contains(letter) {
+                continue;
+            }
+            let takes_next = options.valued.contains(letter);
+            if !takes_next && !options.attached.contains(letter) {
+                return None;
+            }
+            let rest = &letters[index + 1..];
+            let name = &letters[index..index + 1];
+            if !rest.is_empty() {
+                if !keeps_prefix(source, word) {
+                    return None;
+                }
+                parsed.values.push((name, rest));
+            } else if takes_next {
+                parsed.values.push((name, next_value(source, &mut words)?));
+            }
+            break;
+        }
+    }
+    Some(parsed)
+}
+
+/// The next word as an option's value. It may start with a dash, but must
+/// stay one word, or start with a fixed character other than a dash.
+fn next_value<'s>(source: &'s str, words: &mut impl Iterator<Item = Node<'_>>) -> Option<&'s str> {
+    let word = words.next()?;
+    (scalar_word(source, word) || operand(source, word)).then(|| text(source, word))
+}
+
+fn plain_option(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Whether every word the shell makes of this one starts with a fixed
+/// character other than a dash, so that none of them is read as an option.
+fn operand(source: &str, word: Node<'_>) -> bool {
+    // A process substitution becomes a `/dev/fd/N` path. Without an
+    // expansion anywhere in it, nothing after it can split the word either.
+    if word.kind() == "process_substitution"
+        || (word.kind() == "concatenation"
+            && word
+                .named_child(0)
+                .is_some_and(|first| first.kind() == "process_substitution")
+            && !text(source, word).contains(['$', '`']))
+    {
+        return true;
+    }
+    let raw = text(source, word);
+    // A leading `~` becomes a folder path (or stays `~`).
+    if raw.starts_with('~') {
+        return scalar_word(source, word);
+    }
+    decode_literal_prefix(raw)
+        .chars()
+        .next()
+        .is_some_and(|first| first != '-')
+        && keeps_prefix(source, word)
+}
+
+/// Whether the word has no expansion that can split it into several words.
+/// Globs and brace expansions may make several words, but each keeps the
+/// text in front of them.
+fn keeps_prefix(source: &str, word: Node<'_>) -> bool {
+    match word.kind() {
+        "word" | "number" | "raw_string" | "ansi_c_string" | "brace_expression" => true,
+        "string" | "translated_string" => scalar_word(source, word),
+        "concatenation" => {
+            let mut cursor = word.walk();
+            let mut end = word.start_byte();
+            for child in word.named_children(&mut cursor) {
+                if child.start_byte() != end || !keeps_prefix(source, child) {
+                    return false;
+                }
+                end = child.end_byte();
+            }
+            end == word.end_byte()
+        }
         _ => false,
     }
 }
 
-/// `sed` without in-place editing, script files or a script that can write
-/// (`w`, `W`) or run a command (`e`). Any script holding one of those
-/// letters anywhere counts, which also refuses some harmless text.
-fn sed_reads_only(args: &[String]) -> bool {
-    let mut scripts: Vec<&str> = Vec::new();
-    let mut first_operand: Option<&String> = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            first_operand = first_operand.or_else(|| args.next());
-            break;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, value) = long
-                .split_once('=')
-                .map_or((long, None), |(n, v)| (n, Some(v)));
-            match name {
-                "expression" => match value {
-                    Some(value) => scripts.push(value),
-                    None => match args.next() {
-                        Some(value) => scripts.push(value.as_str()),
-                        None => return false,
-                    },
-                },
-                "line-length" if value.is_none() => {
-                    args.next();
-                }
-                "quiet" | "silent" | "regexp-extended" | "posix" | "debug" | "sandbox"
-                | "null-data" | "zero-terminated" | "separate" | "unbuffered" | "line-length" => {}
-                _ => return false,
-            }
-        } else if arg.len() > 1 && arg.starts_with('-') {
-            for (index, option) in arg.char_indices().skip(1) {
-                let rest = &arg[index + option.len_utf8()..];
-                match option {
-                    'n' | 'E' | 'r' | 's' | 'u' | 'z' => {}
-                    'e' | 'l' => {
-                        let value = if rest.is_empty() {
-                            match args.next() {
-                                Some(value) => value.as_str(),
-                                None => return false,
-                            }
-                        } else {
-                            rest
-                        };
-                        if option == 'e' {
-                            scripts.push(value);
-                        }
-                        break;
-                    }
-                    // `-i` edits in place, `-f` reads the script from a file.
-                    _ => return false,
-                }
-            }
-        } else if first_operand.is_none() {
-            first_operand = Some(arg);
-        }
-    }
-    if scripts.is_empty() {
-        match first_operand {
-            Some(script) => scripts.push(script.as_str()),
-            None => return false,
-        }
-    }
-    scripts
-        .iter()
-        .all(|script| !script.contains(['w', 'W', 'e']))
+fn text<'s>(source: &'s str, node: Node<'_>) -> &'s str {
+    node.utf8_text(source.as_bytes()).unwrap_or_default()
 }

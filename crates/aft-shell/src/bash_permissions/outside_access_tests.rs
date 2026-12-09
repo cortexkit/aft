@@ -169,3 +169,205 @@ fn a_new_file_below_an_in_project_link_is_written_where_the_link_leads() {
         assert_eq!(found, [(usr.join("aft-new-file"), Write)], "{command}");
     }
 }
+
+/// Every ask of `command`, run from `cwd` in `project`.
+fn asks(command: &str, project: &Path, cwd: &Path) -> Vec<super::PermissionAsk> {
+    scan_with_syntax(command, project, cwd, None, ShellSyntax::Bash)
+}
+
+#[test]
+fn a_reader_with_an_option_off_its_list_or_not_spelled_plainly_writes() {
+    let project = tempfile::tempdir().unwrap();
+    let usr = outside();
+    for command in [
+        // Escapes, abbreviations, empty expansions, ANSI-C quoting and
+        // command substitutions hide a writing option from a spelling check.
+        r"find . -name u -\fprint w",
+        r"find . -name u -\delete",
+        "find . -name u ${x}-delete",
+        "find . -name u $(printf -- -delete)",
+        r"sort --outpu\t=w f",
+        "sort --out=w f",
+        "sort ${x}-o w f",
+        "sort -'o' w f",
+        "sort \"-o\" w f",
+        "sort $(printf -- --output=w) f",
+        r"sed -n $'1\x77 o' f",
+        r"sed -\i s/o/X/ f",
+        "sed ${x}-i s/o/X/ f",
+        // `-l` takes a value in GNU sed only, which moves the script.
+        "sed -n -l 5 '1w o' f",
+        r"git log --outpu\t=w",
+        "git diff ${x}--output=w",
+        "git show --out=w",
+        "file --comp -m m",
+        r"file --compil\e -m m",
+        // The program word must be plain too.
+        r"\cat f",
+        r"ca\t f",
+        "${x}cat f",
+        "\"cat\" f",
+        "command cat f",
+        // A word that may expand to an option can't be checked.
+        "cat \"$f\"",
+        "cat $f",
+        "ls *",
+        "printf -v PATH .",
+        "test -v x",
+        "diff -l a b",
+    ] {
+        let line = format!("cd /usr && {command}");
+        let line_asks = asks(&line, project.path(), project.path());
+        let found: Vec<_> = line_asks
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .map(|target| (target.path.clone(), target.operation))
+            .collect();
+        assert!(!found.contains(&(usr.clone(), Read)), "{line}: {found:?}");
+        assert!(
+            found.contains(&(usr.clone(), Write)) || line_asks.iter().any(|ask| ask.unreadable),
+            "{line}: {line_asks:?}"
+        );
+    }
+}
+
+#[test]
+fn common_read_only_options_keep_the_outside_folder_a_read() {
+    let project = tempfile::tempdir().unwrap();
+    let usr = outside();
+    for command in [
+        "ls -la",
+        "ls -1d lib",
+        "ls --color=auto -lh",
+        "head -20 f",
+        "head -n 5 f",
+        "tail -n +5 f",
+        "tail -1 f",
+        "grep -rn --include='*.rs' foo .",
+        "grep -A3 -e '-x' f",
+        "grep -c \"a b\" f",
+        "cut -d' ' -f1 f",
+        "cut -c1-12 f",
+        "git log --format='%H %s' -3",
+        "git log --oneline -- f",
+        "git status -uno --short",
+        "git diff HEAD~1 --stat",
+        "git show HEAD:f",
+        "sort -k2,2 -t, f",
+        "sort -u f",
+        "diff -u a b",
+        "diff <(sort a) <(sort b)",
+        "sed -n \"1,5p\" f",
+        "sed -n -e 1p -- f",
+        "wc -l f",
+        "stat -f %z f",
+        "du -sh .",
+        "shasum -a 256 f",
+        "echo \"$x\" ----",
+        "cat -- \"$f\"",
+        "cat ~/f",
+        "find . -name '*.h' -mtime -1 -type f -print",
+        "readlink -f f",
+        "tr -d x",
+        "test -f f",
+    ] {
+        let line = format!("cd /usr && {command}");
+        let found = targets(&line, project.path(), project.path());
+        assert!(found.contains(&(usr.clone(), Read)), "{line}: {found:?}");
+        assert!(!found.contains(&(usr.clone(), Write)), "{line}: {found:?}");
+    }
+}
+
+#[test]
+fn links_inside_a_tree_copy_are_written_where_they_lead() {
+    let project = tempfile::tempdir().unwrap();
+    let project_path = project.path().canonicalize().unwrap();
+    let lib = outside().join("lib");
+    let missing = PathBuf::from("/usr/aft-missing");
+    let sub = project_path.join("sub");
+    std::fs::create_dir_all(sub.join("deep")).unwrap();
+    std::fs::write(sub.join("f"), "").unwrap();
+    std::os::unix::fs::symlink(&lib, sub.join("deep/l")).unwrap();
+    std::os::unix::fs::symlink("/usr/aft-missing", sub.join("dangle")).unwrap();
+    // A link inside the project, and a destination that already holds an
+    // outside link: neither is reported.
+    std::os::unix::fs::symlink(sub.join("f"), sub.join("inside")).unwrap();
+    std::fs::create_dir(project_path.join("dst")).unwrap();
+    std::os::unix::fs::symlink(outside().join("share"), project_path.join("dst/s")).unwrap();
+
+    for command in [
+        "cp -a sub copy",
+        "cp -R sub copy",
+        "cp -r sub/ dst",
+        "cp --archive sub copy",
+        "cp -at dst sub",
+        "cp --target-directory=dst -r sub",
+        "rsync -a sub copy",
+        "rsync -rl sub/ copy",
+        "ditto sub copy",
+        "tar -cf - sub",
+        "tar czf a.tgz sub",
+        "tar -C sub -cf - .",
+        "tar --directory=sub -cf - deep",
+    ] {
+        let mut found = targets(command, &project_path, &project_path);
+        found.sort();
+        let mut expected = vec![(lib.clone(), Write), (missing.clone(), Write)];
+        if command.ends_with("deep") {
+            expected.pop();
+        }
+        expected.sort();
+        assert_eq!(found, expected, "{command}");
+    }
+
+    for command in [
+        "cp sub/f copy",
+        "cp -a sub/f copy",
+        "rsync -r sub copy",
+        "tar -xf a.tar",
+        "cp -a f dst",
+    ] {
+        let found = targets(command, &project_path, &project_path);
+        assert_eq!(found, [], "{command}");
+    }
+
+    // A glob source is walked from the folder in front of the glob, here the
+    // project itself, so the link in `dst` counts as well.
+    let mut found = targets("cp -a s?b copy", &project_path, &project_path);
+    found.sort();
+    let mut expected = vec![
+        (lib.clone(), Write),
+        (missing.clone(), Write),
+        (outside().join("share"), Write),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+
+    // A source outside the project is still only read; a missing one holds
+    // no links to walk.
+    let found = targets(
+        "cp -a /usr/aft-missing-dir got",
+        &project_path,
+        &project_path,
+    );
+    assert_eq!(
+        found,
+        [(PathBuf::from("/usr/aft-missing-dir"), Read)],
+        "a missing source holds no links"
+    );
+}
+
+#[test]
+fn a_tree_copy_too_large_to_walk_is_read_as_unknown() {
+    let project = tempfile::tempdir().unwrap();
+    let project_path = project.path().canonicalize().unwrap();
+    let big = project_path.join("big");
+    std::fs::create_dir(&big).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(big.join(index.to_string()), "").unwrap();
+    }
+    let large = asks("cp -a big copy", &project_path, &project_path);
+    assert!(large.iter().any(|ask| ask.unreadable), "{large:?}");
+    let single = asks("cp big/0 copy", &project_path, &project_path);
+    assert!(!single.iter().any(|ask| ask.unreadable), "{single:?}");
+}
