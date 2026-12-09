@@ -5029,10 +5029,7 @@ fn blocking_inspect_returns_before_the_configured_request_deadline() {
 
     assert_eq!(response["success"], true, "response: {response:#}");
     assert_eq!(response["complete"], false);
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
+    rust_readiness::assert_warming_rust_gap(&response);
     assert!(response["summary"]["diagnostics"]["errors"].is_null());
     let counts = ctx.status_bar_count_values();
     assert_eq!((counts.errors, counts.warnings), (None, None));

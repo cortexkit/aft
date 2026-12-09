@@ -7,6 +7,23 @@ pub(super) fn names_running_rust_check(text: &str) -> bool {
     text.contains("the checker is still starting") && text.contains("Retry in about")
 }
 
+pub(super) fn assert_warming_rust_gap(response: &Value) {
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("- Rust errors: 1 file; the checker is still starting. Retry in about"),
+        "{text}"
+    );
+    assert!(
+        response["gaps"].as_array().unwrap().iter().any(|gap| {
+            gap["producer"] == "rust"
+                && gap["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("still indexing after"))
+        }),
+        "{response:#}"
+    );
+}
+
 /// A pending Rust check must not certify diagnostics for the current files.
 pub(super) fn reported_check_still_running(response: &Value) -> bool {
     let still_checking = response["gaps"]

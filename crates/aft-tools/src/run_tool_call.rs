@@ -1417,9 +1417,7 @@ mod tests {
                 &|_, _| panic!("expected the synchronous inspect handler"),
                 None,
                 None,
-            ) else {
-                panic!("expected a unary response");
-            };
+            );
             assert!(result.response.success, "{:?}", result.response);
             result
         };
