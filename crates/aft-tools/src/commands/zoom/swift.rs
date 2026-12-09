@@ -47,16 +47,16 @@ pub(super) fn declaration<'tree>(
     std::iter::successors(Some(leaf), Node::parent)
         .take_while(|node| node.end_position() == end)
         .find(|node| {
-            matches!(
-                node.kind(),
-                "function_declaration"
-                    | "protocol_function_declaration"
-                    | "init_declaration"
-                    | "subscript_declaration"
-            ) && node
-                .child_by_field_name("name")
-                .or_else(|| keyword(*node))
-                .is_some_and(|name| node_text(source, &name) == symbol.name)
+            // The grammar's `name` field on a subscript holds a type, not the
+            // declaration's name; a subscript is named by its keyword.
+            let name = match node.kind() {
+                "subscript_declaration" => keyword(*node),
+                "function_declaration" | "protocol_function_declaration" | "init_declaration" => {
+                    node.child_by_field_name("name").or_else(|| keyword(*node))
+                }
+                _ => None,
+            };
+            name.is_some_and(|name| node_text(source, &name) == symbol.name)
         })
 }
 
@@ -72,16 +72,22 @@ impl Arguments<'_> {
     pub(super) fn matches(&self, source: &str, declaration: Node<'_>) -> bool {
         let mut cursor = declaration.walk();
         match self {
-            Self::Labels(labels) => declaration
-                .named_children(&mut cursor)
-                .filter(|node| node.kind() == "parameter")
-                .map(|param| {
-                    param
-                        .child_by_field_name("external_name")
-                        .or_else(|| param.child_by_field_name("name"))
-                        .map(|name| node_text(source, &name).trim_matches('`'))
-                })
-                .eq(labels.iter().copied().map(Some)),
+            Self::Labels(labels) => {
+                // A subscript parameter has no argument label unless it names
+                // one explicitly, so `subscript(index: Int)` is `subscript(_:)`.
+                let unlabeled_default = declaration.kind() == "subscript_declaration";
+                declaration
+                    .named_children(&mut cursor)
+                    .filter(|node| node.kind() == "parameter")
+                    .map(|param| match param.child_by_field_name("external_name") {
+                        Some(name) => Some(node_text(source, &name).trim_matches('`')),
+                        None if unlabeled_default => Some("_"),
+                        None => param
+                            .child_by_field_name("name")
+                            .map(|name| node_text(source, &name).trim_matches('`')),
+                    })
+                    .eq(labels.iter().copied().map(Some))
+            }
             Self::SignaturePrefix(prefix) => {
                 // Match pasted parameter text against the declaration, not its
                 // truncated outline signature or any text in the body.

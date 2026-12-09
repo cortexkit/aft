@@ -67,6 +67,43 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
     assert!(aft.shutdown().success());
 }
 
+/// A subscript parameter has no argument label unless it names one, so
+/// `subscript(index: Int)` is selected as `subscript(_:)`, not by its local name.
+#[test]
+fn outline_zoom_selects_swift_subscripts_by_argument_label() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "grid.swift",
+        "struct Grid {\n    subscript(index: Int) -> Int { index }\n    subscript(row row: Int, column: Int) -> Int { row + column }\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    for (selector, declaration) in [
+        ("Grid.subscript(_:)", "subscript(index: Int)"),
+        (
+            "Grid.subscript(row:_:)",
+            "subscript(row row: Int, column: Int)",
+        ),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"subscript", "command":"zoom", "file":file, "symbol":selector}),
+        );
+        assert_eq!(response["success"], true, "{selector}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{selector}: {response}"
+        );
+    }
+    let local_name = send(
+        &mut aft,
+        json!({"id":"subscript-local", "command":"zoom", "file":file,
+            "symbol":"Grid.subscript(index:)"}),
+    );
+    assert_eq!(local_name["code"], "symbol_not_found", "{local_name}");
+    assert!(aft.shutdown().success());
+}
+
 #[test]
 fn outline_zoom_accepts_rust_impls_by_their_outline_owner() {
     let dir = TempDir::new().unwrap();
