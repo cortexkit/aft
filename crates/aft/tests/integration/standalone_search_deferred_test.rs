@@ -1281,9 +1281,13 @@ const WARMING_DIAGNOSTICS_BUDGET_MS: u64 = 10_000;
 /// The bound is that budget itself, so a loaded runner's slower reply still
 /// passes while a reply that waited the full budget fails.
 fn assert_returned_without_waiting_for_diagnostics(elapsed: Duration) {
+    assert_returned_within_budget(elapsed, WARMING_DIAGNOSTICS_BUDGET_MS);
+}
+
+fn assert_returned_within_budget(elapsed: Duration, budget_ms: u64) {
     assert!(
-        elapsed < Duration::from_millis(WARMING_DIAGNOSTICS_BUDGET_MS),
-        "inspect waited {elapsed:?}, as long as its {WARMING_DIAGNOSTICS_BUDGET_MS} ms diagnostics budget"
+        elapsed < Duration::from_millis(budget_ms),
+        "inspect waited {elapsed:?}, as long as its {budget_ms} ms diagnostics budget"
     );
 }
 
@@ -1493,7 +1497,7 @@ fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
     // Without Cargo.toml, an analyzer still indexing cannot confirm complete diagnostics.
     // Use the full 20-second inspect request budget so startup and response
     // assembly have room on either side of the analyzer's quiescence wait.
-    let (response, _) = warming_rust_inspect_response(false, 20_000, json!({}));
+    let (response, elapsed) = warming_rust_inspect_response(false, 20_000, json!({}));
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["complete"], false);
     assert!(
@@ -1522,6 +1526,7 @@ fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
         "{response:#}"
     );
     assert!(!text.contains("[AFT E0"), "{response:#}");
+    assert_returned_within_budget(elapsed, 20_000);
 }
 
 #[test]
