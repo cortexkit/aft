@@ -242,14 +242,30 @@ fn repository_root(dir: &Path) -> PathBuf {
 /// symlinks inside them, or copies a symlink as a link (`-P`, `-d`,
 /// `--no-dereference`, `-a`).
 fn copies_links(words: &[Option<String>]) -> bool {
-    words.iter().flatten().any(|word| {
-        matches!(
-            word.as_str(),
-            "--recursive" | "--archive" | "--no-dereference"
-        ) || (word.starts_with('-')
-            && !word.starts_with("--")
-            && word.contains(['r', 'R', 'a', 'P', 'd']))
-    })
+    words
+        .iter()
+        .flatten()
+        .take_while(|word| word.as_str() != "--")
+        .any(|word| {
+            if matches!(
+                word.as_str(),
+                "--recursive" | "--archive" | "--no-dereference"
+            ) {
+                return true;
+            }
+            let Some(flags) = word
+                .strip_prefix('-')
+                .filter(|flags| !flags.starts_with('-'))
+            else {
+                return false;
+            };
+            // The rest of a cluster after `-S` (suffix) or `-t` (folder) is
+            // that option's value.
+            flags
+                .chars()
+                .take_while(|flag| !matches!(flag, 'S' | 't'))
+                .any(|flag| matches!(flag, 'r' | 'R' | 'a' | 'P' | 'd'))
+        })
 }
 
 /// Whether `mv` moves a folder or a symlink, whose relative links lead
