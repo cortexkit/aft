@@ -296,6 +296,8 @@ mod db_unit_test_fence {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform
     // gives a request the same stack instead of the operating system's
     // main-thread default. The name stays "main" so panic messages and logs
@@ -310,6 +312,36 @@ fn main() -> std::process::ExitCode {
         // The panic hook already reported it on the entry thread; unwinding
         // here keeps the exit status of a panicking `main`.
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(windows)]
+fn clear_stdio_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // On Windows a subprocess can inherit AFT's original protocol pipes even
+    // when it gets different standard handles. A detached task holding a
+    // writer then prevents the client from seeing EOF after AFT exits. Change
+    // the flags before launching children; explicitly inherited stdio still
+    // works because Command duplicates the handles for that child.
+    for (name, handle) in [
+        ("stdin", io::stdin().as_raw_handle()),
+        ("stdout", io::stdout().as_raw_handle()),
+        ("stderr", io::stderr().as_raw_handle()),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            let error = io::Error::last_os_error();
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[aft] could not prevent {name} handle inheritance: {error}"
+            );
+        }
     }
 }
 
@@ -2874,10 +2906,7 @@ mod pending_response_tests {
             .collect()
     }
 
-    #[cfg(unix)]
     const WAIT_DETACH_COMMAND: &str = "sleep 1.5 && echo detached";
-    #[cfg(windows)]
-    const WAIT_DETACH_COMMAND: &str = "Start-Sleep -Milliseconds 1500; Write-Output detached";
 
     fn wait_for_snapshot(
         ctx: &AppContext,

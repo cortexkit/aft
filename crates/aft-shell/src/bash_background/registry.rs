@@ -7,17 +7,13 @@ use crate::bash_background::{runner_notice_scheduler, TaskIdentityAuth};
 #[cfg(unix)]
 use crate::posix_spawn::Child;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::OsString;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
-#[cfg(windows)]
-use std::process::Stdio;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{fs, io::Write};
 
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -48,9 +44,6 @@ use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use super::buffer::{combine_streams, BgBuffer, DiskTruncation, StreamKind, TokenCountInput};
 use super::output::{
     completion_preview_threshold, COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES,
@@ -73,7 +66,9 @@ use super::process::{
     is_process_alive, is_recorded_process_alive, live_process_group_members, GroupListing,
     LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
 };
-use super::pty_process::{spawn_pty_for_command, PTY_SCOPE_RETRY};
+use super::pty_process::spawn_pty_for_command;
+#[cfg(target_os = "linux")]
+use super::pty_process::PTY_SCOPE_RETRY;
 use super::pty_runtime::PtyRuntime;
 use super::watches::{
     PatternMatch, WatchPattern, WatchRegistry, WATCH_TARGET_ERASED_CONTEXT,
@@ -116,6 +111,9 @@ mod withdraw_liveness;
 use scope_spawn::{
     attach_sandbox_metadata, spawn_detached_child, write_unenforced_sandbox_warning,
 };
+#[cfg(windows)]
+#[path = "windows_piped_spawn.rs"]
+mod windows_piped_spawn;
 
 struct UncommittedLayout<'a> {
     task: &'a ResolvedTask,
@@ -5451,18 +5449,25 @@ impl BgTaskRegistry {
             .transpose()?
             .flatten();
         #[cfg(not(target_os = "linux"))]
-        let mut scope: Option<super::task_scope::ScopeLaunch> = {
+        let scope: Option<super::task_scope::ScopeLaunch> = {
             let _ = linux_scope;
             None
         };
+        #[cfg(unix)]
         let mut memory_monitor = if scope.is_some() {
             None
         } else {
             Self::prepare_memory_limit(memory_limit_mib, &task_id)?
         };
-        metadata.memory_policy = memory_monitor
-            .as_ref()
-            .map(|monitor| monitor.policy.clone());
+        #[cfg(unix)]
+        {
+            metadata.memory_policy = memory_monitor
+                .as_ref()
+                .map(|monitor| monitor.policy.clone());
+        }
+        #[cfg(windows)]
+        let mut windows_job =
+            super::memory_limit::windows::Job::prepare(memory_limit_mib, &task_id)?;
         #[cfg(target_os = "linux")]
         let project_controls = super::control_rollback::Capture::for_plan(
             &spawn_plan,
@@ -5488,10 +5493,15 @@ impl BgTaskRegistry {
         let mut spawned_pgid = None;
         let spawned = loop {
             // Attach may choose sampling; publish that policy before opening the gate.
+            #[cfg(unix)]
             let mut publish_memory_policy = |policy: &super::memory_limit::MemoryPolicy| {
                 metadata.memory_policy = Some(policy.clone());
                 self.persist_task(&paths, &metadata)
                     .map_err(|error| error.to_string())
+            };
+            #[cfg(windows)]
+            let mut publish_job = |assigned, pid| {
+                self.persist_windows_launch(&mut metadata, &paths, assigned, pid, memory_limit_mib)
             };
             let spawned = spawn_pty_for_command(
                 self,
@@ -5509,13 +5519,20 @@ impl BgTaskRegistry {
                 self.inner.wake_tx.clone(),
                 &mut io_handles,
                 &mut spawned_pgid,
+                #[cfg(unix)]
                 &mut memory_monitor,
+                #[cfg(unix)]
                 &mut publish_memory_policy,
+                #[cfg(windows)]
+                &mut windows_job,
+                #[cfg(windows)]
+                &mut publish_job,
                 defer_bootstrap,
                 scope.as_ref().map(|scope| (scope, memory_limit_mib)),
             );
             // The scope could not be created; the command never ran, so it
             // starts again without one, as a piped task does.
+            #[cfg(target_os = "linux")]
             if scope.is_some()
                 && spawned.as_ref().err().map(String::as_str) == Some(PTY_SCOPE_RETRY)
             {
@@ -5532,6 +5549,10 @@ impl BgTaskRegistry {
         let mut runtime = match spawned {
             Ok(runtime) => runtime,
             Err(error) => {
+                #[cfg(windows)]
+                if let Some(job) = windows_job.as_ref().filter(|_| metadata.windows_job) {
+                    let _ = job.terminate();
+                }
                 crate::slog_warn!("failed to spawn PTY background bash task {task_id}: {error}");
                 if super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
@@ -5572,6 +5593,9 @@ impl BgTaskRegistry {
             self.wait_before_bootstrap_release_for_test(&task_id);
         }
 
+        #[cfg(windows)]
+        let memory_monitor =
+            scope_spawn::windows_memory_monitor(memory_limit_mib, windows_job.as_ref());
         if let Some(monitor) = memory_monitor {
             metadata.memory_policy = Some(monitor.policy.clone());
             self.inner
@@ -5614,6 +5638,8 @@ impl BgTaskRegistry {
 
         let terminal_reader_done = Arc::clone(&runtime.reader_done);
         let task = Arc::new(BgTask {
+            #[cfg(windows)]
+            windows_job,
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -5781,328 +5807,6 @@ impl BgTaskRegistry {
             let _ = delete_task_bundle(paths);
         }
         error.into()
-    }
-
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell(
-            spawn_plan,
-            command,
-            super::BashShell::Bash,
-            PathBuf::from("cmd.exe"),
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            max_running,
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
-    /// Spawns a background launch: refused when `max_running` background
-    /// tasks already run in this registry. See [`Self::spawn_with_shell_in_slot`].
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_shell(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        shell: super::BashShell,
-        shell_path: PathBuf,
-        session_id: String,
-        workdir: PathBuf,
-        env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        max_running: usize,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-    ) -> Result<String, String> {
-        self.spawn_with_shell_in_slot(
-            spawn_plan,
-            command,
-            shell,
-            shell_path,
-            session_id,
-            workdir,
-            env,
-            hard_kill,
-            memory_limit_mib,
-            storage_dir,
-            super::TaskSlot::Background { max: max_running },
-            notify_on_completion,
-            compressed,
-            project_root,
-        )
-    }
-
-    /// Spawns a piped task. A [`super::TaskSlot::Foreground`] command always
-    /// starts; a background launch is refused when its slots are all taken.
-    #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_with_shell_in_slot_typed(
-        &self,
-        spawn_plan: SpawnPlan,
-        command: &str,
-        shell: super::BashShell,
-        shell_path: PathBuf,
-        session_id: String,
-        workdir: PathBuf,
-        mut env: HashMap<String, String>,
-        hard_kill: super::HardKill,
-        memory_limit_mib: Option<u64>,
-        storage_dir: PathBuf,
-        slot: super::TaskSlot,
-        notify_on_completion: bool,
-        compressed: bool,
-        project_root: Option<PathBuf>,
-        _linux_scope: bool,
-    ) -> Result<String, RegistryError> {
-        let canonical_project_root =
-            canonicalized_path(project_root.as_deref().unwrap_or(&workdir));
-        self.start_watchdog();
-
-        let _admission = self.background_admission_guard(slot);
-        self.check_background_slot_typed(slot, &session_id)?;
-
-        let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
-        let task_layout = allocate_task_layout(&storage_dir, &session_id)
-            .map_err(|error| format!("failed to create background task layout: {error}"))?;
-        let layout_cleanup = UncommittedLayout::new(&task_layout);
-        crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
-            .map_err(|error| format!("failed to retain task startup image: {error}"))?;
-        let task_id = task_layout.paths.task_id.clone();
-        let paths = task_layout.paths.clone();
-        let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
-
-        let mut metadata = PersistedTask::starting(
-            task_id.clone(),
-            session_id.clone(),
-            command.to_string(),
-            workdir.clone(),
-            project_root.clone(),
-            timeout_ms,
-            notify_on_completion,
-            compressed,
-        );
-        metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
-        metadata.default_hard_kill = hard_kill.renewable();
-        let completion_secrets = crate::sandbox_spawn::completion_secrets(&spawn_plan, &env);
-        metadata.completion_has_env_secrets = Some(!completion_secrets.values.is_empty());
-        metadata.completion_has_non_ticket_env_secrets =
-            Some(completion_secrets.has_non_ticket_secrets);
-        metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
-        attach_sandbox_metadata(&mut metadata, &spawn_plan);
-        let mut memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
-        metadata.memory_policy = memory_monitor
-            .as_ref()
-            .map(|monitor| monitor.policy.clone());
-        if let Err(error) = write_task_at(&task_layout, &metadata) {
-            let _ = delete_resolved_task(&task_layout);
-            return Err(format!("failed to persist background task metadata: {error}").into());
-        }
-        let mut io_handles = TaskIoHandles::create(&task_layout, BgMode::Pipes, false)
-            .map_err(|error| format!("failed to pre-open task output handles: {error}"))?;
-        write_unenforced_sandbox_warning(&spawn_plan, &io_handles, TaskArtifact::Stderr)?;
-
-        // Commit point; see the Unix `spawn_with_shell`.
-        if let Err(error) = super::commit_spawn_receipt(&task_id) {
-            let _ = delete_resolved_task(&task_layout);
-            return Err(RegistryError::StartupDeadline(error));
-        }
-        layout_cleanup.disarm();
-        self.dual_write_task(&paths, &metadata);
-
-        let mut child = match spawn_detached_child(
-            &spawn_plan,
-            command,
-            shell,
-            &shell_path,
-            &paths,
-            &workdir,
-            &env,
-            &mut io_handles,
-            false,
-            memory_monitor.is_some(),
-            None,
-        ) {
-            Ok(child) => child,
-            Err(error) => {
-                crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
-                if super::spawn_receipt_committed() {
-                    metadata.notify_on_completion = true;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-                    let _ = self.persist_task(&paths, &metadata);
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
-                } else {
-                    let _ = delete_task_bundle(&paths);
-                }
-                return Err(error.into());
-            }
-        };
-
-        let child_pid = child.id();
-        child.declare_agent();
-        if let Some(mut monitor) = memory_monitor.take() {
-            if let Err(error) = monitor.attach(child_pid) {
-                log_bash_kill(
-                    &task_id,
-                    Some(child_pid),
-                    None,
-                    "spawn_memory_attach_failed",
-                );
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
-            }
-            use std::io::Write;
-            let released = if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(b"aft-memory-ready\n")
-                    .map_err(|error| error.to_string())
-            } else {
-                crate::windows_shell::release_memory_file_gate(&paths.exit)
-            };
-            if let Err(error) = released {
-                log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
-                monitor.terminate();
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
-            }
-            metadata.memory_policy = Some(monitor.policy.clone());
-            self.inner
-                .memory_monitors
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(task_id.clone(), monitor);
-        }
-        log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
-        metadata.status = BgTaskStatus::Running;
-        metadata.child_pid = Some(child_pid);
-        metadata.pgid = None;
-        if let Err(error) = self.persist_task(&paths, &metadata) {
-            crate::slog_warn!(
-                "running bash task {task_id} persistence failed; retaining live task: {error}"
-            );
-        }
-
-        let task = Arc::new(BgTask {
-            start_view: Mutex::new(None),
-            #[cfg(unix)]
-            provider_preflight: Mutex::new(None),
-            changed_files: crate::bash_changed_files::current(),
-            completion_secrets: Mutex::new(Some(completion_secrets.values)),
-            db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
-            shell_output: Default::default(),
-            db_harness: metadata.harness.clone(),
-            launching_identity: metadata.launching_identity.clone(),
-            scope_key: metadata
-                .lifecycle_scope()
-                .map(task_records::ScopeKey::from_stamp),
-            task_id: task_id.clone(),
-            session_id,
-            paths: paths.clone(),
-            artifact_root: canonical_artifact_root(&paths),
-            project_root: canonical_project_root,
-            started: Instant::now(),
-            terminal_reader_done: Arc::new(AtomicBool::new(true)),
-            holds_background_slot: AtomicBool::new(slot.holds_slot()),
-            hard_kill_renewable: hard_kill.renewable(),
-            drain_reply: self.new_drain_reply_cache(&metadata, hard_kill.renewable()),
-            persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
-            last_reminder_at: Mutex::new(None),
-            terminal_at: Mutex::new(None),
-            terminal_published: AtomicBool::new(false),
-            terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(false),
-            notice_registry: Mutex::new(None),
-            exit_marker_probe: Mutex::new(Default::default()),
-            #[cfg(unix)]
-            adopted_exit: Mutex::new(Default::default()),
-            terminal_persist_dirty: AtomicBool::new(false),
-            timeout_kill_queued: AtomicBool::new(false),
-            kill_settled: std::sync::Condvar::new(),
-            descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
-            remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
-            local_capture_command: Default::default(),
-            #[cfg(unix)]
-            runon_copy_overlaps: Mutex::default(),
-            remote_launch_ready: AtomicBool::new(false),
-            runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
-            remote_worker_running: AtomicBool::new(false),
-            terminal_render: Mutex::new(()),
-            state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
-                temp_cleanup: None,
-                temp_cleanup_retry: Default::default(),
-                removed_temp_dir: None,
-                scratch_released: false,
-                awaited_runtime: awaited_work::Runtime::spawning(&metadata),
-                metadata,
-                runtime: TaskRuntime::Piped(Some(child)),
-                io_handles: Some(io_handles),
-                detached: false,
-                child_exit_observed: false,
-                descendant_sampling_started: false,
-                descendant_sample_pending: false,
-                root_reclaim_group_unowned: false,
-                kill_in_flight: false,
-                buffer: BgBuffer::registered(&paths, BgMode::Pipes),
-                terminal_output_cache: None,
-                terminal_output_revision: 0,
-                terminal_output_cache_bytes: 0,
-                pending_terminal_override: None,
-            }),
-        });
-
-        self.record_live_delivery_session(&task.session_id);
-        self.remember_session_harness(&task);
-        self.inner
-            .tasks
-            .lock()
-            .map_err(|_| "background task registry lock poisoned".to_string())?
-            .insert(task_id.clone(), Arc::clone(&task));
-        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-        self.inner
-            .cleanup_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), task);
-
-        Ok(task_id)
     }
 
     pub fn replay_session(&self, storage_dir: &Path, session_id: &str) -> Result<(), String> {
@@ -7346,28 +7050,13 @@ impl BgTaskRegistry {
         match metadata.status {
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;
-                if let Some(marker) = marker {
-                    metadata = scope_runtime::replay_terminal_metadata(
-                        metadata,
-                        &paths,
-                        marker,
-                        None,
-                        memory_reason,
-                    );
-                } else if process_alive {
-                    crate::slog_info!("background task {} replay Starting -> Running: durable child identity child_pid={:?} pgid={:?}", metadata.task_id, metadata.child_pid, metadata.pgid);
-                    metadata.status = BgTaskStatus::Running;
-                } else if metadata.child_pid.is_some() || metadata.pgid.is_some() {
-                    let reason = restart_fate_unknown_reason(&metadata, &paths);
-                    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
-                } else {
-                    crate::slog_warn!("background task {} replay Starting -> Failed: spawn aborted; no child identity was released", metadata.task_id);
-                    metadata.mark_terminal(
-                        BgTaskStatus::Failed,
-                        None,
-                        Some("spawn aborted".to_string()),
-                    );
-                }
+                metadata = scope_runtime::replay_starting_metadata(
+                    metadata,
+                    &paths,
+                    marker,
+                    process_alive,
+                    memory_reason,
+                );
                 metadata.completion_delivered |= completion_was_delivered;
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
@@ -10232,10 +9921,14 @@ impl BgTaskRegistry {
             };
             // Pruning the record ends the scratch's retention too: without the
             // record nothing could find and delete the directory later.
-            let ready = delivered_terminal && expired && self.reap_terminal_child(&task) && {
-                self.release_task_scratch(&task, false);
-                self.cleanup_terminal_task_temp(&task).unwrap_or(false)
-            };
+            let ready = delivered_terminal
+                && expired
+                && !task.has_live_windows_job()
+                && self.reap_terminal_child(&task)
+                && {
+                    self.release_task_scratch(&task, false);
+                    self.cleanup_terminal_task_temp(&task).unwrap_or(false)
+                };
             if !ready {
                 self.inner
                     .cleanup_queue
@@ -12075,7 +11768,7 @@ impl BgTaskRegistry {
                     });
                 #[cfg(not(unix))]
                 let cancel_unknown = false;
-                if task.is_terminal() && !cancel_unknown {
+                if task.is_terminal() && !cancel_unknown && !task.has_live_windows_job() {
                     // A member the pause's own recorded intent already ended
                     // (its worker settled the pause first) was stopped by this
                     // pause, not finished before it.
@@ -12128,6 +11821,15 @@ impl BgTaskRegistry {
                     }
                 }
                 Ok(snapshot) => {
+                    #[cfg(windows)]
+                    if let Some(warning) = snapshot
+                        .kill_state_warning
+                        .as_deref()
+                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                    {
+                        errors.push(format!("{}: {warning}", task.task_id));
+                        continue;
+                    }
                     if let Some(cancel) = snapshot.remote_cancel.as_deref() {
                         crate::slog_info!(
                             "scope-end remote cancel task={}: {cancel}",
@@ -12330,6 +12032,8 @@ impl BgTaskRegistry {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
+            #[cfg(windows)]
+            windows_job: scope_spawn::reopen_windows_job(&metadata).ok().flatten(),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -13090,7 +12794,14 @@ impl BgTaskRegistry {
         match plan {
             KillSignalPlan::Nothing => {}
             #[cfg(any(windows, test, feature = "test-support"))]
-            KillSignalPlan::DrainPty => self.poll_task(&task)?,
+            KillSignalPlan::DrainPty => {
+                #[cfg(windows)]
+                {
+                    deferred_error = self.kill_terminal_windows_job(&task, kill_reason).err();
+                    scope_kill_attempted = true;
+                }
+                self.poll_task(&task)?;
+            }
             KillSignalPlan::RetirePty(runtime) => {
                 if let Some(mut runtime) = runtime {
                     close_pty_master(runtime.master.take());
@@ -13298,10 +13009,9 @@ impl BgTaskRegistry {
                     coverage_note = self.signal_live_pty_kill(&task, pid, evidence);
                 }
                 #[cfg(windows)]
-                {
-                    // Keep the waiter alive until taskkill has enumerated its
-                    // PowerShell descendants. A direct handle kill comes last
-                    // as a fallback, outside the process-tree traversal.
+                if task.windows_job.is_none() {
+                    // For a task without a job, kill the root by handle only
+                    // after taskkill has had a chance to find descendants.
                     let mut state = task
                         .lock_state()
                         .map_err(|_| "background task lock poisoned".to_string())?;
@@ -13311,6 +13021,9 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pid.map(|pid| pid as i32));
                 close_pty_master(master);
+                #[cfg(windows)]
+                let scope_result = Ok(());
+                #[cfg(not(windows))]
                 let scope_result = self.kill_task_scope_with_reason(&task.task_id, kill_reason);
                 scope_kill_attempted = true;
                 let unconfirmed =
@@ -16132,110 +15845,6 @@ pub(crate) fn resolve_posix_shell() -> PathBuf {
         .clone()
 }
 
-#[cfg(windows)]
-fn detached_shell_command_for(
-    shell: crate::windows_shell::WindowsShell,
-    command: &str,
-    exit_path: &Path,
-    paths: &TaskPaths,
-    creation_flags: u32,
-    memory_gated: bool,
-    workdir: &Path,
-    environment: &HashMap<String, String>,
-) -> Result<(Command, Option<(String, String)>, bool), String> {
-    use crate::windows_shell::WindowsShell;
-    // User command text stays in a private file. Only generated loader text
-    // and paths are transported to the shell and its exit-status waiter.
-    let wrapper_ext = match shell {
-        WindowsShell::Pwsh | WindowsShell::Powershell => "ps1",
-        WindowsShell::Cmd => "bat",
-        // POSIX shells (git-bash etc.) execute the wrapper through `-c`,
-        // so the file extension is purely cosmetic; `.sh` matches what an
-        // operator would expect when grepping the spill directory.
-        WindowsShell::Posix(_) => "sh",
-    };
-    let wrapper_path = paths.dir.join(format!(
-        "{}.{}",
-        paths
-            .json
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wrapper"),
-        wrapper_ext
-    ));
-    let wrapper_body = if memory_gated {
-        shell.memory_gated_wrapper_bytes(command, exit_path)
-    } else {
-        shell.wrapper_script_bytes(command, exit_path)
-    };
-    crate::private_storage::write(&wrapper_path, wrapper_body)
-        .map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
-
-    let mut cmd = Command::new(shell.binary().as_ref());
-    match shell {
-        WindowsShell::Pwsh | WindowsShell::Powershell => {
-            cmd.args(["-NoLogo", "-ExecutionPolicy", "Bypass"]);
-            cmd.args(shell.wrapper_file_args(&wrapper_path));
-        }
-        WindowsShell::Cmd => {
-            // `cmd /D /C "<bat-file-path>"` — invoking a .bat
-            // file via /C is well-defined; the file's contents are
-            // read line-by-line by cmd's batch processor, NOT
-            // re-interpreted by the /C parser. This avoids the
-            // "filename syntax incorrect" errors that came from
-            // having complex compound commands on the cmd line.
-            cmd.args(["/D", "/C"]);
-            cmd.arg(&wrapper_path);
-        }
-        WindowsShell::Posix(_) => {
-            // git-bash and other POSIX shells run the wrapper script with
-            // `<binary> <wrapper-path>` (the wrapper is just a shell
-            // script). No special flags needed — the `trap` and atomic
-            // exit-marker rename in `wrapper_script` are POSIX-standard.
-            cmd.arg(&wrapper_path);
-        }
-    }
-
-    let mut waiter_environment = None;
-    let mut memory_file_gate = shell.uses_memory_file_gate();
-    if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell) {
-        let args = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
-        if let Some(waiter) = super::windows_waiter::wrap(
-            cmd.get_program(),
-            &args,
-            paths,
-            workdir,
-            environment,
-            false,
-            memory_gated,
-        )
-        .map_err(|error| format!("failed to prepare PowerShell waiter: {error}"))?
-        {
-            cmd = Command::new(waiter.program);
-            cmd.args(waiter.args);
-            waiter_environment = Some(waiter.environment);
-            // The cmd root blocks on stdin before creating PowerShell. Attach
-            // the Job Object to that root before the parent releases the gate.
-            memory_file_gate = false;
-            if memory_gated {
-                shell
-                    .write_wrapper(command, exit_path, &wrapper_path)
-                    .map_err(|error| format!("failed to write PowerShell payload: {error}"))?;
-            }
-        } else {
-            shell
-                .write_direct_wrapper(command, exit_path, &wrapper_path, memory_gated)
-                .map_err(|error| format!("failed to write direct PowerShell wrapper: {error}"))?;
-        }
-    }
-
-    // Win32 process creation flags. Caller selects whether to include
-    // CREATE_BREAKAWAY_FROM_JOB — see `detached_shell_command_for` callers
-    // for the breakaway-fallback strategy.
-    cmd.creation_flags(creation_flags);
-    Ok((cmd, waiter_environment, memory_file_gate))
-}
-
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum LocalIdentityGate {
@@ -16351,6 +15960,12 @@ mod watch_scan;
 
 #[path = "verified_kill.rs"]
 mod verified_kill;
+#[cfg(all(test, windows))]
+#[path = "windows_job_tests.rs"]
+mod windows_job_tests;
+#[cfg(windows)]
+#[path = "windows_kill.rs"]
+mod windows_kill;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use verified_kill::install_kill_signal_gate_for_test;
 pub(super) use verified_kill::log_bash_kill;
@@ -16836,7 +16451,7 @@ mod tests {
     #[cfg(unix)]
     const QUICK_SUCCESS_COMMAND: &str = "true";
     #[cfg(windows)]
-    const QUICK_SUCCESS_COMMAND: &str = "cmd /c exit 0";
+    const QUICK_SUCCESS_COMMAND: &str = "exit 0";
 
     #[cfg(unix)]
     #[test]
@@ -16878,7 +16493,7 @@ mod tests {
 
     /// Upper bound for "a trivial child terminates". This asserts liveness, not
     /// speed: under a parallel libtest run on a contended Windows CI runner a
-    /// `cmd /c exit 0` spawn has taken longer than the 5s these tests once
+    /// trivial shell spawn has taken longer than the 5s these tests once
     /// allowed, and the scheduler's delay is not the product's.
     const CHILD_EXIT_LIVENESS_BOUND: Duration = Duration::from_secs(30);
 
@@ -22238,11 +21853,7 @@ mod tests {
         let registry = BgTaskRegistry::default();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
-        } else {
-            "sleep 30"
-        };
+        let command = "sleep 30";
         let task_id = registry
             .spawn_pty(
                 SpawnPlan::Unsandboxed,
@@ -25501,6 +25112,12 @@ mod tests {
 
     #[cfg(windows)]
     fn wait_for_file(path: &Path) -> String {
+        wait_for_nonempty_file(path, Duration::from_secs(30))
+            .unwrap_or_else(|| panic!("timed out waiting for non-empty {}", path.display()))
+    }
+
+    #[cfg(windows)]
+    fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> Option<String> {
         // Task io/ artifacts are now pre-created empty (O_EXCL) at spawn under
         // the control/io split, then filled by the child (stdout/stderr) or the
         // daemon after observing exit (the exit marker). Existence is therefore
@@ -25511,41 +25128,122 @@ mod tests {
         loop {
             if let Ok(content) = fs::read_to_string(path) {
                 if !content.trim().is_empty() {
-                    return content;
+                    return Some(content);
                 }
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "timed out waiting for non-empty {}",
-                path.display()
-            );
+            if started.elapsed() >= timeout {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[cfg(windows)]
+    fn windows_probe_diagnostics(
+        paths: &TaskPaths,
+        launched_at_ms: u64,
+        shell: crate::bash_background::BashShell,
+    ) -> String {
+        use std::io::Read;
+
+        const TAIL_BYTES: usize = 4096;
+        let output_tail = |tail: std::io::Result<Vec<u8>>| match tail {
+            Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
+            Err(error) => format!("<unreadable: {error}>"),
+        };
+        let stderr = read_file_tail_capped(paths, TaskArtifact::Stderr, TAIL_BYTES);
+        let witness_start_ms = |prefix| {
+            stderr.as_ref().ok().and_then(|bytes| {
+                String::from_utf8_lossy(bytes).lines().find_map(|line| {
+                    let started: u64 = line.strip_prefix(prefix)?.parse().ok()?;
+                    started.checked_sub(launched_at_ms)
+                })
+            })
+        };
+        let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
+        let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
+        let record = match read_task(&paths.json) {
+            Ok(record) => format!(
+                "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
+                 exit_marker_unavailable={:?}, status_reason={:?}, started_at={}, finished_at={:?}",
+                record.status,
+                record.child_pid,
+                record
+                    .child_pid
+                    .map(|pid| is_recorded_process_alive(pid, record.started_at)),
+                record.windows_job,
+                record.exit_code,
+                record.exit_marker_unavailable,
+                record.status_reason,
+                record.started_at,
+                record.finished_at,
+            ),
+            Err(error) => format!("<unreadable: {error}>; root_alive=unknown"),
+        };
+        // The POSIX wrapper writes exit.tmp before renaming it to exit. If it
+        // got that far, the temp file can distinguish a rename failure from a
+        // command that never returned to the wrapper.
+        let pending = fs::File::open(paths.exit.with_extension("tmp"))
+            .and_then(|mut file| {
+                let mut bytes = [0; 64];
+                let len = file.read(&mut bytes)?;
+                Ok(format!("{:?}", String::from_utf8_lossy(&bytes[..len])))
+            })
+            .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+        let shell = crate::windows_shell::bash_tool_candidates(shell);
+        format!(
+            "Bash tool shell: {shell:?}\n\
+             persisted task record ({}): {record}\n\
+             pending exit marker (exit.tmp): {pending}\n\
+             spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
+             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+             {} (last {TAIL_BYTES} bytes): {}\n\
+             {} (last {TAIL_BYTES} bytes): {}",
+            paths.json.display(),
+            unix_millis(),
+            paths.stdout.display(),
+            output_tail(read_file_tail_capped(paths, TaskArtifact::Stdout, TAIL_BYTES)),
+            paths.stderr.display(),
+            output_tail(stderr),
+        )
     }
 
     #[cfg(windows)]
     fn spawn_windows_registry_command(
         command: &str,
     ) -> (BgTaskRegistry, tempfile::TempDir, String) {
-        spawn_windows_registry_command_with_plan(SpawnPlan::Unsandboxed, command, HashMap::new())
+        spawn_windows_registry_command_with_plan(
+            SpawnPlan::Unsandboxed,
+            crate::bash_background::BashShell::Bash,
+            command,
+            HashMap::new(),
+        )
     }
 
     #[cfg(windows)]
     fn spawn_windows_registry_command_with_plan(
         plan: SpawnPlan,
+        shell: crate::bash_background::BashShell,
         command: &str,
         environment: HashMap<String, String>,
     ) -> (BgTaskRegistry, tempfile::TempDir, String) {
         let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
         let dir = tempfile::tempdir().unwrap();
+        let shell_path = PathBuf::from(if shell.is_powershell() {
+            "pwsh.exe"
+        } else {
+            "cmd.exe"
+        });
         let task_id = registry
-            .spawn(
+            .spawn_with_shell(
                 plan,
                 command,
+                shell,
+                shell_path,
                 "session".to_string(),
                 dir.path().to_path_buf(),
                 environment,
-                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                crate::bash_background::HardKill::After(Duration::from_secs(90)),
                 None,
                 dir.path().to_path_buf(),
                 10,
@@ -25558,36 +25256,233 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
+        // Mark entry to the payload without reading or redirecting stdin.
+        let command = format!(
+            r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
+        );
+        assert_windows_piped_command_stdout(
+            crate::bash_background::BashShell::Bash,
+            &command,
+            HashMap::new(),
+            expected_stdout,
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_piped_command_stdout(
+        shell: crate::bash_background::BashShell,
+        command: &str,
+        environment: HashMap<String, String>,
+        expected_stdout: &[u8],
+    ) {
+        let launched_at_ms = unix_millis();
+        let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
+            SpawnPlan::Unsandboxed,
+            shell,
+            command,
+            environment,
+        );
+        let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
+        let task = registry.task_for_session(&task_id, "session").unwrap();
+        // Generous: a cold Windows PowerShell 5.1 start on a hosted Windows Arm
+        // runner took longer than 10 s before its first statement. A blocked
+        // stdin read still fails here, just later.
+        let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(60));
+        assert_eq!(
+            marker.as_deref().map(str::trim),
+            Some("0"),
+            "{command}: expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+            task.paths.exit.display(),
+            windows_probe_diagnostics(&task.paths, launched_at_ms, shell),
+        );
+        let stdout =
+            read_file_tail_capped(&task.paths, TaskArtifact::Stdout, expected_stdout.len() + 1);
+        assert!(
+            stdout
+                .as_deref()
+                .is_ok_and(|bytes| bytes == expected_stdout),
+            "{command}: expected stdout {:?}\n{}",
+            String::from_utf8_lossy(expected_stdout),
+            windows_probe_diagnostics(&task.paths, launched_at_ms, shell),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_cat_reaches_eof() {
+        assert_windows_piped_background_stdin_eof("command -p cat", b"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_read_reaches_eof() {
+        assert_windows_piped_background_stdin_eof(
+            r#"read -r x; result=$?; [ "$result" -eq 1 ] && [ -z "$x" ]"#,
+            b"",
+        );
+    }
+
+    #[cfg(windows)]
+    const POWERSHELL_STDIN_PROBE: &str = concat!(
+        "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
+        "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
+        "[Console]::Write([Console]::In.Read())",
+    );
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_powershell_reaches_eof() {
+        assert_windows_piped_background_stdin_eof(
+            &format!(
+                r#"powershell.exe -NoProfile -NonInteractive -Command "{POWERSHELL_STDIN_PROBE}""#
+            ),
+            b"-1",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_powershell_shell_reaches_eof() {
+        assert_windows_piped_command_stdout(
+            crate::bash_background::BashShell::Powershell,
+            POWERSHELL_STDIN_PROBE,
+            HashMap::new(),
+            b"-1",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_piped_background_stdin_direct_powershell_shell_reaches_eof() {
+        // An environment variable above cmd.exe's limit bypasses the waiter.
+        let environment = HashMap::from([("AFT_LONG_PIPE_ENV".into(), "x".repeat(8192))]);
+        assert_windows_piped_command_stdout(
+            crate::bash_background::BashShell::Powershell,
+            POWERSHELL_STDIN_PROBE,
+            environment,
+            b"-1",
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         use crate::sandbox_spawn::environment_tests::{
-            assert_stripped_environment, request_environment, with_daemon_environment,
+            assert_stripped_environment_with_path_check, request_environment,
+            with_configured_daemon_environment,
         };
-        with_daemon_environment(
+        use base64::Engine as _;
+        use std::collections::BTreeSet;
+
+        with_configured_daemon_environment(
             "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
+            |command| {
+                // Use a controlled PATH while keeping the installed shell and
+                // native probe discoverable. Put a unique directory at each end
+                // so a reset or truncation cannot pass the membership check.
+                let fixture = tempfile::tempdir().unwrap();
+                let first = fixture.path().join("first tools");
+                let last = fixture.path().join("last tools");
+                fs::create_dir(&first).unwrap();
+                fs::create_dir(&last).unwrap();
+                let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+                let mut entries = vec![
+                    first.join(""),
+                    PathBuf::new(),
+                    system.join("WindowsPowerShell").join("v1.0"),
+                    system.clone(),
+                ];
+                for binary in ["git.exe", "pwsh.exe"] {
+                    if let Ok(path) = which::which(binary) {
+                        entries.extend(path.parent().map(Path::to_path_buf));
+                    }
+                }
+                entries.extend((0..160).map(|i| {
+                    system.join(format!("unused tool directory with long name {i:03}"))
+                }));
+                entries.push(last);
+                let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+                assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
+                command.env("PATH", path);
+                fixture
+            },
             || {
+                // Read the native environment after Git Bash converts PATH back
+                // to Windows form. cmd.exe's SET is not a reliable witness for
+                // an inherited PATH longer than cmd.exe's 8191-character limit.
+                // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
+                let script = concat!(
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
+                    "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
+                    "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
+                    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
+                    "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
+                );
+                // EncodedCommand preserves the script across Git Bash argument conversion.
+                let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let probe = format!(
+                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+                    base64::engine::general_purpose::STANDARD.encode(utf16le),
+                );
+                let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::Unenforced {
                         mode: crate::config::SandboxMode::Standard,
                         worker_gh_fence: true,
                     },
-                    "cmd /d /c set",
+                    crate::bash_background::BashShell::Bash,
+                    &probe,
                     request_environment(),
                 );
                 let task = registry.task_for_session(&task_id, "session").unwrap();
-                assert_eq!(wait_for_file(&task.paths.exit).trim(), "0");
-                let stdout = String::from_utf8(
-                    registry
-                        .read_artifact(&task_id, "session", TaskArtifact::Stdout)
-                        .unwrap(),
-                )
-                .unwrap();
-                let environment = stdout
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
-                    .collect();
-                assert_stripped_environment(environment, true);
+                let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
+                assert_eq!(
+                    marker.as_deref().map(str::trim),
+                    Some("0"),
+                    "expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+                    task.paths.exit.display(),
+                    windows_probe_diagnostics(
+                        &task.paths,
+                        launched_at_ms,
+                        crate::bash_background::BashShell::Bash,
+                    ),
+                );
+                let stdout = registry
+                    .read_artifact(&task_id, "session", TaskArtifact::Stdout)
+                    .unwrap();
+                // NUL separates exact key and value fields, including multiline values.
+                let stdout = String::from_utf8(stdout).unwrap();
+                let mut fields = stdout
+                    .strip_suffix('\0')
+                    .expect("unterminated environment dump")
+                    .split('\0');
+                let mut environment = HashMap::new();
+                while let Some(key) = fields.next() {
+                    let value = fields.next().expect("environment key without a value");
+                    environment.insert(key.to_ascii_uppercase(), value.to_owned());
+                }
+                assert_stripped_environment_with_path_check(environment, true, |path, expected| {
+                    // Shells may add their own bins. MSYS can also drop empty
+                    // list fields and normalize the spelling of directory paths.
+                    let entries = |value: &str| -> BTreeSet<PathBuf> {
+                        std::env::split_paths(value)
+                            .filter(|entry| !entry.as_os_str().is_empty())
+                            .map(|entry| {
+                                PathBuf::from(
+                                    entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                )
+                            })
+                            .collect()
+                    };
+                    let actual = entries(path);
+                    let expected = entries(expected);
+                    let missing = expected.difference(&actual).collect::<Vec<_>>();
+                    assert!(
+                        missing.is_empty(),
+                        "child lost AFT's effective PATH entries: {missing:?}\nexpected: {expected:?}\nactual: {actual:?}"
+                    );
+                });
             },
         );
     }
@@ -25595,7 +25490,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_zero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 0");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 0");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25606,7 +25501,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_writes_exit_marker_for_nonzero_exit() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 42");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("exit 42");
         let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
         let content = wait_for_file(&exit_path);
@@ -25683,7 +25578,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_spawn_captures_stdout_to_disk() {
-        let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c echo hello");
+        let (registry, _dir, task_id) = spawn_windows_registry_command("echo hello");
         let task = registry.task_for_session(&task_id, "session").unwrap();
         let stdout_path = task.paths.stdout.clone();
         let exit_path = task.paths.exit.clone();
@@ -25696,10 +25591,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_spawn_uses_pwsh_when_available() {
-        // Without $SHELL set, $SHELL probe yields None and pwsh wins.
-        // (We intentionally pass None for shell_env to keep this test
-        // independent of the runner's actual env.)
+    fn windows_prefers_pwsh_when_no_posix_shell_is_available() {
+        // Simulate a host that has both PowerShell versions but no POSIX shell.
         let candidates = crate::windows_shell::shell_candidates_with(
             |binary| match binary {
                 "pwsh.exe" => Some(std::path::PathBuf::from(r"C:\pwsh\pwsh.exe")),

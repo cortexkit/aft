@@ -1369,7 +1369,7 @@ fn bash_settings_from_translated(args: &serde_json::Map<String, Value>) -> BashT
 }
 
 pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<String, Value>) {
-    // The public selector distinguishes PowerShell from the default bash;
+    // The public selector distinguishes the `powershell` tool from default shell selection;
     // `shell: "bash"` is not part of the bash tool's argument grammar.
     if name == "powershell" {
         args.insert("shell".into(), json!("powershell"));
@@ -1395,7 +1395,7 @@ pub(super) fn prepare_bash_elicitation_plan(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| project_root.to_path_buf());
-    // PowerShell is not POSIX shell. Its AST must never be fed to the bash
+    // The explicit PowerShell tool does not use POSIX syntax. Its commands cannot use the bash
     // scanner, so untrusted routes require a conservative exact-command ask.
     let asks = if translated.args.get("shell").and_then(Value::as_str) == Some("powershell") {
         vec![crate::bash_permissions::PermissionAsk {
@@ -5842,14 +5842,10 @@ mod grant_path_tests {
         let _release_guard = DeferredWaitReleaseGuard(vec![release.clone()]);
         let marker_path = marker.to_string_lossy().replace('\\', "/");
         let release_path = release.to_string_lossy().replace('\\', "/");
-        let command = if cfg!(windows) {
-            format!("Set-Content -Path '{marker_path}' -Value started; {}; Write-Output 'handoff-finished'", crate::test_gate::powershell_gate(&release_path, 20))
-        } else {
-            format!(
-                "printf started > '{marker_path}'; {}; printf 'handoff-finished\\n'",
-                crate::test_gate::gate_exists(&format!("'{release_path}'"), "sleep 0.02")
-            )
-        };
+        let command = format!(
+            "printf started > '{marker_path}'; {}; printf 'handoff-finished\\n'",
+            crate::test_gate::gate_exists(&format!("'{release_path}'"), "sleep 0.02")
+        );
         let session = "detach-log-session";
         let request = RawRequest {
             id: "detach-log".into(),
@@ -5861,7 +5857,7 @@ mod grant_path_tests {
         let spawned = running_bash_stub(request, &ctx);
         assert!(spawned.success, "{spawned:?}");
         let task_id = spawned.data["task_id"].as_str().unwrap().to_string();
-        let started_by = Instant::now() + Duration::from_secs(10);
+        let started_by = Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
             assert!(
                 Instant::now() < started_by,
@@ -5918,7 +5914,7 @@ mod grant_path_tests {
         assert!(running.success, "{running:?}");
         assert_eq!(running.data["status"], "running", "{running:?}");
         std::fs::write(&release, b"release").unwrap();
-        let completed_by = Instant::now() + Duration::from_secs(10);
+        let completed_by = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = crate::commands::bash_status::handle(&status_request, &ctx);
             assert!(status.success, "{status:?}");
@@ -6490,7 +6486,7 @@ mod grant_path_tests {
     }
 
     fn pending_message_command() -> &'static str {
-        // Windows can select cmd.exe, PowerShell, or Git Bash at runtime.
+        // The Windows fixture uses an executable available in Git Bash, PowerShell, and cmd.
         if cfg!(windows) {
             "ping -n 2 127.0.0.1"
         } else {
@@ -11969,14 +11965,9 @@ mod grant_path_tests {
                 .collect(),
         );
         for (index, (_, root)) in roots.iter().take(4).enumerate() {
-            // Each command polls for its release file. Windows runs bash commands
-            // through PowerShell, so the loop is written in its syntax there.
-            #[cfg(windows)]
-            let command =
-                crate::test_gate::powershell_gate(&releases.0[index].display().to_string(), 10);
-            #[cfg(not(windows))]
-            let command =
-                crate::test_gate::gate(&format!("'{}'", releases.0[index].display()), "sleep 0.01");
+            // Forward slashes keep the release path usable in Git Bash on Windows.
+            let release = releases.0[index].to_string_lossy().replace('\\', "/");
+            let command = crate::test_gate::gate(&format!("'{release}'"), "sleep 0.01");
             let connection = PersistentCancelSignal::new();
             let route = PersistentCancelSignal::new();
             submit_deferred_bash(

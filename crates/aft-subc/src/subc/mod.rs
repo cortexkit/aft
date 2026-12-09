@@ -15611,17 +15611,11 @@ mod tests {
         // project root these tests delete. The kill path matches on the task's
         // registered project_root, not its cwd, so pointing the cwd at task
         // storage keeps the association under test intact.
-        let command = if cfg!(windows) {
-            // timeout.exe requires a console; ping is the standard sleep shim.
-            "ping -n 31 127.0.0.1 > nul"
-        } else {
-            "sleep 30"
-        };
         let task_id = ctx
             .bash_background()
             .spawn(
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
-                command,
+                "sleep 30",
                 session_id.to_string(),
                 storage.path().to_path_buf(),
                 HashMap::new(),

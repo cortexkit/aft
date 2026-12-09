@@ -553,6 +553,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     analysis_workdir,
                     req.session(),
                     false,
+                    // The approved escape reruns on the host, whose launch
+                    // environment AFT doesn't fill, as a host request does.
+                    None,
+                    crate::agent_child_env::bash_launch_locale_is_safe(None),
                 );
                 if !permissions_granted_cover(&asks, &params.permissions_granted) {
                     return scanner_permission_required(&req.id, asks);
@@ -666,6 +670,18 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             == crate::config::SandboxMode::Strict
         && !crate::sandbox_spawn::principal_requires_strict(&principal)
         && host_escalation.is_none();
+    let launch_names = if remote_requested || remote.is_some() || host_requested || has_secrets {
+        None
+    } else {
+        crate::agent_child_env::bash_launch_environment_names(
+            &ctx.config(),
+            &shell_path,
+            &params.env,
+        )
+    };
+    let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
+        launch_names.as_ref().map(|_| &params.env),
+    );
     let permission_asks = scanner_permission_asks(
         &params,
         ctx,
@@ -673,6 +689,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         analysis_workdir,
         req.session(),
         defer_permission_asks,
+        launch_names.as_ref(),
+        safe_locale,
     );
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
@@ -962,15 +980,22 @@ fn scanner_permission_asks(
     analysis_workdir: &Path,
     session: &str,
     force_scan: bool,
+    launch_names: Option<&std::collections::HashSet<String>>,
+    safe_locale: bool,
 ) -> Vec<crate::bash_permissions::PermissionAsk> {
+    // The bash scanner parses POSIX grammar and must not treat PowerShell
+    // syntax as understood. PowerShell therefore takes an explicit, per-command
+    // approval path instead of a potentially unsafe rewrite or auto-allow.
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
     } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
-        crate::bash_permissions::scan::scan_with_cwd_for_session(
+        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
             analysis_command,
             ctx,
             analysis_workdir,
             session,
+            launch_names,
+            safe_locale,
         )
     } else {
         Vec::new()
@@ -1278,6 +1303,66 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn launch_env_request_override_is_not_a_private_shell_variable() {
+        use crate::sandbox_spawn::SpawnPlan;
+        use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
+
+        // Shell startup settings can make the launch environment unknowable.
+        // Keep the empty-override control independent of the test runner's shell.
+        const CHILD: &str = "AFT_BASH_LAUNCH_ENV_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::bash::tests::launch_env_request_override_is_not_a_private_shell_variable",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(project.path(), storage.path());
+        ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        // A bare expansion could be a Git option independently of the write.
+        let command = "SCANNER_FIXTURE_SHA=abc; git show \"refs/heads/$SCANNER_FIXTURE_SHA\"";
+        for (env, unreadable) in [
+            (json!({}), false),
+            (json!({ "SCANNER_FIXTURE_SHA": "ambient" }), true),
+        ] {
+            let mut request = spawn_test_request("launch-environment", command, false);
+            request.params["params"]["permissions_requested"] = json!(true);
+            request.params["params"]["env"] = env;
+            let response =
+                with_spawn_plan_for_test(SpawnPlan::refused_for_test("unexpected_spawn"), || {
+                    handle(&request, &ctx)
+                });
+            assert_eq!(
+                response.data["code"], ERROR_PERMISSION_REQUIRED,
+                "{response:?}"
+            );
+            let asks = response.data["asks"].as_array().unwrap();
+            assert_eq!(
+                asks.iter().any(|ask| ask["unreadable"] == true),
+                unreadable,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn external_file_approval_survives_scope_probe_timeout() {
         let project = tempfile::tempdir().unwrap();
         // System temporary paths are exempt from external-directory asks, so
@@ -1375,10 +1460,17 @@ mod tests {
     fn bash_permissions_roundtrip_unknown_cwd_requires_exact_command() {
         use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
         let project = tempfile::tempdir().unwrap();
+        // Before `--`, the destination expansion could supply an rsync option.
         for command in [
-            "cd \"$DEST\" && rm -rf build",
             "mkdir -p \"$DEST\" && rsync -a source/ \"$DEST/\" && cd \"$DEST\" && shasum -c checksums",
             "mkdir -p \"$DEST\" && rsync -a source/ \"$DEST/\" && cd \"$DEST\" && cat checksums",
+        ] {
+            assert_unreadable_bash_scan(command, project.path());
+        }
+        for command in [
+            "cd \"$DEST\" && rm -rf build",
+            "mkdir -p \"$DEST\" && rsync -a -- source/ \"$DEST/\" && cd \"$DEST\" && shasum -c checksums",
+            "mkdir -p \"$DEST\" && rsync -a -- source/ \"$DEST/\" && cd \"$DEST\" && cat checksums",
             "cd \"$DEST\" && cat < checksums",
             "pushd \"$DEST\" && cp -R source/ copy/",
         ] {
@@ -1390,7 +1482,7 @@ mod tests {
             assert!(permissions_granted_cover(&retry, &grants),
                 "command={command}, grants={grants:?}, asks={retry:?}");
             let exact = retry.iter().find(|ask| ask.reason.as_deref() == Some(crate::bash_permissions::scan::UNKNOWN_CWD_PERMISSION_REASON))
-                .expect("the unknown cwd requires exact-command approval");
+                .unwrap_or_else(|| panic!("the unknown cwd requires exact-command approval: {command}; asks={retry:?}"));
             assert_eq!(exact.kind, PermissionKind::Bash);
             assert_eq!(exact.patterns, [command]);
             assert!(exact.always.is_empty(), "unknown cwd must not offer a folder or reusable command grant");
@@ -1513,13 +1605,19 @@ mod tests {
             .unwrap()
             .starts_with(std::fs::canonicalize(&project).unwrap()));
 
-        // Keep the variable directory changes and nested status pipeline while
-        // using a literal fixture source instead of the user's private corpus.
-        let copy = format!("cp -R '{}/.' $W/corpus-readonly/", source.display());
-        let command = format!(
-            "W='{}'; mkdir -p $W/corpus-readonly && {copy} && chmod -R a-w $W/corpus-readonly && cd $W/corpus-readonly && shasum -a 256 -c SHA256SUMS --quiet && echo ok; cd $W && echo \"status lines: $(git status --short | wc -l)\"",
-            worktree.display(),
-        );
+        // Keep the dynamic cwd and nested status pipeline in both scans.
+        // The scanner doesn't know which variables the shell inherits here, so
+        // it cannot tell whether assigning to uppercase W changes an exported setting.
+        let corpus_command = |name| {
+            let copy = format!("cp -R '{}/.' ${name}/corpus-readonly/", source.display());
+            let command = format!(
+                "{name}='{}'; mkdir -p ${name}/corpus-readonly && {copy} && chmod -R a-w ${name}/corpus-readonly && cd ${name}/corpus-readonly && shasum -a 256 -c SHA256SUMS --quiet && echo ok; cd ${name} && echo \"status lines: $(git status --short | wc -l)\"",
+                worktree.display(),
+            );
+            (copy, command)
+        };
+        assert_unreadable_bash_scan(&corpus_command("W").1, &project);
+        let (copy, command) = corpus_command("w");
         let first = scan_with_project_root(&command, &project, &project);
         let canonical_source = std::fs::canonicalize(&source).unwrap();
         assert!(!canonical_source.starts_with(std::fs::canonicalize(&project).unwrap()));
@@ -1543,9 +1641,9 @@ mod tests {
             "the copy source must have an external-directory read ask: {first:?}"
         );
         for resource in [
-            "mkdir -p $W/corpus-readonly",
+            "mkdir -p $w/corpus-readonly",
             copy.as_str(),
-            "chmod -R a-w $W/corpus-readonly",
+            "chmod -R a-w $w/corpus-readonly",
             "shasum -a 256 -c SHA256SUMS --quiet",
             "echo ok",
             "echo \"status lines: $(git status --short | wc -l)\"",
@@ -1592,6 +1690,19 @@ mod tests {
             assert_eq!(rounds, 1, "the approved set must cover the first retry");
             assert!(permissions_granted_cover(&retry, &grants));
         }
+    }
+
+    fn assert_unreadable_bash_scan(command: &str, project: &Path) {
+        use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
+
+        let asks = scan_with_project_root(command, project, project);
+        let [ask] = asks.as_slice() else {
+            panic!("expected a single unreadable Bash ask: {command}; asks={asks:?}");
+        };
+        assert_eq!(ask.kind, PermissionKind::Bash);
+        assert!(ask.unreadable, "{command}; asks={asks:?}");
+        assert_eq!(ask.patterns, ["*"]);
+        assert!(ask.always.is_empty() && ask.targets.is_empty());
     }
 
     fn assert_bash_permission_roundtrip(
@@ -1642,7 +1753,18 @@ mod tests {
             let project = PathBuf::from(home).join("fixture-project");
             let command =
                 include_str!("../../../aft/tests/fixtures/bash_permissions/alf_quoted_gate.sh");
-            let asks = assert_bash_permission_roundtrip(command, &project);
+            assert_unreadable_bash_scan(command, &project);
+            // Make the scratch name an ordinary local and end Git's option list
+            // before the dynamic path. Keep the quoted heredoc body unchanged.
+            let command = command
+                .replacen("S=~/fixture-scratch", "s=~/fixture-scratch", 1)
+                .replacen(
+                    "--detach $S/fixture-s14 HEAD",
+                    "--detach -- \"$s/fixture-s14\" HEAD",
+                    1,
+                )
+                .replacen("cd $S/fixture-s14", "cd $s/fixture-s14", 1);
+            let asks = assert_bash_permission_roundtrip(&command, &project);
             assert!(
                 asks.iter().all(|ask| ask.kind == PermissionKind::Bash),
                 "{asks:?}"
@@ -1654,7 +1776,7 @@ mod tests {
             );
             for resource in [
                 "set -e",
-                "git worktree add -q --detach $S/fixture-s14 HEAD",
+                "git worktree add -q --detach -- \"$s/fixture-s14\" HEAD",
                 "git log --oneline -1",
                 "chmod +x .gate-s14.sh",
                 "chmod +x /tmp/run-s14.sh",
@@ -1678,7 +1800,7 @@ mod tests {
                     && ask.always == ["sed *"]),
                 "outer sed resource missing: {asks:?}"
             );
-            assert!(asks.iter().any(|ask| ask.patterns == [command]
+            assert!(asks.iter().any(|ask| ask.patterns == [command.as_str()]
                 && ask.always.is_empty()
                 && ask.reason.as_deref()
                     == Some(crate::bash_permissions::scan::UNKNOWN_CWD_PERMISSION_REASON)));

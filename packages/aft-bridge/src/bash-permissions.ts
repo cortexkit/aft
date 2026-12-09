@@ -10,9 +10,8 @@ export interface BashPermissionAsk {
   operation?: string;
   reason?: string;
   /**
-   * Set on the scanner's fail-closed ask for a command it could not parse.
-   * Its `*` pattern stands for commands nobody has read, so hosts that can
-   * must ask the person even when an allow rule matches.
+   * Set when the scanner cannot fully model a line. Its `*` pattern stands
+   * for unknown commands; matching it does not check individual shell rules.
    */
   unreadable?: boolean;
 }
@@ -69,7 +68,11 @@ function permissionAskPath(ask: BashPermissionAsk): string {
   return permissionAskParts(ask).join(", ");
 }
 
-function hostWildcardMatches(input: string, pattern: string, platform: NodeJS.Platform): boolean {
+export function hostWildcardMatches(
+  input: string,
+  pattern: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   // OpenCode @opencode/core 2.1.0, dist/util/wildcard.js:1-7 re-exports this
   // matcher from dist/chunks/shell-y1fvbwt7.js:11-16 (src/util/wildcard.ts).
   const normalized = input.replaceAll("\\", "/");
