@@ -9,6 +9,8 @@
 //! didn't check. The listing is bounded; past the bound the matches are
 //! unknown.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,13 +20,109 @@ const MAX_ENTRIES: usize = 20_000;
 const MAX_PATHS: usize = 2_000;
 /// Wall time for one pattern.
 const DEADLINE: Duration = Duration::from_millis(250);
+/// Folder entries read, folders opened and matches kept for all the
+/// patterns of one scan together, in every working folder it may use.
+const SCAN_ENTRIES: usize = 40_000;
+/// Wall time for listing all the patterns of one scan.
+const SCAN_DEADLINE: Duration = Duration::from_millis(500);
+
+/// What is left for listing patterns in the scan running on this thread.
+struct Budget {
+    entries: usize,
+    deadline: Instant,
+    /// Each pattern's result, so a pattern written many times, or checked
+    /// from several working folders that give the same path, is listed once.
+    listed: HashMap<PathBuf, Option<Vec<PathBuf>>>,
+}
+
+thread_local! {
+    static BUDGET: RefCell<Option<Budget>> = const { RefCell::new(None) };
+}
+
+/// Runs one scan with a fresh listing budget shared by all its patterns. A
+/// scan nested in one already running shares that one's budget. Once it is
+/// spent, every further pattern is unknown, which asks like a path in an
+/// unknown directory.
+pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0 {
+                BUDGET.with(|budget| *budget.borrow_mut() = None);
+            }
+        }
+    }
+    let fresh = BUDGET.with(|budget| {
+        let mut budget = budget.borrow_mut();
+        if budget.is_some() {
+            return false;
+        }
+        *budget = Some(Budget {
+            entries: SCAN_ENTRIES,
+            deadline: Instant::now() + SCAN_DEADLINE,
+            listed: HashMap::new(),
+        });
+        true
+    });
+    let _restore = Restore(fresh);
+    scan()
+}
 
 /// The matches of the absolute pattern `pattern` that may lead through a
-/// symlink, or `None` when the listing passes its bounds or a folder can't
-/// be read for a reason other than not existing.
+/// symlink, or `None` when the listing passes its bounds (its own, or what
+/// is left of the scan's budget) or a folder can't be read for a reason
+/// other than not existing.
 pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
     let started = Instant::now();
+    let mut scan_left = usize::MAX;
+    let mut deadline = started + DEADLINE;
+    let budgeted = BUDGET.with(|budget| {
+        let budget = budget.borrow();
+        let budget = budget.as_ref()?;
+        Some((
+            budget.listed.get(pattern).cloned(),
+            budget.entries,
+            budget.deadline,
+        ))
+    });
+    if let Some((listed, entries, scan_deadline)) = budgeted {
+        if let Some(listed) = listed {
+            return listed;
+        }
+        scan_left = entries;
+        deadline = deadline.min(scan_deadline);
+    }
+    let mut used = 0;
+    let result = list(pattern, scan_left, deadline, &mut used);
+    BUDGET.with(|budget| {
+        if let Some(budget) = budget.borrow_mut().as_mut() {
+            budget.entries = budget.entries.saturating_sub(used);
+            budget.listed.insert(pattern.to_path_buf(), result.clone());
+        }
+    });
+    result
+}
+
+/// [`linked_matches`] within [`MAX_ENTRIES`] entries read for this pattern,
+/// `scan_left` of the scan's budget (folders opened, entries read and
+/// matches returned, counted in `used`) and `deadline`.
+fn list(
+    pattern: &Path,
+    scan_left: usize,
+    deadline: Instant,
+    used: &mut usize,
+) -> Option<Vec<PathBuf>> {
     let mut entries = 0;
+    let mut spend = |count: usize, entry: bool| {
+        *used += count;
+        if entry {
+            entries += count;
+        }
+        entries <= MAX_ENTRIES && *used <= scan_left && Instant::now() <= deadline
+    };
+    if !spend(0, false) {
+        return None;
+    }
     // Each path with whether a symlink or an unchecked name led to it.
     let mut paths = vec![(PathBuf::new(), false)];
     let mut globbed = false;
@@ -52,6 +150,10 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
         globbed = true;
         let mut next = Vec::new();
         for (folder, linked) in paths {
+            // Opening a folder counts against the scan's budget.
+            if !spend(1, false) {
+                return None;
+            }
             // A match of the components so far that isn't a folder (or
             // doesn't exist) has no names below it.
             if !folder.is_dir() {
@@ -59,8 +161,7 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
             }
             let listing = std::fs::read_dir(&folder).ok()?;
             for entry in listing {
-                entries += 1;
-                if entries > MAX_ENTRIES || started.elapsed() > DEADLINE {
+                if !spend(1, true) {
                     return None;
                 }
                 let entry = entry.ok()?;
@@ -86,13 +187,13 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
         }
         paths = next;
     }
-    Some(
-        paths
-            .into_iter()
-            .filter(|(_, linked)| *linked)
-            .map(|(path, _)| path)
-            .collect(),
-    )
+    let linked: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|(_, linked)| *linked)
+        .map(|(path, _)| path)
+        .collect();
+    // The caller resolves every match it gets, which counts too.
+    spend(linked.len(), false).then_some(linked)
 }
 
 /// Whether bash's filename expansion can match `name` with the pattern
@@ -124,12 +225,10 @@ fn tokens(pattern: &str) -> Vec<Token> {
         match chars[index] {
             '*' => out.push(Token::Run),
             '?' => out.push(Token::One),
-            // `]` right after `[` is part of the set, so the search for the
-            // closing one starts one further.
-            '[' => match chars[index + 1..].iter().skip(1).position(|&ch| ch == ']') {
-                Some(close) => {
+            '[' => match bracket_len(&chars[index..]) {
+                Some(len) => {
                     out.push(Token::One);
-                    index += close + 2;
+                    index += len - 1;
                 }
                 None => out.push(Token::Char('[')),
             },
@@ -138,6 +237,49 @@ fn tokens(pattern: &str) -> Vec<Token> {
         index += 1;
     }
     out
+}
+
+/// The length of the bracket expression at the start of `chars` (which
+/// starts with `[`), up to and including its closing `]`; `None` when it
+/// has none, and bash reads the `[` as itself. A `]` first in the set (after
+/// an optional `!` or `^`) belongs to the set, and so does every `]` inside
+/// a class `[:alpha:]`, an equivalence class `[=a=]` or a collating symbol
+/// `[.a.]`.
+fn bracket_len(chars: &[char]) -> Option<usize> {
+    let mut index = 1;
+    if matches!(chars.get(index), Some('!' | '^')) {
+        index += 1;
+    }
+    if chars.get(index) == Some(&']') {
+        index += 1;
+    }
+    while index < chars.len() {
+        match chars[index] {
+            ']' => return Some(index + 1),
+            '\\' => index += 2,
+            '[' if matches!(chars.get(index + 1), Some(':' | '=' | '.')) => {
+                let kind = chars[index + 1];
+                let close = chars[index + 2..]
+                    .windows(2)
+                    .position(|pair| pair[0] == kind && pair[1] == ']');
+                match close {
+                    Some(close) => index += close + 4,
+                    // An unclosed class is read as plain characters.
+                    None => index += 1,
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Whether the glob pattern `component` can match the name `..`, which a
+/// pattern can only match when it starts with a `.` (or, to stay on the
+/// safe side, with a bracket expression). Every bracket expression counts
+/// as matching any one character.
+pub(super) fn matches_dot_dot(component: &str) -> bool {
+    component.starts_with(['.', '[']) && matches(&tokens(component), &['.', '.'])
 }
 
 /// Wildcard matching with the usual backtrack to the last `*`, so the time

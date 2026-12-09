@@ -20,6 +20,34 @@ pub(super) fn resolve_code_file(path: &Path, project: Option<&Path>) -> Option<P
 /// `None` when the scan can't tell.
 pub(super) type CreatedLink = (PathBuf, Option<PathBuf>);
 
+/// A folder below which a command may create symlinks the scan can't see,
+/// and whether the folder itself may become one (a copied or moved symlink
+/// lands at that very path).
+pub(super) type Region = (PathBuf, bool);
+
+/// Whether the system looks file names up in any letter case: macOS (APFS
+/// and HFS+ by default) and Windows do.
+pub(super) const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
+
+/// Whether `path` is `root` or below it, comparing names in any letter case
+/// when `fold_case` is set.
+pub(super) fn path_starts_with(path: &Path, root: &Path, fold_case: bool) -> bool {
+    if !fold_case {
+        return path.starts_with(root);
+    }
+    let fold = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    fold(path).starts_with(&fold(root))
+}
+
+/// [`path_starts_with`] with the host's letter-case rule, both ways.
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    path_starts_with(a, b, FOLD_CASE) && path_starts_with(b, a, FOLD_CASE)
+}
+
 /// How a path resolves once the line's own links exist.
 pub(super) enum Created {
     Resolved(PathBuf),
@@ -31,12 +59,13 @@ pub(super) enum Created {
 
 /// [`resolve`] with stream folders allowed, where the `created` links exist
 /// as well; one of them takes the place of anything at its location. A
-/// path that reaches anything below one of the `regions` folders, where
-/// links the scan can't see may appear, is unknown.
+/// path that reaches anything below one of the `regions` folders (or the
+/// folder itself, when it may become a link), where links the scan can't
+/// see may appear, is unknown.
 pub(super) fn resolve_with_created(
     path: &Path,
     created: &[CreatedLink],
-    regions: &[PathBuf],
+    regions: &[Region],
 ) -> Created {
     let mut unknown = false;
     match resolve_walk(path, None, created, regions, &mut unknown) {
@@ -58,14 +87,14 @@ fn resolve_walk(
     path: &Path,
     streams: Option<Option<&Path>>,
     created: &[CreatedLink],
-    regions: &[PathBuf],
+    regions: &[Region],
     unknown: &mut bool,
 ) -> Option<PathBuf> {
     struct Walk<'a> {
         links: usize,
         streams: Option<Option<&'a Path>>,
         created: &'a [CreatedLink],
-        regions: &'a [PathBuf],
+        regions: &'a [Region],
         unknown: &'a mut bool,
     }
     fn walk(path: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>) -> Option<()> {
@@ -87,20 +116,24 @@ fn resolve_walk(
                     return None;
                 }
             }
-            if state
-                .regions
-                .iter()
-                .any(|root| resolved.starts_with(root) && resolved != root)
-            {
+            if state.regions.iter().any(|(root, itself)| {
+                path_starts_with(resolved, root, FOLD_CASE)
+                    && (*itself || !same_path(resolved, root))
+            }) {
                 *state.unknown = true;
                 return None;
             }
-            let created = state
+            // Two different links made at one place: which one is there
+            // when a path runs through it depends on the order the line
+            // runs them in, and a later `rm` or `mv` may have taken either.
+            let mut created = state
                 .created
                 .iter()
-                .find(|(location, _)| location == resolved);
-            if let Some((_, target)) = created {
-                let Some(target) = target else {
+                .filter(|(location, _)| same_path(location, resolved));
+            let first = created.next();
+            if let Some((_, target)) = first {
+                let contested = created.any(|(_, other)| other != target);
+                let Some(target) = target.as_ref().filter(|_| !contested) else {
                     *state.unknown = true;
                     return None;
                 };

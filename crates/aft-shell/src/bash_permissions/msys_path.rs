@@ -8,7 +8,6 @@
 //! path the way the shell does before it resolves it; where it can't find
 //! the shell's root, the path is unknown.
 
-#[cfg(any(windows, test))]
 use std::path::Path;
 
 /// What the shell that runs the line makes of a path written in it.
@@ -70,6 +69,20 @@ pub(super) fn map(text: &str, root: Option<&Path>, temp: &Path) -> Native {
     if rest.starts_with(['/', '\\']) {
         return Native::Same;
     }
+    // MSYS2 folds `.`, `..` and repeated slashes against its own root
+    // before it maps the first name: `/c/../w` is `/w`, drive `W:`.
+    let mut names: Vec<&str> = Vec::new();
+    for name in rest.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+    }
+    let rest = names.join("/");
+    let rest = rest.as_str();
     let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
     // Another shell (Cygwin, WSL) maps these paths its own way.
     let Some(root) = root else {
@@ -94,9 +107,34 @@ pub(super) fn map(text: &str, root: Option<&Path>, temp: &Path) -> Native {
     Native::Mapped(under(root, rest))
 }
 
+/// Whether `path` (absolute, as joined, before `..` is folded) climbs above
+/// its root with `..`. Windows stays at a drive's root (`C:\..` is `C:\`),
+/// but Git Bash reads `/c/..` as its own root folder, where `c` or any other
+/// first name maps to a drive again, so on Windows such a path is unknown.
+pub(super) fn leaves_root(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    climbs_above_root(path)
+}
+
+fn climbs_above_root(path: &Path) -> bool {
+    use std::path::Component;
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth == 0 => return true,
+            Component::ParentDir => depth -= 1,
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{map, Native};
+    use super::{climbs_above_root, map, Native};
     use std::path::Path;
 
     #[test]
@@ -112,6 +150,14 @@ mod tests {
             ("/tmp", r"C:\Users\me\AppData\Local\Temp\"),
             ("/proj/x", r"C:\Program Files\Git\proj\x"),
             ("/usr/bin/env", r"C:\Program Files\Git\usr\bin\env"),
+            // `..` folds against the shell's root before the drive is read.
+            ("/c/../m/Users/x/w", r"M:\Users\x\w"),
+            ("/c/./../m/w", r"M:\w"),
+            ("/tmp/../w", r"W:\"),
+            ("/c/..", r"C:\Program Files\Git\"),
+            ("/./c/x", r"C:\x"),
+            ("/dev/../c/x", r"C:\x"),
+            ("/c//x", r"C:\x"),
         ] {
             assert_eq!(mapped(text), Native::Mapped(expected.to_owned()), "{text}");
         }
@@ -123,5 +169,13 @@ mod tests {
             assert_eq!(map(text, None, temp), Native::Unknown, "{text}");
         }
         assert_eq!(map("relative", None, temp), Native::Same);
+    }
+
+    #[test]
+    fn climbing_above_the_root_is_seen() {
+        assert!(climbs_above_root(Path::new("/c/../x")));
+        assert!(climbs_above_root(Path::new("/a/../../x")));
+        assert!(!climbs_above_root(Path::new("/a/b/../x")));
+        assert!(!climbs_above_root(Path::new("/a/./x")));
     }
 }

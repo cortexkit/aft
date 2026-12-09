@@ -3,26 +3,63 @@
 //! Extracting an archive, checking out or merging in git, a recursive copy
 //! and moving a folder can each put symlinks anywhere below their
 //! destination, with targets the scan can't read from the line. A later
-//! path below that folder may then lead anywhere, so it is unknown.
+//! path below that folder may then lead anywhere, so it is unknown. Copying
+//! or moving a symlink itself (`cp -P`, `cp -a`, `mv`, `rsync -l`) puts a
+//! link at the destination, whose relative target reads from its new
+//! folder, so there the destination itself is unknown too.
 
 use std::path::{Path, PathBuf};
+
+use super::path_resolution::Region;
 
 /// The folders below which `head args…`, run in `cwd`, may create
 /// symlinks: empty for a command that makes none, `None` for anywhere (the
 /// folder can't be told).
-pub(super) fn regions(head: &str, args: &[&str], cwd: Option<&Path>) -> Option<Vec<PathBuf>> {
+pub(super) fn regions(head: &str, args: &[&str], cwd: Option<&Path>) -> Option<Vec<Region>> {
     let words: Vec<Option<String>> = args
         .iter()
         .map(|arg| crate::bash_parse::decode_literal_word(arg))
         .collect();
+    let below = |roots: Option<Vec<PathBuf>>| {
+        roots.map(|roots| roots.into_iter().map(|root| (root, false)).collect())
+    };
     match head {
-        "tar" | "bsdtar" | "gtar" => tar(&words, cwd),
-        "unzip" => in_option_folder(&words, "-d", cwd),
-        "7z" | "7za" | "7zr" | "7zz" => seven_zip(&words, cwd),
-        "git" => git(&words, cwd),
-        "rsync" => destination(&words, cwd, true),
-        "cp" if copies_folders(&words) => destination(&words, cwd, false),
-        "mv" if moves_folder(&words, cwd) => destination(&words, cwd, false),
+        "tar" | "bsdtar" | "gtar" => below(tar(&words, cwd)),
+        "unzip" => below(in_option_folder(&words, "-d", cwd)),
+        "7z" | "7za" | "7zr" | "7zz" => below(seven_zip(&words, cwd)),
+        "git" => below(git(&words, cwd)),
+        "rsync" => copy(&words, cwd, true),
+        "cp" if copies_links(&words) => copy(&words, cwd, false),
+        "mv" if moves_folder(&words, cwd) => copy(&words, cwd, false),
+        "cmake" => cmake(&words, cwd),
+        // Archivers and copiers the scan doesn't read the options of.
+        "cpio" | "pax" | "ditto" | "unar" => None,
+        "jar"
+            if words
+                .first()
+                .is_none_or(|first| first.as_deref().is_none_or(|first| first.contains('x'))) =>
+        {
+            None
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// `cmake -E` copies, renames and extractions, which keep symlinks.
+/// `create_symlink` and `create_hardlink` are read as `ln` (see
+/// `created_links`).
+fn cmake(words: &[Option<String>], cwd: Option<&Path>) -> Option<Vec<Region>> {
+    let Some(at) = words.iter().position(|word| word.as_deref() == Some("-E")) else {
+        return Some(Vec::new());
+    };
+    match words.get(at + 1)?.as_deref()? {
+        "tar" => tar(&words[at + 2..], cwd)
+            .map(|roots| roots.into_iter().map(|root| (root, false)).collect()),
+        "copy"
+        | "copy_directory"
+        | "copy_if_different"
+        | "copy_directory_if_different"
+        | "rename" => None,
         _ => Some(Vec::new()),
     }
 }
@@ -30,6 +67,25 @@ pub(super) fn regions(head: &str, args: &[&str], cwd: Option<&Path>) -> Option<V
 /// The physical folder `text` names from `cwd`.
 fn folder(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     super::scan::resolve_physical(&super::scan::joined_path(text, cwd)?)
+}
+
+/// The region of a copy or move: its destination, and the destination
+/// itself when a source may be a symlink, which lands there as a link.
+fn copy(words: &[Option<String>], cwd: Option<&Path>, remote: bool) -> Option<Vec<Region>> {
+    let roots = destination(words, cwd, remote)?;
+    let operands: Vec<&Option<String>> = words
+        .iter()
+        .filter(|word| word.as_deref().is_none_or(|word| !word.starts_with('-')))
+        .collect();
+    let sources = match operands.split_last() {
+        Some((_, sources)) => sources,
+        None => &[][..],
+    };
+    let itself = sources.iter().any(|source| match source.as_deref() {
+        Some(source) => super::created_links::may_be_symlink(source, cwd),
+        None => true,
+    });
+    Some(roots.into_iter().map(|root| (root, itself)).collect())
 }
 
 fn tar(words: &[Option<String>], cwd: Option<&Path>) -> Option<Vec<PathBuf>> {
@@ -103,6 +159,7 @@ fn seven_zip(words: &[Option<String>], cwd: Option<&Path>) -> Option<Vec<PathBuf
 /// [`RESET_WRITES`].
 const WORK_TREE_WRITES: &[&str] = &[
     "checkout",
+    "mv",
     "switch",
     "restore",
     "pull",
@@ -182,11 +239,16 @@ fn repository_root(dir: &Path) -> PathBuf {
 }
 
 /// Whether `cp` copies folders (`-r`, `-R`, `-a`), which keeps the
-/// symlinks inside them.
-fn copies_folders(words: &[Option<String>]) -> bool {
+/// symlinks inside them, or copies a symlink as a link (`-P`, `-d`,
+/// `--no-dereference`, `-a`).
+fn copies_links(words: &[Option<String>]) -> bool {
     words.iter().flatten().any(|word| {
-        matches!(word.as_str(), "--recursive" | "--archive")
-            || (word.starts_with('-') && !word.starts_with("--") && word.contains(['r', 'R', 'a']))
+        matches!(
+            word.as_str(),
+            "--recursive" | "--archive" | "--no-dereference"
+        ) || (word.starts_with('-')
+            && !word.starts_with("--")
+            && word.contains(['r', 'R', 'a', 'P', 'd']))
     })
 }
 
@@ -209,8 +271,10 @@ fn moves_folder(words: &[Option<String>], cwd: Option<&Path>) -> bool {
         let Some(path) = super::scan::joined_path(source, cwd) else {
             return true;
         };
-        path.symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir() || metadata.is_symlink())
+        super::created_links::may_be_symlink(source, cwd)
+            || path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
     })
 }
 
