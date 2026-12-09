@@ -194,6 +194,12 @@ impl Checker<'_> {
             self.word(arg, local)?;
             args.push(arg);
         }
+        if head == "[" {
+            // Redirect operands and their expansions are checked by `redirect`.
+            // Also check recovered arguments in their actual positions below.
+            args = super::super::bracket_command::arguments(node, self.source)?;
+            args.extend(heredoc_args::after_opener(node));
+        }
         if unknown_program {
             // The program is unknown, so its arguments have no model.
             self.readable.heads.insert(node.id(), head);

@@ -419,7 +419,23 @@ fn scan_at_depth(
     let mut directory_stack = Vec::new();
     let mut unreadable_head = false;
     for node in command_nodes {
-        let mut parts = command_parts(source, node);
+        let bracket = readable.head(node) == Some("[");
+        let mut parts = if bracket {
+            let (Some(head), Some(args)) = (
+                node.child_by_field_name("name"),
+                super::bracket_command::arguments(node, source),
+            ) else {
+                return vec![parse_failed_ask(true)];
+            };
+            std::iter::once(head)
+                .chain(args)
+                .map(|word| Part {
+                    text: node_text(source, word).to_owned(),
+                })
+                .collect()
+        } else {
+            command_parts(source, node)
+        };
         let recovered = heredoc_args.get(&node);
         if let Some(args) = recovered {
             parts.extend(args.iter().map(|arg| Part {
@@ -464,15 +480,17 @@ fn scan_at_depth(
             let Some(project_root) = local_project else {
                 continue;
             };
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
-                RedirectTarget::Path { path, input_only } => {
-                    let exemption = if input_only { read_exemption } else { None };
-                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), false, |target| {
+                match target {
+                    RedirectTarget::Path { path, input_only } => {
+                        let exemption = if input_only { read_exemption } else { None };
+                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                    }
+                    RedirectTarget::RelativeToUnknown => {
+                        unknown_cwd = true;
+                    }
+                    RedirectTarget::Dynamic => {}
                 }
-                RedirectTarget::RelativeToUnknown => {
-                    unknown_cwd = true;
-                }
-                RedirectTarget::Dynamic => {}
             });
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if !signal_trap {
@@ -529,20 +547,22 @@ fn scan_at_depth(
                 }
             }
 
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
-                RedirectTarget::Path { path, input_only } => {
-                    // Only a plain `<` input redirect reads its target; `>`, `>>`,
-                    // `&>`, `<>` and friends can create or truncate it.
-                    let exemption = if input_only { read_exemption } else { None };
-                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), bracket, |target| {
+                match target {
+                    RedirectTarget::Path { path, input_only } => {
+                        // Only a plain `<` input redirect reads its target; `>`, `>>`,
+                        // `&>`, `<>` and friends can create or truncate it.
+                        let exemption = if input_only { read_exemption } else { None };
+                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                    }
+                    RedirectTarget::RelativeToUnknown => {
+                        unknown_cwd = true;
+                    }
+                    // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
+                    // external_directory ask, same rationale as dynamic path args
+                    // above — match native OpenCode and rely on the bash approval.
+                    RedirectTarget::Dynamic => {}
                 }
-                RedirectTarget::RelativeToUnknown => {
-                    unknown_cwd = true;
-                }
-                // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
-                // external_directory ask, same rationale as dynamic path args
-                // above — match native OpenCode and rely on the bash approval.
-                RedirectTarget::Dynamic => {}
             });
         }
 
@@ -559,13 +579,23 @@ fn scan_at_depth(
         }
         let mut patterns = if recovered.is_some() {
             // The heredoc is not an argument. Use the recovered argv instead.
-            let raw_head = super::indirect::quote(decoded);
+            let raw_head = if bracket {
+                decoded.to_owned()
+            } else {
+                super::indirect::quote(decoded)
+            };
             let head_len = raw_head.len();
             let argv = std::iter::once(raw_head)
                 .chain(tokens[1..].iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
             host_patterns(&argv, Some(0..head_len), names)
+        } else if let Some((wrapper, _)) = bracket.then(|| redirect_wrapper(node, true)).flatten() {
+            // A wrapper can cover a whole list or pipeline. Keep this command
+            // and its redirects without including the earlier stages.
+            vec![command[node.start_byte()..wrapper.end_byte()]
+                .trim()
+                .to_owned()]
         } else {
             command_patterns(command, node, names, quoted_argv_time)
         };
@@ -1818,8 +1848,30 @@ fn collect_redirection_targets(
     source: &str,
     command: Node<'_>,
     cwd: Option<&Path>,
+    bracket: bool,
     mut on_target: impl FnMut(RedirectTarget),
 ) {
+    let wrapper = redirect_wrapper(command, bracket);
+    if let Some((parent, body)) = wrapper {
+        let mut cursor = parent.walk();
+        for child in parent.children(&mut cursor) {
+            if child != body {
+                collect_redirection_targets_from_node(source, child, cwd, bracket, &mut on_target);
+            }
+        }
+    }
+    if wrapper.is_none() || bracket {
+        let mut cursor = command.walk();
+        for child in command.children(&mut cursor) {
+            collect_redirection_targets_from_node(source, child, cwd, bracket, &mut on_target);
+        }
+    }
+}
+
+pub(super) fn redirect_wrapper(
+    command: Node<'_>,
+    include_negation: bool,
+) -> Option<(Node<'_>, Node<'_>)> {
     // In tree-sitter-bash, redirects on `echo hi > /tmp/out` are siblings of
     // the `command` node, wrapped inside `redirected_statement`. Walking
     // `command.children` would miss them. Lists and pipelines can also carry
@@ -1828,23 +1880,19 @@ fn collect_redirection_targets(
     let mut body = command;
     while let Some(parent) = body.parent() {
         match parent.kind() {
-            "redirected_statement" => {
-                let mut cursor = parent.walk();
-                for child in parent.children(&mut cursor) {
-                    if child.id() != body.id() {
-                        collect_redirection_targets_from_node(source, child, cwd, &mut on_target);
-                    }
-                }
-                return;
+            "redirected_statement"
+                if !include_negation || parent.child_by_field_name("body") == Some(body) =>
+            {
+                return Some((parent, body));
             }
             "list" | "pipeline" if is_last_named_child(parent, body) => body = parent,
+            "negated_command" if include_negation && is_last_named_child(parent, body) => {
+                body = parent
+            }
             _ => break,
         }
     }
-    let mut cursor = command.walk();
-    for child in command.children(&mut cursor) {
-        collect_redirection_targets_from_node(source, child, cwd, &mut on_target);
-    }
+    None
 }
 
 fn is_last_named_child(parent: Node<'_>, child: Node<'_>) -> bool {
@@ -1859,6 +1907,7 @@ fn collect_redirection_targets_from_node(
     source: &str,
     node: Node<'_>,
     cwd: Option<&Path>,
+    bracket: bool,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
     if node.kind() == "heredoc_redirect" {
@@ -1867,7 +1916,7 @@ fn collect_redirection_targets_from_node(
         let mut cursor = node.walk();
         for redirect in node.children_by_field_name("redirect", &mut cursor) {
             if redirect.kind() == "file_redirect" {
-                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
+                collect_redirection_targets_from_node(source, redirect, cwd, bracket, on_target);
             }
         }
     }
@@ -1878,6 +1927,13 @@ fn collect_redirection_targets_from_node(
     ) {
         let mut cursor = node.walk();
         let file_redirect = node.kind() == "file_redirect";
+        let tail_starts = (bracket && file_redirect)
+            .then(|| {
+                node.children_by_field_name("destination", &mut cursor)
+                    .nth(1)
+            })
+            .flatten()
+            .map(|arg| arg.start_byte());
         let input_only =
             file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
         let number_is_path = file_redirect
@@ -1885,6 +1941,9 @@ fn collect_redirection_targets_from_node(
                 .children(&mut cursor)
                 .any(|child| matches!(child.kind(), ">&" | "<&" | ">&-" | "<&-"));
         for child in node.children(&mut cursor) {
+            if tail_starts.is_some_and(|start| child.start_byte() >= start) {
+                break;
+            }
             if is_dynamic_node(child) {
                 on_target(RedirectTarget::Dynamic);
                 continue;
@@ -1912,7 +1971,7 @@ fn collect_redirection_targets_from_node(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_redirection_targets_from_node(source, child, cwd, on_target);
+        collect_redirection_targets_from_node(source, child, cwd, bracket, on_target);
     }
 }
 
