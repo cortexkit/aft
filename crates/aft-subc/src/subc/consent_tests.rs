@@ -34,19 +34,14 @@ mod program_approvals {
         #[tokio::test]
         async fn outside_project_shell_exec_card_only_for_the_outside_ask() {
             let _lock = CONSENT_TEST_LOCK.lock().await;
+            // Remote wire tests also install a process-wide consent transport.
+            let _transport = crate::subc::consent::TestTransportGuard::lock().await;
             let f = fixture(FakeCingulate::up());
             f.ctx.update_config(|config| {
                 config.sandbox.profile.head = crate::config::SandboxMode::Off;
                 config.bash_permissions = true;
             });
             let controlled = Controlled::install(f.fake.clone());
-            let filed_keys = || {
-                f.fake
-                    .calls("consent.request")
-                    .into_iter()
-                    .map(|request| request["call_key"].as_str().unwrap().to_owned())
-                    .collect::<HashSet<_>>()
-            };
             let run = program(&f, false, "run:outside-bash");
             let outside = f.dir.path().join("output.txt");
             std::fs::write(&outside, "not yet written").unwrap();
@@ -63,7 +58,6 @@ mod program_approvals {
             let card = controlled.request(0).await;
             assert_eq!(card["operation"], "exec");
             assert_eq!(card["command"], command);
-            let outside_key = card["call_key"].as_str().unwrap().to_owned();
             assert_eq!(
                 std::fs::read_to_string(&outside).unwrap(),
                 "not yet written"
@@ -82,7 +76,7 @@ mod program_approvals {
                 refused.to_string().contains("path_outside_root"),
                 "{refused}"
             );
-            assert_eq!(filed_keys(), HashSet::from([outside_key.clone()]));
+            assert_eq!(f.fake.calls("consent.request").len(), 1);
             assert_eq!(
                 std::fs::read_to_string(&outside).unwrap(),
                 "not yet written"
@@ -128,23 +122,16 @@ mod program_approvals {
             assert_ne!(allowed["isError"], true, "{allowed}");
             assert!(allowed.get("held").is_none(), "{allowed}");
             assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "");
-            assert_eq!(filed_keys(), HashSet::from([outside_key.clone()]));
+            assert_eq!(f.fake.calls("consent.request").len(), 1);
 
             let other = "printf still-requires-exec-approval";
             let mut replies = f
                 .send_tool(&run, "bash", json!({"command": other}), 9053, dispatch)
                 .await;
             held(&mut replies).await;
-            let mut index = 1;
-            let card = loop {
-                let card = controlled.request(index).await;
-                if card["command"] == other {
-                    break card;
-                }
-                index += 1;
-            };
+            let card = controlled.request(1).await;
             assert_eq!(card["operation"], "exec");
-            let other_key = card["call_key"].as_str().unwrap().to_owned();
+            assert_eq!(card["command"], other);
             controlled.answer(&card, "deny");
             assert_eq!(late(&f, &run, 9053).await["isError"], true);
 
@@ -152,7 +139,7 @@ mod program_approvals {
             let mut replies = f.send_tool(&run, "bash", bad_env, 9054, dispatch).await;
             let refused = receive(&mut replies).await;
             assert!(refused.to_string().contains("blocked_env_var"), "{refused}");
-            assert_eq!(filed_keys(), HashSet::from([outside_key, other_key]));
+            assert_eq!(f.fake.calls("consent.request").len(), 2);
         }
     }
     struct Controlled {
