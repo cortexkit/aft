@@ -57,6 +57,15 @@ fn worker_checkout_refusal(
     requested: &Path,
     policy: &AccessPolicy,
 ) -> Option<Response> {
+    // A `..` after a symlinked entry climbs from the link's target, not from
+    // the checkouts folder, so the lexical checkout name below could be wrong.
+    // Such a path keeps the normal outside-path handling.
+    if requested
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
     let spelled = crate::path_identity::normalize_path(requested);
     let (own_checkout, requested_checkout) = policy.outside_worker_checkout(&spelled)?;
     let missing = crate::bounded_io::run(&requested_checkout, None, |folder| {
@@ -327,6 +336,10 @@ mod access_policy_tests {
 
         let missing_file = sibling.join("src/new.rs");
         assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+
+        // `sibling/..` is the link target's parent, not the checkouts group.
+        let through_link = sibling.join("../typo/file.rs");
+        assert!(worker_checkout_refusal("test", &through_link, &policy).is_none());
     }
 
     #[cfg(unix)]
