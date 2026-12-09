@@ -11829,7 +11829,7 @@ impl BgTaskRegistry {
                     if let Some(warning) = snapshot
                         .kill_state_warning
                         .as_deref()
-                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                        .filter(|warning| warning.contains(verified_kill::WINDOWS_KILL_UNCONFIRMED))
                     {
                         errors.push(format!("{}: {warning}", task.task_id));
                         continue;
