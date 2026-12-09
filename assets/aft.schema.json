@@ -519,6 +519,16 @@
           "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
           "type": "boolean"
         },
+        "project_filters": {
+          "description": "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.",
+          "type": "string",
+          "enum": [
+            "always",
+            "trusted_only"
+          ],
+          "default": "trusted_only",
+          "title": "Project output filters"
+        },
         "background": {
           "description": "Let agents run long shell commands in the background.",
           "type": "boolean"
@@ -610,7 +620,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "title": "Shell commands"
     },
     "shell": {
       "description": "Set up the environment that shell commands start with.",
@@ -1468,6 +1479,13 @@
                 "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
                 "type": "boolean"
               },
+              "runon_env": {
+                "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "background": {
                 "description": "Let agents run long shell commands in the background.",
                 "type": "boolean"
@@ -1551,15 +1569,9 @@
                 "additionalProperties": {
                   "type": "string"
                 }
-              },
-              "runon_env": {
-                "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
               }
-            }
+            },
+            "title": "Shell commands"
           },
           "shell": {
             "description": "Set up the environment that shell commands start with.",
