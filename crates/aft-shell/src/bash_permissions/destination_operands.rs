@@ -94,8 +94,8 @@ pub(super) fn classify<'a>(
                         break;
                     }
                     'd' if head == "install" => make_directories = true,
-                    'a' | 'b' | 'c' | 'C' | 'd' | 'D' | 'f' | 'F' | 'h' | 'H' | 'i' | 'l' | 'L' | 'n'
-                    | 'P' | 'p' | 'R' | 'r' | 's' | 'T' | 'u' | 'v' | 'x' | 'X' => {}
+                    'a' | 'b' | 'c' | 'C' | 'd' | 'D' | 'f' | 'F' | 'h' | 'H' | 'i' | 'l' | 'L'
+                    | 'n' | 'P' | 'p' | 'R' | 'r' | 's' | 'T' | 'u' | 'v' | 'x' | 'X' => {}
                     _ => understood = false,
                 }
             }
