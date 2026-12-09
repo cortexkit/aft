@@ -1293,21 +1293,12 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     request_deadline_terminal(next_phase(&applicability), deadline),
                 ),
             };
+            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
             if response.success {
                 if let Some(payload) = response.data.as_object_mut() {
                     let sections = parse_sections(request.params.get("sections"))
                         .expect("inspect sections were validated during preflight");
                     set_inspect_completion(payload, &sections);
-                }
-            }
-            // After the completion verdict, so a watcher backlog still marks the
-            // result incomplete.
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
-            if watcher_pending && response.success {
-                if let Some(payload) = response.data.as_object_mut() {
-                    let sections = parse_sections(request.params.get("sections"))
-                        .expect("inspect sections were validated during preflight");
-                    text_gaps::update_status(payload, &sections);
                 }
             }
             let _ = tx.send(crate::bounded_io::finish_response(response));
@@ -2183,6 +2174,21 @@ fn set_inspect_completion(payload: &mut Map<String, Value>, sections: &Sections)
         }
         None => {
             payload.remove("partial_reason");
+        }
+    }
+}
+
+pub(crate) fn attach_tool_call_watcher_gap(
+    req: &RawRequest,
+    response: &mut Response,
+    pending: bool,
+) {
+    crate::response_finalize::attach_watcher_query_gap(response, pending);
+    if pending && response.success {
+        if let Some(payload) = response.data.as_object_mut() {
+            let sections = parse_sections(req.params.get("sections"))
+                .expect("inspect sections were validated during preflight");
+            set_inspect_completion(payload, &sections);
         }
     }
 }
@@ -3173,26 +3179,10 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if sections.includes(*category) {
-            let detail = if *category == InspectCategory::Metrics {
-                summary[category.as_str()].clone()
+            if *category == InspectCategory::Metrics {
+                details.insert(category.as_str().into(), summary[category.as_str()].clone());
             } else {
-                details_for(payload, top_k, offset)
-            };
-            let total_count = payload
-                .get("items")
-                .or_else(|| payload.get("groups"))
-                .and_then(Value::as_array)
-                .map_or(0, |a| a.len());
-            let shown = detail.as_array().map_or(0, |a| a.len());
-            details.insert(category.as_str().to_string(), detail);
-            if *category != InspectCategory::Metrics {
-                crate::list_surfaces::inspect::attach_inspect_page_envelope(
-                    &mut details,
-                    category.as_str(),
-                    shown,
-                    total_count,
-                    offset,
-                );
+                attach_findings_page(&mut details, category.as_str(), payload, top_k, offset);
             }
             if matches!(
                 *category,
@@ -3406,11 +3396,10 @@ fn render_inspect_text_with_rows(
         }
         lines.push(format!("{}: result from {age} ago", text_gaps::label(name)));
         let older_summary = Map::from_iter([(name.clone(), summary_for(category, payload))]);
-        let older_details = if sections.includes(category) || category == InspectCategory::Cycles {
-            Map::from_iter([(name.clone(), details_for(payload, top_k, offset))])
-        } else {
-            Map::new()
-        };
+        let mut older_details = Map::new();
+        if sections.includes(category) || category == InspectCategory::Cycles {
+            attach_findings_page(&mut older_details, name, payload, top_k, offset);
+        }
         render_findings(&mut lines, &older_summary, &older_details, zero_scope);
     }
     if available_summary
@@ -3552,12 +3541,18 @@ fn render_complexity_category(
         return;
     };
     let count = section.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let threshold = section
-        .get("threshold")
-        .and_then(Value::as_u64)
-        .unwrap_or(10);
+    let cutoff = if let Some(thresholds) = section["thresholds"].as_array() {
+        let thresholds = thresholds.iter().map(Value::to_string).collect::<Vec<_>>();
+        format!(
+            "counted using different cutoffs ({})",
+            text_gaps::joined(&thresholds, "and")
+        )
+    } else {
+        let threshold = section["threshold"].as_u64().unwrap_or(10);
+        format!("at {threshold} or more")
+    };
     if count == 0 {
-        lines.push(format!("Complexity: 0 functions at {threshold} or more."));
+        lines.push(format!("Complexity: 0 functions {cutoff}."));
         return;
     }
     let worst = section.get("worst").and_then(Value::as_object);
@@ -3568,7 +3563,7 @@ fn render_complexity_category(
         format!(" (worst: {file}::{function}, {complexity})")
     });
     lines.push(format!(
-        "Complexity: {count} functions at {threshold} or more{worst_text}."
+        "Complexity: {count} functions {cutoff}{worst_text}."
     ));
     let Some(items) = details.get("complexity").and_then(Value::as_array) else {
         return;
@@ -4506,15 +4501,33 @@ fn uncovered_files_details_for<'a>(
     (listed, total)
 }
 
-fn details_for(payload: &Value, top_k: usize, offset: usize) -> Value {
+fn attach_findings_page(
+    details: &mut Map<String, Value>,
+    key: &str,
+    payload: &Value,
+    top_k: usize,
+    offset: usize,
+) {
     let items = payload
         .get("items")
         .or_else(|| payload.get("groups"))
-        .and_then(Value::as_array);
-    match items {
-        Some(items) => Value::Array(items.iter().skip(offset).take(top_k).cloned().collect()),
-        None => serde_json::json!([]),
-    }
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let page = items
+        .iter()
+        .skip(offset)
+        .take(top_k)
+        .cloned()
+        .collect::<Vec<_>>();
+    let shown = page.len();
+    details.insert(key.into(), Value::Array(page));
+    crate::list_surfaces::inspect::attach_inspect_page_envelope(
+        details,
+        key,
+        shown,
+        items.len(),
+        offset,
+    );
 }
 
 fn test_only_details_for(payload: &Value, top_k: usize, offset: usize) -> Value {

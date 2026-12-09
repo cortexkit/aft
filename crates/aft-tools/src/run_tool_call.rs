@@ -1060,8 +1060,16 @@ fn run_tool_call_with_origin(
                 && fetches_urls(&prepared.request.command))
             .then(crate::url_fetch::timing::begin);
             let outline_handler_started = outline_started.map(|_| Instant::now());
-            let mut response = if prepared.request.command == "inspect" {
-                crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx)
+            let is_inspect = prepared.request.command == "inspect";
+            let mut response = if is_inspect {
+                let mut response =
+                    crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx);
+                crate::commands::inspect::attach_tool_call_watcher_gap(
+                    &prepared.request,
+                    &mut response,
+                    watcher_pending,
+                );
+                response
             } else {
                 dispatch(prepared.request, app_ctx)
             };
@@ -1075,7 +1083,9 @@ fn run_tool_call_with_origin(
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            if !is_inspect {
+                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
                     &mut response,
@@ -1422,6 +1432,7 @@ mod tests {
         let pending = inspect("watcher-pending");
         let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
         assert_eq!(pending.response.data["complete"], false);
+        assert_eq!(pending.response.data["inspect_terminal"], "partial");
         assert_eq!(
             pending.text.lines().next(),
             Some(format!("PARTIAL: {gap}").as_str()),

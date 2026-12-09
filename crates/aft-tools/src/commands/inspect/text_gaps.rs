@@ -70,7 +70,7 @@ pub(in crate::commands) fn label(category: &str) -> &str {
     }
 }
 
-pub(super) fn joined(values: &[impl AsRef<str>], conjunction: &str) -> String {
+pub(in crate::commands) fn joined(values: &[impl AsRef<str>], conjunction: &str) -> String {
     match values.split_last() {
         None => String::new(),
         Some((last, [])) => last.as_ref().to_string(),

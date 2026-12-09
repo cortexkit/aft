@@ -221,10 +221,10 @@ fn parent_inspect_reports_child_coverage_without_masking_it_with_a_complete_peer
         set_parent_inspect_results(session, alpha, beta);
         let reply = parent_inspect(parent, &sections);
         let text = reply.data["text"].as_str().unwrap();
-        assert_eq!(text.lines().next(), Some("PARTIAL: Complexity: not checked in alpha and beta; open that repository to check it. 2 more gaps at the end."));
+        assert_eq!(text.lines().next(), Some("PARTIAL: Complexity: not checked in alpha and beta; open those repositories to check it. 2 more gaps at the end."));
         let (_, gaps) = text.split_once("\nNot checked:\n").unwrap();
         for expected in [
-            "- Complexity: not checked in alpha and beta; open that repository to check it.",
+            "- Complexity: not checked in alpha and beta; open those repositories to check it.",
             "- Dead code: no result for alpha.",
             "- Unused exports: not checked in beta; open that repository to check it.",
         ] {
@@ -240,12 +240,12 @@ fn parent_inspect_keeps_the_import_cycle_count_without_detail_rows() {
         set_parent_inspect_results(
             session,
             json!({"cycles":{"count":2,"largest":3}}),
-            json!({"cycles":{"count":0,"largest":0}}),
+            json!({"cycles":{"count":1,"largest":2}}),
         );
         let reply = parent_inspect(parent, &["cycles"]);
         let text = reply.data["text"].as_str().unwrap();
         assert!(
-            text.contains("Import cycles: 2 import cycles (largest: 3 files)"),
+            text.contains("Import cycles: 3 import cycles (largest: 3 files)"),
             "{text}"
         );
     });
