@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
+    move_absent_readonly_to_denied(filesystem)?;
     for (field, restrictive) in [
         ("readwritePaths", false),
         ("readonlyPaths", true),
@@ -32,6 +33,35 @@ pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
         }
         filesystem[field] = serde_json::to_value(prepared)?;
     }
+    Ok(())
+}
+
+/// ProcessContainer ignores a read-only rule for a path that doesn't exist, so
+/// the guest could create it. An absent path in the read-only list is there to
+/// stop its creation (an absent control file such as `.envrc`); ordinary read
+/// grants for absent paths are dropped earlier, when the profile is
+/// canonicalized. Deny the absent name instead, which also stops its creation.
+fn move_absent_readonly_to_denied(filesystem: &mut Value) -> io::Result<()> {
+    let readonly = filesystem["readonlyPaths"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("invalid MXC filesystem policy"))?;
+    let mut absent = Vec::new();
+    let mut kept = Vec::new();
+    for entry in readonly.drain(..) {
+        let path = entry
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid MXC path"))?;
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => absent.push(entry),
+            Err(error) => return Err(error),
+            Ok(_) => kept.push(entry),
+        }
+    }
+    *readonly = kept;
+    filesystem["deniedPaths"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("invalid MXC filesystem policy"))?
+        .extend(absent);
     Ok(())
 }
 
@@ -74,6 +104,32 @@ fn first_missing_component(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mxc_filesystem_denies_absent_readonly_names_and_keeps_existing_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join(".mcp.json");
+        std::fs::write(&existing, b"{}").unwrap();
+        let absent = root.path().join(".envrc");
+        let mut filesystem = serde_json::json!({
+            "readwritePaths": [root.path()],
+            "readonlyPaths": [existing, absent],
+            "deniedPaths": [],
+        });
+        super::prepare(&mut filesystem).unwrap();
+        let spelled = |path: &std::path::Path| {
+            serde_json::json!([aft_base::windows_path::normalize_windows_path(
+                &std::fs::canonicalize(path.parent().unwrap())
+                    .unwrap()
+                    .join(path.file_name().unwrap())
+            )])
+        };
+        assert_eq!(filesystem["deniedPaths"], spelled(&absent));
+        assert_eq!(
+            filesystem["readonlyPaths"],
+            serde_json::json!([aft_base::windows_path::normalize_windows_path(&existing)])
+        );
+    }
+
     #[test]
     fn mxc_filesystem_restriction_keeps_first_missing_name_without_denying_its_parent() {
         let root = tempfile::tempdir().unwrap();
