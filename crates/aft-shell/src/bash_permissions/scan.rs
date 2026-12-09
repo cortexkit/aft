@@ -418,24 +418,53 @@ fn scan_at_depth(
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
     let mut unreadable_head = false;
-    for node in command_nodes {
-        let bracket = readable.head(node) == Some("[");
-        let mut parts = if bracket {
-            let (Some(head), Some(args)) = (
-                node.child_by_field_name("name"),
-                super::bracket_command::arguments(node, source),
-            ) else {
-                return vec![parse_failed_ask(true)];
+    // Bash opens a compound command's redirects just before the command
+    // runs, so check each one in the directory of that moment: before the
+    // first simple command at or after the start of what it redirects.
+    let mut compound = super::redirect_args::compound_statements(root)
+        .into_iter()
+        .peekable();
+    let mut open_compound = |before: Option<usize>,
+                             scan_cwd: Option<&Path>,
+                             asks: &mut Vec<PermissionAsk>,
+                             seen: &mut HashSet<String>,
+                             unknown_cwd: &mut bool| {
+        while let Some((statement, _)) = compound
+            .next_if(|(_, subject)| before.is_none_or(|start| subject.start_byte() <= start))
+        {
+            let Some(project_root) = local_project else {
+                continue;
             };
-            std::iter::once(head)
-                .chain(args)
-                .map(|word| Part {
-                    text: node_text(source, word).to_owned(),
-                })
-                .collect()
-        } else {
-            command_parts(source, node)
-        };
+            let mut cursor = statement.walk();
+            for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+                collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
+                    push_redirect_target(
+                        asks,
+                        seen,
+                        project_root,
+                        read_exemption,
+                        unknown_cwd,
+                        target,
+                    )
+                });
+            }
+        }
+    };
+    for node in command_nodes {
+        open_compound(
+            Some(node.start_byte()),
+            scan_cwd.as_deref(),
+            &mut asks,
+            &mut seen,
+            &mut unknown_cwd,
+        );
+        let bracket = readable.head(node) == Some("[");
+        // Readability already refused unclear boundaries after a redirect
+        // target; check again so argv can't silently lose a word.
+        if super::redirect_args::arguments(node, source).is_none() {
+            return vec![parse_failed_ask(true)];
+        }
+        let mut parts = command_parts(source, node);
         let recovered = heredoc_args.get(&node);
         if let Some(args) = recovered {
             parts.extend(args.iter().map(|arg| Part {
@@ -480,17 +509,15 @@ fn scan_at_depth(
             let Some(project_root) = local_project else {
                 continue;
             };
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), false, |target| {
-                match target {
-                    RedirectTarget::Path { path, input_only } => {
-                        let exemption = if input_only { read_exemption } else { None };
-                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
-                    }
-                    RedirectTarget::RelativeToUnknown => {
-                        unknown_cwd = true;
-                    }
-                    RedirectTarget::Dynamic => {}
-                }
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
+                push_redirect_target(
+                    &mut asks,
+                    &mut seen,
+                    project_root,
+                    read_exemption,
+                    &mut unknown_cwd,
+                    target,
+                )
             });
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if !signal_trap {
@@ -547,22 +574,15 @@ fn scan_at_depth(
                 }
             }
 
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), bracket, |target| {
-                match target {
-                    RedirectTarget::Path { path, input_only } => {
-                        // Only a plain `<` input redirect reads its target; `>`, `>>`,
-                        // `&>`, `<>` and friends can create or truncate it.
-                        let exemption = if input_only { read_exemption } else { None };
-                        push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
-                    }
-                    RedirectTarget::RelativeToUnknown => {
-                        unknown_cwd = true;
-                    }
-                    // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
-                    // external_directory ask, same rationale as dynamic path args
-                    // above — match native OpenCode and rely on the bash approval.
-                    RedirectTarget::Dynamic => {}
-                }
+            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
+                push_redirect_target(
+                    &mut asks,
+                    &mut seen,
+                    project_root,
+                    read_exemption,
+                    &mut unknown_cwd,
+                    target,
+                )
             });
         }
 
@@ -590,12 +610,6 @@ fn scan_at_depth(
                 .collect::<Vec<_>>()
                 .join(" ");
             host_patterns(&argv, Some(0..head_len), names)
-        } else if let Some((wrapper, _)) = bracket.then(|| redirect_wrapper(node, true)).flatten() {
-            // A wrapper can cover a whole list or pipeline. Keep this command
-            // and its redirects without including the earlier stages.
-            vec![command[node.start_byte()..wrapper.end_byte()]
-                .trim()
-                .to_owned()]
         } else {
             command_patterns(command, node, names, quoted_argv_time)
         };
@@ -610,12 +624,22 @@ fn scan_at_depth(
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(source, name));
+        let mut extra = redirect_patterns(
+            command,
+            node,
+            first.unwrap_or(head),
+            &tokens[1..],
+            &patterns,
+            names,
+            quoted_argv_time,
+        );
         if first != Some(head)
             || depth != 0
             || !patterns[0].starts_with(head)
             || canonical != tokens
         {
             let normalized = canonical.join(" ");
+            extra.retain(|pattern| *pattern != normalized);
             if !patterns.contains(&normalized) {
                 if patterns.len() == 1 {
                     push_bash_ask(&mut asks, &mut seen, vec![normalized], &canonical);
@@ -624,6 +648,7 @@ fn scan_at_depth(
                 }
             }
         }
+        patterns.extend(extra);
         push_bash_ask(&mut asks, &mut seen, patterns, &canonical);
 
         for script in readable.delegated(node) {
@@ -652,13 +677,23 @@ fn scan_at_depth(
         }
     }
 
+    open_compound(
+        None,
+        scan_cwd.as_deref(),
+        &mut asks,
+        &mut seen,
+        &mut unknown_cwd,
+    );
+
     for (node, head) in builtins {
-        push_bash_ask(
-            &mut asks,
-            &mut seen,
-            command_patterns(command, node, ExecutableNames::EXACT, quoted_argv_time),
-            &[head.to_owned()],
-        );
+        let mut patterns =
+            command_patterns(command, node, ExecutableNames::EXACT, quoted_argv_time);
+        let suffix = compound_suffix(command, node);
+        if !suffix.is_empty() {
+            let enclosed = format!("{} {suffix}", patterns[0]);
+            patterns.push(enclosed);
+        }
+        push_bash_ask(&mut asks, &mut seen, patterns, &[head.to_owned()]);
     }
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
@@ -1750,6 +1785,7 @@ fn walk_shell_commands_with_effects(
 
 fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
     let mut out = Vec::new();
+    let arguments = super::heredoc_args::arguments(node);
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -1759,9 +1795,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
                 if item.kind() == "command_argument_sep" || item.kind() == "redirection" {
                     continue;
                 }
-                out.push(Part {
-                    text: node_text(source, item).to_string(),
-                });
+                out.push(item);
             }
             continue;
         }
@@ -1770,7 +1804,9 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
         // `$DEST` would turn `cd $DEST` into bare `cd` and invent HOME as its cwd.
         // A bare `==` or `=~` argument and the `regex` token after it are
         // literal words to bash (see `readability`), so they stay in argv too.
-        if is_dynamic_node(child)
+        // So does every other argument, such as a process substitution.
+        if arguments.contains(&child)
+            || is_dynamic_node(child)
             || matches!(
                 child.kind(),
                 "command_name"
@@ -1785,13 +1821,21 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
                     | "=~"
             )
         {
-            out.push(Part {
-                text: node_text(source, child).to_string(),
-            });
+            out.push(child);
         }
     }
-
-    out
+    // Bash passes the words after a file redirect's target to the command.
+    out.extend(
+        super::redirect_args::owned(node)
+            .into_iter()
+            .flat_map(super::redirect_args::trailing),
+    );
+    out.sort_by_key(Node::start_byte);
+    out.into_iter()
+        .map(|word| Part {
+            text: node_text(source, word).to_string(),
+        })
+        .collect()
 }
 
 fn command_patterns(
@@ -1813,6 +1857,87 @@ fn command_patterns(
         .child_by_field_name("name")
         .map(|head| head.start_byte() - offset..head.end_byte() - offset);
     host_patterns(text, head, names)
+}
+
+/// Patterns that keep a redirect from hiding the words a rule is keyed on.
+///
+/// A redirect splits a command's words in its raw text, so `git > /dev/null
+/// push --force` would not match a rule on `git push *`. When a redirect
+/// comes before any of the command's words, add its argv without the
+/// redirects, each word spelled as written. A redirect after the last word
+/// leaves the raw text starting with that argv, so nothing is added.
+///
+/// A rule keyed on a redirect must also see it. The raw text of the last
+/// command of a redirected list, pipeline or `!` leaves out the redirect, so
+/// add that command's text through the end of the redirects. For a command
+/// inside a redirected compound command, such as `( echo a ) > ~/x`, add its
+/// raw text followed by those redirects.
+fn redirect_patterns(
+    command: &str,
+    node: Node<'_>,
+    head: &str,
+    args: &[String],
+    raw: &[String],
+    names: ExecutableNames,
+    quoted_argv_time: bool,
+) -> Vec<String> {
+    let mut extra = Vec::new();
+    if let Some((wrapper, _)) =
+        redirect_wrapper(node).filter(|(wrapper, _)| node.parent() != Some(*wrapper))
+    {
+        let text = &command[node.start_byte()..wrapper.end_byte()];
+        let name = node
+            .child_by_field_name("name")
+            .map(|name| name.start_byte() - node.start_byte()..name.end_byte() - node.start_byte());
+        extra.extend(
+            match without_argv_time_quotes(text, quoted_argv_time && node.start_byte() == 0) {
+                Some(text) => host_patterns(&text, Some(0.."time".len()), names),
+                None => host_patterns(text, name, names),
+            },
+        );
+    }
+    if !super::redirect_args::owned(node).is_empty() {
+        let argv = std::iter::once(head)
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let argv = match without_argv_time_quotes(&argv, quoted_argv_time && node.start_byte() == 0)
+        {
+            Some(text) => host_patterns(&text, Some(0.."time".len()), names),
+            None => host_patterns(&argv, Some(0..head.len()), names),
+        };
+        let covered: Vec<_> = raw.iter().chain(&extra).cloned().collect();
+        extra.extend(argv.into_iter().filter(|argv| {
+            !covered.iter().any(|pattern| {
+                pattern
+                    .strip_prefix(argv.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
+        }));
+    }
+    let suffix = compound_suffix(command, node);
+    if !suffix.is_empty() {
+        extra.extend(raw.iter().map(|pattern| format!("{pattern} {suffix}")));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for pattern in extra {
+        if !raw.contains(&pattern) && !out.contains(&pattern) {
+            out.push(pattern);
+        }
+    }
+    out
+}
+
+/// The redirects of the compound commands around `node`, as written. The
+/// redirects of the statement directly around `node` are already in its raw
+/// pattern.
+fn compound_suffix(command: &str, node: Node<'_>) -> String {
+    super::redirect_args::compound_redirects(node)
+        .into_iter()
+        .filter(|redirect| redirect.parent() != node.parent())
+        .map(|redirect| node_text(command, redirect).trim())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn without_argv_time_quotes(text: &str, quoted_argv_time: bool) -> Option<String> {
@@ -1844,49 +1969,66 @@ enum PathArgTarget {
     None,
 }
 
+/// Report one redirect target as an external-directory ask, or note that its
+/// directory is unknown.
+fn push_redirect_target(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    project_root: &Path,
+    read_exemption: Option<ReadExemption<'_>>,
+    unknown_cwd: &mut bool,
+    target: RedirectTarget,
+) {
+    match target {
+        RedirectTarget::Path { path, input_only } => {
+            // Only a plain `<` input redirect reads its target; `>`, `>>`,
+            // `&>`, `<>` and friends can create or truncate it.
+            let exemption = if input_only { read_exemption } else { None };
+            push_external_path(asks, seen, project_root, &path, exemption);
+        }
+        RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
+        // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
+        // external_directory ask, same rationale as dynamic path args — match
+        // native OpenCode and rely on the bash approval.
+        RedirectTarget::Dynamic => {}
+    }
+}
+
+/// Visit the targets of the redirects bash applies to `command`: those
+/// written on the command itself and those of the statement that wraps it.
 fn collect_redirection_targets(
     source: &str,
     command: Node<'_>,
     cwd: Option<&Path>,
-    bracket: bool,
     mut on_target: impl FnMut(RedirectTarget),
 ) {
-    let wrapper = redirect_wrapper(command, bracket);
-    if let Some((parent, body)) = wrapper {
+    if let Some((parent, body)) = redirect_wrapper(command) {
         let mut cursor = parent.walk();
         for child in parent.children(&mut cursor) {
             if child != body {
-                collect_redirection_targets_from_node(source, child, cwd, bracket, &mut on_target);
+                collect_redirection_targets_from_node(source, child, cwd, &mut on_target);
             }
         }
     }
-    if wrapper.is_none() || bracket {
-        let mut cursor = command.walk();
-        for child in command.children(&mut cursor) {
-            collect_redirection_targets_from_node(source, child, cwd, bracket, &mut on_target);
-        }
+    let mut cursor = command.walk();
+    for child in command.children(&mut cursor) {
+        collect_redirection_targets_from_node(source, child, cwd, &mut on_target);
     }
 }
 
-pub(super) fn redirect_wrapper(
-    command: Node<'_>,
-    include_negation: bool,
-) -> Option<(Node<'_>, Node<'_>)> {
+pub(super) fn redirect_wrapper(command: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     // In tree-sitter-bash, redirects on `echo hi > /tmp/out` are siblings of
     // the `command` node, wrapped inside `redirected_statement`. Walking
-    // `command.children` would miss them. Lists and pipelines can also carry
-    // this wrapper: only their last command owns the trailing redirect, in
-    // the directory in effect for that command.
+    // `command.children` would miss them. Lists, pipelines and `!` can also
+    // carry this wrapper: only their last command owns the trailing
+    // redirect, in the directory in effect for that command.
     let mut body = command;
     while let Some(parent) = body.parent() {
         match parent.kind() {
-            "redirected_statement"
-                if !include_negation || parent.child_by_field_name("body") == Some(body) =>
-            {
+            "redirected_statement" if parent.child_by_field_name("body") == Some(body) => {
                 return Some((parent, body));
             }
-            "list" | "pipeline" if is_last_named_child(parent, body) => body = parent,
-            "negated_command" if include_negation && is_last_named_child(parent, body) => {
+            "list" | "pipeline" | "negated_command" if is_last_named_child(parent, body) => {
                 body = parent
             }
             _ => break,
@@ -1907,7 +2049,6 @@ fn collect_redirection_targets_from_node(
     source: &str,
     node: Node<'_>,
     cwd: Option<&Path>,
-    bracket: bool,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
     if node.kind() == "heredoc_redirect" {
@@ -1916,7 +2057,7 @@ fn collect_redirection_targets_from_node(
         let mut cursor = node.walk();
         for redirect in node.children_by_field_name("redirect", &mut cursor) {
             if redirect.kind() == "file_redirect" {
-                collect_redirection_targets_from_node(source, redirect, cwd, bracket, on_target);
+                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
             }
         }
     }
@@ -1927,13 +2068,8 @@ fn collect_redirection_targets_from_node(
     ) {
         let mut cursor = node.walk();
         let file_redirect = node.kind() == "file_redirect";
-        let tail_starts = (bracket && file_redirect)
-            .then(|| {
-                node.children_by_field_name("destination", &mut cursor)
-                    .nth(1)
-            })
-            .flatten()
-            .map(|arg| arg.start_byte());
+        // Words after the target are the command's arguments, not files.
+        let arguments = super::redirect_args::trailing(node);
         let input_only =
             file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
         let number_is_path = file_redirect
@@ -1941,8 +2077,8 @@ fn collect_redirection_targets_from_node(
                 .children(&mut cursor)
                 .any(|child| matches!(child.kind(), ">&" | "<&" | ">&-" | "<&-"));
         for child in node.children(&mut cursor) {
-            if tail_starts.is_some_and(|start| child.start_byte() >= start) {
-                break;
+            if arguments.contains(&child) {
+                continue;
             }
             if is_dynamic_node(child) {
                 on_target(RedirectTarget::Dynamic);
@@ -1971,7 +2107,7 @@ fn collect_redirection_targets_from_node(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_redirection_targets_from_node(source, child, cwd, bracket, on_target);
+        collect_redirection_targets_from_node(source, child, cwd, on_target);
     }
 }
 

@@ -8,7 +8,7 @@
 //! Read all node text from the original source, including the head and the
 //! `]` argument, which the grammar no longer treats as special.
 
-use tree_sitter::{Node, Tree};
+use tree_sitter::Tree;
 
 use super::{comparison_word, heredoc};
 
@@ -89,47 +89,4 @@ fn is_plain_head(tree: &Tree, at: usize) -> bool {
                     command.kind() == "command" && command.child_by_field_name("name") == Some(name)
                 })
         })
-}
-
-/// The grammar puts words after a file redirect's target in its `destination`
-/// field, not on the command. Bash consumes one word for the redirect and
-/// passes the rest as arguments. Refuse ambiguous boundaries instead of
-/// dropping words that could be test operators, such as `-v`.
-pub(super) fn arguments<'tree>(command: Node<'tree>, source: &str) -> Option<Vec<Node<'tree>>> {
-    let head = command.child_by_field_name("name")?;
-    let mut args = super::heredoc_args::arguments(command);
-    let mut cursor = command.walk();
-    let inline = command.children_by_field_name("redirect", &mut cursor);
-    let wrapped = super::scan::redirect_wrapper(command, true);
-    let trailing = wrapped.into_iter().flat_map(|(wrapper, _)| {
-        let mut cursor = wrapper.walk();
-        wrapper
-            .children_by_field_name("redirect", &mut cursor)
-            .collect::<Vec<_>>()
-    });
-    for redirect in inline
-        .chain(trailing)
-        .filter(|node| node.kind() == "file_redirect")
-    {
-        let mut cursor = redirect.walk();
-        let mut words = redirect.children_by_field_name("destination", &mut cursor);
-        let Some(first) = words.next() else {
-            continue;
-        };
-        let mut end = first.end_byte();
-        for arg in words {
-            let gap = source.as_bytes().get(end..arg.start_byte())?;
-            if redirect.start_byte() < head.start_byte()
-                || gap.is_empty()
-                || !gap.iter().all(|byte| matches!(byte, b' ' | b'\t'))
-                || source.as_bytes().get(end - 1) == Some(&b'\\')
-            {
-                return None;
-            }
-            args.push(arg);
-            end = arg.end_byte();
-        }
-    }
-    args.sort_unstable_by_key(Node::start_byte);
-    Some(args)
 }

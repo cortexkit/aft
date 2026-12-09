@@ -2,12 +2,12 @@ use super::super::{
     executable_case::{basename, program_name},
     heredoc_args,
     indirect::{self, ShellSyntax},
-    indirect_word, locale,
+    indirect_word, locale, redirect_args,
 };
 use super::words::{name_operand, path_head};
 use super::{
-    checked_value, children, fields, fixed, name, protected_assignment, requires_checked_value,
-    text, Checker,
+    checked_value, children, fixed, name, protected_assignment, requires_checked_value, text,
+    Checker,
 };
 use std::path::Path;
 use tree_sitter::Node;
@@ -165,7 +165,10 @@ impl Checker<'_> {
         if unknown_program && self.functions.contains(head.as_str()) {
             return None;
         }
-        let mut args = fields(node, "argument");
+        // Words after a file redirect's target are arguments too. Their
+        // expansions are checked with the redirect that holds them, and the
+        // program models below see them in their actual positions.
+        let mut args = redirect_args::arguments(node, self.source)?;
         let mut redirected = false;
         for child in children(node) {
             match child.kind() {
@@ -193,12 +196,6 @@ impl Checker<'_> {
         for arg in heredoc_args::after_opener(node) {
             self.word(arg, local)?;
             args.push(arg);
-        }
-        if head == "[" {
-            // Redirect operands and their expansions are checked by `redirect`.
-            // Also check recovered arguments in their actual positions below.
-            args = super::super::bracket_command::arguments(node, self.source)?;
-            args.extend(heredoc_args::after_opener(node));
         }
         if unknown_program {
             // The program is unknown, so its arguments have no model.

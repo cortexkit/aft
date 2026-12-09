@@ -217,22 +217,37 @@ fn redirected(
 ) {
     if node.kind() == "file_redirect" {
         let mut cursor = node.walk();
-        let writes = node
+        let operator = node
             .children(&mut cursor)
-            .any(|child| matches!(child.kind(), ">" | ">>" | "&>" | "&>>" | ">|"));
-        if writes {
-            let words = shell_words(
-                source,
-                node.children_by_field_name("destination", &mut cursor),
-            );
-            if let Some(path) = words.first().and_then(|word| shell_word(word, bindings)) {
-                out.push(path);
-            }
+            .find(|child| !child.is_named())
+            .map(|child| child.kind());
+        let words = shell_words(
+            source,
+            node.children_by_field_name("destination", &mut cursor),
+        );
+        // Only the first word is the target; later words are arguments.
+        let target = words.first().and_then(|word| shell_word(word, bindings));
+        // `>& file` sends both output streams to a file, but `>& 2` and
+        // `>&-` copy or close a descriptor.
+        let writes = match operator {
+            Some(">" | ">>" | "&>" | "&>>" | ">|") => true,
+            Some(">&") => target
+                .as_deref()
+                .is_some_and(|word| word != "-" && !word.bytes().all(|b| b.is_ascii_digit())),
+            _ => false,
+        };
+        if let Some(path) = target.filter(|_| writes) {
+            out.push(path);
         }
         return;
     }
-    // Heredoc bodies are code/data, never shell redirect destinations.
+    // Heredoc bodies are code/data, never shell redirect destinations, but a
+    // file redirect written after the opener applies to the command.
     if node.kind() == "heredoc_redirect" {
+        let mut cursor = node.walk();
+        for redirect in node.children_by_field_name("redirect", &mut cursor) {
+            redirected(source, redirect, bindings, out);
+        }
         return;
     }
     let mut cursor = node.walk();
@@ -480,9 +495,6 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
 }
 
 fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
-    let bracket = node
-        .child_by_field_name("name")
-        .is_some_and(|head| &source[head.byte_range()] == "[");
     let mut wrapper = node;
     while let Some(parent) = wrapper.parent() {
         if matches!(parent.kind(), "redirected_statement" | "list" | "pipeline") {
@@ -500,26 +512,35 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
             break;
         }
     }
-    if bracket {
-        if let Some((parent, _)) = super::scan::redirect_wrapper(node, true) {
-            wrapper = parent;
-        }
-    }
     let bindings = preceding_bindings(source, node);
     let mut paths = Vec::new();
     redirected(source, wrapper, &bindings, &mut paths);
-    if bracket && wrapper != node {
-        redirected(source, node, &bindings, &mut paths);
+    // Also the redirects bash applies to this command that the walk above
+    // can miss: those before its name, after a `!`, and on an enclosing
+    // compound command such as `{ …; } > file`.
+    for redirect in super::redirect_args::owned(node)
+        .into_iter()
+        .chain(super::redirect_args::compound_redirects(node))
+    {
+        redirected(source, redirect, &bindings, &mut paths);
     }
     let mut cursor = node.walk();
-    let parts = shell_words(
-        source,
-        node.children(&mut cursor).filter(|child| {
+    let mut words: Vec<_> = node
+        .children(&mut cursor)
+        .filter(|child| {
             (child.is_named() || child.kind() == "$" || bare_comparison_word(*child, source))
                 && !child.kind().contains("redirect")
                 && child.kind() != "variable_assignment"
-        }),
+        })
+        .collect();
+    // Words after a file redirect's target are arguments of the command.
+    words.extend(
+        super::redirect_args::owned(node)
+            .into_iter()
+            .flat_map(super::redirect_args::trailing),
     );
+    words.sort_by_key(Node::start_byte);
+    let parts = shell_words(source, words.into_iter());
     // Keep unknown operands in position so they cannot turn an input into a
     // destination; the sentinel is discarded by literal() before resolution.
     let words: Vec<_> = parts

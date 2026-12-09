@@ -91,6 +91,10 @@ pub(super) fn check(
     if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
         return None;
     }
+    // No command owns the words after the target, so no argv shows them.
+    if super::redirect_args::orphaned(root) {
+        return None;
+    }
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,

@@ -108,40 +108,51 @@ fn issue_if_condition_keeps_the_branch_visible() {
 #[test]
 fn real_redirects_are_checked_without_eating_bracket_arguments() {
     let cwd = Path::new("/workspace/project");
-    for (line, command, canonical, writes) in [
+    // A redirect before a word also gives the argv without it, as written.
+    for (line, raw, canonical, argv, writes) in [
         (
             "[ a > /outside/output ]",
-            "[ a > /outside/output ]",
+            &["[ a > /outside/output ]"][..],
             "[ a ']'",
+            "[ a ]",
             true,
         ),
         (
             "[ a ] > /outside/output",
-            "[ a ] > /outside/output",
+            &["[ a ] > /outside/output"][..],
             "[ a ']'",
+            // The raw text already starts with the whole argv.
+            "",
             true,
         ),
         (
             "[ a < /outside/output ]",
-            "[ a < /outside/output ]",
+            &["[ a < /outside/output ]"][..],
             "[ a ']'",
+            "[ a ]",
             false,
         ),
         (
             "! [ a > /outside/output ]",
-            "[ a > /outside/output ]",
+            // The command's own text, and its text through the redirect.
+            &["[ a", "[ a > /outside/output ]"][..],
             "[ a ']'",
+            "[ a ]",
             true,
         ),
         (
             "[ -n > /outside/output /other/operand ]",
-            "[ -n > /outside/output /other/operand ]",
+            &["[ -n > /outside/output /other/operand ]"][..],
             "[ -n /other/operand ']'",
+            "[ -n /other/operand ]",
             true,
         ),
     ] {
         let asks = scan(line, cwd);
-        assert_bash_patterns(&asks, &[command, canonical]);
+        let mut expected = raw.to_vec();
+        expected.push(canonical);
+        expected.extend(Some(argv).filter(|argv| !argv.is_empty()));
+        assert_bash_patterns(&asks, &expected);
         let paths: Vec<_> = asks
             .iter()
             .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
