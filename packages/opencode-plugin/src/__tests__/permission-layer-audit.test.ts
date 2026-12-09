@@ -853,7 +853,9 @@ describe("permission audit regressions", () => {
       createSdkContext(project, recordingAsk(askCalls)),
     );
 
-    expect(parsePermissionDenied(raw).message).toContain("restrict_to_project_root");
+    expect(parsePermissionDenied(raw).message).toContain(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
     expect(askCalls).toEqual([
       expect.objectContaining({
         permission: "aft_search",
@@ -1069,7 +1071,9 @@ describe("permission audit regressions", () => {
 
     // Blocked + agent-facing denial, and NO external_directory prompt bubbled.
     expect(typeof denial).toBe("string");
-    expect(denial).toContain("restrict_to_project_root");
+    expect(denial).toContain(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
     expect(askCalls).toHaveLength(0);
     // User-facing ignored panel fired once.
     expect(promptCalls).toHaveLength(1);
@@ -1118,7 +1122,9 @@ describe("permission audit regressions", () => {
       createSdkContext(project, recordingAsk(askCalls)),
     );
 
-    expect(String(raw)).toContain("restrict_to_project_root");
+    expect(String(raw)).toContain(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
     expect(calls.map((call) => call.command)).not.toContain("read");
   });
 
@@ -1168,7 +1174,9 @@ describe("permission audit regressions", () => {
     _resetSessionDirectoryCacheForTest();
 
     expect(typeof denial).toBe("string");
-    expect(denial).toContain("restrict_to_project_root");
+    expect(denial).toContain(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
   });
 
   test("restrict_to_project_root allows in-root paths untouched", async () => {
@@ -1766,13 +1774,17 @@ describe("GitHub resource mutation permissions", () => {
 
     await expect(
       tools.write.execute({ filePath: "issue://369", content: "must not land" }, sdkCtx),
-    ).rejects.toThrow(/github\.write.*no local file was written/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     await expect(
       tools.edit.execute(
         { filePath: "issue://7/comments/1", edits: [{ oldString: "a", newString: "b" }] },
         sdkCtx,
       ),
-    ).rejects.toThrow(/github\.write/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
 
     expect(calls).toEqual([]);
     expect(askCalls).toEqual([]);

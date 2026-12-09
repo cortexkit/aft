@@ -598,7 +598,7 @@
         "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -628,7 +628,7 @@
             "type": "string"
           },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -724,7 +724,7 @@
         "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -754,7 +754,7 @@
             "type": "string"
           },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -1703,7 +1703,7 @@
         "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -1733,7 +1733,7 @@
             "type": "string"
           },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -1829,7 +1829,7 @@
         "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -1859,7 +1859,7 @@
             "type": "string"
           },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
