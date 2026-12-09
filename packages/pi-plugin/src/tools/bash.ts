@@ -2070,11 +2070,14 @@ async function formatBashStatus(
   requestedOutputMode: string | undefined,
   watchRole: WatchRoleContext,
 ): Promise<string> {
+  const personStopped = details.status_reason === "stopped_by_person";
+  const stopped = details.status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof details.exit_code === "number" ? ` (exit ${details.exit_code})` : "";
   const dur =
     typeof details.duration_ms === "number" ? ` ${Math.round(details.duration_ms / 1000)}s` : "";
   let text =
-    formatUnknownPtyExit(taskId, details) ?? `Task ${taskId}: ${details.status}${exit}${dur}`;
+    formatUnknownPtyExit(taskId, details) ??
+    `Task ${taskId}: ${details.status}${stopped}${exit}${dur}`;
   if (details.live_descendants_summary) {
     text += ` · ${details.live_descendants_summary}`;
   }
@@ -2086,8 +2089,10 @@ async function formatBashStatus(
   if (details.remote_phase_note && !details.waited) {
     text += ` · ${details.remote_phase_note}`;
   }
+  if (details.status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (details.output_incomplete || (details.status === "failed" && details.status_reason)) {
-    text += `\n[${details.status_reason || "PTY output may be incomplete"}]`;
+    const reason = personStopped ? undefined : details.status_reason;
+    text += `\n[${reason || "PTY output may be incomplete"}]`;
   }
   if (details.waited)
     text += `

@@ -1691,6 +1691,38 @@ fn a_raced_exit_cannot_replace_the_original_launch_snapshot() {
 }
 
 #[test]
+fn a_handoff_after_exit_publishes_launch_before_completion() {
+    let f = fixture("bash", "display-handoff-after-exit");
+    let _active = enter(Some(&f.key));
+    let mut display = current_task().unwrap();
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    let mut metadata = task();
+    metadata.status = BgTaskStatus::Completed;
+    metadata.exit_code = Some(0);
+    let foreground = terminal_bodies(&metadata, "ok\n", "");
+    let mut handoff = foreground.clone();
+    handoff.facts["taskId"] = json!(metadata.task_id);
+    bash_reply(&mut display, foreground.clone(), false);
+    bash_reply(&mut display, handoff, true);
+    let mut losing_poll = current_task().unwrap();
+    bash_reply(&mut losing_poll, foreground, false);
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    assert!(publications().is_empty());
+
+    reply(&f.key, false, false, None);
+    let writes = publications();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].kind, DisplayKind::Record);
+    assert_eq!(writes[0].body["phase"], "background_started");
+    assert_eq!(writes[0].body["taskId"], metadata.task_id);
+    assert!(writes[0].body.get("exitCode").is_none());
+    assert_eq!(writes[2].kind, DisplayKind::Completion);
+    assert_eq!(writes[2].body["phase"], "background_finished");
+    assert_eq!(writes[2].body["taskId"], metadata.task_id);
+    assert_eq!(writes[2].body["exitCode"], 0);
+}
+
+#[test]
 fn a_running_hold_preserves_observed_remote_execution() {
     let f = fixture("bash", "display-remote-running-hold");
     let _active = enter(Some(&f.key));

@@ -258,7 +258,9 @@ export function collapseInspectPhases(phases: InspectPhaseEntry[]): string[] {
 /** Render every terminal honestly without reducing failures to a generic error. */
 export function renderInspectTerminal(terminal: InspectTerminal, serverText?: string): string {
   // The server owns the status and findings; do not prepend a second status.
-  if (serverText?.match(/^(FRESH\n|PARTIAL — |INTERRUPTED — |PHASE-FAILED — )/)) return serverText;
+  if (serverText?.match(/^(FRESH(?:\n|$)|PARTIAL: |PARTIAL — |INTERRUPTED — |PHASE-FAILED — )/)) {
+    return serverText;
+  }
   if (terminal.kind === "FRESH" || terminal.kind === "PARTIAL") {
     // FRESH never heads a result whose diagnostics are unknown: that result
     // is PARTIAL, and the header names the producers.

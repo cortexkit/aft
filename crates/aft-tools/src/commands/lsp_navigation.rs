@@ -138,8 +138,8 @@ fn navigation_requires_deferred_execution(req: &RawRequest, ctx: &AppContext) ->
         return false;
     };
     let config = ctx.config();
-    ctx.lsp()
-        .navigation_requires_deferred_execution(&file_path, &config)
+    ctx.try_lsp()
+        .is_none_or(|lsp| lsp.navigation_requires_deferred_execution(&file_path, &config))
 }
 
 #[cfg(any(test, feature = "test-support"))]

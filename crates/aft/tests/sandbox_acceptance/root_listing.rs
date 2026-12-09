@@ -41,6 +41,7 @@ fn role_matrix_strict_root_listing() {
                      fi
                      exit 0",
                         false,
+                        None,
                     );
                     assert!(
                         transcript.contains("sandbox-launch: profile=strict "),
@@ -97,6 +98,7 @@ fn role_matrix_strict_root_listing_keeps_other_denies() {
                 SandboxMode::Strict,
                 "if ls .; then echo 'PROBE root listed'; fi\ncat .env || true",
                 false,
+                None,
             );
             assert!(
                 transcript.contains("sandbox-launch: profile=strict "),

@@ -4,35 +4,47 @@ impl BgTaskRegistry {
     /// Records the display identity of the task that an original `bash` reply
     /// started. A later `bash_status` or `bash_watch` does not own that display.
     pub fn capture_display_reply(&self, response: &serde_json::Value) {
+        let Some(task_id) = response.get("task_id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.capture_display_reply_for_task(
+            task_id,
+            response.get("status").and_then(serde_json::Value::as_str),
+        );
+    }
+
+    /// Capture against the status in the selected reply, even if the task has
+    /// already advanced to a terminal state while the reply was being sent.
+    pub fn capture_display_reply_for_task(&self, task_id: &str, status: Option<&str>) {
         use crate::bash_background::frames;
 
         if !frames::enabled() {
             return;
         }
-        let Some(task_id) = response.get("task_id").and_then(serde_json::Value::as_str) else {
-            return;
-        };
         let Some(task) = self.task(task_id) else {
             return;
+        };
+        let deferred = !Self::response_status_is_terminal(status);
+        // A foreground poll may capture an exit before the caller is told
+        // that the task is running in the background. When the selected reply
+        // hands back a task ID, record both the launch and its later completion.
+        let already_captured = |display: &frames::TaskDisplay| {
+            display.reply_produced && (display.deferred || !deferred)
         };
         let (mut metadata, buffer) = {
             let Ok(state) = task.lock_state() else {
                 return;
             };
-            if state
-                .metadata
-                .display
-                .as_ref()
-                .is_none_or(|display| display.reply_produced)
-            {
+            if state.metadata.display.as_ref().is_none_or(already_captured) {
                 return;
             }
             (state.metadata.clone(), state.buffer.clone())
         };
-        let bodies = self.display_bodies(&task, &metadata, &buffer);
-        let deferred = !Self::response_status_is_terminal(
-            response.get("status").and_then(serde_json::Value::as_str),
-        );
+        let mut bodies = self.display_bodies(&task, &metadata, &buffer);
+        if deferred {
+            // A handoff can be captured after the process has already exited.
+            bodies.facts["taskId"] = serde_json::json!(task_id);
+        }
         let Some(display) = metadata.display.as_mut() else {
             return;
         };
@@ -43,7 +55,7 @@ impl BgTaskRegistry {
                 return;
             };
             if let Some(current) = state.metadata.display.as_mut() {
-                if !current.reply_produced {
+                if !already_captured(current) {
                     // A terminal worker may already have claimed completion;
                     // copying reply facts must never reset its durable marker.
                     current.reply_produced = display.reply_produced;

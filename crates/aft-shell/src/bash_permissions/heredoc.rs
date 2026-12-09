@@ -58,25 +58,39 @@
 //! the grammar reads differently), parsing reports failure and the permission
 //! scanner fails closed.
 //!
-//! [`parse_checked`] also refuses a `${…}` expansion holding a substitution
-//! the grammar did not parse (see `substitutions_visible`).
-
-use std::collections::HashSet;
+//! [`parse_checked`] also checks the boundaries of quoted strings and
+//! expansions (see [`token_boundaries_match`]), and refuses a tree that
+//! leaves part of a word outside every token (see `super::parse_coverage`),
+//! after one reparse that repairs a dropped `-` argument before a redirect.
 
 use tree_sitter::{Node, Parser, Tree};
 
+#[path = "heredoc_opener.rs"]
+pub(super) mod opener;
+
 /// Parse `command` with tree-sitter-bash and return the tree only when it has
-/// no syntax errors, every heredoc ends where the shell ends it, and no
-/// `${…}` holds a substitution the grammar did not parse.
+/// no syntax errors, the checked token boundaries match the shell's, and
+/// every byte outside a token is a blank or a safe line continuation.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
-    let tree = parse_heredocs_checked(command)?;
-    substitutions_visible(command, &tree).then_some(tree)
+    use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
+    let mut tree = parse_heredocs_checked(command, &[])?;
+    if !every_byte_parsed(command, &tree) {
+        // A lone `-` argument before a redirect is the one dropped word the
+        // grammar reads correctly once it is spelled as another word.
+        let dashes = dashes_before_redirects(command, &tree)?;
+        tree = parse_heredocs_checked(command, &dashes)?;
+        if !every_byte_parsed(command, &tree) {
+            return None;
+        }
+    }
+    token_boundaries_match(command, &tree).then_some(tree)
 }
 
 /// The tree when it has no syntax errors and every heredoc ends where the
-/// shell ends it.
-fn parse_heredocs_checked(command: &str) -> Option<Tree> {
-    let tree = parse(command)?;
+/// shell ends it. The grammar parses a same-length copy of `command` with
+/// `_` at each offset in `dashes`.
+fn parse_heredocs_checked(command: &str, dashes: &[usize]) -> Option<Tree> {
+    let tree = parse_patched(command, dashes)?;
     if !command.contains("<<") {
         return (!tree.root_node().has_error()).then_some(tree);
     }
@@ -91,7 +105,7 @@ fn parse_heredocs_checked(command: &str) -> Option<Tree> {
         return None;
     }
     let masked = masked_source(command, &tree)?;
-    let tree = parse(&masked)?;
+    let tree = parse_patched(&masked, dashes)?;
     (!tree.root_node().has_error()
         && plain_delimiters(command, &tree)
         && heredocs_match_shell(command, &tree))
@@ -105,6 +119,22 @@ fn parse_heredocs_checked(command: &str) -> Option<Tree> {
 pub(super) fn parse_unchecked(command: &str) -> Option<Tree> {
     let tree = parse(command)?;
     (!tree.root_node().has_error()).then_some(tree)
+}
+
+/// [`parse`] of a copy of `source` with `_` at each offset in `dashes`, each
+/// of which holds the ASCII `-`, so the copy keeps every byte offset.
+fn parse_patched(source: &str, dashes: &[usize]) -> Option<Tree> {
+    if dashes.is_empty() {
+        return parse(source);
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for &at in dashes {
+        if bytes.get(at) != Some(&b'-') {
+            return None;
+        }
+        bytes[at] = b'_';
+    }
+    parse(std::str::from_utf8(&bytes).ok()?)
 }
 
 fn parse(source: &str) -> Option<Tree> {
@@ -175,87 +205,188 @@ pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
     }
 }
 
-/// Whether every `$(`, `<(`, `>(` and backtick inside a `${…}` expansion is
-/// where the grammar placed a substitution node. Bash runs substitutions the
-/// grammar reads as plain text there: in a `#` or `%` pattern, and inside
-/// single quotes in a default value in a heredoc body or a double-quoted
-/// string. The command in such a substitution would never reach its rules.
-///
-/// A `$((` that closes with an adjacent `))` needs no node: it is
-/// arithmetic, not a command substitution. The bytes inside it are still
-/// checked by the same rule, so a `$(` or backtick nested in the arithmetic
-/// still needs its node.
-///
-/// A backtick after an odd number of backslashes needs no node either: it is
-/// a literal character. Inside a backtick substitution that does not hold,
-/// because bash removes one level of backslashes there before parsing, and
-/// the escaped backtick then opens a nested command.
-fn substitutions_visible(source: &str, tree: &Tree) -> bool {
-    let nodes = preorder(tree.root_node());
-    let mut opens = HashSet::new();
-    let mut backticks = HashSet::new();
-    for node in &nodes {
+/// Whether every token ends where bash ends it. tree-sitter-bash decides
+/// some token ends by rules bash does not share; when the two disagree,
+/// bash runs commands that sit inside one grammar token. Each check rescans
+/// the token's bytes in `source` (the tree may come from a repaired copy)
+/// with bash's rule, or accepts only a subset for which the rule is known
+/// to agree, including when the shell might be bash 3.2.
+fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
+    let bytes = source.as_bytes();
+    // A parent is visited before its children, so these hold the end of the
+    // outermost substitution and of the plain double-quoted string being
+    // walked.
+    let mut substitution_end = 0;
+    let mut plain_quote_end = 0;
+    preorder(tree.root_node()).into_iter().all(|node| {
+        let text = &bytes[node.byte_range()];
+        let inside_substitution = node.start_byte() < substitution_end;
+        if inside_substitution {
+            let in_plain_quotes = node.start_byte() < plain_quote_end;
+            if node.kind() == "string" && plain_double_quoted(node, text) {
+                plain_quote_end = node.end_byte();
+            } else if !counted_like_bash_3_2(node, text, in_plain_quotes) {
+                return false;
+            }
+        }
         match node.kind() {
+            // Bash joins lines even inside double quotes, before it reads
+            // an expansion. A leaf-only check would miss joins between parts.
+            "string" | "translated_string" => !has_line_continuation(text),
+            "ansi_c_string" => ansi_c_ends_at_quote(text),
+            "expansion" => plain_expansion_ends_at_brace(text),
             "command_substitution" if node.child(0).is_some_and(|open| open.kind() == "`") => {
-                backticks.insert(node.start_byte());
-                backticks.insert(node.end_byte().saturating_sub(1));
+                backtick_ends_at_close(text)
             }
             "command_substitution" | "process_substitution" => {
-                opens.insert(node.start_byte());
-            }
-            _ => {}
-        }
-    }
-    nodes
-        .iter()
-        .filter(|node| node.kind() == "expansion")
-        .all(|node| {
-            let start = node.start_byte();
-            let text = &source.as_bytes()[start..node.end_byte()];
-            let in_backticks = enclosing_substitutions(*node).0;
-            (0..text.len()).all(|at| match &text[at..] {
-                [b'$' | b'<' | b'>', b'(', ..] if opens.contains(&(start + at)) => true,
-                [b'$', b'(', b'(', inside @ ..] => closes_as_arithmetic(inside),
-                [b'$' | b'<' | b'>', b'(', ..] => false,
-                [b'`', ..] => {
-                    backticks.contains(&(start + at))
-                        || (!in_backticks && odd_backslashes_before(text, at))
+                if !inside_substitution {
+                    substitution_end = node.end_byte();
                 }
-                _ => true,
-            })
-        })
+                true
+            }
+            "extglob_pattern" | "regex" => {
+                // Inside `${…}` the expansion's own rule above applies.
+                node.parent()
+                    .is_some_and(|parent| parent.kind() == "expansion")
+                    || plain_pattern_ends_at_boundary(node, source)
+            }
+            // A hash starts a comment only at the start of a shell word.
+            // The grammar can emit a comment after a word byte such as `]`
+            // or `}`, where the shell instead reads the hash as word text.
+            "comment" => {
+                node.start_byte() == 0
+                    || matches!(
+                        bytes[node.start_byte() - 1],
+                        b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                    )
+            }
+            // Single quotes do not join lines. Heredoc text has its own
+            // continuation check when matching its end.
+            "raw_string" | "heredoc_body" | "heredoc_content" => true,
+            // Coverage does not check inside leaves or across their ends.
+            _ if node.child_count() == 0 => {
+                !has_line_continuation(text)
+                    && !(text.ends_with(b"\\") && bytes.get(node.end_byte()) == Some(&b'\n'))
+            }
+            _ => true,
+        }
+    })
 }
 
-/// Whether the text after a `$((` closes it with an adjacent `))` at the
-/// matching depth, which makes it arithmetic for bash rather than a command
-/// substitution holding a subshell. A quote, backslash or backtick before
-/// that point answers no: bash skips quoted and backtick-wrapped parentheses
-/// when matching, and this count does not, so such text is left to the
-/// substitution rule (and fails closed without a node).
-fn closes_as_arithmetic(inside: &[u8]) -> bool {
-    let mut depth = 0usize;
-    for (at, byte) in inside.iter().enumerate() {
+/// Whether a node inside a `$(…)`, `<(…)` or `>(…)` leaves the end of that
+/// substitution where the grammar puts it for bash 3.2 too. Bash 3.2, the
+/// default bash on macOS, finds that end by counting parentheses outside
+/// quotes instead of parsing the body, and the launch shell's version is
+/// unknown. Its counting reads a `case` pattern's `)` as the close and
+/// starts comments at different hashes than the grammar. It reads plain
+/// single quotes and plain double quotes as the grammar does, so a `)` or `#`
+/// is accepted only inside those; any other quoting around one is refused.
+/// A plain double-quoted string never reaches this check; its parts arrive
+/// with `in_plain_quotes` set. Heredoc bodies are checked where heredocs
+/// are matched with the shell.
+fn counted_like_bash_3_2(node: Node<'_>, text: &[u8], in_plain_quotes: bool) -> bool {
+    let counted = |text: &[u8]| !text.iter().any(|byte| matches!(byte, b')' | b'#'));
+    match node.kind() {
+        "case_statement" => false,
+        "raw_string" => true,
+        "string" | "translated_string" | "ansi_c_string" => counted(text),
+        "command_substitution" if text.starts_with(b"`") => counted(text),
+        _ if node.child_count() == 0 => in_plain_quotes || !text.contains(&b'#'),
+        _ => true,
+    }
+}
+
+/// A `"…"` with no backslash and no expansion other than `$name`.
+fn plain_double_quoted(node: Node<'_>, text: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let plain = !text.contains(&b'\\')
+        && node
+            .named_children(&mut cursor)
+            .all(|part| match part.kind() {
+                "string_content" => true,
+                "simple_expansion" => {
+                    part.named_child_count() == 1
+                        && part
+                            .named_child(0)
+                            .is_some_and(|name| name.kind() == "variable_name")
+                }
+                _ => false,
+            });
+    plain
+}
+
+/// Whether a `case` or `[[ ]]` pattern token is one bash reads as exactly
+/// the same word. The grammar reads these tokens without quote state and
+/// counts brackets and parentheses, so accept only text with no quote,
+/// backslash, blank, comment start, grouping or operator byte. Bash then ends
+/// the word only at the blank or `)`/`|` after the token. A `]]` that bash
+/// could take as the end of a test would need a blank before it, so the
+/// remaining brackets cannot move it. Require that delimiter next, which
+/// also refuses a token the grammar ended early at a loose bracket.
+fn plain_pattern_ends_at_boundary(node: Node<'_>, source: &str) -> bool {
+    let plain = !source[node.byte_range()].chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '\\' | '`' | '#' | '(' | ')' | '{' | '}' | ';' | '&' | '|' | '<' | '>'
+            )
+    });
+    plain
+        && match source.as_bytes().get(node.end_byte()) {
+            Some(b' ' | b'\t' | b'\n') => true,
+            Some(b')' | b'|') => node.parent().is_some_and(|node| node.kind() == "case_item"),
+            _ => false,
+        }
+}
+
+fn has_line_continuation(text: &[u8]) -> bool {
+    text.windows(2).any(|pair| pair == b"\\\n")
+}
+
+/// Bash closes ANSI-C quoting at the first single quote not escaped by an
+/// odd run of backslashes, irrespective of how it decodes the resulting word.
+fn ansi_c_ends_at_quote(text: &[u8]) -> bool {
+    let Some(tail) = text.strip_prefix(b"$'") else {
+        return false;
+    };
+    let mut escaped = false;
+    for (at, byte) in tail.iter().enumerate() {
         match byte {
-            b'\'' | b'"' | b'\\' | b'`' => return false,
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b')' => return inside.get(at + 1) == Some(&b')'),
+            b'\\' => escaped = !escaped,
+            b'\'' if !escaped => return at + 1 == tail.len(),
+            _ => escaped = false,
+        }
+    }
+    false
+}
+
+/// Without quoting, nested expansions, or grouping punctuation, the first
+/// `}` closes a braced parameter. Do not model the shell's operand-specific
+/// parsing rules outside that subset.
+fn plain_expansion_ends_at_brace(text: &[u8]) -> bool {
+    let Some(tail) = text.strip_prefix(b"${") else {
+        return false;
+    };
+    for (at, byte) in tail.iter().enumerate() {
+        match byte {
+            b'}' => return at + 1 == tail.len(),
+            b'(' | b')' | b'{' | b'\\' | b'\'' | b'"' | b'`' | b'$' => return false,
             _ => {}
         }
     }
     false
 }
 
-/// Whether the byte at `at` follows an odd run of backslashes, so the last
-/// of them escapes it.
-fn odd_backslashes_before(text: &[u8], at: usize) -> bool {
-    text[..at]
-        .iter()
-        .rev()
-        .take_while(|byte| **byte == b'\\')
-        .count()
-        % 2
-        == 1
+/// Bash closes a backtick substitution at its first unescaped backtick,
+/// even inside quotes, and unescapes the body before parsing it. Only accept
+/// simple bodies for which neither step can change the grammar's reading.
+fn backtick_ends_at_close(text: &[u8]) -> bool {
+    let Some(tail) = text.strip_prefix(b"`") else {
+        return false;
+    };
+    tail.iter()
+        .position(|byte| matches!(byte, b'`' | b'\\' | b'\'' | b'"' | b'\n'))
+        .is_some_and(|at| tail[at] == b'`' && at + 1 == tail.len())
 }
 
 /// Whether every byte of `source` is one the shell model handles exactly:
@@ -312,6 +443,7 @@ struct TreeHeredoc {
 }
 
 /// Where the shell finds one heredoc's body and terminator.
+#[derive(PartialEq, Eq)]
 struct ShellHeredoc {
     /// Delimiter after quote removal.
     delimiter: String,
@@ -478,7 +610,25 @@ fn heredocs_match_shell(source: &str, tree: &Tree) -> bool {
             && end_end == shell.end_line_end
             && end_start >= shell.end_line_start
             && end_start <= shell.end_word_start
+            && (!heredoc.in_substitution || invisible_to_counting(source, shell))
     })
+}
+
+/// Bash 3.2 finds the end of a `$(…)`, `<(…)` or `>(…)` by counting
+/// parentheses, and reads a heredoc body inside it as code while counting.
+/// The substitution ends where the grammar ends it only when the body holds
+/// nothing that counting reacts to: no parenthesis, quote, backtick, `#`,
+/// backslash or `$`. The terminator line must also be exactly the delimiter.
+fn invisible_to_counting(source: &str, shell: &ShellHeredoc) -> bool {
+    !source[shell.body_start..shell.end_line_start]
+        .bytes()
+        .any(|byte| {
+            matches!(
+                byte,
+                b'(' | b')' | b'\'' | b'"' | b'`' | b'#' | b'\\' | b'$'
+            )
+        })
+        && source[shell.end_line_start..shell.end_line_end] == shell.delimiter
 }
 
 /// Bytes the grammar's end check skips at the start of a line.

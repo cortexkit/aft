@@ -55,6 +55,7 @@ pub fn inspect_with_clock(
         context,
         restricted,
         reply_deadline,
+        None,
         now,
     )
 }

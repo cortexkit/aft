@@ -208,6 +208,20 @@ impl ShellReader {
         self.live.is_none()
     }
 
+    /// Only a live registry may stop its task. A persisted row is an
+    /// observation, not authority to signal a process or cancel a remote job.
+    pub fn stop_by_person(&self) -> Option<super::ShellStop> {
+        self.live.as_ref()?.stop_by_person(&self.metadata.task_id)
+    }
+
+    pub fn live_snapshot(&self) -> Option<ShellSnapshot> {
+        let registry = self.live.as_ref()?;
+        let task = registry.task(&self.metadata.task_id)?;
+        registry
+            .sample_shell_tasks([task], &mut ShellSnapshotCache::default(), |_| true)
+            .pop()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn persisted(row: BashTaskRow) -> Option<(ShellSnapshot, Self)> {
         Self::persisted_observed(row).map(|(snapshot, reader, _)| (snapshot, reader))
@@ -650,6 +664,15 @@ impl BgTaskRegistry {
             .values()
             .cloned()
             .collect();
+        self.sample_shell_tasks(tasks, cache, retained)
+    }
+
+    fn sample_shell_tasks(
+        &self,
+        tasks: impl IntoIterator<Item = Arc<BgTask>>,
+        cache: &mut ShellSnapshotCache,
+        retained: impl Fn(&PersistedTask) -> bool,
+    ) -> Vec<ShellSnapshot> {
         // The watchdog stamps the output of every task in its index on each
         // pass (`note_shell_output`), so those tasks need no stamps here.
         let watched = self.shell_watched_tasks();

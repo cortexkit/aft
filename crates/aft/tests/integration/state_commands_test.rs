@@ -716,7 +716,14 @@ fn unreadable_git_bind_serves_tools_without_saving_an_identity_and_retries() {
     let dead_code = &inspect["summary"]["dead_code"];
     assert_eq!(dead_code["code"], "callgraph_unavailable", "{inspect}");
     assert_index_unavailable(&dead_code["index"]);
-    assert_git_unavailable_text(&inspect);
+    let text = inspect["text"].as_str().unwrap();
+    assert!(text.starts_with("PARTIAL: "), "{text}");
+    assert!(
+        text.lines().any(|line| line
+            == "- Dead code: no result for this project (Git can't read the repository: dubious ownership)."),
+        "{text}"
+    );
+    assert!(!text.contains("enable it"), "{text}");
     let status_request = json!({ "id": "status", "command": "status" });
     let status = aft.send(&status_request.to_string());
     for index in ["search_index", "semantic_index", "callgraph_store"] {

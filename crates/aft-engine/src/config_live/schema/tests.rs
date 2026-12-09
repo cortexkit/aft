@@ -140,6 +140,15 @@ fn config_settings_provider_api_keys_apply_live() {
 }
 
 #[test]
+fn config_settings_standing_roots_apply_live_only_to_the_user_view() {
+    let declaration = settings_declaration();
+    let roots = &declaration["properties"]["index"]["properties"]["roots"];
+    assert_eq!(roots["x-ck-apply"], "live");
+    assert_eq!(roots["x-ck-layers"], json!(["user"]));
+    assert!(restart_required("index.roots"));
+}
+
+#[test]
 fn config_settings_editor_keeps_plugin_preferences() {
     let editor = editor_schema();
     for path in PLUGIN_ONLY_KEYS.iter().copied().chain([

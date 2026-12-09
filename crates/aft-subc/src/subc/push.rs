@@ -2481,21 +2481,12 @@ mod tests {
         }
 
         pub(super) fn command(&self, output: &str) -> String {
-            if cfg!(windows) {
-                let release = self
-                    .0
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .replace('\'', "''");
-                let output = output.replace('\'', "''");
-                format!("while (-not (Test-Path -LiteralPath '{release}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output '{output}'")
-            } else {
-                let release = self.0.to_string_lossy().replace('\'', "'\\''");
-                let output = output.replace('\'', "'\\''");
-                format!(
-                    "while [ ! -f '{release}' ]; do sleep 0.05; done; printf '%s\\n' '{output}'"
-                )
-            }
+            let release = self.0.to_string_lossy();
+            #[cfg(windows)]
+            let release = release.replace('\\', "/");
+            let release = release.replace('\'', "'\\''");
+            let output = output.replace('\'', "'\\''");
+            format!("while [ ! -f '{release}' ]; do sleep 0.05; done; printf '%s\\n' '{output}'")
         }
 
         pub(super) fn release(&self) {

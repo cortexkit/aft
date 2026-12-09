@@ -11,9 +11,51 @@ pub mod synthetic_load;
 #[cfg(unix)]
 pub(crate) mod writes;
 
+#[cfg(test)]
+mod arithmetic_review_tests;
+mod comparison_word;
+#[cfg(test)]
+mod comparison_word_tests;
 mod executable_case;
 mod heredoc;
+mod heredoc_args;
+#[cfg(test)]
+mod heredoc_opener_tests;
 mod host;
+mod indirect;
+#[cfg(test)]
+mod indirect_tests;
+mod indirect_word;
+pub(crate) mod locale;
+mod parse_coverage;
+mod path_resolution;
+mod readability;
+#[cfg(test)]
+mod readability_tests;
+#[cfg(test)]
+mod review_eight_tests;
+#[cfg(test)]
+mod review_eleven_tests;
+#[cfg(test)]
+mod review_fifteen_tests;
+#[cfg(test)]
+mod review_five_tests;
+#[cfg(test)]
+mod review_nine_tests;
+#[cfg(test)]
+mod review_seven_tests;
+#[cfg(test)]
+mod review_seventeen_tests;
+#[cfg(all(test, unix))]
+mod review_six_tests;
+#[cfg(test)]
+mod review_sixteen_tests;
+#[cfg(test)]
+mod review_ten_tests;
+#[cfg(test)]
+mod token_boundaries_tests;
+#[cfg(test)]
+mod tool_review_tests;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 
@@ -24,10 +66,8 @@ pub struct PermissionAsk {
     pub always: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Set only on the scanner's fail-closed ask for a command it could not
-    /// parse. The ask's single `*` pattern then stands for commands nobody
-    /// has read, so a host must not let an allow rule settle it; the OpenCode
-    /// 2 plugin uses this to keep asking. Omitted from JSON when false.
+    /// Marks a line the scanner cannot fully model. Its `*` stands for
+    /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
     /// Actual command targets, before an optional parent-folder scope is

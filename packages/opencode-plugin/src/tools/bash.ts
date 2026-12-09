@@ -38,6 +38,7 @@ import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { normalizeToolArgSchemas } from "../normalize-schemas.js";
+import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
@@ -51,7 +52,7 @@ import {
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
-import { runAsk } from "./permissions.js";
+import { permissionRuleDenial, runAsk } from "./permissions.js";
 
 const z = tool.schema;
 const METADATA_PREVIEW_LIMIT = 30 * 1024;
@@ -245,6 +246,15 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const escalation = ask.kind === "escalation";
         const unreadable = ask.kind === "bash" && ask.unreadable;
+        const runon = params.runon !== undefined;
+        if (
+          unreadable &&
+          !runon &&
+          runtime.hostVersion !== 2 &&
+          (await v1BashRestrictions(ctx.client, runtime))
+        ) {
+          throw new Error(permissionRuleDenial(permission));
+        }
         // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
         // could not analyze the command. AFT's shell scanner still checks
         // deny rules when the working directory is unknown.
@@ -268,7 +278,7 @@ async function withPermissionLoop(
                   : {}),
               },
         };
-        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request) : request));
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
       }
     },
   });
@@ -864,10 +874,13 @@ async function formatBashStatusText(
   role: WatchCallerRole,
 ): Promise<string> {
   const status = data.status as string;
+  const personStopped = data.status_reason === "stopped_by_person";
+  const stopped = status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof data.exit_code === "number" ? ` (exit ${data.exit_code})` : "";
   const dur =
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
-  let text = formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${exit}${dur}`;
+  let text =
+    formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${stopped}${exit}${dur}`;
   if (typeof data.live_descendants_summary === "string") {
     text += ` · ${data.live_descendants_summary}`;
   }
@@ -880,9 +893,10 @@ async function formatBashStatusText(
   if (typeof data.remote_phase_note === "string") {
     text += ` · ${data.remote_phase_note}`;
   }
+  if (status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (data.output_incomplete === true || (status === "failed" && data.status_reason)) {
     const reason =
-      typeof data.status_reason === "string" && data.status_reason
+      !personStopped && typeof data.status_reason === "string" && data.status_reason
         ? data.status_reason
         : "PTY output may be incomplete";
     text += `\n[${reason}]`;
