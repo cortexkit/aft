@@ -1942,6 +1942,94 @@ pub mod tests {
     }
 
     #[test]
+    fn status_compression_refresh_reuses_warm_totals_across_worker_writes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let db = std::sync::Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
+        let cache = std::sync::Arc::new(CompressionAggregateCache::default());
+        let workers: Vec<_> = (0..10)
+            .map(|index| (format!("worker-{index}"), crate::db::open(&path).unwrap()))
+            .collect();
+        for (session, writer) in &workers {
+            let mut initial = row("project-a", "initial", 100, 40, 1);
+            initial.session_id = Some(session);
+            insert_compression_event(writer, &initial).unwrap();
+        }
+        let warm_scans = {
+            let conn = db.lock().unwrap();
+            for (session, _) in &workers {
+                cache
+                    .aggregates_for_session(&conn, "opencode", "project-a", session)
+                    .unwrap();
+            }
+            cache.aggregate_scan_count_for_test()
+        };
+        // All workers share one project total; each reads its own session total.
+        assert_eq!(warm_scans, 11);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || tx.send(()).unwrap());
+        for round in 0..3 {
+            for (index, (session, writer)) in workers.iter().enumerate() {
+                let task = format!("append-{round}");
+                let mut event = row("project-a", &task, 230, 71, 2 + round as i64);
+                event.session_id = Some(session);
+                insert_compression_event(writer, &event).unwrap();
+                assert_eq!(
+                    cache
+                        .validated_for_status(&db.lock().unwrap(), "opencode", "project-a", session)
+                        .unwrap(),
+                    None
+                );
+                cache.refresh_for_status(
+                    std::sync::Arc::clone(&db),
+                    "opencode".into(),
+                    "project-a".into(),
+                    session.clone(),
+                    std::sync::Arc::clone(&notify),
+                );
+                rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                let (project, session) = cache
+                    .cached_for_session("opencode", "project-a", session)
+                    .unwrap();
+                let appended = (round * workers.len() + index + 1) as u64;
+                assert_eq!(project.events, workers.len() as u64 + appended);
+                assert_eq!(project.original_tokens, 1_000 + 230 * appended);
+                assert_eq!(project.compressed_tokens, 400 + 71 * appended);
+                assert_eq!(session.events, round as u64 + 2);
+                assert_eq!(session.original_tokens, 100 + 230 * (round as u64 + 1));
+                assert_eq!(session.compressed_tokens, 40 + 71 * (round as u64 + 1));
+            }
+        }
+        assert_eq!(cache.aggregate_scan_count_for_test() - warm_scans, 0);
+    }
+
+    #[test]
+    fn status_compression_local_insert_does_not_skip_an_external_fold() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let status = crate::db::open(&path).unwrap();
+        let mut external = crate::db::open(&path).unwrap();
+        let cache = CompressionAggregateCache::default();
+        let now = RETENTION_AGE_MS + 100;
+        insert_compression_event(&status, &row("project-a", "initial", 100, 40, now)).unwrap();
+        cache
+            .aggregates_for_session(&status, "opencode", "project-a", "session-1")
+            .unwrap();
+        insert_compression_event(&external, &row("project-a", "backdated", 200, 80, 1)).unwrap();
+        let local = row("project-a", "local", 300, 120, now);
+        let id = insert_compression_event(&status, &local).unwrap().unwrap();
+        assert_eq!(prune_compression_events(&mut external, now).unwrap(), 1);
+        cache.record_successful_insert(&status, &local, id);
+        let (project, session) = cache
+            .aggregates_for_session(&status, "opencode", "project-a", "session-1")
+            .unwrap();
+        assert_eq!(project.events, 3);
+        assert_eq!(project.original_tokens, 600);
+        assert_eq!(session, project);
+    }
+
+    #[test]
     fn status_compression_does_not_rescan_for_unrelated_watermark_advances() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("aft.db");
