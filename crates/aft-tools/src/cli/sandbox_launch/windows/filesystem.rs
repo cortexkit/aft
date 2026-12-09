@@ -23,11 +23,38 @@ pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
             } else {
                 path.to_path_buf()
             };
+            let path = if field == "deniedPaths" {
+                resolved_deny_spelling(&path)?
+            } else {
+                path
+            };
             prepared.insert(aft_base::windows_path::normalize_windows_path(&path));
         }
         filesystem[field] = serde_json::to_value(prepared)?;
     }
     Ok(())
+}
+
+/// ProcessContainer keeps an explicit grant beneath a denied directory usable
+/// only when the deny names that directory with the grant's own spelling. A deny
+/// spelled through an 8.3 short name (`C:\Users\RUNNER~1\...`) is not treated
+/// as the parent of a long-spelled grant, so it denies the whole subtree,
+/// including a worker checkout granted back inside it. Spell each deny by its
+/// resolved path. A symbolic link or junction keeps its own spelling: it is a
+/// separate object, and its deny stops a worker from replacing it.
+fn resolved_deny_spelling(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(path.to_path_buf()),
+        Ok(_) => std::fs::canonicalize(path),
+        // `first_missing_component` leaves a missing name whose parent exists.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(std::fs::canonicalize(parent)?.join(name)),
+                _ => Ok(path.to_path_buf()),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn first_missing_component(path: &Path) -> io::Result<PathBuf> {
