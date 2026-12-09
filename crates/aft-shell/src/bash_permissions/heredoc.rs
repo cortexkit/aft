@@ -137,7 +137,7 @@ fn parse_patched(source: &str, dashes: &[usize]) -> Option<Tree> {
     parse(std::str::from_utf8(&bytes).ok()?)
 }
 
-fn parse(source: &str) -> Option<Tree> {
+pub(super) fn parse(source: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
