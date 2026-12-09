@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::access_policy::{
     self, AccessDecision, AccessDenial, AccessOperation, AccessPolicy, OutsideRoots,
 };
+use crate::config::SandboxMode;
 use crate::policy_path::{
     canonicalize_with_link_budget, is_link_loop, resolve_read_path, try_policy_path,
     ReadPathResolution,
@@ -36,15 +37,16 @@ pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
 }
 
-pub(super) fn worker_control_mode(
-    ctx: &super::AppContext,
-    worker: bool,
-) -> Option<crate::config::SandboxMode> {
+pub(super) fn worker_control_mode(ctx: &super::AppContext, worker: bool) -> Option<SandboxMode> {
     worker.then(|| {
         let principal = crate::sandbox_spawn::current_authenticated_principal();
-        crate::sandbox_spawn::with_worker_jail(true, || {
-            crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
-        })
+        if crate::sandbox_spawn::principal_requires_strict(&principal) {
+            SandboxMode::Strict
+        } else {
+            // The native launcher can fall back to Off when its backend is
+            // unavailable. That must not relax in-process file authorization.
+            ctx.config().sandbox.profile.worker
+        }
     })
 }
 
