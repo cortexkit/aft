@@ -1,8 +1,29 @@
 use super::{
-    granted_checkout_fixture, linux_launcher_has_landlock, native_available, quote, Jail,
-    STRIPPED_GH,
+    bash_task_id, granted_checkout_fixture, linux_launcher_has_landlock, native_available, quote,
+    Jail, STRIPPED_GH,
 };
+use serde_json::{json, Value};
 use std::fs;
+
+pub(super) fn completed_shell_output(jail: &Jail, session: &str, reply: &Value) -> String {
+    // The launcher lists every unenforced path on one line. The agent's preview
+    // can cut that line, including the suffix that identifies direct Landlock.
+    jail.assert_bash_completed(session, reply);
+    let paths = jail.task_paths(session, &bash_task_id(reply));
+    let stdout = fs::read_to_string(&paths.stdout).unwrap();
+    let stderr = fs::read_to_string(&paths.stderr).unwrap();
+    format!("{stdout}\n{stderr}")
+}
+
+async fn bash_with_launcher_report(jail: &mut Jail, command: &str) -> String {
+    let reply = jail
+        .tool_reply(
+            "bash",
+            json!({"description":"Exercise the worker shell fixture","command": command, "timeout": 300_000}),
+        )
+        .await;
+    completed_shell_output(jail, "worker-session", &reply)
+}
 
 pub(super) fn report_uses_bubblewrap(profile: &str, reply: &str) -> bool {
     let backend = if profile == "strict" {
@@ -166,18 +187,21 @@ async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
     let mut jail = Jail::start_with_profile(None, None, true, "standard", false).await;
     let home = jail.base.join("home");
     let ordinary = jail.base.join("ordinary-file");
+    let sibling = jail.base.join("sibling/README.md");
     std::fs::write(home.join(".ssh/probe"), "linux-secret-unenforced\n").unwrap();
     std::fs::write(&ordinary, "control\n").unwrap();
-    let reply = jail
-        .bash(&format!(
+    let reply = bash_with_launcher_report(
+        &mut jail,
+        &format!(
             "if cat {}; then echo SSH_READ=0; else echo SSH_READ=1; fi; \
              if printf linux >> {}; then echo SIBLING_WRITE=0; else echo SIBLING_WRITE=1; fi; \
              printf linux >> {} && echo BROAD_$((1+1))",
             quote(&home.join(".ssh/probe")),
-            quote(&jail.base.join("sibling/README.md")),
+            quote(&sibling),
             quote(&ordinary)
-        ))
-        .await;
+        ),
+    )
+    .await;
     if !assert_standard_linux_access(&reply) {
         return;
     }
@@ -243,7 +267,7 @@ async fn worker_granted_checkout_linux_strict_reports_unenforced_controls() {
 
 async fn assert_granted_checkout_controls(profile: &str) {
     let (mut jail, checkouts) = granted_checkout_fixture(profile).await;
-    let report = jail.bash("printf 'LINUX_GRANT_REPORT\\n'").await;
+    let report = bash_with_launcher_report(&mut jail, "printf 'LINUX_GRANT_REPORT\\n'").await;
     assert!(
         report.lines().any(|line| line == "LINUX_GRANT_REPORT"),
         "{profile}: {report}"
@@ -278,15 +302,17 @@ async fn assert_granted_checkout_controls(profile: &str) {
                 let before = fs::read(&path).unwrap();
                 (path, Some(before))
             };
-            let attempt = jail
-                .bash(&format!(
+            let attempt = bash_with_launcher_report(
+                &mut jail,
+                &format!(
                     "printf working > {} || exit 7; \
                      if (printf tamper >> {}) 2>/dev/null; then echo CONTROL_WRITABLE; \
                      else echo CONTROL_DENIED; fi",
                     quote(&working),
                     quote(&probe)
-                ))
-                .await;
+                ),
+            )
+            .await;
             assert!(report_uses_bubblewrap(profile, &attempt), "{attempt}");
             assert!(
                 attempt.lines().any(|line| line == "CONTROL_DENIED"),

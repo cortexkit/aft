@@ -1987,8 +1987,8 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
                 "description":"Exercise the worker shell fixture","command": format!("printf '{{\"value\":\"shell\"}}\\n' > {} && printf SETTINGS_WRITTEN", quote(&path)),
                 "timeout": 300_000,
             })).await;
-            jail.assert_bash_completed(session, &shell);
-            standard_linux::report_uses_bubblewrap("standard", &model_text(&shell));
+            let output = standard_linux::completed_shell_output(&jail, session, &shell);
+            standard_linux::report_uses_bubblewrap("standard", &output);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "{\"value\":\"shell\"}\n"
