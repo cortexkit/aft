@@ -558,7 +558,10 @@ async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
     f.ctx
         .update_config(|config| config.sandbox = resolved.config.sandbox);
-    let arguments = json!({"command":"printf escaped", "escape_sandbox":"Run a sandbox escape to print a fixture."});
+    let arguments = json!({
+        "command":"printf escaped", "escape_sandbox":"Run a sandbox escape to print a fixture.",
+        "permissions_granted":["printf escaped"],
+    });
 
     let (completed, _touched) =
         submit_head_bash(&f, &identity, "project-harness-ask", arguments.clone());
@@ -646,6 +649,18 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
         f.ctx.as_ref(),
         &identity.spawn_principal
     ));
+    let launcher = f.dir.path().join("profile-capture");
+    let profile = f.dir.path().join("ordinary-profile.json");
+    // The Rust test binary cannot re-exec as an AFT sandbox launcher. Capture
+    // the real resolved profile before running the fixture command.
+    crate::executable_cache::write_executable(&launcher, format!(
+        "#!/bin/sh\nshift\n[ \"$1\" = --profile-json ] || exit 91\nprintf '%s' \"$2\" > '{}'\nshift 2\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -gt 0 ] || exit 92\nshift\nexec \"$@\"\n", profile.display()
+    ).as_bytes()).unwrap();
+    let _launcher =
+        aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test(
+            &identity.project_root,
+            launcher,
+        );
     install_sandbox_spawn_test_seam(identity.project_root.clone());
     let (completed, _touched) = submit_head_bash(
         &f,
@@ -659,6 +674,8 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
     clear_sandbox_spawn_test_seam(&identity.project_root);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["exit_code"], 0);
+    let profile: Value = serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
+    assert_eq!(profile["mode"], "strict");
     assert!(!observations.is_empty());
     assert!(observations
         .iter()
@@ -700,6 +717,7 @@ async fn sandbox_escape_allow_never_automatically_approves_a_strict_principal() 
         "strict-allow",
         json!({
             "command":"printf strict", "escape_sandbox":"Print the fixture with a strict principal.",
+            "permissions_granted":["printf strict"],
         }),
     );
     decline_escape(&f, 0, completed).await;
@@ -726,6 +744,7 @@ async fn sandbox_escape_allow_cannot_approve_for_an_ended_head_scope() {
         "ended-head",
         json!({
             "command":"printf ended", "escape_sandbox":"The caller scope already ended.",
+            "permissions_granted":["printf ended"],
         }),
     );
     assert_eq!(
@@ -842,6 +861,7 @@ async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the
         "short-background",
         json!({
             "command":"exit 7", "escape_sandbox":"Run a short background fixture.", "background":true,
+            "permissions_granted":["exit 7"],
         }),
         dispatch_short_escape,
     );

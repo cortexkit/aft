@@ -60,6 +60,49 @@ async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
     codemode_scanner_escape("answered", Some("run_once"), false, None).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_codemode_head_files_the_scanner_card_only() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+        config.sandbox.escape = crate::config::SandboxEscape::Allow;
+        config.bash_permissions = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:scanner-auto-escape");
+    let marker = run.project_root.join("scanner-auto-escape-marker");
+    let command = format!("printf x >> '{}'", marker.display());
+    let corr = 9072;
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command": command,
+                "escape_sandbox": "Write the scanner approval fixture.",
+            }),
+            corr,
+            shell_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let scanner = controlled.request(0).await;
+    assert_eq!(scanner["operation"], "exec", "{scanner}");
+    assert_eq!(scanner["command"], command);
+    assert!(!marker.exists());
+    controlled.answer(&scanner, "allow_once");
+
+    let result = tokio::select! {
+        request = controlled.request(1) => panic!("unexpected second card: {request}"),
+        result = late(&f, &run, corr) => result,
+    };
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+    assert_eq!(f.fake.calls("consent.request"), [scanner]);
+}
+
 #[tokio::test]
 async fn sandbox_escape_codemode_head_never_runs_after_withdrawal_or_expiry() {
     use aft_engine::sandbox_spawn::sandbox_escape::{EXPIRED_CODE, WITHDRAWN_CODE};
