@@ -387,6 +387,25 @@ fn align_callback_counts_as_set(expected: &Value, actual: &mut Value) {
 }
 
 fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
+    let todo_scope = match name {
+        "clean/inspect-todos" => Some(3),
+        "invalid-utf8/inspect-todos" => Some(4),
+        _ => None,
+    };
+    if let Some(files) = todo_scope {
+        let text = format!(
+            concat!(
+                "FRESH\n\nscope: 1 root, {} files\n\n",
+                "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n",
+                "  a.ts:1 TODO parity marker\n\n",
+                "Not checked:\n- Diagnostics: off for this project.",
+            ),
+            files
+        );
+        align_inspect_text(name, reference, found, &text);
+        return;
+    }
+
     // Inspect no longer counts the extra line at EOF (3dfbb334a8).
     const LOC: &str = "/summary/metrics/loc";
     let (pointer, before, after) = match name {
@@ -462,12 +481,12 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         )
     };
     let inspect_text = format!("{header}\n\n{FINDINGS}{gaps}- Diagnostics: off for this project.");
-    assert_eq!(
-        found["text"].as_str(),
-        Some(inspect_text.as_str()),
-        "{name}"
-    );
-    // Inspect's wording is checked above; the rest still uses the pinned main
+    align_inspect_text(name, reference, found, &inspect_text);
+}
+
+fn align_inspect_text(name: &str, reference: &Value, found: &mut Value, text: &str) {
+    assert_eq!(found["text"].as_str(), Some(text), "{name}");
+    // The rest still uses the pinned main
     // response, including the structured details and the order of its fields.
     found["text"] = reference["text"].clone();
 }
