@@ -48,7 +48,9 @@ impl Fixture {
         std::os::unix::fs::symlink("../live/sentinel.rs", pin.join("escape-file")).unwrap();
         let storage = tempfile::tempdir().unwrap();
         let ctx = context(&pin, storage.path(), None);
-        ctx.update_config(|config| config.restrict_to_project_root = false);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+        });
         let route = identity(&pin, "designer", 7, true);
         catalog(
             json!({"preset":"worker", "params":{"confine":"root"}}),
@@ -1035,7 +1037,9 @@ fn confined_grep_rayon_scans_inherit_fence() {
 
 fn read_on_filesystem_helper(f: &Fixture, input: &str) -> Response {
     let ctx = Arc::new(context(&f.pin, f.storage.path(), None));
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let request = crate::protocol::RawRequest {
         id: "confine-helper".into(),
         command: "read".into(),

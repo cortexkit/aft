@@ -4,9 +4,140 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
-use crate::config::Config;
+use crate::config::{Config, OutsideProject};
 use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
+
+struct OutsideProjectFiles {
+    dir: tempfile::TempDir,
+    ctx: AppContext,
+    user: PathBuf,
+    project: PathBuf,
+}
+
+impl OutsideProjectFiles {
+    fn new(initial: OutsideProject) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let project = root.join("aft.jsonc");
+        let user_doc = Self::doc(initial);
+        std::fs::write(&user, &user_doc).unwrap();
+        std::fs::write(&project, "{}").unwrap();
+        let mut config = crate::config_resolve::resolve_config(&[approved_tier(
+            json!({"file_access": {"outside_project": initial}}),
+        )])
+        .config;
+        config.project_root = Some(root);
+        config.storage_dir = Some(dir.path().join("store"));
+        let sources = ConfigSources {
+            prepared_bind_snapshot_id: None,
+            approved_user: None,
+            user: TierSource {
+                tier: "user",
+                path: Some(user.clone()),
+                text: Some(user_doc),
+                from_file: true,
+            },
+            project: TierSource {
+                tier: "project",
+                path: Some(project.clone()),
+                text: Some("{}".into()),
+                from_file: true,
+            },
+            connected: config.clone(),
+            owns_user_watch: false,
+        };
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), config);
+        *ctx.config_live().sources.lock() = Some(sources);
+        Self {
+            dir,
+            ctx,
+            user,
+            project,
+        }
+    }
+
+    fn doc(value: OutsideProject) -> String {
+        json!({"file_access": {"outside_project": value}}).to_string()
+    }
+
+    fn write_user(&self, value: OutsideProject) {
+        std::fs::write(&self.user, Self::doc(value)).unwrap();
+    }
+}
+
+#[test]
+fn outside_project_reload_holds_all_concurrent_project_loosenings() {
+    for (before, after) in [
+        (OutsideProject::Ask, OutsideProject::Allow),
+        (OutsideProject::Refuse, OutsideProject::Ask),
+        (OutsideProject::Refuse, OutsideProject::Allow),
+    ] {
+        for delete in [false, true] {
+            let f = OutsideProjectFiles::new(before);
+            f.write_user(after);
+            if delete {
+                std::fs::remove_file(&f.project).unwrap();
+            } else {
+                std::fs::write(&f.project, r#"{"format_on_edit":true}"#).unwrap();
+            }
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { held, .. } if held == &["file_access.outside_project"]),
+                "{before:?} -> {after:?}, deleted={delete}: {outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, before);
+
+            std::fs::write(&f.project, "{}").unwrap();
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied.contains(&"file_access.outside_project") && held.is_empty()),
+                "{outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, after);
+        }
+    }
+}
+
+#[test]
+fn outside_project_user_file_edit_changes_the_next_request() {
+    use crate::access_policy::{ask_route_guard, AskRoute, ACCESS_ASK_REQUIRED};
+
+    let f = OutsideProjectFiles::new(OutsideProject::Ask);
+    let target = f.dir.path().join("outside.txt");
+    std::fs::write(&target, "outside the project").unwrap();
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    let read = |id| {
+        let _pin = f.ctx.pin_config();
+        f.ctx.validate_read_path(id, "session", &target)
+    };
+    assert_eq!(read("ask").unwrap_err().data["code"], ACCESS_ASK_REQUIRED);
+    for (setting, code) in [
+        (OutsideProject::Allow, None),
+        (OutsideProject::Refuse, Some("path_outside_root")),
+    ] {
+        f.write_user(setting);
+        let outcome = reload_config_now(&f.ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied == &["file_access.outside_project"] && held.is_empty()),
+            "{outcome:?}"
+        );
+        let result = read("after-reload");
+        match code {
+            Some(code) => assert_eq!(result.unwrap_err().data["code"], code),
+            None => assert!(result.is_ok(), "{result:?}"),
+        }
+        assert_eq!(
+            f.ctx.build_status_snapshot()["features"]["file_access"]["outside_project"],
+            json!(setting)
+        );
+    }
+}
 
 fn approved_tier(doc: serde_json::Value) -> ConfigTier {
     ConfigTier {
@@ -293,13 +424,13 @@ fn reload_log_line_names_applied_and_deferred_keys() {
         "/p",
         &["bash.enabled"],
         &["disabled_tools"],
-        &["restrict_to_project_root (user-only)".to_string()],
+        &["file_access.outside_project (user-only)".to_string()],
     );
     assert_eq!(
         line,
         "config reload root=/p applied=[bash.enabled] deferred=[disabled_tools] \
          (deferred keys apply on next connect/restart) \
-         dropped=[restrict_to_project_root (user-only)] (project may only tighten)"
+         dropped=[file_access.outside_project (user-only)] (project may only tighten)"
     );
 }
 

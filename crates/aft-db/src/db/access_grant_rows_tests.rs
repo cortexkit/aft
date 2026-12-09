@@ -82,6 +82,50 @@ fn scope_config_reopens_legacy_relaxed_roles_as_standard() {
 }
 
 #[test]
+fn scope_config_reopens_outside_project_policy_without_defaulting() {
+    use crate::config::OutsideProject;
+
+    let (_dir, conn) = fixture();
+    let scope = key("head", 7);
+    for (doc, expected) in [
+        (
+            r#"{"restrict_to_project_root":true}"#,
+            OutsideProject::Refuse,
+        ),
+        (r#"{"restrict_to_project_root":false}"#, OutsideProject::Ask),
+        (
+            r#"{"file_access":{"outside_project":"allow"}}"#,
+            OutsideProject::Allow,
+        ),
+    ] {
+        conn.execute("UPDATE access_scopes SET config=?1", [doc])
+            .unwrap();
+        assert_eq!(
+            store::scope_config(&conn, &scope)
+                .unwrap()
+                .unwrap()
+                .file_access
+                .outside_project,
+            expected
+        );
+    }
+    for doc in [
+        "not JSON",
+        "{}",
+        r#"{"restrict_to_project_root":"true"}"#,
+        r#"{"file_access":{}}"#,
+        r#"{"file_access":{"outside_project":"typo"}}"#,
+    ] {
+        conn.execute("UPDATE access_scopes SET config=?1", [doc])
+            .unwrap();
+        assert!(
+            store::scope_config(&conn, &scope).is_err(),
+            "accepted {doc}"
+        );
+    }
+}
+
+#[test]
 fn grant_rows_name_agent_and_worker_holders() {
     let (dir, conn) = fixture();
     store::insert_from_card(

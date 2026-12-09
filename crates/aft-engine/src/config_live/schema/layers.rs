@@ -50,7 +50,7 @@ pub(crate) fn user_only(path: &str) -> bool {
             | "type_checker_timeout_secs"
             | "backup.enabled"
             | "backup.max_depth"
-            | "restrict_to_project_root"
+            | "file_access.outside_project"
             | "url_fetch_allow_private"
     )
 }

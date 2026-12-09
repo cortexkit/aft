@@ -16,7 +16,7 @@ mod task_records;
 fn context(root: &Path, denied: &Path) -> AppContext {
     let mut config = Config {
         project_root: Some(root.to_path_buf()),
-        restrict_to_project_root: false,
+        file_access: Default::default(),
         ..Config::default()
     };
     config.sandbox.read_deny = vec![denied.to_path_buf()];
@@ -251,7 +251,13 @@ fn access_policy_legacy_outcomes_are_byte_identical() {
                 Box::new(StubProvider),
                 Config {
                     project_root: configured_root.clone(),
-                    restrict_to_project_root: restrict,
+                    file_access: aft_base::config::FileAccessConfig {
+                        outside_project: if restrict {
+                            aft_base::config::OutsideProject::Refuse
+                        } else {
+                            aft_base::config::OutsideProject::Ask
+                        },
+                    },
                     ..Config::default()
                 },
             );
@@ -338,7 +344,9 @@ fn access_policy_restricted_floor_refusal_keeps_legacy_bytes() {
     let path = outside.path().join("floor");
     let mut config = Config {
         project_root: Some(root_path.clone()),
-        restrict_to_project_root: true,
+        file_access: aft_base::config::FileAccessConfig {
+            outside_project: aft_base::config::OutsideProject::Refuse,
+        },
         ..Config::default()
     };
     config.sandbox.read_deny = vec![path.clone()];
@@ -406,7 +414,7 @@ fn artifact_read_context() -> (tempfile::TempDir, AppContext, PathBuf) {
     let config = Config {
         project_root: Some(root.clone()),
         storage_dir: Some(storage.clone()),
-        restrict_to_project_root: false,
+        file_access: Default::default(),
         ..Config::default()
     };
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
@@ -531,7 +539,11 @@ fn artifact_read_grep_and_glob_exact_file_under_root_restriction() {
     for restrict in [false, true] {
         let (_directory, ctx, artifact) = artifact_read_context();
         let mut config = (*ctx.config()).clone();
-        config.restrict_to_project_root = restrict;
+        config.file_access.outside_project = if restrict {
+            aft_base::config::OutsideProject::Refuse
+        } else {
+            aft_base::config::OutsideProject::Ask
+        };
         ctx.set_config(config);
         let grep = crate::commands::grep::handle_grep(
             &request("grep", json!({"path": artifact, "pattern": "artifact"})),
@@ -1316,7 +1328,7 @@ fn scratch_read_opened_handle_cannot_escape_after_authorization() {
 fn assert_scratch_read_unregistered_path(path: &Path, project_root: &Path) {
     let config = Config {
         project_root: Some(project_root.to_path_buf()),
-        restrict_to_project_root: false,
+        file_access: Default::default(),
         ..Config::default()
     };
     let ctx = crate::test_context(Box::new(StubProvider), config);

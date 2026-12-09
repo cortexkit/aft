@@ -4923,7 +4923,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 Box::new(TreeSitterProvider::new()),
                 crate::config::Config {
                     project_root: Some(configured_root.clone()),
-                    restrict_to_project_root: true,
+                    file_access: aft_base::config::FileAccessConfig {
+                        outside_project: aft_base::config::OutsideProject::Refuse,
+                    },
                     ..crate::config::Config::default()
                 },
             );
@@ -6201,7 +6203,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             Box::new(TreeSitterProvider::new()),
             crate::config::Config {
                 project_root: Some(root.to_path_buf()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Default::default()
             },
         )

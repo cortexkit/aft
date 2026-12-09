@@ -45,7 +45,7 @@ pub(super) fn values() -> Value {
         "checker": config.checker,
         "configure_warnings_delivery": "toast",
         "disabled_tools": config.disabled_tools,
-        "restrict_to_project_root": config.restrict_to_project_root,
+        "file_access": config.file_access,
         "indexes": config.indexes,
         "index": config.index,
         "inspect": config.inspect,

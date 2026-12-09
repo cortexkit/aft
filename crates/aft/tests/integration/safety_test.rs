@@ -39,7 +39,11 @@ fn temp_dir(test_name: &str) -> std::path::PathBuf {
 
 fn configure_restricted(aft: &mut AftProcess, root: &std::path::Path, request_id: &str) {
     let user_config_path = root.join(format!(".aft-user-config-{request_id}.jsonc"));
-    fs::write(&user_config_path, r#"{"restrict_to_project_root": true}"#).unwrap();
+    fs::write(
+        &user_config_path,
+        r#"{"file_access": {"outside_project": "refuse"}}"#,
+    )
+    .unwrap();
     let response = aft.send(
         &serde_json::to_string(&serde_json::json!({
             "id": request_id,
@@ -908,7 +912,7 @@ fn symlink_file_delete_is_undoable_with_project_restriction() {
             "command": "configure",
             "harness": "opencode",
             "project_root": dir.display().to_string(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true })),
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} })),
         }),
     );
     assert_eq!(cfg["success"], true, "configure should succeed: {cfg:?}");
@@ -2320,7 +2324,7 @@ fn force_restricted_checkpoint_restore_replaces_external_target_symlink() {
         Box::new(StubProvider),
         crate::context_storage::isolate(Config {
             project_root: Some(root.path().to_path_buf()),
-            restrict_to_project_root: false,
+            file_access: Default::default(),
             ..Config::default()
         }),
     )

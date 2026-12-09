@@ -1,0 +1,284 @@
+use super::{
+    force_restrict_tests::{link_worktree, plugin_route},
+    AppContext,
+};
+use crate::access_policy::{self, AccessDecision, ApprovalMode, AskRoute};
+use crate::config::{Config, OutsideProject};
+use crate::db::access_grants::{self, ScopeKey};
+use crate::language::StubProvider;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    ctx: AppContext,
+    target: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap();
+        let root = dir.path().join("project");
+        let store = dir.path().join("store");
+        for path in [&root, &store] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, "outside the project").unwrap();
+        let ctx = AppContext::new(
+            Box::new(StubProvider),
+            Config {
+                project_root: Some(root),
+                storage_dir: Some(store),
+                ..Config::default()
+            },
+        );
+        Self {
+            _dir: dir,
+            ctx,
+            target,
+        }
+    }
+
+    fn set(&self, outside: OutsideProject) {
+        self.ctx
+            .update_config(|config| config.file_access.outside_project = outside);
+    }
+
+    fn read(&self) -> Result<PathBuf, crate::protocol::Response> {
+        self.ctx
+            .validate_read_path("outside", "session", &self.target)
+    }
+
+    fn write(&self) -> Result<PathBuf, crate::protocol::Response> {
+        self.ctx.validate_write_location("outside", &self.target)
+    }
+}
+
+fn consent() -> AskRoute {
+    AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }
+}
+
+#[test]
+fn outside_project_read_and_write_matrix() {
+    let f = Fixture::new();
+    let owner = Arc::new(());
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let db = f.ctx.db().expect("scope database");
+    for role in ["head", "worker", "run", "plugin"] {
+        let key = ScopeKey {
+            owner: "test-owner".into(),
+            scope_ref: role.into(),
+            epoch: 1,
+        };
+        {
+            let conn = db.lock().unwrap();
+            access_grants::register_scope(&conn, &key, None, &f.ctx.config()).unwrap();
+            match role {
+                "head" | "run" => {
+                    access_grants::register_agent(&conn, &key, "agent", role == "head").unwrap()
+                }
+                "worker" => access_grants::register_worker(&conn, &key).unwrap(),
+                _ => {}
+            }
+            access_grants::set_mode(&conn, &key, ApprovalMode::Ask).unwrap();
+        }
+        let _scope = access_policy::scope_guard(Some(key.clone()));
+        let _head = access_policy::linked_worktree::head_scope_guard(role == "head");
+        let _route = if role == "plugin" {
+            plugin_route(&owner)
+        } else {
+            access_policy::ask_route_guard(Some(consent()))
+        };
+        let ask_code = if role == "plugin" {
+            "permission_required"
+        } else {
+            access_policy::ACCESS_ASK_REQUIRED
+        };
+        for (setting, code) in [
+            (OutsideProject::Allow, None),
+            (OutsideProject::Ask, Some(ask_code)),
+            (OutsideProject::Refuse, Some("path_outside_root")),
+        ] {
+            f.set(setting);
+            assert_eq!(
+                f.ctx.access_policy("outside").unwrap().mode,
+                ApprovalMode::Ask
+            );
+            for result in [f.read(), f.write()] {
+                if let Some(code) = code {
+                    let response = result.unwrap_err();
+                    assert_eq!(
+                        response.data["code"], code,
+                        "{role} {setting:?}: {response:?}"
+                    );
+                    if setting == OutsideProject::Ask {
+                        assert!(access_policy::is_access_request(&response));
+                    }
+                } else {
+                    assert!(result.is_ok(), "{role} {setting:?}: {result:?}");
+                }
+            }
+        }
+        if role == "head" {
+            access_grants::set_mode(&db.lock().unwrap(), &key, ApprovalMode::FullAccess).unwrap();
+            f.set(OutsideProject::Ask);
+            assert_eq!(
+                f.ctx.access_policy("outside").unwrap().mode,
+                ApprovalMode::FullAccess
+            );
+            assert!(f.read().is_ok());
+            assert!(f.write().is_ok());
+        }
+    }
+}
+
+#[test]
+fn outside_project_keeps_routes_that_cannot_ask() {
+    let f = Fixture::new();
+    for (route, code) in [
+        (AskRoute::Unavailable, "permission_ask_unavailable"),
+        (
+            AskRoute::Fork {
+                tool: "aft_read".into(),
+            },
+            "fork_call_refused",
+        ),
+        (AskRoute::Deny, "path_outside_root"),
+    ] {
+        let _route = access_policy::ask_route_guard(Some(route));
+        f.set(OutsideProject::Ask);
+        let expected = [f.read(), f.write()].map(|result| result.unwrap_err().data);
+        assert!(expected.iter().all(|data| data["code"] == code));
+        f.set(OutsideProject::Allow);
+        assert_eq!(
+            [f.read(), f.write()].map(|result| result.unwrap_err().data),
+            expected
+        );
+    }
+
+    let _route = access_policy::ask_route_guard(Some(AskRoute::Lowered));
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        assert!(f.read().is_ok());
+        assert!(f.write().is_ok());
+        let response = f
+            .ctx
+            .validate_read_path_without_approval("member", "session", &f.target)
+            .unwrap_err();
+        assert_eq!(response.data["code"], "path_outside_root");
+    }
+}
+
+#[test]
+fn outside_project_rootless_and_forced_decisions() {
+    let f = Fixture::new();
+    for has_root in [true, false] {
+        if !has_root {
+            f.ctx.update_config(|config| config.project_root = None);
+        }
+        for (setting, expected) in [
+            (OutsideProject::Allow, AccessDecision::Allow),
+            (OutsideProject::Ask, AccessDecision::Ask),
+            (
+                OutsideProject::Refuse,
+                if has_root {
+                    AccessDecision::Deny(access_policy::AccessDenial::OutsideRoots)
+                } else {
+                    AccessDecision::Ask
+                },
+            ),
+        ] {
+            f.set(setting);
+            assert_eq!(f.ctx.access_policy("outside").unwrap().outside, expected);
+        }
+        for route in [consent(), AskRoute::Elicitation { once: Vec::new() }] {
+            let elicitation = matches!(route, AskRoute::Elicitation { .. });
+            let _route = access_policy::ask_route_guard(Some(route));
+            let _forced = f.ctx.force_restrict_guard("outside");
+            let expected = if elicitation {
+                AccessDecision::Ask
+            } else {
+                AccessDecision::Deny(access_policy::AccessDenial::OutsideRoots)
+            };
+            for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+                f.set(setting);
+                assert_eq!(f.ctx.access_policy("outside").unwrap().outside, expected);
+                let context = f.ctx.path_restriction_context("outside", &f.target);
+                if has_root {
+                    assert!(matches!(context, Ok(Some(_))));
+                } else {
+                    assert!(
+                        matches!(context, Err(response) if response.data["code"] == "path_outside_root")
+                    );
+                }
+                let code = if has_root && elicitation {
+                    access_policy::ACCESS_ASK_REQUIRED
+                } else {
+                    "path_outside_root"
+                };
+                assert_eq!(f.read().unwrap_err().data["code"], code);
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_project_linked_main_checkout_exemption() {
+    let f = Fixture::new();
+    let main = f._dir.path().join("main");
+    let linked = f._dir.path().join("linked");
+    link_worktree(&main, &linked);
+    let target = main.join("source.rs");
+    std::fs::write(&target, "fn main_checkout() {}\n").unwrap();
+    f.ctx
+        .update_config(|config| config.project_root = Some(linked.clone()));
+    f.ctx.set_cache_role(true, Some(main.join(".git")));
+    let owner = Arc::new(());
+    let _route = plugin_route(&owner);
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let task_temp = f._dir.path().join("task-temp");
+    std::fs::create_dir(&task_temp).unwrap();
+    let main_identity = crate::policy_path::policy_path(&main);
+
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        // A scope-grants denial leaves this exemption intact but still requires
+        // an ask for an unrelated path under either setting.
+        let _denial =
+            access_policy::scope_grants_guard(Some(access_policy::ScopeGrantsDenial::Flow));
+        assert!(f.ctx.validate_read_path("main", "session", &target).is_ok());
+        assert_eq!(f.read().unwrap_err().data["code"], "permission_required");
+        let shell = f
+            .ctx
+            .access_policy("shell")
+            .unwrap()
+            .compile_shell(task_temp.clone(), Vec::new(), Vec::new())
+            .unwrap();
+        assert!(!shell
+            .write_allow_roots()
+            .iter()
+            .any(|root| main_identity.starts_with(root)));
+        assert!(!shell
+            .data_policy
+            .write_allow
+            .iter()
+            .any(|root| main_identity.starts_with(root)));
+    }
+    let forced = f.ctx.with_force_restrict("forced", || {
+        f.ctx.validate_read_path("forced", "session", &target)
+    });
+    assert_eq!(forced.unwrap_err().data["code"], "path_outside_root");
+
+    f.set(OutsideProject::Refuse);
+    assert_eq!(
+        f.ctx
+            .validate_read_path("restricted", "session", &target)
+            .unwrap_err()
+            .data["code"],
+        "path_outside_root"
+    );
+}

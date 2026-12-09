@@ -10,7 +10,7 @@ use aft_base::cortexkit_data::{self, Floor as DataFloor};
 
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, OutsideProject};
 use crate::sandbox_profile::{SandboxDataPolicy, SandboxProfile, SandboxProfileError};
 
 thread_local! {
@@ -370,6 +370,15 @@ pub fn current_ask_route() -> AskRoute {
         .unwrap_or_default()
 }
 
+fn route_requires_ask_refusal() -> bool {
+    ASK_ROUTE.with(|slot| {
+        matches!(
+            slot.borrow().as_ref(),
+            Some(AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny)
+        )
+    })
+}
+
 impl AccessGrant {
     pub fn covers_kind(&self, operation: AccessOperation, path: &Path, kind: GrantKind) -> bool {
         self.covers(operation, path) && (self.kind == GrantKind::Subtree || kind == GrantKind::File)
@@ -420,11 +429,13 @@ pub enum ScopeGrantsDenial {
 
 /// What a route does with a path outside every one of its roots.
 ///
-/// The user-facing spelling is the `restrict_to_project_root` setting:
+/// The user-facing spelling is `file_access.outside_project`:
 /// [`OutsideRoots::from_config`] is the one place the engine reads it, and
 /// every check that used to test the setting asks this rule instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OutsideRoots {
+    /// An outside path that would ask can proceed without a question.
+    Allow,
     /// An outside path takes the route's ask path. This is the default.
     #[default]
     Ask,
@@ -438,13 +449,12 @@ pub enum OutsideRoots {
 }
 
 impl OutsideRoots {
-    /// The configured rule: `restrict_to_project_root: true` is
-    /// "outside roots: deny"; absent or `false` is "outside roots: ask".
+    /// Map the user setting to the policy used by path checks.
     pub fn from_config(config: &Config) -> Self {
-        if config.restrict_to_project_root {
-            Self::Deny
-        } else {
-            Self::Ask
+        match config.file_access.outside_project {
+            OutsideProject::Allow => Self::Allow,
+            OutsideProject::Ask => Self::Ask,
+            OutsideProject::Refuse => Self::Deny,
         }
     }
 
@@ -463,8 +473,9 @@ impl OutsideRoots {
     /// to refuse and outside paths keep the ask path.
     fn decision(self, has_project_root: bool) -> AccessDecision {
         match self {
+            Self::Allow => AccessDecision::Allow,
             Self::Deny if has_project_root => AccessDecision::Deny(AccessDenial::OutsideRoots),
-            _ => AccessDecision::Ask,
+            Self::Ask | Self::Deny => AccessDecision::Ask,
         }
     }
 }
@@ -627,8 +638,7 @@ impl AccessPolicy {
     pub fn set_linked_worktrees(&mut self, linked_worktrees: Option<linked_worktree::Project>) {
         self.linked_worktrees = linked_worktrees;
     }
-    /// Snapshot the route configuration. Unrestricted outside access is represented
-    /// as Ask and lowered to the existing behavior by the in-process caller.
+    /// Snapshot the route configuration before applying any request-specific restrictions.
     pub fn from_config(config: &Config, storage: &Path, roots: Vec<PathBuf>, home: &Path) -> Self {
         let mut floor_rules = Vec::new();
         let roots = roots
@@ -968,10 +978,12 @@ impl AccessPolicy {
                 .standalone_main_roots
                 .iter()
                 .any(|root| path.starts_with(root));
+        let scope_denial = self.scope_grants_denial.or_else(scope_grants_denial);
+        let outside_may_ask = matches!(self.outside, AccessDecision::Ask | AccessDecision::Allow);
         if inside
             || main_checkout_read
             || self.standalone_owned_scratch
-            || (self.outside == AccessDecision::Ask
+            || (outside_may_ask
                 && self
                     .standalone_temp_roots
                     .iter()
@@ -982,26 +994,33 @@ impl AccessPolicy {
                 .worker_read_grants
                 .iter()
                 .any(|grant| grant.covers(operation, path))
-            || (self.scope_grants_denial.or(scope_grants_denial()).is_none()
+            || (scope_denial.is_none()
                 && self
                     .grants
                     .iter()
                     .any(|grant| grant.covers(operation, path)))
             || (operation == AccessOperation::Read
-                && self.outside == AccessDecision::Ask
+                && outside_may_ask
                 && self.mode != ApprovalMode::FullAccess
                 && linked_worktrees.is_some_and(|project| project.admits(path)))
         {
             AccessDecision::Allow
         } else {
-            match (self.mode, self.outside.clone()) {
-                (ApprovalMode::FullAccess, AccessDecision::Ask) => AccessDecision::Allow,
-                (_, AccessDecision::Deny(AccessDenial::OutsideRoots)) => self
-                    .scope_grants_denial
-                    .or(scope_grants_denial())
-                    .map(|reason| AccessDecision::Deny(AccessDenial::ScopeGrants(reason)))
-                    .unwrap_or_else(|| self.outside.clone()),
-                _ => self.outside.clone(),
+            // Only replace an ask that the route could otherwise answer. Saved
+            // grant denials still limit the caller to its existing Ask behavior.
+            let outside = if self.outside == AccessDecision::Allow
+                && (scope_denial.is_some() || route_requires_ask_refusal())
+            {
+                AccessDecision::Ask
+            } else {
+                self.outside.clone()
+            };
+            match (self.mode, outside, scope_denial) {
+                (ApprovalMode::FullAccess, AccessDecision::Ask, _) => AccessDecision::Allow,
+                (_, AccessDecision::Deny(AccessDenial::OutsideRoots), Some(reason)) => {
+                    AccessDecision::Deny(AccessDenial::ScopeGrants(reason))
+                }
+                (_, outside, _) => outside,
             }
         }
     }
@@ -1600,6 +1619,147 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outside_project_allow_keeps_earlier_refusals_and_refuse_keeps_grants() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let root = base.join("project");
+        let mut config = Config {
+            project_root: Some(root.clone()),
+            ..Config::default()
+        };
+        config.file_access.outside_project = OutsideProject::Allow;
+        let denied = base.join("blocked.txt");
+        config.sandbox.read_deny = vec![denied.clone()];
+        let mut policy = AccessPolicy::from_config(
+            &config,
+            &base.join("store"),
+            vec![root.clone()],
+            &base.join("home"),
+        );
+        for operation in [AccessOperation::Read, AccessOperation::Write] {
+            assert_eq!(
+                policy.decide_resolved(operation, &denied, false),
+                AccessDecision::Deny(AccessDenial::Floor)
+            );
+        }
+
+        let outside = base.join("outside.txt");
+        policy.mode = ApprovalMode::ReadOnly;
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Write, &outside, false),
+            AccessDecision::Deny(AccessDenial::ReadOnly)
+        );
+        policy.mode = ApprovalMode::Ask;
+
+        let managed = base.join("temp/managed");
+        let scratch = managed.join("other/session.txt");
+        policy.standalone_temp_guard_roots = vec![base.join("temp")];
+        policy.standalone_managed_temp_roots = vec![managed];
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &scratch, false),
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
+                &scratch,
+                temp::TempReason::OtherSessionScratch
+            )))
+        );
+
+        config.file_access.outside_project = OutsideProject::Refuse;
+        let mut policy =
+            AccessPolicy::from_config(&config, &base.join("store"), vec![root], &base.join("home"));
+        policy.grants.push(AccessGrant {
+            path: outside.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        });
+        for operation in [AccessOperation::Read, AccessOperation::Write] {
+            assert_eq!(
+                policy.decide_resolved(operation, &outside, false),
+                AccessDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn outside_project_scope_grants_denial_preserves_early_exemptions() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let main = base.join("project");
+        let linked = base.join("linked");
+        let admin = main.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", linked.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let linked_file = linked.join("source.rs");
+        std::fs::write(&linked_file, "fn fixture() {}\n").unwrap();
+        let temp_root = base.join("scratch");
+        let temp_file = temp_root.join("safe.txt");
+        let saved_file = base.join("saved.txt");
+
+        let mut config = Config {
+            project_root: Some(main.clone()),
+            ..Config::default()
+        };
+        let cache = linked_worktree::ProjectCache::default();
+        let reason = ScopeGrantsDenial::Flow;
+        for retained in [true, false] {
+            for setting in [
+                OutsideProject::Ask,
+                OutsideProject::Allow,
+                OutsideProject::Refuse,
+            ] {
+                config.file_access.outside_project = setting;
+                let mut policy = AccessPolicy::from_config(
+                    &config,
+                    &base.join("store"),
+                    vec![main.clone()],
+                    Path::new(""),
+                );
+                policy.set_linked_worktrees(Some(cache.for_root(&main, Path::new(""))));
+                policy.standalone_temp_roots = vec![temp_root.clone()];
+                policy.grants.push(AccessGrant {
+                    path: saved_file.clone(),
+                    kind: GrantKind::File,
+                    operation: AccessOperation::Read,
+                });
+                policy.scope_grants_denial = retained.then_some(reason);
+                let _ambient = scope_grants_guard((!retained).then_some(reason));
+                let refuse = AccessDecision::Deny(AccessDenial::ScopeGrants(reason));
+                let (exempt, saved) = if setting == OutsideProject::Refuse {
+                    (refuse.clone(), refuse)
+                } else {
+                    (AccessDecision::Allow, AccessDecision::Ask)
+                };
+                for path in [&temp_file, &linked_file] {
+                    assert_eq!(
+                        policy.decide_resolved(AccessOperation::Read, path, false),
+                        exempt,
+                        "setting {setting:?}, retained={retained}: {path:?}"
+                    );
+                }
+                assert_eq!(
+                    policy.decide_resolved(AccessOperation::Read, &saved_file, false),
+                    saved,
+                    "setting {setting:?}, retained={retained}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn cortexkit_data_file_rules_are_absolute_even_in_a_project_root() {
         use super::*;

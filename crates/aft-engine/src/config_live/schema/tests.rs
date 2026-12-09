@@ -619,6 +619,39 @@ fn gh_shim_settings_declaration_applies_live() {
 }
 
 #[test]
+fn outside_project_declaration_is_simple_live_and_user_only() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let outside = &fields["file_access"]["properties"]["outside_project"];
+    assert_eq!(fields["file_access"]["title"], "File access");
+    assert_eq!(outside["title"], "Access outside the project");
+    assert_eq!(outside["default"], "ask");
+    assert_eq!(outside["x-ck-level"], "simple");
+    assert_eq!(outside["x-ck-apply"], "live");
+    assert_eq!(outside["x-ck-layers"], json!(["user"]));
+    assert!(fields.get("restrict_to_project_root").is_none());
+
+    let context = ValidationContext::default();
+    for setting in ["allow", "ask", "refuse"] {
+        for value in [
+            json!({"file_access": {"outside_project": setting}}),
+            json!({"harnesses": {"opencode": {"file_access": {"outside_project": setting}}}}),
+        ] {
+            assert!(
+                schema.validate_layer(Layer::User, &value, &context).is_ok(),
+                "{value}"
+            );
+            assert!(
+                schema
+                    .validate_layer(Layer::Project, &value, &context)
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+}
+
+#[test]
 fn config_settings_harness_overrides_are_closed_and_inherit() {
     let schema = validated();
     fn has_default(node: &Value) -> bool {
@@ -686,7 +719,7 @@ fn config_settings_accepts_mac_user_shape_with_env_only_bash_override() {
     // Only the paths and types come from the live file; these values are fabricated.
     let value = json!({
         "gh_shim": {"binary_path": "example/path"}, "git": {"co_author": "off"},
-        "restrict_to_project_root": false,
+        "file_access": {"outside_project": "ask"},
         "semantic": {"backend": "fastembed", "model": "example-model", "timeout_ms": 1234},
         "harnesses": {"opencode": {"bash": {"env": {"EXAMPLE_VARIABLE": "example"}}}},
         "bash": {"subagent_background": true, "rewrite": false, "compress": false,

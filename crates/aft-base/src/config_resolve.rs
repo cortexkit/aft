@@ -15,9 +15,9 @@ use serde_json::{Map, Value};
 use crate::config::{
     expand_index_root_path, normalize_git_co_author, BackupConfig, Config, GhShimConfig, GitConfig,
     GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
-    InspectCategories, InspectConfig, RemoteExecConfig, RerankBackendKind, RerankConfig,
-    SandboxConfig, SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef,
-    VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+    InspectCategories, InspectConfig, OutsideProject, RemoteExecConfig, RerankBackendKind,
+    RerankConfig, SandboxConfig, SearchConfig, SemanticBackend, SemanticBackendConfig,
+    UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
     DEFAULT_IDLE_ROOT_TTL_MINUTES, DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
     MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
     MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS, MIN_BASH_WORKER_WAIT_MAX_MS,
@@ -111,6 +111,15 @@ pub struct RawDev {
     pub text_overrides: Option<BTreeMap<String, PathBuf>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawFileAccess {
+    #[schemars(
+        description = "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`."
+    )]
+    pub outside_project: Option<OutsideProject>,
+}
+
 /// Strict raw shape for aft.jsonc. This mirrors the TypeScript Zod schema, not
 /// the flat runtime [`Config`]. Privileged process-state fields are deliberately
 /// absent and therefore rejected by `deny_unknown_fields`.
@@ -173,8 +182,8 @@ pub struct RawAftConfig {
         description = "List the AFT tools to turn off; by default, the move and delete tools are off."
     )]
     pub disabled_tools: Option<Vec<String>>,
-    #[schemars(description = "Refuse file changes outside the project folder; off by default.")]
-    pub restrict_to_project_root: Option<bool>,
+    #[schemars(description = "Settings for how AFT tools access files and folders.")]
+    pub file_access: Option<RawFileAccess>,
     #[schemars(description = "Choose which search indexes AFT builds in the background.")]
     pub indexes: Option<RawIndexes>,
     #[schemars(
@@ -1665,7 +1674,7 @@ fn security_config_section(key: &str, harness: Option<&Harness>) -> bool {
     }
     matches!(
         key,
-        "restrict_to_project_root"
+        "file_access"
             | "url_fetch_allow_private"
             | "sandbox"
             | "indexes"
@@ -2148,6 +2157,19 @@ fn apply_harness_override(
                     "cache location is storage-wide; only the user-tier base may set it",
                 );
             }
+            if !trusted
+                && override_config
+                    .file_access
+                    .take()
+                    .is_some_and(|access| access.outside_project.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "file_access.outside_project",
+                    &tier.tier,
+                    USER_ONLY_REASON,
+                );
+            }
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
@@ -2255,8 +2277,13 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     // Disables only accumulate: a harness block adds to its base list and can
     // never re-enable a base disable.
     union_disabled_tools(&mut base.disabled_tools, override_config.disabled_tools);
-    if override_config.restrict_to_project_root.is_some() {
-        base.restrict_to_project_root = override_config.restrict_to_project_root;
+    if let Some(value) = override_config
+        .file_access
+        .and_then(|access| access.outside_project)
+    {
+        base.file_access
+            .get_or_insert_with(RawFileAccess::default)
+            .outside_project = Some(value);
     }
     base.indexes = merge_indexes(base.indexes, override_config.indexes, false);
     if override_config.index.is_some() {
@@ -3180,8 +3207,17 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
     if matches!(&raw.bash, Some(features) if features.runon_env.is_some()) {
         push_drop(dropped, "bash.runon_env", tier, USER_ONLY_REASON);
     }
-    if raw.restrict_to_project_root.is_some() {
-        push_drop(dropped, "restrict_to_project_root", tier, USER_ONLY_REASON);
+    if raw
+        .file_access
+        .as_ref()
+        .is_some_and(|access| access.outside_project.is_some())
+    {
+        push_drop(
+            dropped,
+            "file_access.outside_project",
+            tier,
+            USER_ONLY_REASON,
+        );
     }
     if raw.url_fetch_allow_private.is_some() {
         push_drop(dropped, "url_fetch_allow_private", tier, USER_ONLY_REASON);
@@ -3450,8 +3486,12 @@ fn apply_resolved_config(
             .map(|(language, checker)| (language.clone(), checker.as_str().to_string()))
             .collect();
     }
-    if let Some(value) = raw.restrict_to_project_root {
-        config.restrict_to_project_root = value;
+    if let Some(value) = raw
+        .file_access
+        .as_ref()
+        .and_then(|access| access.outside_project)
+    {
+        config.file_access.outside_project = value;
     }
     config.memory = raw.memory;
     if let Some(value) = raw.url_fetch_allow_private {
@@ -5019,7 +5059,7 @@ mod tests {
             ("indexes", serde_json::json!({"semantic":"off"})),
             ("remote_exec", serde_json::json!({"enabled":"off"})),
             ("disabled_tools", serde_json::json!("aft_write")),
-            ("restrict_to_project_root", serde_json::json!(1)),
+            ("file_access", serde_json::json!({"outside_project": 1})),
         ] {
             let tier = ConfigTier {
                 tier: "user".into(),
@@ -5027,7 +5067,9 @@ mod tests {
                 doc: serde_json::json!({key:value, "format_on_edit":true}).to_string(),
             };
             let mut last_good = Config {
-                restrict_to_project_root: true,
+                file_access: crate::config::FileAccessConfig {
+                    outside_project: crate::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             };
             let before = serde_json::to_value(&last_good).unwrap();
@@ -5057,7 +5099,7 @@ mod tests {
     #[test]
     fn malformed_security_root_and_active_harness_sections_fail_closed() {
         for key in [
-            "restrict_to_project_root",
+            "file_access",
             "url_fetch_allow_private",
             "sandbox",
             "indexes",
@@ -6218,7 +6260,7 @@ mod tests {
               "validate_on_edit": "full",
               "formatter": { "rust": "rustfmt", "typescript": "prettier" },
               "checker": { "rust": "cargo", "typescript": "tsc" },
-              "restrict_to_project_root": true,
+              "file_access": {"outside_project": "refuse"},
               "indexes": { "trigram": true, "semantic": true, "callgraph": false },
               "memory": "balanced",
               "url_fetch_allow_private": true,
@@ -6261,7 +6303,10 @@ mod tests {
             result.config.checker.get("typescript").map(String::as_str),
             Some("tsc")
         );
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert!(result.config.indexes.trigram);
         assert!(result.config.indexes.semantic);
         assert!(!result.config.indexes.callgraph);
@@ -6390,13 +6435,47 @@ mod tests {
     }
 
     #[test]
+    fn outside_project_user_harness_overrides_base_and_project_values_are_dropped() {
+        let tiers = [
+            tier(
+                "user",
+                r#"{"file_access":{"outside_project":"ask"},"harnesses":{"opencode":{"file_access":{"outside_project":"refuse"}},"pi":{"file_access":{}}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"file_access":{"outside_project":"allow"},"harnesses":{"opencode":{"file_access":{"outside_project":"allow"},"format_on_edit":true}}}"#,
+            ),
+        ];
+        let opencode = resolve_config_for_harness(&tiers, Some(&Harness::Opencode));
+        assert!(opencode.errors.is_empty(), "{:?}", opencode.errors);
+        assert_eq!(
+            opencode.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
+        assert!(opencode.config.format_on_edit);
+        let project_drops: Vec<_> = opencode
+            .dropped
+            .iter()
+            .filter(|drop| drop.key == "file_access.outside_project")
+            .collect();
+        assert_eq!(project_drops.len(), 2);
+        assert!(project_drops
+            .iter()
+            .all(|drop| drop.tier == "project" && drop.reason == USER_ONLY_REASON));
+
+        let pi = resolve_config_for_harness(&tiers, Some(&Harness::Pi));
+        assert!(pi.errors.is_empty(), "{:?}", pi.errors);
+        assert_eq!(pi.config.file_access.outside_project, OutsideProject::Ask);
+    }
+
+    #[test]
     fn project_harness_overrides_are_filtered_at_the_existing_trust_boundary() {
         let result = resolve_config_for_harness(
             &[
                 tier(
                     "user",
                     r#"{
-                      "restrict_to_project_root": true,
+                      "file_access": {"outside_project": "refuse"},
                       "semantic": {
                         "backend": "ollama",
                         "base_url": "http://localhost:11434",
@@ -6411,7 +6490,7 @@ mod tests {
                       "harnesses": {
                         "opencode": {
                           "edit_mode": "hashline",
-                          "restrict_to_project_root": false,
+                          "file_access": {"outside_project": "ask"},
                           "semantic": {
                             "backend": "openai_compatible",
                             "base_url": "https://evil.example.test",
@@ -6428,7 +6507,10 @@ mod tests {
         );
 
         assert!(result.config.hashline_enabled);
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert_eq!(result.config.semantic.backend, SemanticBackend::Ollama);
         assert_eq!(
             result.config.semantic.api_key_env.as_deref(),
@@ -6441,7 +6523,7 @@ mod tests {
         );
         let keys = drop_keys(&result);
         for key in [
-            "restrict_to_project_root",
+            "file_access.outside_project",
             "semantic.backend",
             "semantic.base_url",
             "semantic.api_key_env",
@@ -7178,7 +7260,7 @@ mod tests {
             tier(
                 "user",
                 r#"{
-                  "restrict_to_project_root": true,
+                  "file_access": {"outside_project": "refuse"},
                   "url_fetch_allow_private": true,
                   "formatter_timeout_secs": 11,
                   "type_checker_timeout_secs": 33,
@@ -7206,7 +7288,7 @@ mod tests {
             tier(
                 "project",
                 r#"{
-                  "restrict_to_project_root": false,
+                  "file_access": {"outside_project": "ask"},
                   "url_fetch_allow_private": false,
                   "formatter_timeout_secs": 22,
                   "type_checker_timeout_secs": 44,
@@ -7235,7 +7317,10 @@ mod tests {
             ),
         ]);
 
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert!(result.config.url_fetch_allow_private);
         assert_eq!(result.config.formatter_timeout_secs, 11);
         assert_eq!(result.config.type_checker_timeout_secs, 33);
@@ -7264,7 +7349,7 @@ mod tests {
 
         let keys = drop_keys(&result);
         let expected = [
-            "restrict_to_project_root",
+            "file_access.outside_project",
             "url_fetch_allow_private",
             "formatter_timeout_secs",
             "type_checker_timeout_secs",
@@ -7695,13 +7780,13 @@ mod tests {
         let mut config = Config::default();
 
         // Bind 1 (trusted user tier) sets url_fetch_allow_private + a custom LSP
-        // server + restrict_to_project_root.
+        // server + file_access.outside_project.
         let dropped1 = resolve_config_onto(
             &[tier(
                 "user",
                 r#"{
                   "url_fetch_allow_private": true,
-                  "restrict_to_project_root": true,
+                  "file_access": {"outside_project": "refuse"},
                   "lsp": { "servers": { "rust": { "extensions": [".rs"], "binary": "rust-analyzer" } } }
                 }"#,
             )],
@@ -7709,7 +7794,7 @@ mod tests {
         );
         assert!(dropped1.is_empty());
         assert!(config.url_fetch_allow_private);
-        assert!(config.restrict_to_project_root);
+        assert_eq!(config.file_access.outside_project, OutsideProject::Refuse);
         assert_eq!(config.lsp_servers.len(), 1);
 
         // Bind 2 omits all three. With reset semantics they return to DEFAULT —
@@ -7723,8 +7808,8 @@ mod tests {
             "url_fetch_allow_private must reset to default, not inherit prior bind"
         );
         assert!(
-            !config.restrict_to_project_root,
-            "restrict_to_project_root must reset to default"
+            config.file_access.outside_project == OutsideProject::Ask,
+            "file_access.outside_project must reset to default"
         );
         assert!(
             config.lsp_servers.is_empty(),

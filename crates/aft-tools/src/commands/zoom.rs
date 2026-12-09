@@ -3424,7 +3424,9 @@ mod tests {
                 Box::new(TreeSitterProvider::new()),
                 Config {
                     project_root: Some(configured_root.clone()),
-                    restrict_to_project_root: true,
+                    file_access: aft_base::config::FileAccessConfig {
+                        outside_project: aft_base::config::OutsideProject::Refuse,
+                    },
                     ..Config::default()
                 },
             );
@@ -3461,7 +3463,9 @@ mod tests {
             Box::new(TreeSitterProvider::new()),
             Config {
                 project_root: Some(root.to_path_buf()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             },
         )

@@ -2196,7 +2196,7 @@ fn context(root: &Path) -> AppContext {
     config.storage_dir = Some(root.join(".storage"));
     config.harness = Some(crate::harness::Harness::Opencode);
     config.experimental_bash_background = true;
-    config.restrict_to_project_root = true;
+    config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     config.disabled_tools.clear();
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
     ctx.set_harness(crate::harness::Harness::Opencode);
@@ -2494,7 +2494,9 @@ fn live_cases(ctx: Arc<AppContext>, root: &Path, scratch: &Path) {
     assert_eq!(result.response.data["code"], "path_outside_root");
     record("read", "live path_outside_root", &result);
 
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let result = {
         let owner = Arc::new(());
         let _ask =
@@ -2510,7 +2512,7 @@ fn live_cases(ctx: Arc<AppContext>, root: &Path, scratch: &Path) {
     let denied = root.join("denied.txt");
     std::fs::write(&denied, "denied content").unwrap();
     ctx.update_config(|config| {
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
         config.sandbox.read_deny = vec![denied.clone()];
     });
     let result = run(&ctx, root, "read", json!({"path": denied}), &dispatch);

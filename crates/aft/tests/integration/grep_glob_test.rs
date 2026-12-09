@@ -2356,7 +2356,7 @@ fn explicit_symlink_escaping_root_is_refused_when_restricted() {
             "harness": "opencode",
             "project_root": root,
             "config": user_config(json!({
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
                 "indexes": { "trigram": false }
             })),
         }),
@@ -2579,7 +2579,7 @@ mod explicit_target_regressions {
             &mut aft,
             json!({
                 "id":"restricted", "command":"configure", "harness":"opencode", "project_root":project.path(),
-                "config":user_config(json!({"restrict_to_project_root":true, "indexes":{"trigram":false}}))
+                "config":user_config(json!({"file_access": {"outside_project": "refuse"}, "indexes":{"trigram":false}}))
             }),
         );
         assert_eq!(response["success"], true, "{response}");

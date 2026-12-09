@@ -12327,7 +12327,10 @@ pub(crate) mod test_support {
         let executor = Arc::new(Executor::new());
         let (dir, root) = test_root("deferred-navigation-admitted-config");
         let (ctx, source) = cold_navigation_context(dir.path());
-        assert!(!ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Ask
+        );
         executor.register_actor(root.clone(), Arc::clone(&ctx));
         let (started_rx, release_tx) =
             crate::tools_test_support::install_deferred_navigation_gate_for_test();
@@ -12345,7 +12348,9 @@ pub(crate) mod test_support {
 
         // A live config reload publishes after admission, before the worker
         // reads its config.
-        ctx.update_config(|config| config.restrict_to_project_root = true);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         release_tx.send(()).expect("release navigation");
         let deadline = Instant::now() + Duration::from_secs(5);
         let seen = loop {
@@ -20947,7 +20952,7 @@ mod tests {
         let mut same = fixture.bind_request(1, "opencode");
         same.params["config"][0]["doc"] = json!(json!({
             "indexes": { "semantic": false },
-            "restrict_to_project_root": true,
+            "file_access": {"outside_project": "refuse"},
         })
         .to_string());
         let same = fixture.submit_bind(&executor, same);

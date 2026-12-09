@@ -16460,7 +16460,13 @@ mod split_request_tests {
             Config {
                 project_root: Some(session.to_path_buf()),
                 storage_dir: Some(storage.to_path_buf()),
-                restrict_to_project_root: restricted,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: if restricted {
+                        aft_base::config::OutsideProject::Refuse
+                    } else {
+                        aft_base::config::OutsideProject::Ask
+                    },
+                },
                 ..Config::default()
             },
         )

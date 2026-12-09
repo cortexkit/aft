@@ -537,7 +537,7 @@ fn assert_saved_scope_grants(
     let outside = policy_path(outside);
     ctx.update_config(|config| {
         config.project_root = Some(route.project_root.clone());
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
     for operation in [AccessOperation::Read, AccessOperation::Write] {
         store::insert(
@@ -729,7 +729,7 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
         fs::write(path, "not readable").unwrap();
     }
     ctx.update_config(|config| {
-        config.restrict_to_project_root = false;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
         config.sandbox.read_deny = vec![protected.clone()];
         config.semantic.subc_connection_file = Some(connection.clone());
     });
@@ -831,11 +831,13 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
         std::os::unix::fs::symlink(impostor.join("file.txt"), &link).unwrap();
         read(&head, &link, ask);
     }
-    ctx.update_config(|config| config.restrict_to_project_root = true);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+    });
     read(&head, &linked_file, Some("path_outside_root"));
     ctx.update_config(|config| {
         config.project_root = Some(linked.clone());
-        config.restrict_to_project_root = false;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     });
     read(&reverse, &main.join("file.txt"), None);
 
@@ -2110,7 +2112,9 @@ fn grants_operations_refuse_other_scopes_and_end_drops_grants() {
 #[test]
 fn grants_policy_reads_revocation_on_the_next_check() {
     let (_dir, ctx, head, worker) = fixture();
-    ctx.update_config(|config| config.restrict_to_project_root = true);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+    });
     let path = head.project_root.join("shared");
     std::fs::write(&path, "protected").unwrap();
     remote_policy::catalog(
@@ -2170,7 +2174,7 @@ fn read_policy_boundary_fixture() -> (
     }
     ctx.update_config(|config| {
         config.project_root = Some(scope_a.project_root.clone());
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
     (dir, ctx, scope_a, scope_b, path_a, path_b)
 }
@@ -2405,7 +2409,7 @@ fn grants_deferred_delete_carries_scope() {
     .unwrap();
     ctx.update_config(|config| {
         config.project_root = Some(worker.project_root.clone());
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
     let ctx = Arc::new(ctx);
     let request: RawRequest = serde_json::from_value(
@@ -2456,7 +2460,7 @@ fn grants_exact_file_authority_reaches_preserved_final_write_checks() {
     }
     ctx.update_config(|config| {
         config.project_root = Some(worker.project_root.clone());
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
     crate::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert!(ctx.validate_write_location("file-check", &path).is_ok());
@@ -2483,7 +2487,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
     register(&run, &ctx).unwrap();
     ctx.update_config(|config| {
         config.project_root = Some(worker.project_root.clone());
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
     let worker_key = scope_key(&worker);
     let run_key = scope_key(&run);

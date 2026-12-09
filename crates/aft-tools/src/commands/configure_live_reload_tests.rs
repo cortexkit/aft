@@ -555,8 +555,11 @@ fn invalid_edits_keep_the_last_good_config() {
 
 #[test]
 fn deleted_config_file_keeps_the_last_good_config() {
-    let fixture = Fixture::new(r#"{ "restrict_to_project_root": true }"#, None);
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    let fixture = Fixture::new(r#"{ "file_access": {"outside_project": "refuse"} }"#, None);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
 
     std::fs::remove_file(&fixture.user_path).expect("delete user config");
     let outcome = fixture.reload();
@@ -565,7 +568,10 @@ fn deleted_config_file_keeps_the_last_good_config() {
         ReloadOutcome::Kept { reason } => assert!(reason.contains("was deleted"), "{reason}"),
         other => panic!("expected the last good config to stay, got {other:?}"),
     }
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
     assert!(fixture
         .ctx
         .cache_unavailable_reason()
@@ -575,7 +581,7 @@ fn deleted_config_file_keeps_the_last_good_config() {
 #[test]
 fn invalid_user_config_live_disables_caches_without_changing_security_floor() {
     for unreadable in [false, true] {
-        let fixture = Fixture::new(r#"{"restrict_to_project_root":true}"#, None);
+        let fixture = Fixture::new(r#"{"file_access": {"outside_project": "refuse"}}"#, None);
         assert!(fixture.ctx.cache_unavailable_reason().is_none());
         if unreadable {
             std::fs::remove_file(&fixture.user_path).unwrap();
@@ -584,7 +590,10 @@ fn invalid_user_config_live_disables_caches_without_changing_security_floor() {
             write(&fixture.user_path, "{");
         }
         assert!(matches!(fixture.reload(), ReloadOutcome::Kept { .. }));
-        assert!(fixture.ctx.config().restrict_to_project_root);
+        assert_eq!(
+            fixture.ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
         assert!(fixture
             .ctx
             .cache_unavailable_reason()
@@ -592,7 +601,10 @@ fn invalid_user_config_live_disables_caches_without_changing_security_floor() {
         if unreadable {
             std::fs::remove_dir(&fixture.user_path).unwrap();
         }
-        write(&fixture.user_path, r#"{"restrict_to_project_root":true}"#);
+        write(
+            &fixture.user_path,
+            r#"{"file_access": {"outside_project": "refuse"}}"#,
+        );
         assert_eq!(fixture.reload(), ReloadOutcome::Unchanged);
         assert!(fixture.ctx.config().cache_config_unknown.is_none());
         assert!(fixture.ctx.cache_unavailable_reason().is_none());
@@ -601,7 +613,7 @@ fn invalid_user_config_live_disables_caches_without_changing_security_floor() {
 
 #[test]
 fn repaired_user_config_with_new_text_turns_caches_back_on_and_keeps_deferred_keys_deferred() {
-    let fixture = Fixture::new(r#"{"restrict_to_project_root":true}"#, None);
+    let fixture = Fixture::new(r#"{"file_access": {"outside_project": "refuse"}}"#, None);
     assert!(fixture.ctx.cache_unavailable_reason().is_none());
     write(&fixture.user_path, "{");
     assert!(matches!(fixture.reload(), ReloadOutcome::Kept { .. }));
@@ -614,7 +626,7 @@ fn repaired_user_config_with_new_text_turns_caches_back_on_and_keeps_deferred_ke
     // key changed, nothing live.
     write(
         &fixture.user_path,
-        r#"{"restrict_to_project_root":true,"indexes":{"trigram":false}}"#,
+        r#"{"file_access": {"outside_project": "refuse"},"indexes":{"trigram":false}}"#,
     );
     let outcome = fixture.reload();
     assert_eq!(deferred(&outcome), vec!["indexes.trigram"]);
@@ -660,15 +672,18 @@ fn unchanged_symlinked_cache_dir_is_not_reported_deferred_on_reload() {
 
 #[test]
 fn invalid_unrelated_user_edit_live_keeps_caches_on() {
-    let fixture = Fixture::new(r#"{"restrict_to_project_root":true}"#, None);
+    let fixture = Fixture::new(r#"{"file_access": {"outside_project": "refuse"}}"#, None);
     write(
         &fixture.user_path,
-        r#"{"restrict_to_project_root":true,"semantic":{"backend":"openai-compatible"}}"#,
+        r#"{"file_access": {"outside_project": "refuse"},"semantic":{"backend":"openai-compatible"}}"#,
     );
     // The invalid edit is still rejected as a whole, but it does not hide
     // where caches belong, so caches stay on.
     assert!(matches!(fixture.reload(), ReloadOutcome::Kept { .. }));
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
     assert!(
         fixture.ctx.cache_unavailable_reason().is_none(),
         "{:?}",
@@ -722,15 +737,18 @@ fn unchanged_file_text_is_a_no_op() {
 #[test]
 fn project_tier_still_cannot_loosen_on_live_reload() {
     let fixture = Fixture::new(
-        r#"{ "restrict_to_project_root": true, "sandbox": { "profile": { "head": "strict" } } }"#,
+        r#"{ "file_access": {"outside_project": "refuse"}, "sandbox": { "profile": { "head": "strict" } } }"#,
         Some("{}"),
     );
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
     assert!(fixture.ctx.config().sandbox.head_enabled());
 
     write(
         &fixture.project_path,
-        r#"{ "restrict_to_project_root": false, "sandbox": { "profile": { "head": "off" } }, "format_on_edit": true }"#,
+        r#"{ "file_access": {"outside_project": "ask"}, "sandbox": { "profile": { "head": "off" } }, "format_on_edit": true }"#,
     );
     let outcome = fixture.reload();
 
@@ -741,21 +759,27 @@ fn project_tier_still_cannot_loosen_on_live_reload() {
     assert!(
         dropped
             .iter()
-            .any(|drop| drop.starts_with("restrict_to_project_root")),
+            .any(|drop| drop.starts_with("file_access.outside_project")),
         "the dropped project key is reported: {dropped:?}"
     );
     let config = fixture.ctx.config();
-    assert!(config.restrict_to_project_root);
+    assert_eq!(
+        config.file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
     assert!(config.sandbox.head_enabled());
 }
 
 #[test]
 fn request_pins_its_config_while_a_reload_publishes() {
     let fixture = Fixture::new("{}", Some("{}"));
-    assert!(!fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Ask
+    );
     write(
         &fixture.user_path,
-        r#"{ "restrict_to_project_root": true, "sandbox": { "profile": { "head": "strict" } } }"#,
+        r#"{ "file_access": {"outside_project": "refuse"}, "sandbox": { "profile": { "head": "strict" } } }"#,
     );
 
     let principal = crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty;
@@ -765,14 +789,17 @@ fn request_pins_its_config_while_a_reload_publishes() {
         scope.spawn(|| {
             assert_eq!(
                 applied(&fixture.reload()),
-                vec!["restrict_to_project_root", "sandbox.profile.head"]
+                vec!["file_access.outside_project", "sandbox.profile.head"]
             );
         });
     });
 
     // This request was admitted before the publication: it keeps the old
     // values for every check it still makes.
-    assert!(!fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Ask
+    );
     assert!(!crate::sandbox_spawn::native_sandbox_enforced(
         &fixture.ctx,
         &principal
@@ -781,14 +808,20 @@ fn request_pins_its_config_while_a_reload_publishes() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _pin = fixture.ctx.pin_config();
-            assert!(fixture.ctx.config().restrict_to_project_root);
+            assert_eq!(
+                fixture.ctx.config().file_access.outside_project,
+                aft_base::config::OutsideProject::Refuse
+            );
             assert_eq!(
                 crate::sandbox_spawn::native_sandbox_enforced(&fixture.ctx, &principal),
                 cfg!(unix)
             );
         });
     });
-    assert!(fixture.ctx.config_unpinned().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config_unpinned().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
 }
 
 #[test]
@@ -817,7 +850,7 @@ fn a_setter_racing_a_reload_does_not_undo_the_reload() {
     let fixture = Fixture::new("{}", None);
     write(
         &fixture.user_path,
-        r#"{ "restrict_to_project_root": true }"#,
+        r#"{ "file_access": {"outside_project": "refuse"} }"#,
     );
     let compress_before = fixture.ctx.config_unpinned().experimental_bash_compress;
     std::thread::scope(|scope| {
@@ -830,11 +863,11 @@ fn a_setter_racing_a_reload_does_not_undo_the_reload() {
             config.experimental_bash_compress = !config.experimental_bash_compress;
         });
         let outcome = reload_thread.unwrap().join().unwrap();
-        assert_eq!(applied(&outcome), vec!["restrict_to_project_root"]);
+        assert_eq!(applied(&outcome), vec!["file_access.outside_project"]);
     });
     let config = fixture.ctx.config();
     assert!(
-        config.restrict_to_project_root,
+        config.file_access.outside_project == aft_base::config::OutsideProject::Refuse,
         "the setter overwrote the reload"
     );
     assert_ne!(config.experimental_bash_compress, compress_before);
@@ -893,14 +926,17 @@ fn root_without_a_project_watcher_watches_its_config_files_itself() {
 #[test]
 fn invalid_active_harness_block_keeps_the_last_good_config() {
     let fixture = Fixture::new(
-        r#"{ "restrict_to_project_root": false, "harnesses": { "opencode": { "restrict_to_project_root": true } } }"#,
+        r#"{ "file_access": {"outside_project": "ask"}, "harnesses": { "opencode": { "file_access": {"outside_project": "refuse"} } } }"#,
         None,
     );
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
 
     write(
         &fixture.user_path,
-        r#"{ "restrict_to_project_root": false, "format_on_edit": true, "harnesses": { "opencode": { "restrict_to_project_root": true, "format_on_edit": "yes" } } }"#,
+        r#"{ "file_access": {"outside_project": "ask"}, "format_on_edit": true, "harnesses": { "opencode": { "file_access": {"outside_project": "refuse"}, "format_on_edit": "yes" } } }"#,
     );
     let outcome = fixture.reload();
 
@@ -908,15 +944,21 @@ fn invalid_active_harness_block_keeps_the_last_good_config() {
         matches!(outcome, ReloadOutcome::Kept { .. }),
         "expected the last good config to stay, got {outcome:?}"
     );
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
 
     // A block for another harness is not applied here and is not checked.
     write(
         &fixture.user_path,
-        r#"{ "restrict_to_project_root": false, "format_on_edit": true, "harnesses": { "opencode": { "restrict_to_project_root": true }, "pi": { "format_on_edit": "yes" } } }"#,
+        r#"{ "file_access": {"outside_project": "ask"}, "format_on_edit": true, "harnesses": { "opencode": { "file_access": {"outside_project": "refuse"} }, "pi": { "format_on_edit": "yes" } } }"#,
     );
     assert_eq!(applied(&fixture.reload()), vec!["format_on_edit"]);
-    assert!(fixture.ctx.config().restrict_to_project_root);
+    assert_eq!(
+        fixture.ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Refuse
+    );
 }
 
 fn held(outcome: &ReloadOutcome) -> Vec<&'static str> {

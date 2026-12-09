@@ -222,7 +222,41 @@ pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Optio
         &["sandbox", "profile", "head"],
     ];
     json.map(|json| {
-        crate::config::persisted_sandbox::decode(&json, MODE_PATHS).map_err(json_conversion_error)
+        use crate::config::OutsideProject;
+        use serde::Deserialize;
+
+        // A stored policy carries its own authority. Never let Config's default
+        // for an absent user setting replace an unknown value in a saved scope.
+        let value: serde_json::Value = decode(&json)?;
+        let outside_project = if let Some(section) = value.get("file_access") {
+            section
+                .get("outside_project")
+                .and_then(|value| OutsideProject::deserialize(value).ok())
+        } else {
+            value.get("restrict_to_project_root").and_then(|value| {
+                value.as_bool().map(|restricted| {
+                    if restricted {
+                        OutsideProject::Refuse
+                    } else {
+                        OutsideProject::Ask
+                    }
+                })
+            })
+        }
+        .ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid stored outside-project policy",
+                )),
+            )
+        })?;
+        let mut config: Config = crate::config::persisted_sandbox::decode(&json, MODE_PATHS)
+            .map_err(json_conversion_error)?;
+        config.file_access.outside_project = outside_project;
+        Ok(config)
     })
     .transpose()
 }

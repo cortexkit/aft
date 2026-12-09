@@ -57,7 +57,7 @@ fn approved_level(path: &str) -> Level {
         | "git.co_author"
         | "github.read"
         | "indexes.semantic"
-        | "restrict_to_project_root"
+        | "file_access.outside_project"
         | "sandbox.profile" => Level::Simple,
         "backup"
         | "backup.max_depth"

@@ -936,12 +936,14 @@ mod tests {
                 .with_admitted_config(ctx.config()),
             )
             .unwrap_or_else(|_| panic!("pending request id must be unique"));
-        ctx.update_config(|config| config.restrict_to_project_root = true);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         let mut delivered = Vec::new();
         pending.drain_on_shutdown_delivering(&ctx, |resolved| {
             assert!(cancellation.cancel_requested_before_commit());
             assert!(
-                !ctx.config().restrict_to_project_root,
+                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
                 "shutdown finalization must retain admission config"
             );
             delivered.push(resolved);

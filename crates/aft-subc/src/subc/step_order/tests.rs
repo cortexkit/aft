@@ -291,7 +291,9 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
             project_root: Some(root.as_path().to_path_buf()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             storage_dir: Some(dir.path().join("storage")),
             ..Default::default()
         },

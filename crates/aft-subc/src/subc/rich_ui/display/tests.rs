@@ -886,7 +886,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
             config.project_root = Some(f._dir.path().into());
             config.storage_dir = Some(f._dir.path().join("storage"));
             config.format_on_edit = false;
-            config.restrict_to_project_root = false;
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
         });
         let dir = if outside {
             external.path()
@@ -1206,7 +1206,7 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
         config.project_root = Some(f._dir.path().into());
         config.storage_dir = Some(f._dir.path().join("storage"));
         config.format_on_edit = false;
-        config.restrict_to_project_root = false;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     });
     let first = f._dir.path().join("first.txt");
     let second = f._dir.path().join("second.txt");

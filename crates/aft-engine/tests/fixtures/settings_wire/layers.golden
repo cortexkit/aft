@@ -43,6 +43,8 @@
 /edit_mode: all
 /experimental: all
 /experimental/lsp_ty: all
+/file_access: all
+/file_access/outside_project: user
 /format_on_edit: all
 /formatter: all
 /formatter/*: all
@@ -120,7 +122,6 @@
 /remote_exec: all
 /remote_exec/default_demand: user
 /remote_exec/enabled: lower_only [false,true]
-/restrict_to_project_root: user
 /revision_reads: all
 /sandbox: all
 /sandbox/profile: all

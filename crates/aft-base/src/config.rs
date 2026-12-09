@@ -996,6 +996,34 @@ impl UserFormatting {
     }
 }
 
+/// Ordered from least to most restrictive for live configuration reloads.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideProject {
+    Allow,
+    #[default]
+    Ask,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAccessConfig {
+    pub outside_project: OutsideProject,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1070,9 +1098,7 @@ pub struct Config {
     /// Per-language type checker overrides. Keys: "typescript", "python", "rust", "go".
     /// Values: "tsc", "tsgo", "biome", "pyright", "ruff", "cargo", "go", "staticcheck", "none".
     pub checker: HashMap<String, String>,
-    /// Whether to restrict file operations to within `project_root` (default: false).
-    /// When true, write-capable commands reject paths outside the project root.
-    pub restrict_to_project_root: bool,
+    pub file_access: FileAccessConfig,
     /// Background index switches (all default on).
     pub indexes: IndexesConfig,
     /// User-tier standing roots. Empty by default, so normal session indexing is unchanged.
@@ -1219,9 +1245,7 @@ impl Default for Config {
             validate_on_edit: None,
             formatter: HashMap::new(),
             checker: HashMap::new(),
-            // Default to false to match OpenCode's existing permission-based model.
-            // The plugin opts into root restriction explicitly when desired.
-            restrict_to_project_root: false,
+            file_access: FileAccessConfig::default(),
             indexes: IndexesConfig::default(),
             index: IndexConfig::default(),
             aft_search_registered: true,
