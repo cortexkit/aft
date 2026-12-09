@@ -53,11 +53,12 @@ fn approved_level(path: &str) -> Level {
     match path {
         "backup.enabled"
         | "bash.compress"
+        | "file_access"
+        | "file_access.outside_project"
         | "format_on_edit"
         | "git.co_author"
         | "github.read"
         | "indexes.semantic"
-        | "file_access.outside_project"
         | "sandbox.profile" => Level::Simple,
         "backup"
         | "backup.max_depth"

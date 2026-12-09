@@ -7,7 +7,7 @@ use crate::config::{Config, OutsideProject};
 use crate::db::access_grants::{self, ScopeKey};
 use crate::language::StubProvider;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -23,6 +23,9 @@ impl Fixture {
         for path in [&root, &store] {
             std::fs::create_dir(path).unwrap();
         }
+        // Give the project its own Git directory so the head's linked-worktree
+        // exemption does not treat the sibling file as part of this checkout.
+        std::fs::create_dir(root.join(".git")).unwrap();
         let target = dir.path().join("outside.txt");
         std::fs::write(&target, "outside the project").unwrap();
         let ctx = AppContext::new(
@@ -67,7 +70,10 @@ fn outside_project_read_and_write_matrix() {
     let f = Fixture::new();
     let owner = Arc::new(());
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
-    let db = f.ctx.db().expect("scope database");
+    let db = Arc::new(Mutex::new(
+        crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap(),
+    ));
+    f.ctx.set_db(db.clone());
     for role in ["head", "worker", "run", "plugin"] {
         let key = ScopeKey {
             owner: "test-owner".into(),
