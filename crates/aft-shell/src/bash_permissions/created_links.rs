@@ -10,6 +10,11 @@
 //! scan can't tell makes every path in the line unknown, and one whose
 //! target it can't tell makes the paths through it unknown.
 //!
+//! Commands that may create symlinks anywhere below a folder (see
+//! `link_regions`) make the paths below that folder unknown from the command
+//! on, or in the whole line when a loop, a function or nested code may run
+//! an earlier path after it.
+//!
 //! The links live in a thread-local because path resolution sits under every
 //! helper that reads a word, and none of them takes the scan's state. It is
 //! set only while [`scan_line`] runs.
@@ -24,11 +29,24 @@ struct Links {
     links: Vec<CreatedLink>,
     /// A link is made where the scan can't tell.
     anywhere: bool,
+    /// Folders where a command (an archive extraction, a git checkout, a
+    /// recursive copy) may create any symlinks it likes.
+    regions: Vec<Region>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Region {
+    /// The folder (a physical path), `None` for anywhere.
+    root: Option<PathBuf>,
+    /// Whether a path written before the command may run after it: the
+    /// command is in a loop or a function body, or in code another command
+    /// runs. Otherwise only paths after it in the line are affected.
+    whole_line: bool,
 }
 
 impl Links {
     fn is_empty(&self) -> bool {
-        self.links.is_empty() && !self.anywhere
+        self.links.is_empty() && !self.anywhere && self.regions.is_empty()
     }
 }
 
@@ -98,7 +116,7 @@ pub(super) fn active() -> bool {
         state
             .borrow()
             .as_ref()
-            .is_some_and(|state| !state.assumed.is_empty())
+            .is_some_and(|state| !state.assumed.is_empty() || !state.found.regions.is_empty())
     })
 }
 
@@ -113,17 +131,32 @@ pub(super) enum Resolved {
 pub(super) fn resolve(path: &Path) -> Resolved {
     STATE.with(|state| {
         let state = state.borrow();
-        let Some(links) = state
-            .as_ref()
-            .map(|state| &state.assumed)
-            .filter(|links| !links.is_empty())
-        else {
+        let Some(state) = state.as_ref() else {
             return Resolved::Unaffected;
         };
+        let links = &state.assumed;
+        // A region applies from the command that makes it on, and from the
+        // start of the line when the line may come back to it.
+        let regions: Vec<&Region> = links
+            .regions
+            .iter()
+            .filter(|region| region.whole_line)
+            .chain(&state.found.regions)
+            .collect();
+        if links.links.is_empty() && !links.anywhere && regions.is_empty() {
+            return Resolved::Unaffected;
+        }
         if links.anywhere {
             return Resolved::Unknown;
         }
-        match resolve_with_created(path, &links.links) {
+        let mut roots = Vec::new();
+        for region in regions {
+            match &region.root {
+                Some(root) => roots.push(root.clone()),
+                None => return Resolved::Unknown,
+            }
+        }
+        match resolve_with_created(path, &links.links, &roots) {
             Created::Resolved(path) => Resolved::Through(path),
             Created::Unknown | Created::Failed => Resolved::Unknown,
         }
@@ -131,12 +164,14 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// Notes the links the command `head args…` makes when run in `cwd`.
-pub(super) fn record(head: &str, args: &[&str], cwd: Option<&Path>) {
+/// `whole_line` tells whether a path written before it may run after it.
+pub(super) fn record(head: &str, args: &[&str], cwd: Option<&Path>, whole_line: bool) {
     let created = match head {
         "ln" => ln_links(args, cwd),
         "cp" => cp_links(args, cwd),
-        _ => return,
+        _ => Some(Vec::new()),
     };
+    let regions = super::link_regions::regions(head, args, cwd);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         let Some(state) = state.as_mut() else {
@@ -150,6 +185,16 @@ pub(super) fn record(head: &str, args: &[&str], cwd: Option<&Path>) {
                         state.found.links.push(link);
                     }
                 }
+            }
+        }
+        let roots = match regions {
+            Some(roots) => roots.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        for root in roots {
+            let region = Region { root, whole_line };
+            if !state.found.regions.contains(&region) {
+                state.found.regions.push(region);
             }
         }
     })

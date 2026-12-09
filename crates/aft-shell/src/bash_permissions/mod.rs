@@ -34,6 +34,7 @@ mod indirect_tests;
 mod indirect_word;
 #[cfg(test)]
 mod line_join_fuzz_tests;
+mod link_regions;
 pub(crate) mod locale;
 mod msys_path;
 mod parse_coverage;

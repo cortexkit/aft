@@ -12,6 +12,10 @@ const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".",
 ];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
+/// Commands that can create symlinks (see `created_links`).
+const LINK_COMMANDS: &[&str] = &[
+    "ln", "cp", "mv", "tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "git", "rsync",
+];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
 /// File commands whose path arguments are only read. Only these (and `<`
@@ -634,10 +638,13 @@ fn scan_at_depth(
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
         // Links this command makes change where later paths lead.
-        if !function_call && matches!(head, "ln" | "cp") {
+        if !function_call && LINK_COMMANDS.contains(&head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // A function the line defines may run its body, written
+            // earlier, after this command.
+            let whole_line = depth > 0 || !functions.is_empty() || runs_again(node);
             for cwd in tracked.bases() {
-                super::created_links::record(head, &args, cwd);
+                super::created_links::record(head, &args, cwd, whole_line);
             }
         }
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
@@ -2347,6 +2354,22 @@ fn is_dynamic_node(node: Node<'_>) -> bool {
         node.kind(),
         "expansion" | "command_substitution" | "simple_expansion"
     )
+}
+
+/// Whether a command may run again after commands written after it: it
+/// sits in a loop or a function body.
+fn runs_again(node: Node<'_>) -> bool {
+    let mut parent = node.parent();
+    while let Some(node) = parent {
+        if matches!(
+            node.kind(),
+            "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
+        ) {
+            return true;
+        }
+        parent = node.parent();
+    }
+    false
 }
 
 /// Follow directory changes, marking an unknowable destination as unknown
