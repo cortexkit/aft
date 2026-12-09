@@ -972,6 +972,10 @@ pub struct RawSandbox {
     pub write_allow: Option<Vec<PathBuf>>,
     #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
     pub read_deny: Option<Vec<PathBuf>>,
+    #[schemars(
+        description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
+    )]
+    pub escape: Option<crate::config::SandboxEscape>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -1237,6 +1241,12 @@ fn resolve_parsed_config<'a>(
                 .is_some()
             {
                 merged.approvals = raw.approvals.take();
+            }
+            if let Some(escape) = raw.sandbox.as_ref().and_then(|sandbox| sandbox.escape) {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .escape = Some(escape);
             }
             merge_trusted_config(&mut merged, raw);
             lsp_user_max_servers = merged
@@ -2215,6 +2225,23 @@ fn apply_harness_override(
                 );
             }
             if override_config
+                .sandbox
+                .as_mut()
+                .and_then(|sandbox| sandbox.escape.take())
+                .is_some()
+            {
+                push_drop(
+                    dropped,
+                    "sandbox.escape",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
+            if override_config
                 .approvals
                 .take()
                 .is_some_and(|approvals| approvals.card_check.is_some())
@@ -2572,8 +2599,11 @@ fn merge_project_sandbox(
             profile.head = Some(head);
         }
     }
-    (sandbox.profile.is_some() || sandbox.write_allow.is_some() || sandbox.read_deny.is_some())
-        .then_some(sandbox)
+    (sandbox.profile.is_some()
+        || sandbox.write_allow.is_some()
+        || sandbox.read_deny.is_some()
+        || sandbox.escape.is_some())
+    .then_some(sandbox)
 }
 
 /// Formatter map schema: the shared value enum plus a `patternProperties`
@@ -3366,6 +3396,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if sandbox.write_allow.is_some() {
             push_drop(dropped, "sandbox.write_allow", tier, USER_ONLY_REASON);
         }
+        if sandbox.escape.is_some() {
+            push_drop(dropped, "sandbox.escape", tier, USER_ONLY_REASON);
+        }
     }
     if raw.bash.as_ref().is_some_and(
         |bash| matches!(bash, features if features.changed_files.is_some_and(|mode| mode != crate::config::BashChangedFiles::Off)),
@@ -3993,6 +4026,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
+        escape: raw.escape.unwrap_or_default(),
     }
 }
 
@@ -7463,6 +7497,53 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn sandbox_escape_is_user_top_level_only() {
+        use crate::config::SandboxEscape;
+
+        let project = r#"{"sandbox":{"escape":"allow"},"harnesses":{"opencode":{"sandbox":{"escape":"allow","profile":{"head":"strict"}}}}}"#;
+        let user = r#"{"harnesses":{"opencode":{"sandbox":{"escape":"allow","profile":{"head":"standard"}}}}}"#;
+        let result = resolve_config_for_harness(
+            &[tier("user", user), tier("project", project)],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.sandbox.escape, SandboxEscape::Ask);
+        assert_eq!(
+            result.config.sandbox.profile.head,
+            crate::config::SandboxMode::Strict
+        );
+        let drops: Vec<_> = result
+            .dropped
+            .iter()
+            .filter(|drop| drop.key == "sandbox.escape")
+            .collect();
+        assert_eq!(drops.len(), 3);
+        assert_eq!(
+            drops
+                .iter()
+                .filter(|drop| drop.tier == "project" && drop.reason == USER_ONLY_REASON)
+                .count(),
+            2
+        );
+        assert!(drops
+            .iter()
+            .any(|drop| drop.tier == "user" && drop.reason == TOP_LEVEL_ONLY_REASON));
+
+        let result = resolve_config_for_harness(
+            &[
+                tier(
+                    "user",
+                    r#"{"sandbox":{"escape":"allow"},"harnesses":{"opencode":{"sandbox":{"escape":"ask"}}}}"#,
+                ),
+                tier("project", r#"{"sandbox":{"escape":"ask"}}"#),
+            ],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.sandbox.escape, SandboxEscape::Allow);
     }
 
     #[test]

@@ -114,6 +114,7 @@ fn approved_level(path: &str) -> Level {
         | "remote_exec"
         | "remote_exec.enabled"
         | "sandbox"
+        | "sandbox.escape"
         | "sandbox.profile.head"
         | "sandbox.profile.worker"
         | "sandbox.read_deny"

@@ -20,6 +20,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "storage",
         "durability",
         "memory",
+        "sandbox.escape",
         "sandbox.read_deny",
         "sandbox.write_allow",
         "disabled_tools",

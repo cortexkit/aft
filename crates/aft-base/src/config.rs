@@ -704,6 +704,16 @@ impl Default for SandboxRoles {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxEscape {
+    Allow,
+    #[default]
+    Ask,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SandboxConfig {
@@ -714,6 +724,7 @@ pub struct SandboxConfig {
     pub write_allow: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
+    pub escape: SandboxEscape,
 }
 
 #[derive(

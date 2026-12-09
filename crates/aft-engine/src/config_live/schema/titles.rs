@@ -63,6 +63,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "pi.tool_presentation" => Some("OMP tool placement"),
         "pi.external_access_ask" => Some("Ask before outside access"),
         "sandbox" => Some("Command sandbox"),
+        "sandbox.escape" => Some("Sandbox escape"),
         "sandbox.profile" => Some("Sandbox levels"),
         "sandbox.profile.worker" => Some("Worker sandbox level"),
         "sandbox.profile.head" => Some("Main agent sandbox level"),

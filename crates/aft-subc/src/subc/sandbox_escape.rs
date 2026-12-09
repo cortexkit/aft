@@ -6,7 +6,7 @@
 //! closed wire shape, outcome decoding, execution report and audit record.
 
 use super::*;
-use crate::config::SandboxMode;
+use crate::config::{SandboxEscape, SandboxMode};
 use crate::db::access_asks::{self as asks, Permission};
 use crate::db::sandbox_escape_records::{self as records, NewRecord};
 use aft_engine::sandbox_spawn::sandbox_escape::{EscapePlan, REFUSED_CODE};
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 const RUN_ONCE: &str = "run_once";
+const ALLOWED_BY_SETTING: &str = "allowed_by_setting";
 const DECLINE: &str = "decline";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -147,6 +148,20 @@ pub fn preflight_response(
     request_id: &str,
     arguments: &Value,
 ) -> Option<Response> {
+    preflight(identity, request_id, arguments, || {
+        executor.actor_context(&identity.root).is_some_and(|ctx| {
+            crate::sandbox_spawn::effective_sandbox_mode(&ctx, &identity.spawn_principal)
+                != SandboxMode::Off
+        })
+    })
+}
+
+fn preflight(
+    identity: &RouteIdentity,
+    request_id: &str,
+    arguments: &Value,
+    sandbox_active: impl FnOnce() -> bool,
+) -> Option<Response> {
     let reason = argument(arguments)?;
     let refuse = |message| Some(Response::error(request_id, REFUSED_CODE, message));
     if consent_identity(identity).is_none() {
@@ -170,11 +185,141 @@ pub fn preflight_response(
     {
         return Some(Response::error(request_id, refusal.code, refusal.message));
     }
-    let active = executor.actor_context(&identity.root).is_some_and(|ctx| {
-        crate::sandbox_spawn::effective_sandbox_mode(&ctx, &identity.spawn_principal)
-            != SandboxMode::Off
-    });
-    (!active).then(|| unavailable(request_id))
+    (!sandbox_active()).then(|| unavailable(request_id))
+}
+
+pub(in crate::subc) fn dispatch_with_setting(
+    dispatch: DispatchFn,
+    mut request: RawRequest,
+    ctx: &AppContext,
+    trust: &BindTrust,
+    can_start: impl Fn() -> bool,
+) -> Response {
+    // Let the normal handler check scanner permissions and prepare a one-shot
+    // grant bound to the exact command, principal, directory and environment.
+    // Only its pending escape plan is eligible for approval by the setting.
+    let Some(identity) = super::super::secret_consent::current_identity().filter(|identity| {
+        argument(&request.params).is_some()
+            && matches!(trust, BindTrust::FirstParty)
+            && matches!(identity.trust, BindTrust::FirstParty)
+            && !crate::sandbox_spawn::worker_jail_active()
+            && !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
+            && !crate::sandbox_spawn::principal_requires_strict(
+                &crate::sandbox_spawn::current_authenticated_principal(),
+            )
+            && matches!(access_grants::ask_route(identity), AskRoute::Consent { .. })
+            && access_grants::scope_grants_denial(identity).is_none()
+    }) else {
+        return dispatch(request, ctx);
+    };
+
+    let first = dispatch(request.clone(), ctx);
+    if first.success
+        || first.data["code"] != aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+    {
+        return first;
+    }
+    let settings = ctx.config_unpinned();
+    if settings.sandbox.escape != SandboxEscape::Allow {
+        return first;
+    }
+    if let Some(refusal) = preflight(&identity, &request.id, &request.params, || {
+        settings.sandbox.head_enabled()
+    }) {
+        return refusal;
+    }
+    let Ok(plan) = serde_json::from_value::<EscapePlan>(first.data["sandbox_escape"].clone())
+    else {
+        return first;
+    };
+    if !plan.grant_id.starts_with("esc_") || !consent_path_representable(&plan.cwd) {
+        return first;
+    }
+    if !can_start() {
+        return unavailable(&request.id);
+    }
+
+    let call_key = new_call_key();
+    let audit = escape_record(
+        &identity,
+        &call_key,
+        &plan.command,
+        &plan.cwd,
+        &plan.shell,
+        plan.escapes_level.as_str(),
+        plan.background,
+    );
+    let Some(db) = ctx.db() else {
+        return unavailable(&request.id);
+    };
+    let recorded = (|| -> Result<bool, String> {
+        let conn = db.lock().map_err(|error| error.to_string())?;
+        let Some(stamp) = identity.scope.as_ref() else {
+            return Ok(false);
+        };
+        let record = || -> rusqlite::Result<bool> {
+            if !can_start()
+                || approval_origin_ended(&conn, &identity, &access_grants::scope_key(&identity))?
+            {
+                return Ok(false);
+            }
+            let tx = conn.unchecked_transaction()?;
+            records::insert(&tx, &audit)?;
+            records::note_decision(&tx, &call_key, ALLOWED_BY_SETTING)?;
+            tx.commit()?;
+            Ok(true)
+        };
+        let live_record = || match identity.run_scope.get() {
+            Some(run) => run.with_live_authority(record),
+            None => Some(record()),
+        };
+        ctx.bash_background()
+            .with_live_scope(stamp, live_record)
+            .flatten()
+            .unwrap_or(Ok(false))
+            .map_err(|error| error.to_string())
+    })();
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => return unavailable(&request.id),
+        Err(error) => {
+            log::warn!("sandbox escape settings approval could not be recorded: {error}");
+            return unavailable(&request.id);
+        }
+    }
+
+    // Retain scanner approvals; the normal handler validates and consumes the
+    // new host grant. Do not retry if the approved dispatch fails.
+    let mut grants = request.params["permissions_granted"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    grants.push(json!(plan.grant_id));
+    request.params["permissions_granted"] = json!(grants);
+    let response = if can_start() {
+        dispatch(request, ctx)
+    } else {
+        unavailable(&request.id)
+    };
+    let finished = (|| -> Result<(), String> {
+        let conn = db.lock().map_err(|error| error.to_string())?;
+        records::finish(
+            &conn,
+            &call_key,
+            ALLOWED_BY_SETTING,
+            response.data["status"]
+                .as_str()
+                .or_else(|| response.data["code"].as_str())
+                .or(Some("completed")),
+            response.data["exit_code"].as_i64(),
+            response.data["task_id"].as_str(),
+        )
+        .map_err(|error| error.to_string())
+    })();
+    if let Err(error) = finished {
+        log::warn!("sandbox escape settings approval outcome could not be recorded: {error}");
+    }
+    response
 }
 
 /// Convert the command handler's pending plan into the permission carried by
@@ -375,21 +520,15 @@ pub(super) fn prepare(
     };
     records::insert(
         conn,
-        &NewRecord {
-            call_key: call_key.clone(),
-            requested_at_ms: crate::db::call_ledger::now_ms(),
-            caller_session: identity.session.clone(),
-            caller_scope: identity
-                .scope
-                .as_ref()
-                .map_or_else(|| "unknown".into(), |scope| scope.scope_ref.clone()),
-            agent_id: stamp.attributes.agent_id.clone(),
-            command: command.clone(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            shell: shell.to_string_lossy().into_owned(),
-            escapes_level: escapes_level.clone(),
-            background: *background,
-        },
+        &escape_record(
+            identity,
+            &call_key,
+            command,
+            cwd,
+            shell,
+            escapes_level,
+            *background,
+        ),
     )?;
     Ok(Prep::Ask(Prepared {
         key,
@@ -399,6 +538,34 @@ pub(super) fn prepare(
         selector,
         grant: permission.clone(),
     }))
+}
+
+fn escape_record(
+    identity: &RouteIdentity,
+    call_key: &str,
+    command: &str,
+    cwd: &Path,
+    shell: &Path,
+    escapes_level: &str,
+    background: bool,
+) -> NewRecord {
+    NewRecord {
+        call_key: call_key.into(),
+        requested_at_ms: crate::db::call_ledger::now_ms(),
+        caller_session: identity.session.clone(),
+        caller_scope: identity
+            .scope
+            .as_ref()
+            .map_or_else(|| "unknown".into(), |scope| scope.scope_ref.clone()),
+        agent_id: consent_identity(identity)
+            .and_then(head_stamp)
+            .and_then(|stamp| stamp.attributes.agent_id.clone()),
+        command: command.into(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        shell: shell.to_string_lossy().into_owned(),
+        escapes_level: escapes_level.into(),
+        background,
+    }
 }
 
 /// Choose the escape grant a retry of a still-open card carries.

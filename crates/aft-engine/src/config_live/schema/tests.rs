@@ -686,6 +686,34 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
 }
 
 #[test]
+fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let setting = &fields["sandbox"]["properties"]["escape"];
+    assert_eq!(setting["title"], "Sandbox escape");
+    assert_eq!(setting["description"], "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.");
+    assert_eq!(setting["enum"], json!(["allow", "ask"]));
+    assert_eq!(setting["default"], "ask");
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+    assert!(
+        fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]["sandbox"]["properties"]
+            .get("escape")
+            .is_none()
+    );
+
+    let context = ValidationContext::default();
+    for mode in ["allow", "ask"] {
+        let value = json!({"sandbox": {"escape": mode}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &value, &context).is_err());
+        }
+    }
+}
+
+#[test]
 fn card_check_declaration_is_advanced_live_and_user_only() {
     let schema = validated();
     let section = &schema.normalized()["properties"]["approvals"];

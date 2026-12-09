@@ -127,6 +127,7 @@
 /remote_exec/enabled: lower_only [false,true]
 /revision_reads: all
 /sandbox: all
+/sandbox/escape: user
 /sandbox/profile: all
 /sandbox/profile/head: raise_only ["off","credentials","standard","strict"]
 /sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]
