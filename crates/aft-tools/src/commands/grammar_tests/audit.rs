@@ -1044,7 +1044,12 @@ fn dead_code_gaps() {
             .any(|gap| gap["kind"] == "language_unsupported"
                 && gap["language"] == "luau"
                 && gap["files"] == 1));
-        assert!(response.data["text"].as_str().unwrap().contains("luau"));
+        let text = response.data["text"].as_str().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == "- Dead code: no analysis for Luau (1 file)."),
+            "{text}"
+        );
         assert!(!response.data["details"]["dead_code"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["file"] == "source.luau")));

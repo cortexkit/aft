@@ -1344,6 +1344,8 @@ struct Limiter {
     create: std::sync::mpsc::SyncSender<()>,
     #[cfg(any(test, feature = "test-support"))]
     test_scope: Option<fn() -> Box<dyn Any>>,
+    #[cfg(all(test, unix))]
+    test_clock: OnceLock<Arc<regression_tests::ResultWaitClock>>,
 }
 impl Limiter {
     fn new(max: usize) -> Arc<Self> {
@@ -1389,6 +1391,8 @@ impl Limiter {
                 create,
                 #[cfg(any(test, feature = "test-support"))]
                 test_scope,
+                #[cfg(all(test, unix))]
+                test_clock: OnceLock::new(),
             }
         })
     }
@@ -1440,11 +1444,25 @@ impl Limiter {
         }
         self.available.notify_all();
     }
+    fn clock(&self) -> impl Fn() -> Instant + Clone + use<> {
+        #[cfg(all(test, unix))]
+        {
+            let clock = self.test_clock.get().cloned();
+            move || {
+                clock
+                    .as_ref()
+                    .map_or_else(Instant::now, |clock| clock.now())
+            }
+        }
+        #[cfg(not(all(test, unix)))]
+        Instant::now
+    }
     fn acquire(self: &Arc<Self>, at: Instant) -> Option<Permit> {
+        let now = self.clock();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut counted_cap = false;
         loop {
-            let remaining = at.saturating_duration_since(Instant::now());
+            let remaining = at.saturating_duration_since(now());
             if remaining.is_zero() {
                 state.queue_timeouts += 1;
                 return None;
@@ -1750,7 +1768,8 @@ fn run_with_timeout<T: Send + 'static>(
     if let Some(error) = prior_failure() {
         return Err(error);
     }
-    let queued = Instant::now();
+    let now = limiter.clock();
+    let queued = now();
     let request_deadline = request_deadline(at);
     // Without a request deadline, queueing and access each get their own cap.
     // Inside a mutation, a helper may wait to be admitted and scheduled until
@@ -1788,7 +1807,7 @@ fn run_with_timeout<T: Send + 'static>(
         })
     }) {
         if let Some(probe) = &probe {
-            probe.set_deadline(outer, Some(Instant::now()));
+            probe.set_deadline(outer, Some(now()));
         }
         return work(path.to_path_buf());
     }
@@ -1806,6 +1825,7 @@ fn run_with_timeout<T: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let probe = probe.unwrap_or_else(|| Arc::new(Probe::queued(queue_deadline)));
     let helper_probe = Arc::clone(&probe);
+    let helper_now = now.clone();
     #[cfg(any(test, feature = "test-support"))]
     if let Some(counts) = &measurements {
         counts.round_trips.fetch_add(1, Ordering::Relaxed);
@@ -1824,7 +1844,7 @@ fn run_with_timeout<T: Send + 'static>(
                 // shared waiters, so neither can mistake a started access for
                 // an expired queue while the helper is being scheduled.
                 let mut state = helper_probe.state.lock().unwrap_or_else(|e| e.into_inner());
-                let started = Instant::now();
+                let started = helper_now();
                 if started >= queue_deadline {
                     return Err(failure(&owned, "read_io_queue_timeout", "filesystem helper did not start before the deadline; this call did not start"));
                 }
@@ -1867,7 +1887,11 @@ fn run_with_timeout<T: Send + 'static>(
     }
     let mut wait_until = queue_deadline.min(queued + access_budget);
     loop {
-        match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+        #[cfg(all(test, unix))]
+        if let Some(clock) = limiter.test_clock.get() {
+            clock.before_result_wait(wait_until);
+        }
+        match rx.recv_timeout(wait_until.saturating_duration_since(now())) {
             Ok(result) => {
                 permit.reusable = true;
                 return result;
@@ -1879,9 +1903,9 @@ fn run_with_timeout<T: Send + 'static>(
                     // Look again at least once per cap, so a helper that
                     // starts late and then hangs still fails at its own
                     // access deadline instead of at the request deadline.
-                    let now = Instant::now();
-                    if now < queue_deadline {
-                        wait_until = queue_deadline.min(now + access_budget);
+                    let checked_at = now();
+                    if checked_at < queue_deadline {
+                        wait_until = queue_deadline.min(checked_at + access_budget);
                         continue;
                     }
                     return Err(failure(
@@ -1905,7 +1929,7 @@ fn run_with_timeout<T: Send + 'static>(
                 let blocked_path = activity.path.clone().unwrap_or_else(|| path.to_path_buf());
                 let walk_deadline = activity.walking
                     && request_deadline.is_some_and(|deadline| deadline <= stalled_at);
-                if Instant::now() < at {
+                if now() < at {
                     wait_until = at;
                     continue;
                 }

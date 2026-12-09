@@ -4550,8 +4550,9 @@ async fn run_module_loop_with_task_scopes(
     } else {
         None
     };
-    let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor, &control));
+    let _legacy_settings = startup_ctx.as_ref().filter(|_| !gated).map(|ctx| {
+        settings::LegacySettings::watch(user_config_path.as_deref(), ctx, &executor, &control)
+    });
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -4605,21 +4606,18 @@ async fn run_module_loop_with_task_scopes(
     let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
     let shutdown = Arc::new(Notify::new());
-    // Drain-tick deadline is tracked manually and checked at the TOP of every
-    // loop turn rather than as an Interval select arm: the select below is
-    // `biased` (bind completions first), and biased polling means a saturated
-    // higher arm (sustained lossy push traffic keeps lossy_rx always-ready)
-    // would starve every arm below it, including a timer arm — leaving
-    // backpressured reliable frames parked in the retry buffer past their
-    // delivery deadline. The pre-turn check cannot be starved by arm order;
-    // the sleep_until arm below only exists to wake an otherwise-idle loop.
+    // Check the drain deadline before each turn: a saturated arm in the biased
+    // select could starve a timer and leave backpressured reliable frames in
+    // the retry buffer past their delivery deadline.
+    // The sleep_until arm only wakes an otherwise-idle loop.
     let mut next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
     let mut next_maintenance_at = next_drain_at;
     let mut root_presence = RootPresenceProbe::new();
     let mut orphaned_children = maintenance_probes::OrphanedChildrenProbe::new();
     let standing_actor = Arc::new(
         standing::StandingActor::new(Arc::clone(&shared_app), Arc::clone(&executor))
-            .with_startup_storage_dir(storage_dir),
+            .with_startup_storage_dir(storage_dir)
+            .with_process_context(startup_ctx.clone()),
     );
     #[cfg(test)]
     let standing_actor = standing_actor_override.unwrap_or(standing_actor);
@@ -10630,12 +10628,14 @@ async fn handle_tool_call_with_capabilities(
         return Ok(());
     }
 
-    // Catalog role controls tool behavior, but a stamped worker must never
-    // enable Cargo indirectly by selecting a head catalog on its route.
-    // Inspect applies the policy inside its deadline-bounded deferred body.
-    if access_grants::alfonso_worker(&identity) && bare_name != "inspect" {
-        if let Some(ctx) = executor.actor_context(&identity.root) {
-            ctx.disable_rust_cargo_for_worker();
+    let rust_analyzer_session =
+        access_grants::rust_analyzer_session(&identity, role, call.worker_session);
+    if bare_name != "inspect" && (agent_tool || access_grants::alfonso_worker(&identity)) {
+        if let Some((ctx, session)) = executor
+            .actor_context(&identity.root)
+            .zip(rust_analyzer_session)
+        {
+            ctx.note_rust_analyzer_session_on_request_loop(session);
         }
     }
     let lane = queued_call::lane(executor, &identity.root, &bare_name, &arguments);
@@ -10803,19 +10803,14 @@ async fn handle_tool_call_with_capabilities(
                         response
                     }
                     Ok(prepared) => {
-                        let (mut request, surface_downgraded) = prepared.into_parts();
-                        if bare_name_for_run == "inspect"
-                            && access_grants::alfonso_worker(&identity_for_run)
-                        {
-                            request.params[crate::protocol::WORKER_SESSION_FIELD] =
-                                Value::Bool(true);
-                        }
+                        let (request, surface_downgraded) = prepared.into_parts();
                         let outcome = if bare_name_for_run == "inspect" {
                             crate::commands::inspect::handle_inspect_deferred_with_reply_deadline(
                                 &request,
                                 Arc::clone(&deferred_ctx),
                                 matches!(bind_trust, BindTrust::Untrusted),
                                 Some(reply_budget.deadline),
+                                rust_analyzer_session,
                             )
                         } else if bare_name_for_run == "search" {
                             phase_trace.note_arg_shape(crate::run_tool_call::tool_call_arg_shape(
@@ -12307,10 +12302,20 @@ pub(crate) mod test_support {
         assert_eq!(terminal.data["complete"], false);
         assert_eq!(terminal.data["summary"]["dead_code"]["complete"], false);
         assert!(terminal.data["summary"]["dead_code"].get("count").is_none());
-        assert!(terminal.data["text"]
-            .as_str()
-            .unwrap()
-            .contains("analysis did not finish within its wait budget"));
+        let text = terminal.data["text"].as_str().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == "- Dead code: didn't finish this time. Retry."),
+            "{text}"
+        );
+        assert!(
+            terminal.data["summary"]["dead_code"]["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| { gap["reason"] == "analysis did not finish within its wait budget" }),
+            "{terminal:?}"
+        );
         assert!(cancellation.cancel_requested_before_commit());
         assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
         wait_for_deferred_inspect_cleanup(&ctx, "subc-inspect-deadline");
@@ -12533,6 +12538,7 @@ pub(crate) mod test_support {
                 &inspect_request("inspect-wake"),
                 Arc::clone(&ctx),
                 true,
+                None,
                 None,
             )
         else {
@@ -15605,17 +15611,11 @@ mod tests {
         // project root these tests delete. The kill path matches on the task's
         // registered project_root, not its cwd, so pointing the cwd at task
         // storage keeps the association under test intact.
-        let command = if cfg!(windows) {
-            // timeout.exe requires a console; ping is the standard sleep shim.
-            "ping -n 31 127.0.0.1 > nul"
-        } else {
-            "sleep 30"
-        };
         let task_id = ctx
             .bash_background()
             .spawn(
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
-                command,
+                "sleep 30",
                 session_id.to_string(),
                 storage.path().to_path_buf(),
                 HashMap::new(),
@@ -16281,6 +16281,7 @@ mod tests {
     /// through `live_roots` as the module loop would hold it.
     fn root_with_running_fake_server(
         name: &str,
+        worker: bool,
     ) -> (
         tempfile::TempDir,
         ProjectRootId,
@@ -16301,6 +16302,9 @@ mod tests {
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
         let ctx = test_ctx();
         ctx.mark_subc_bound();
+        if worker {
+            ctx.disable_rust_cargo_for_worker();
+        }
         ctx.update_config(|config| config.project_root = Some(root.as_path().to_path_buf()));
         let config = ctx.config().as_ref().clone();
         ctx.lsp().override_binary(
@@ -16333,9 +16337,128 @@ mod tests {
     }
 
     #[test]
+    fn daemon_head_read_and_cancel_do_not_wait_for_worker_analyzer_exit() {
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        let (_dir, root, ctx, executor, mut roots, pid) =
+            root_with_running_fake_server("head-promotion-liveness", true);
+        let route = route_key(41, 1);
+        let cancellation = JobCancellation::new();
+        let active = Arc::new(StdMutex::new(HashMap::from([(
+            (route, 1),
+            ActiveToolCall {
+                root_id: root.clone(),
+                stop_key: None,
+                cancellation: cancellation.clone(),
+                detach_policy: RouteDetachPolicy::CancelOnDetach,
+                tool: "inspect".into(),
+                started_at: Instant::now(),
+                request: RequestFrameMeta {
+                    ver: 1,
+                    flags: control_flags(),
+                    deadline: None,
+                },
+                answering: false,
+            },
+        )])));
+        let held = ctx.lsp();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatch = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let routes = HashMap::from([(route, route_identity(&root, "head"))]);
+                    let (writer, mut replies) = mpsc::channel(8);
+                    let (bash, _) = mpsc::channel(8);
+                    let (touch, _) = mpsc::channel(8);
+                    let (entries, _) = mpsc::unbounded_channel();
+                    let frame = Frame::build(
+                        FrameType::Request,
+                        control_flags(),
+                        41,
+                        1,
+                        2,
+                        br#"{"name":"read","arguments":{"path":"lib.rs"}}"#.to_vec(),
+                    )
+                    .unwrap();
+                    heap_module_future(|| async {
+                        handle_tool_call(
+                            &writer,
+                            &frame,
+                            None,
+                            None,
+                            PhaseTrace::new(Instant::now()),
+                            &routes,
+                            &HashMap::new(),
+                            &ReclaimedRoutes::default(),
+                            &mut roots,
+                            &executor,
+                            &active,
+                            &Arc::default(),
+                            &Arc::new(Notify::new()),
+                            &PersistentCancelSignal::new(),
+                            &bash,
+                            &touch,
+                            &Arc::new(DispatchPathMetrics::new()),
+                            &mut HashMap::new(),
+                            &mut HashMap::new(),
+                            &mut 1,
+                            &mut HashMap::new(),
+                            &mut HashMap::new(),
+                            &mut HashMap::new(),
+                            &mut HashMap::new(),
+                            |request, ctx| crate::commands::read::handle_read(&request, ctx),
+                            &DeferredResponseSender {
+                                entries,
+                                wake: Default::default(),
+                            },
+                            false,
+                            2 * 1024 * 1024,
+                            &drain::ModuleDrainWindow::default(),
+                            None,
+                        )
+                        .await
+                    })
+                    .await
+                    .unwrap();
+                    assert!(
+                        cancel_active_tool_call(&active, &executor, route, 1, "Cancel frame")
+                            .is_some()
+                    );
+                    let reply = tokio::time::timeout(WATCHDOG, replies.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let _ = done_tx.send(reply);
+                });
+        });
+        // Hold the manager with a live worker child so retirement cannot finish
+        // until after both the read and the cancellation handler have run.
+        let reply = done_rx.recv_timeout(WATCHDOG);
+        let head_claimed = !held.rust_cargo_disabled_for_worker();
+        let still_running = crate::process_identity::is_process_alive(pid);
+        drop(held);
+        dispatch.join().unwrap();
+        let reply = reply.expect("head read and cancellation waited for the LSP manager");
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.corr, 2);
+        assert_eq!(reply.header.ty, FrameType::Response, "{body:#}");
+        assert_ne!(body["isError"], true, "{body:#}");
+        assert!(body.to_string().contains("pub fn f()"), "{body:#}");
+        assert!(head_claimed, "the head claim must not wait for retirement");
+        assert!(still_running && cancellation.cancel_requested_before_commit());
+        let deadline = Instant::now() + WATCHDOG;
+        while crate::process_identity::is_process_alive(pid) {
+            assert!(Instant::now() < deadline, "worker analyzer was not retired");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn deleted_root_reclaim_shuts_down_running_lsp_without_registry_sweep() {
         let (root_dir, root, ctx, executor, mut live_roots, pid) =
-            root_with_running_fake_server("deleted-root-lsp-reclaim");
+            root_with_running_fake_server("deleted-root-lsp-reclaim", false);
         let bound = HashMap::from([(root.clone(), HashSet::from([route_key(31, 1)]))]);
         root_dir.close().expect("delete project root");
         let metrics = DispatchPathMetrics::new();
@@ -16401,7 +16524,7 @@ mod tests {
         use crate::lsp::manager::ServerAttemptResult;
 
         let (_root_dir, root, ctx, executor, mut live_roots, pid) =
-            root_with_running_fake_server("connection-end-exit-sweep");
+            root_with_running_fake_server("connection-end-exit-sweep", false);
         quiesce_whole_connection(&mut live_roots, &executor, QuiescedLsp::LeaveForExitSweep);
         assert!(live_roots[&root].unbound_quiesced);
         assert_eq!(
@@ -16454,7 +16577,7 @@ mod tests {
     #[test]
     fn connection_end_quiesce_without_exit_sweep_reaps_servers_in_background() {
         let (_root_dir, _root, ctx, executor, mut live_roots, pid) =
-            root_with_running_fake_server("connection-end-background-reap");
+            root_with_running_fake_server("connection-end-background-reap", false);
         quiesce_whole_connection(&mut live_roots, &executor, QuiescedLsp::ReapInBackground);
         assert_eq!(ctx.lsp().active_client_count(), 0);
         // Hang guard only: the reap waits 25 ms for Shutdown, then terminates.
@@ -20756,36 +20879,45 @@ mod tests {
             "held-rebind-writer".into(),
             Box::new(move |_| {
                 entered_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                let _ = release_rx.recv();
                 Response::success("held-rebind-writer", json!({}))
             }),
         );
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let (slot, _) = fixture.ctx.database_open_slot();
         let locked = slot.lock();
-        // The job snapshot is a non-blocking read; while the scheduler holds
-        // its lock it reports None, by design. Retry while the slot stays
-        // held, so the assertions below check what the snapshot names rather
-        // than lock timing.
+        // The separate barriers probe can name the writer even when the
+        // nonblocking root-jobs probe lost the scheduler lock. Retry only when
+        // the root-jobs section reports contention.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let diagnostic = loop {
+        loop {
             let diagnostic = rebind_wait_diagnostics(&executor, &fixture);
-            if diagnostic.contains("held-rebind-writer") || std::time::Instant::now() >= deadline {
-                break diagnostic;
+            let (_, sections) = diagnostic
+                .split_once("; root jobs (None means scheduler locked): ")
+                .unwrap_or_else(|| panic!("{diagnostic}"));
+            let (root_jobs, _) = sections
+                .split_once("; barriers: ")
+                .unwrap_or_else(|| panic!("{diagnostic}"));
+            if root_jobs == "None" && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+            assert!(
+                diagnostic.contains("database-open slot locked"),
+                "{diagnostic}"
+            );
+            for expected in [
+                r#"request_id: "held-rebind-writer""#,
+                "lane: Mutating",
+                "started_age_ms:",
+            ] {
+                assert!(root_jobs.contains(expected), "{diagnostic}");
+            }
+            break;
+        }
         drop(locked);
         release_tx.send(()).unwrap();
         assert!(writer.blocking_recv().unwrap().success);
-        for expected in [
-            "database-open slot locked",
-            "held-rebind-writer",
-            "lane: Mutating",
-            "started_age_ms:",
-        ] {
-            assert!(diagnostic.contains(expected), "{diagnostic}");
-        }
     }
 
     /// A rebind can put a working root back into "initializing": here the
@@ -22103,15 +22235,13 @@ mod admission_mechanism_tests {
     fn standing_selects_one_actor_before_cloning_its_configuration() {
         let source = include_str!("standing.rs");
         let body = source
-            .split("pub(super) fn observe_config_snapshot(&self)")
+            .split("fn observe_config_snapshot(&self)")
             .nth(1)
             .unwrap()
             .split("pub(super) fn begin_session_bind")
             .next()
             .unwrap();
-        assert!(
-            body.find(".min_by(").unwrap() < body.find("ctx.config().as_ref().clone()").unwrap()
-        );
+        assert!(body.find(".min_by(").unwrap() < body.find(".as_ref().clone()").unwrap());
         assert!(!body.contains(".collect::<Vec<_>>()"));
     }
 }

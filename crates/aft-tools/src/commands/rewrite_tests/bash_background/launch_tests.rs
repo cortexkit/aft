@@ -183,7 +183,7 @@ fn with_live_task(run: impl FnOnce(&crate::context::AppContext, &str)) {
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
     let request = serde_json::from_value(serde_json::json!({
         "id": "typed-error-spawn", "command": "bash", "session_id": "typed-error",
-        "params": { "command": if cfg!(windows) { "ping -n 31 127.0.0.1" } else { "sleep 30" } }
+        "params": { "command": "sleep 30" }
     }))
     .unwrap();
     let launched = crate::commands::bash::handle(&request, &ctx);

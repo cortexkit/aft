@@ -894,10 +894,9 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 "{response:#}"
             );
             let text = response["text"].as_str().unwrap();
-            let skip =
-                text.contains("not computed for scoped inspects; run aft_inspect without scope");
+            let skip = text.contains("not checked for this scope; run aft_inspect without scope");
             assert_eq!(skip, !diagnostics_only, "{text}");
-            assert!(diagnostics_only || text.contains("duplicates"), "{text}");
+            assert!(diagnostics_only || text.contains("Duplicates"), "{text}");
             assert!(
                 !text.contains("Duplicates: 0") && !text.contains("Dead code: 0"),
                 "{text}"
@@ -1019,10 +1018,7 @@ fn scoped_inspect_building_discloses_progress_and_last_complete() {
             "{response:#}"
         );
         let text = response["text"].as_str().unwrap();
-        assert!(
-            text.contains("building") && text.contains("estimate"),
-            "{text}"
-        );
+        assert!(text.contains("building. Retry in about"), "{text}");
         let reason = summary["background_reason"].as_str().unwrap();
         assert!(
             !reason.contains("retry")
@@ -1048,7 +1044,12 @@ fn scoped_inspect_building_discloses_progress_and_last_complete() {
                 summary["last_complete"]["payload"]["items"].is_array(),
                 "{response:#}"
             );
-            assert!(text.contains("last complete result is stale"), "{text}");
+            assert!(
+                text.contains("Duplicates: result from ")
+                    && text.contains("ago; a new one is building."),
+                "{text}"
+            );
+            assert!(!text.contains("age_s="), "{text}");
         } else {
             assert!(
                 summary["building"]["estimated_remaining_ms"].is_null(),
@@ -1313,7 +1314,8 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
     assert_eq!(response["complete"], false, "response: {response:#}");
     assert!(
         response["text"].as_str().is_some_and(|text| {
-            text.starts_with("PARTIAL — ") && text.contains("dead code unavailable:")
+            text.starts_with("PARTIAL: ")
+                && text.contains("- Dead code: no result for this project.")
         }),
         "response: {response:#}"
     );
@@ -2212,11 +2214,11 @@ fn tool_call_aft_inspect_text_is_the_rendered_inspect_text() {
         "text is serialized JSON: {text}"
     );
     // With no Cargo.toml, the partial header should name only Rust diagnostics.
-    let mut lines = text.lines();
+    let mut lines = text.lines().filter(|line| !line.is_empty());
     assert!(
-        lines.next().is_some_and(|line| line
-            .starts_with("PARTIAL — diagnostics unknown: rust-analyzer")
-            && line.contains("retry aft_inspect")),
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("PARTIAL: Rust wasn't checked for errors")),
         "{text}"
     );
     assert!(
@@ -2349,8 +2351,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     assert_eq!(response["complete"], false);
     let text = response["text"].as_str().unwrap();
     eprintln!("worker inspect wording: {text}");
-    assert_eq!(text.lines().next(), Some("PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo_check_disabled_for_worker: compile diagnostics are rust-analyzer-only for this session. Run cargo check via runon: \"linux,4c\" for compiler diagnostics."));
-    assert!(!text.contains("retry aft_inspect"), "{text}");
+    assert_eq!(text.lines().next(), Some("PARTIAL: Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them."));
+    assert!(!text.contains("Retry"), "{text}");
     assert!(
         response["summary"]["diagnostics"]["gaps"]
             .as_array()
@@ -4033,10 +4035,11 @@ fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
         "response: {response:#}"
     );
     let text = response["text"].as_str().expect("rendered text");
-    let lead =
-        "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file);";
-    let ok = text.starts_with(lead) && text.contains("retry aft_inspect.");
-    assert!(ok, "{text}");
+    assert!(
+        text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
+            && rust_readiness::names_running_rust_check(text),
+        "{text}"
+    );
 }
 
 /// A TypeScript server started for an earlier request keeps its runtime note
@@ -5026,10 +5029,7 @@ fn blocking_inspect_returns_before_the_configured_request_deadline() {
 
     assert_eq!(response["success"], true, "response: {response:#}");
     assert_eq!(response["complete"], false);
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
+    rust_readiness::assert_warming_rust_gap(&response);
     assert!(response["summary"]["diagnostics"]["errors"].is_null());
     let counts = ctx.status_bar_count_values();
     assert_eq!((counts.errors, counts.warnings), (None, None));
@@ -5496,7 +5496,10 @@ fn inspect_python_gap_is_unknown_without_supported_files_and_counted_when_mixed(
     let summary = &response["summary"]["dead_code"];
     assert!(summary["count"].is_u64(), "{response:#}");
     assert_eq!(summary["complete"], false);
-    assert!(response["text"].as_str().unwrap().contains("python"));
+    assert!(response["text"]
+        .as_str()
+        .unwrap()
+        .contains("no analysis for Python"));
 }
 
 #[test]
@@ -5843,7 +5846,7 @@ fn scoped_inspect_reports_pending_with_reason_when_the_walk_outlasts_its_wait() 
         .unwrap_or_default();
     assert_eq!(
         header,
-        "PARTIAL — diagnostics unknown: language-server applicability: applicability_walk_running: the walk that decides which language servers apply to this project has not finished; retry aft_inspect.",
+        "PARTIAL: Diagnostics: still finding which languages to check. Retry in about a minute.",
         "{response:#}"
     );
     assert_eq!(response["complete"], false, "{response:#}");
@@ -6093,9 +6096,12 @@ fn scoped_rust_inspect_recovers_after_a_stale_cargo_lock_is_fixed() {
     assert_eq!(failed_producers(&stale), vec!["rust"], "{stale:#}");
     let text = stale["text"].as_str().expect("rendered text");
     assert_eq!(
-        text.matches("--locked was passed").count(),
+        text.lines()
+            .filter(|line| line.starts_with("- Rust errors:")
+                && line.contains("Cargo.lock needs updating"))
+            .count(),
         1,
-        "the producer failure must be printed once: {text}"
+        "the checker failure must be printed once: {text}"
     );
 
     // Modification times must land after the server's load for the change to
@@ -6553,30 +6559,10 @@ fn scoped_rust_inspect_drops_a_fixed_compiler_error_with_real_rust_analyzer() {
         "the fixed error is still reported: {text}\n{after:#}"
     );
     assert!(
-        text.contains("diagnostics: 0 errors"),
+        text.contains("Errors and warnings: none in Rust.")
+            || text.contains("diagnostics: 0 errors"),
         "the fixed file must be reported clean: {text}"
     );
-}
-
-/// Whether a scoped inspect reported rust-analyzer's `cargo check` as still
-/// running instead of certifying the files. Then the answer must be marked
-/// incomplete and say that diagnostics are unknown.
-fn reported_check_still_running(response: &Value) -> bool {
-    let still_checking = response["gaps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|gap| gap["kind"] == "checking_producer");
-    if still_checking {
-        assert_eq!(response["complete"], false, "{response:#}");
-        let text = response["text"].as_str().expect("rendered text");
-        assert!(
-            text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
-                && rust_readiness::names_running_rust_check(text),
-            "{text}"
-        );
-    }
-    still_checking
 }
 
 fn completed_rust_check_record(storage: &Path, expected_errors: u64) -> Option<PathBuf> {
@@ -6923,10 +6909,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let started = std::time::Instant::now();
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
-        cold["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
         "{cold:#}"
     );
     // A clean saved check adds no rows; rust-analyzer may still be indexing.
@@ -6964,9 +6947,8 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     let changed = scoped_diagnostics_inspect(&ctx, "saved-changed", "src");
     assert!(
-        !changed["text"]
-            .as_str()
-            .unwrap()
+        !changed["summary"]["diagnostics"]["notes"]
+            .to_string()
             .contains("no Rust inputs changed"),
         "{changed:#}"
     );
@@ -6989,10 +6971,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
     let restored_elapsed = started.elapsed();
     assert!(
-        restored_errors["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
         "{restored_errors:#}"
     );
     assert_eq!(
@@ -7010,6 +6989,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
 
 #[path = "inspect_command_test/rust_readiness.rs"]
 mod rust_readiness;
+use rust_readiness::reported_check_still_running;
 
 /// The same late start against the fake, which emulates rust-analyzer's
 /// check on save: it begins its first check three seconds after reporting
@@ -7365,11 +7345,10 @@ fn unscoped_inspect_names_an_unfinished_cargo_check() {
     let text = response["text"].as_str().expect("rendered text");
     // The unscoped status line must name why Rust diagnostics are unknown.
     assert!(
-        text.lines()
-            .next()
-            .is_some_and(|line| line.starts_with("PARTIAL — ")
-                && rust_readiness::names_running_rust_check(line)
-                && line.ends_with("; retry aft_inspect.")),
+        text.lines().next().is_some_and(|line| line
+            .starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
+            && rust_readiness::names_running_rust_check(line)
+            && line.contains("Retry in about")),
         "{text}"
     );
     assert!(!text.contains("producer rust failed"), "{text}");

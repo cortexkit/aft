@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
+use aft::{config::IndexKind, context::Executor, db, path_identity::ProjectRootId};
 use serde_json::{json, Value};
 use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY};
 use subc_protocol::manifest::ProviderRole;
@@ -11,11 +12,26 @@ use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
 use super::{
-    control_flags, expect_health_check_report, read_any_frame_timeout, send_control_request,
-    send_frame, FakeDaemonInput, FakeDaemonSession, FAKE_DAEMON_VERSION,
+    control_flags, expect_health_check_report, read_any_frame_timeout, send_connection_goodbye,
+    send_control_request, send_frame, FakeDaemonInput, FakeDaemonSession, FAKE_DAEMON_VERSION,
 };
 
 pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
+    open_fake_daemon_with_user_view(
+        input,
+        json!({
+            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+            "inspect": {"enabled": false},
+            "storage": {"cache_dir": {"kind": "main_disk"}},
+        }),
+    )
+    .await
+}
+
+async fn open_fake_daemon_with_user_view(
+    input: FakeDaemonInput,
+    effective: Value,
+) -> FakeDaemonSession {
     let (mut session, _) = open_fake_daemon_session_with_features(
         input,
         &["catalog.update", "scope.describe", "scope.watch"],
@@ -26,11 +42,7 @@ pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> 
     reply_to_settings(stream, "config.declare", json!({"op": "config.declare"})).await;
     let active = ConfigView::new(
         1,
-        json!({
-            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
-            "inspect": {"enabled": false},
-            "storage": {"cache_dir": {"kind": "main_disk"}},
-        }),
+        effective,
         Default::default(),
         vec![],
         ConfigStatus::Active,
@@ -52,6 +64,147 @@ pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> 
     ack_catalog_update(stream, corr).await;
     wait_for_settings_ready(stream).await;
     session
+}
+
+#[test]
+fn subc_standing_managed_user_view_builds_and_retires_without_a_bind() {
+    super::run_subc_bridge_production_test(
+        "subc_standing_managed_user_view_builds_and_retires_without_a_bind",
+        Duration::from_secs(60),
+        |input| async move {
+            let root = input.callgraph_root.clone();
+            let db = input.user_config_path.with_file_name("aft.db");
+            let effective = standing_user_config(&root);
+            let FakeDaemonSession {
+                mut stream,
+                executor,
+                ..
+            } = open_fake_daemon_with_user_view(input, effective.clone()).await;
+            wait_for_standing_pass(&db, &root).await;
+
+            send_frame(
+                &mut stream,
+                Frame::build(
+                    FrameType::Push,
+                    control_flags(),
+                    0,
+                    0,
+                    0,
+                    serde_json::to_vec(
+                        &json!({"op":"config.changed", "generation":2, "fields":["/index/roots"]}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+            let mut effective = effective;
+            effective["index"]["roots"] = json!([]);
+            reply_to_settings(&mut stream, "config.get", json!({
+                "op": "config.get",
+                "pending": {"generation": 2, "effective": effective, "sources": {}, "layers": [], "status": "pending", "attempt": 1},
+            })).await;
+            let applied = read_any_frame_timeout(&mut stream, "config.applied").await;
+            let body: Value = serde_json::from_slice(&applied.body).unwrap();
+            assert_eq!(body["op"], "config.applied");
+            assert_eq!(body["result"], "ack", "{body}");
+            send_frame(
+                &mut stream,
+                Frame::build(
+                    FrameType::Response,
+                    control_flags(),
+                    0,
+                    0,
+                    applied.header.corr,
+                    br#"{"op":"config.applied"}"#.to_vec(),
+                )
+                .unwrap(),
+            )
+            .await;
+
+            wait_for_standing_retirement(&db, &root, &executor).await;
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn subc_standing_legacy_user_file_builds_and_retires_without_a_bind() {
+    super::run_subc_bridge_production_test(
+        "subc_standing_legacy_user_file_builds_and_retires_without_a_bind",
+        Duration::from_secs(60),
+        |input| async move {
+            let root = input.callgraph_root.clone();
+            let user_path = input.user_config_path.clone();
+            let db = user_path.with_file_name("aft.db");
+            std::fs::write(&user_path, standing_user_config(&root).to_string()).unwrap();
+            let FakeDaemonSession {
+                mut stream,
+                executor,
+                ..
+            } = super::open_fake_daemon_session(input).await;
+            wait_for_standing_pass(&db, &root).await;
+
+            std::fs::remove_file(user_path).unwrap();
+            wait_for_standing_retirement(&db, &root, &executor).await;
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+fn standing_user_config(root: &Path) -> Value {
+    json!({
+        "index": {"roots": [{"path": root, "indexes": ["search"]}]},
+        "storage": {"cache_dir": {"kind": "main_disk"}},
+    })
+}
+
+async fn wait_for_standing_pass(db: &Path, root: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(conn) = db::open_readonly(db) {
+                match db::standing_roots::needs_strict_verify(
+                    &conn,
+                    root.to_str().unwrap(),
+                    IndexKind::Search,
+                ) {
+                    Ok(Some(false)) => return,
+                    Ok(_) => {}
+                    // The database can open before the daemon creates this table.
+                    Err(db::standing_roots::StandingRootError::Sqlite(
+                        rusqlite::Error::SqliteFailure(_, Some(message)),
+                    )) if message == "no such table: standing_root_freshness" => {}
+                    Err(error) => panic!("reading standing root freshness: {error}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the standing maintenance pass must verify the configured root without any route bind");
+}
+
+async fn wait_for_standing_retirement(db: &Path, root: &Path, executor: &Executor) {
+    let root_id = ProjectRootId::from_path(root).unwrap();
+    let conn = db::open_readonly(db).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if executor.actor_context(&root_id).is_none()
+                && db::standing_roots::get_standing_root(&conn, root.to_str().unwrap())
+                    .unwrap()
+                    .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect(
+        "removing the standing root must retire its actor and database entry without a route bind",
+    );
 }
 
 async fn wait_for_settings_ready(stream: &mut TcpStream) {

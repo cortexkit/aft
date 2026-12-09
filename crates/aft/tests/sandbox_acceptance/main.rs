@@ -10,6 +10,7 @@ mod launch;
 mod macos;
 #[cfg(target_os = "linux")]
 mod proc_metadata;
+mod project_controls;
 #[cfg(target_os = "linux")]
 mod root_listing;
 mod socket;
@@ -82,6 +83,41 @@ fn role_matrix_https_worker() {
 fn role_matrix_git_controls() {
     isolated("role_matrix_git_controls", false, |root| {
         linked_worktree_controls(root, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_controls_head() {
+    isolated("role_matrix_project_controls_head", false, |root| {
+        project_controls::check(root, false, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_controls_worker() {
+    isolated("role_matrix_project_controls_worker", false, |root| {
+        project_controls::check(root, true, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_project_control_links() {
+    isolated(
+        "role_matrix_project_control_links",
+        false,
+        project_controls::check_links,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_project_controls() {
+    isolated("stock_landlock_fallback_project_controls", false, |root| {
+        project_controls::check(root, true, true);
     });
 }
 
@@ -192,7 +228,12 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
     let policy = project.join(".cortexkit/aft.jsonc");
     std::fs::create_dir(policy.parent().unwrap()).unwrap();
     std::fs::write(&policy, "{}\n").unwrap();
-    let paths = [common.join(".git/config"), worktree_config, exclude, policy];
+    let paths = [
+        common.join(".git/config"),
+        worktree_config,
+        exclude,
+        policy.clone(),
+    ];
     let contents = paths.each_ref().map(|path| std::fs::read(path).unwrap());
     let mut script = paths
         .iter()
@@ -234,7 +275,11 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
                 run.contains(&format!("writable: {}", path.display())),
                 "{run}"
             );
-            assert_ne!(current, original);
+            if path == &policy {
+                assert_eq!(current, original, "AFT did not restore its project config");
+            } else {
+                assert_ne!(current, original);
+            }
         } else {
             assert!(
                 run.contains(&format!("read-only: {}", path.display())),

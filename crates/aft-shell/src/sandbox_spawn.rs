@@ -99,7 +99,7 @@ use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
@@ -555,7 +555,7 @@ pub(crate) mod local_launch;
 pub(crate) use local_launch::{restore_local_launch, save_local_launch};
 
 impl SpawnPlan {
-    fn policy(&self) -> &Self {
+    pub(crate) fn policy(&self) -> &Self {
         #[cfg(unix)]
         if let Self::Prepared { plan, .. } = self {
             return plan.policy();
@@ -1974,17 +1974,14 @@ fn build_native_profile(
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
         enter_profile_step(ProfileStep::CheckoutControls);
-        let mut control_roots = if jailed {
-            project_roots.clone()
-        } else {
-            Vec::new()
-        };
-        control_roots.extend(policy.shell_grants(crate::access_policy::AccessOperation::Write));
-        control_roots.sort_unstable();
-        control_roots.dedup();
+        let control_roots = checkout_controls::strict_control_roots(
+            &project_roots,
+            policy.shell_grants(crate::access_policy::AccessOperation::Write),
+            jailed,
+        );
         for root in &control_roots {
             let git = resolve_git_policy(root)?;
-            write_deny_nested.extend(checkout_control_denies(root, &git)?);
+            write_deny_nested.extend(checkout_controls::shell_denies(root, &git, jailed)?);
         }
         // Only a worker jail denies the gh-shim canary; that deny is how the
         // shim tells AFT's worker jail from any other sandbox. A canary that
@@ -2192,6 +2189,9 @@ fn build_native_profile(
             profile.writable_roots.sort_unstable();
             profile.writable_roots.dedup();
             profile.writable_files = jail.files;
+        }
+        if jailed {
+            checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
         }
         protect_worker_credential_services(&mut profile, &home)?;
         enter_profile_step(ProfileStep::Canonicalize);
@@ -6677,6 +6677,26 @@ pub(crate) mod environment_tests {
     // Plant daemon variables in a subprocess, not the parallel test runner's
     // process-wide environment. Both adapters then see genuine inherited data.
     pub(crate) fn with_daemon_environment(test: &str, check: impl FnOnce()) {
+        #[cfg(windows)]
+        let configure = |command: &mut Command| {
+            // A process-only directory makes registry-based PATH inheritance
+            // observably different without changing the test runner's environment.
+            let process_bin = tempfile::tempdir().unwrap();
+            let mut paths = vec![process_bin.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            command.env("PATH", std::env::join_paths(paths).unwrap());
+            process_bin
+        };
+        #[cfg(not(windows))]
+        let configure = |_: &mut Command| ();
+        with_configured_daemon_environment(test, configure, check);
+    }
+
+    pub(crate) fn with_configured_daemon_environment<T>(
+        test: &str,
+        configure: impl FnOnce(&mut Command) -> T,
+        check: impl FnOnce(),
+    ) {
         if std::env::var(REENTRY).as_deref() == Ok(test) {
             assert_eq!(
                 std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
@@ -6692,16 +6712,7 @@ pub(crate) mod environment_tests {
             .env("AWS_SECRET_ACCESS_KEY", "daemon-secret")
             .env("SUBC_TEST_CREDENTIAL", "daemon-subc-secret")
             .env("TERM", "aft-inherited-term");
-        #[cfg(windows)]
-        let process_bin = tempfile::tempdir().unwrap();
-        #[cfg(windows)]
-        {
-            // A process-only directory makes registry-based PATH inheritance
-            // observably different without changing the test runner's environment.
-            let mut paths = vec![process_bin.path().to_path_buf()];
-            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-            command.env("PATH", std::env::join_paths(paths).unwrap());
-        }
+        let _fixture = configure(&mut command);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -6724,6 +6735,24 @@ pub(crate) mod environment_tests {
         environment: HashMap<String, String>,
         through_shell: bool,
     ) {
+        assert_stripped_environment_with_path_check(
+            environment,
+            through_shell,
+            |path, expected| {
+                // PowerShell can prepend its installation directory to PATH.
+                assert!(
+                    path == expected || (through_shell && path.ends_with(&format!(";{expected}"))),
+                    "child lost AFT's effective PATH: expected {expected:?}, got {path:?}"
+                );
+            },
+        );
+    }
+
+    pub(crate) fn assert_stripped_environment_with_path_check(
+        environment: HashMap<String, String>,
+        through_shell: bool,
+        check_path: impl FnOnce(&str, &str),
+    ) {
         assert!(
             !environment.contains_key("AWS_SECRET_ACCESS_KEY"),
             "daemon secret leaked into relaxed-unenforced child"
@@ -6732,15 +6761,11 @@ pub(crate) mod environment_tests {
             !environment.contains_key("SUBC_TEST_CREDENTIAL"),
             "daemon subc credential leaked into child"
         );
-        let path = environment.get("PATH").expect("child PATH");
         let expected_path = crate::effective_path::effective_path().to_str().unwrap();
-        // PowerShell prepends its installation directory to PATH and may append
-        // extensions to PATHEXT. Direct adapter checks still require exact values.
-        assert!(
-            path == expected_path
-                || (through_shell && path.ends_with(&format!(";{expected_path}"))),
-            "child lost AFT's effective PATH"
-        );
+        let path = environment
+            .get("PATH")
+            .unwrap_or_else(|| panic!("child had no PATH; expected {expected_path:?}"));
+        check_path(path, expected_path);
         assert_eq!(
             environment.get("TERM").map(String::as_str),
             Some("aft-inherited-term")

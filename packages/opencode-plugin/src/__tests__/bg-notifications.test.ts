@@ -115,6 +115,21 @@ function findTraceEvent(eventName: string): Record<string, unknown> | undefined 
 }
 
 describe("OpenCode background notifications", () => {
+  test("a Shells stop names the person on the completion line", () => {
+    expect(
+      formatSystemReminder([
+        {
+          task_id: "bash-3f2a9c1d0e4b7a65",
+          command: "cargo test",
+          status: "killed",
+          status_reason: "stopped_by_person",
+          exit_code: 137,
+          duration_ms: 12000,
+        },
+      ]).split("\n")[2],
+    ).toBe("- task bash-3f2a9c1d0e4b7a65 (killed, stopped by the person, 12s)");
+  });
+
   test("PTY lost exit completion uses the approved line and real kills stay killed", () => {
     const text = formatSystemReminder([
       {

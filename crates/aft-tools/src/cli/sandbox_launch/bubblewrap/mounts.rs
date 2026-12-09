@@ -54,22 +54,33 @@ impl Snapshot {
             .iter()
             .chain(&policy.read_masks)
             .collect::<BTreeSet<_>>();
-        let roots = &profile.writable_roots;
+        let roots: Vec<_> = profile
+            .writable_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        let control_roots = if profile.worker_jail {
+            // Read-only project settings can point through replaceable links
+            // in a writable cache or task temp, not just in the checkout.
+            profile.write_allow_roots()
+        } else {
+            roots.clone()
+        };
         let unmasked = |path: &&PathBuf| !masks.contains(path);
         snapshot.check_symlinked_paths(
             policy.read_only.iter().filter(unmasked),
-            roots,
+            &control_roots,
             "control_symlink_replaceable_on_bwrap",
         )?;
         if check_mask_and_deferred_links {
             snapshot.check_symlinked_paths(
                 policy.deferred_read_only.iter().filter(unmasked),
-                roots,
+                &roots,
                 "deferred_read_only_symlink_replaceable_on_bwrap",
             )?;
             snapshot.check_symlinked_paths(
                 credential_masks,
-                roots,
+                &roots,
                 "credential_symlink_replaceable_on_bwrap",
             )?;
         }
@@ -433,15 +444,16 @@ impl Snapshot {
     fn check_symlinked_paths<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PathBuf>,
-        writable_roots: &[PathBuf],
+        writable_roots: &[&Path],
         report: &str,
     ) -> Result<(), String> {
         for path in paths {
             let root = writable_roots
                 .iter()
+                .copied()
                 .filter(|root| path.starts_with(root))
                 .max_by_key(|root| root.components().count());
-            let Some(link) = self.replaceable_link(path, root.map(PathBuf::as_path))? else {
+            let Some(link) = self.replaceable_link(path, root)? else {
                 continue;
             };
             if root.is_some() {

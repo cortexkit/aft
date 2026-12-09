@@ -135,6 +135,8 @@ fn cleanup_image(
 
 impl BgTaskRegistry {
     pub(super) fn cleanup_terminal_task_image(&self, task: &BgTask) -> ImageCleanupPass {
+        #[cfg(test)]
+        super::watchdog_cost_tests::record_terminal_image_attempt();
         if task.terminal_image_cleaned.load(Ordering::Acquire) {
             return ImageCleanupPass::default();
         }

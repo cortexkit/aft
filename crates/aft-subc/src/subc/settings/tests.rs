@@ -31,6 +31,7 @@ async fn settings_refresh_publishes_text_overrides_without_any_bound_roots() {
     let initial = view(1, json!({}));
     let session = Session::new(
         Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap()),
+        crate::subc::test_support::test_ctx(),
         validate_user(&initial.effective).unwrap(),
         initial,
         false,
@@ -653,6 +654,7 @@ async fn settings_changed_fetches_and_applies_pending_generation_before_ack() {
         let tier = validate_user(&old.effective).unwrap();
         let session = Arc::new(Session::new(
             Arc::new(Schema::new(sample_schema()).unwrap()),
+            crate::subc::test_support::test_ctx(),
             tier,
             old,
             false,
@@ -901,7 +903,7 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
         let user_view = ConfigView::new(3, json!({"format_on_edit":true,"lsp":{"max_servers":6}}), Default::default(), vec![], ConfigStatus::Active);
         let user = validate_user(&user_view.effective).unwrap();
         let schema = Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
-        let session = Arc::new(Session::new(schema.clone(), user, user_view, true));
+        let session = Arc::new(Session::new(schema.clone(), crate::subc::test_support::test_ctx(), user, user_view, true));
         session.mark_ready();
         let projects = &session.projects;
         let first_route = projects.slot("registered", session.user(), &schema);
