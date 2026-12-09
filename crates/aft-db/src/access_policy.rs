@@ -603,6 +603,7 @@ pub struct AccessPolicy {
     pub grants: Vec<AccessGrant>,
     /// Built-in worker library reads are ordinary policy, not saved approvals.
     worker_read_grants: Vec<AccessGrant>,
+    worker: bool,
     worker_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
     /// Shell-only configured write exceptions; they do not grant access to private stores.
@@ -621,6 +622,31 @@ pub struct AccessPolicy {
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
+}
+
+fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let bases = bases.to_vec();
+    crate::bounded_io::run(path, None, move |path| {
+        // Find the checkouts base before resolving anything below it. A checkout
+        // entry can be a symlink whose target is at a different depth.
+        let ancestors: Vec<_> = path.ancestors().collect();
+        Ok(ancestors.into_iter().rev().find_map(|ancestor| {
+            let base = bases
+                .iter()
+                .find(|base| base.as_path() == ancestor)
+                .or_else(|| {
+                    let resolved = aft_base::policy_path::canonicalize_lenient(ancestor)?;
+                    let resolved = crate::path_identity::normalize_path(&resolved);
+                    bases
+                        .iter()
+                        .find(|base| base.as_path() == resolved.as_path())
+                })?;
+            let relative = path.strip_prefix(ancestor).ok()?;
+            Some((base.clone(), relative.to_path_buf()))
+        }))
+    })
+    .ok()
+    .flatten()
 }
 
 impl AccessPolicy {
@@ -792,6 +818,7 @@ impl AccessPolicy {
             shell_write_floor,
             grants: Vec::new(),
             worker_read_grants: Vec::new(),
+            worker: false,
             worker_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
             shell_write_allow: config
@@ -824,6 +851,7 @@ impl AccessPolicy {
     ) {
         // Policies captured by a handler's off-thread work must also carry no
         // agent grants; a thread-local decision check alone would not do that.
+        self.worker = worker;
         self.worker_read_grants = if worker {
             rust_sources.grants()
         } else {
@@ -835,6 +863,36 @@ impl AccessPolicy {
             return;
         }
         self.grants = stored;
+    }
+
+    /// Return the worker's configured checkout and the checkout entry named by
+    /// an outside path, without following links below the checkouts base.
+    /// The path must be absolute and normalized.
+    pub fn outside_worker_checkout(&self, path: &Path) -> Option<(&Path, PathBuf)> {
+        if !self.worker || !path.is_absolute() {
+            return None;
+        }
+        let checkout = self.roots.first()?.as_path();
+        if !checkout.is_absolute() {
+            return None;
+        }
+        let (own_base, own_relative) =
+            worker_checkout_location(checkout, &self.private_store_carveouts)?;
+        // Use the worker's checkout depth instead of assuming a folder name
+        // or a fixed number of grouping directories under worktrees.
+        let depth = own_relative.components().count();
+        if depth == 0 {
+            return None;
+        }
+        let (base, relative) = worker_checkout_location(path, &self.private_store_carveouts)?;
+        if base == own_base && relative.starts_with(&own_relative) {
+            return None;
+        }
+        let requested_depth = relative.components().count();
+        let requested_checkout = relative
+            .ancestors()
+            .nth(requested_depth.checked_sub(depth)?)?;
+        Some((checkout, base.join(requested_checkout)))
     }
 
     pub fn decide(
@@ -1600,6 +1658,42 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_checkout_path_uses_own_checkout_depth() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let home = policy_path(temp.path());
+        let base = home
+            .join(cortexkit_data::HOME_DATA_DIR)
+            .join(cortexkit_data::WORKTREES);
+        let normalize = crate::path_identity::normalize_path;
+        let own = normalize(&base.join("repo/group/hash/own"));
+        let other = normalize(&base.join("another/group/hash/sibling"));
+        let path = normalize(&other.join("nested/file.rs"));
+        let mut policy = AccessPolicy::from_config(
+            &Config::default(),
+            &home.join("storage"),
+            vec![own.clone()],
+            &home,
+        );
+        assert_eq!(policy.outside_worker_checkout(&path), None);
+
+        policy.install_scope_grants(Vec::new(), true);
+        for path in [&path, &other] {
+            assert_eq!(
+                policy.outside_worker_checkout(path),
+                Some((own.as_path(), other.clone()))
+            );
+        }
+        for path in [
+            own.join("nested/file.rs"),
+            other.parent().unwrap().to_path_buf(),
+            home.join("another/group/hash/sibling/file.rs"),
+        ] {
+            assert_eq!(policy.outside_worker_checkout(&normalize(&path)), None);
+        }
+    }
+
     #[test]
     fn cortexkit_data_file_rules_are_absolute_even_in_a_project_root() {
         use super::*;
