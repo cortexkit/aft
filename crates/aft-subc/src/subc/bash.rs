@@ -2,6 +2,9 @@
 
 use crate::bash_background::TaskIdentityAuth;
 
+mod admission;
+pub(super) use admission::submit_deferred_bash;
+
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
@@ -2079,8 +2082,10 @@ mod run_permission_tests {
     }
 }
 
+const BASH_STARTUP_MAX_MS: u64 = 20_000;
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn submit_deferred_bash(
+fn submit_admitted_bash(
     handles_progress: bool,
     executor: &Arc<Executor>,
     completion_tx: &mpsc::Sender<BashDeferredCompletion>,
@@ -2102,9 +2107,6 @@ pub(super) fn submit_deferred_bash(
     spawn_principal: crate::sandbox_spawn::AuthenticatedPrincipal,
     edit_slot_survives: Option<bool>,
     call_key: Option<String>,
-    // The v1 `bash` schema pin the call carried, if any. It is installed
-    // around the dispatch (see `with_schema_pin`) so the spawned task
-    // records it; a pinless call leaves no view record.
     schema_pin: Option<String>,
     permissions_granted: Option<Vec<String>>,
     repeat: Option<crate::run_tool_call::RepeatObservation>,
@@ -2113,73 +2115,13 @@ pub(super) fn submit_deferred_bash(
     worker_jail: bool,
     server_completion: bool,
     remote_source: super::remote_policy::RemoteSource,
-    reply_budget: impl Into<crate::blocking_wait::ReplyBudget>,
+    reply_budget: crate::blocking_wait::ReplyBudget,
+    startup_started_at: Instant,
+    spawn_ctx: Arc<AppContext>,
+    retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
+    #[cfg(test)] timing_for_test: Option<Arc<BashTimingForTest>>,
 ) {
-    let reply_budget = reply_budget.into();
-    metrics.set_bash_unanswered_deadline(route, corr, reply_budget.deadline);
-    let escape = super::consent::sandbox_escape::argument(&arguments).is_some();
-    let program =
-        super::secret_consent::current_identity().filter(|identity| {
-            (escape
-                && super::consent::sandbox_escape::preflight_response(
-                    executor,
-                    identity,
-                    &request_id,
-                    &arguments,
-                )
-                .is_none())
-                || (identity.run_owner.as_ref().is_some_and(|owner| {
-                    matches!(owner.kind, super::codemode::RunKind::Agent { .. })
-                }) && matches!(
-                    super::access_grants::ask_route(identity),
-                    crate::access_policy::AskRoute::Consent { .. }
-                ))
-        });
-    if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
-        program_approval::submit(
-            identity,
-            handles_progress,
-            executor,
-            completion_tx,
-            poll_touch_tx,
-            metrics,
-            dispatch,
-            root,
-            project_root,
-            session_id,
-            request_id,
-            route,
-            corr,
-            flags,
-            ver,
-            arguments,
-            format_context,
-            cancel,
-            bind_trust,
-            spawn_principal,
-            edit_slot_survives,
-            call_key,
-            schema_pin,
-            repeat,
-            worker_session,
-            worker_preset,
-            worker_jail,
-            server_completion,
-            remote_source,
-            reply_budget,
-        );
-        return;
-    }
     let received_at = reply_budget.received_at;
-    // Granted permissions resume a call after a prompt, which may outlast the
-    // startup allowance. Start admission now, but keep the caller's reply clock.
-    let startup_started_at = if permissions_granted.is_some() {
-        reply_budget.now()
-    } else {
-        received_at
-    };
-    #[cfg(test)]
-    let timing_for_test = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone());
     #[cfg(test)]
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
@@ -2218,44 +2160,7 @@ pub(super) fn submit_deferred_bash(
     let ask_route = crate::access_policy::current_ask_route();
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
-    // The attested scope decides confinement independently of consent routing:
-    // heads and workers both ask, but only worker shells require the jail.
-    let spawn_ctx = match executor.try_actor_context(&root) {
-        Some(Some(ctx)) => ctx,
-        state => {
-            let code = if state.is_none() {
-                "executor_busy"
-            } else {
-                "actor_not_registered"
-            };
-            let response = Response::error(
-                &request_id,
-                code,
-                "bash refused before startup: executor admission state is unavailable",
-            );
-            let result = bash_result_from_response(response, &format_context);
-            let completion_tx = completion_tx.clone();
-            let metrics = metrics.clone();
-            tokio::spawn(async move {
-                send_bash_deferred_completion(
-                    &completion_tx,
-                    &metrics,
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    root,
-                    request_id,
-                    Some(result),
-                    false,
-                )
-                .await;
-            });
-            return;
-        }
-    };
-    // Reuse the admitted context so a hint cannot wait on the scheduler lock
-    // and prevent a busy executor from returning its refusal promptly.
+    // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
     let disabled = secret_identity
         .as_ref()
         .map(|identity| identity.disabled_tools.as_slice())
@@ -2423,7 +2328,7 @@ pub(super) fn submit_deferred_bash(
     // call keeps the existing 15 s startup admission budget, then waits for a
     // committed command until its blocking cap, even if startup bookkeeping is slow.
     let startup_window = if server_completion {
-        20_000
+        BASH_STARTUP_MAX_MS
     } else if blocking_intent {
         15_000.min(blocking_cap_ms.expect("blocking wait cap"))
     } else {
@@ -2431,7 +2336,7 @@ pub(super) fn submit_deferred_bash(
             spawn_ctx.config().foreground_wait_window_ms,
         )
     }
-    .min(20_000);
+    .min(BASH_STARTUP_MAX_MS);
     // A nonblocking foreground `runon` call answers within the same foreground
     // window as a local command, counted from when the call arrived, never
     // from when the runner accepts the job. The runner can take far longer than
@@ -2513,7 +2418,12 @@ pub(super) fn submit_deferred_bash(
     let receipt_for_spawn = Arc::clone(&receipt);
     let admitted = Arc::new(AtomicBool::new(false));
     let admitted_for_spawn = Arc::clone(&admitted);
-    let claim = metrics.held_bash_calls.insert(route, corr);
+    let (claim, spawn_cancel) = retry.unwrap_or_else(|| {
+        (
+            metrics.held_bash_calls.insert(route, corr),
+            JobCancellation::new(),
+        )
+    });
     // Approval resumes a program whose held first reply already ended the
     // original REQUEST (tool-provider CONTRACT.md §4.4).
     if let Some(progress) = cancel.keepalive.as_ref().filter(|_| !program_approval) {
@@ -2563,7 +2473,6 @@ pub(super) fn submit_deferred_bash(
     // A task records the same requester as its call's ledger row.
     let task_requester = cancel.ledger_carrier.clone();
     let submit_executor = executor.clone();
-    let spawn_cancel = JobCancellation::new();
     if let Some(session) = super::stop_session::key_for_principal(&spawn_principal) {
         metrics.held_bash_calls.record_startup(
             route,
@@ -2571,7 +2480,7 @@ pub(super) fn submit_deferred_bash(
             drain::BashStartup {
                 session,
                 root: root.clone(),
-                receipt: receipt.clone(),
+                receipt: Some(receipt.clone()),
                 cancel: spawn_cancel.clone(),
             },
         );
@@ -6029,10 +5938,10 @@ mod grant_path_tests {
     fn foreground_background_and_pty_share_submit_deferred_spawn_path() {
         let source = include_str!("bash.rs");
         let submit = source
-            .split("pub(super) fn submit_deferred_bash")
+            .split("fn submit_admitted_bash")
             .nth(1)
             .and_then(|source| source.split("async fn run_deferred_bash_wait").next())
-            .expect("submit_deferred_bash source");
+            .expect("submit_admitted_bash source");
         assert_eq!(
             submit.matches("dispatch(raw_req, ctx)").count(),
             1,
@@ -10332,6 +10241,43 @@ mod grant_path_tests {
         release.send(()).expect("the lock holder must not time out");
         holder.join().unwrap();
         assert_eq!(done.response_for_test().data["code"], "executor_busy");
+    }
+
+    #[tokio::test]
+    async fn bash_admits_when_scheduler_lock_contention_clears() {
+        let (_dir, root) = super::super::test_support::test_root("bash-admission-retry");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), super::super::test_support::test_ctx());
+        let holder_executor = executor.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let watchdog = Duration::from_secs(30);
+        let holder = std::thread::spawn(move || {
+            holder_executor.hold_state_lock_for_test(|| {
+                held_tx.send(()).unwrap();
+                released
+                    .recv_timeout(watchdog)
+                    .expect("release admission lock");
+            });
+        });
+        held_rx.recv_timeout(watchdog).expect("hold admission lock");
+        let mut rx = deadline_test_call(
+            &executor,
+            &root,
+            |req, _| Response::success(req.id, json!({"output":"admitted"})),
+            json!({"command":"printf admitted"}),
+        );
+        // Keep the lock held through the synchronous probe, but release it before
+        // the current-thread runtime can poll the deferred admission.
+        release.send(()).expect("the lock holder must not time out");
+        holder.join().unwrap();
+        let done = tokio::time::timeout(watchdog, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = done.response_for_test();
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["output"], "admitted");
     }
 
     async fn deadline_queue_case(saturation: bool) {
