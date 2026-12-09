@@ -1965,6 +1965,15 @@ fn run_with_timeout<T: Send + 'static>(
     }
 }
 fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
+    directory_with_limiter(path, at, || {
+        Arc::clone(HELPERS.get_or_init(|| Limiter::new(IO_POOL_SIZE)))
+    })
+}
+fn directory_with_limiter(
+    path: &Path,
+    at: Option<Instant>,
+    limiter: impl FnOnce() -> Arc<Limiter>,
+) -> io::Result<Access> {
     let _reading = reading_path(path);
     if let Some(error) = prior_failure() {
         return Err(error);
@@ -2001,7 +2010,7 @@ fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
         let result = run_with_timeout(
             path,
             at,
-            Arc::clone(HELPERS.get_or_init(|| Limiter::new(IO_POOL_SIZE))),
+            limiter(),
             access_budget(path),
             Some(Arc::clone(&probe)),
             |path| {
@@ -2030,12 +2039,16 @@ fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
         result.map_err(|error| error.error())?
     } else {
         let request_deadline = request_deadline(at);
+        #[cfg(all(test, unix))]
+        let now = limiter().clock();
+        #[cfg(not(all(test, unix)))]
+        let now = Instant::now;
         let mut state = probe.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.result.is_none() {
             // The owner may still be queued. Once it starts, all waiters follow
             // its new access deadline, without extending their own request.
             let at = request_deadline.map_or(state.deadline, |at| at.min(state.deadline));
-            let remaining = at.saturating_duration_since(Instant::now());
+            let remaining = at.saturating_duration_since(now());
             if remaining.is_zero() {
                 let blocked = state.started.is_some() && at == state.deadline;
                 return Err(failure(
