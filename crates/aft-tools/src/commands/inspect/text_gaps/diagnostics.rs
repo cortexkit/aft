@@ -46,7 +46,7 @@ pub(in super::super) fn language(id: &str) -> String {
 enum Cause<'a> {
     Busy,
     Limit,
-    Starting(Option<u64>),
+    Starting,
     Missing,
     NoAnswer,
     Worker,
@@ -92,7 +92,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
         || has("analysis_progress_pending:")
         || has("document pull not ready after registration")
     {
-        Cause::Starting(cargo_estimate_ms(reason))
+        Cause::Starting
     } else if let Some(marker) = reason
         .split_once("no workspace root marker found (looked for ")
         .and_then(|(_, rest)| rest.split_once(')'))
@@ -131,8 +131,14 @@ fn cargo_estimate_ms(reason: &str) -> Option<u64> {
         .map(|seconds| seconds.saturating_mul(1000))
 }
 
+#[derive(Default)]
+struct DiagnosticGapGroup<'a> {
+    languages: BTreeMap<String, BTreeSet<&'a str>>,
+    estimate_ms: Option<u64>,
+}
+
 pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
-    let mut groups = BTreeMap::<Cause<'_>, BTreeMap<String, BTreeSet<&str>>>::new();
+    let mut groups = BTreeMap::<Cause<'_>, DiagnosticGapGroup<'_>>::new();
     for gap in rows(value, "gaps") {
         let kind = gap["kind"].as_str().unwrap_or_default();
         let source = if kind == "uncovered_file" {
@@ -146,9 +152,13 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             .unwrap_or_default();
         let code = source["reason_code"].as_str().unwrap_or_default();
         let cause = classify(kind, code, reason);
-        let files = groups
-            .entry(cause)
-            .or_default()
+        let starting = cause == Cause::Starting;
+        let group = groups.entry(cause).or_default();
+        if starting {
+            group.estimate_ms = group.estimate_ms.max(cargo_estimate_ms(reason));
+        }
+        let files = group
+            .languages
             .entry(language(source["producer"].as_str().unwrap_or_default()))
             .or_default();
         files.extend(rows(gap, "affected_files").filter_map(Value::as_str));
@@ -160,12 +170,20 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
         groups
             .entry(Cause::NoAnswer)
             .or_default()
+            .languages
             .entry(language(""))
             .or_default();
     }
-    for (cause, mut languages) in groups {
-        // A producer can be reported as starting without paths. Do not lose
-        // the per-file count from a matching uncovered-file entry.
+    for (
+        cause,
+        DiagnosticGapGroup {
+            languages,
+            estimate_ms,
+        },
+    ) in groups
+    {
+        // A checker can be reported as starting without paths. A matching
+        // per-file gap still contributes its path to the count.
         let files = languages
             .values()
             .flat_map(|paths| paths.iter().copied())
@@ -190,7 +208,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 format!("{label}: {}", file_count(files))
             }
         } else {
-            let parts = std::mem::take(&mut languages)
+            let parts = languages
                 .into_iter()
                 .map(|(lang, paths)| {
                     let label = label_text(&lang);
@@ -219,7 +237,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 "too many language servers were busy".into(),
                 RETRY_MINUTE.into(),
             ),
-            Cause::Starting(estimate) => ("the checker is still starting".into(), retry(estimate)),
+            Cause::Starting => ("the checker is still starting".into(), retry(estimate_ms)),
             Cause::Missing => {
                 let reason = if labels.len() == 1 {
                     format!("no {names} language server is installed")

@@ -3905,7 +3905,7 @@ fn dead_code_language_suffix(section: &Value) -> String {
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let rendered = pairs
         .iter()
-        .map(|(lang, n)| format!("{} {n}", short_lang(lang)))
+        .map(|(lang, n)| format!("{} {n}", text_gaps::diagnostic_language(lang)))
         .collect::<Vec<_>>()
         .join(", ");
     format!(" ({rendered})")
@@ -5359,9 +5359,9 @@ mod render_text_tests {
             text.contains("1083  a/x.ts:1-9 == b/x.ts:1-9"),
             "dup row:\n{text}"
         );
-        // dead_code language breakdown uses short names, count-desc.
+        // The dead-code language breakdown puts the largest count first.
         assert!(
-            text.contains("Dead code: 357 (rust 214, ts 143):"),
+            text.contains("Dead code: 357 (Rust 214, TypeScript 143):"),
             "dead head:\n{text}"
         );
         assert!(
@@ -5380,10 +5380,10 @@ mod render_text_tests {
             !text.contains("scanner_state"),
             "scanner_state leaked:\n{text}"
         );
-        // Diagnostics + status bar are appended by the plugin layer, not here.
+        // This fixture has no diagnostic findings or status bar.
         assert!(
             !text.contains("diagnostics"),
-            "diagnostics must be plugin-rendered:\n{text}"
+            "unexpected diagnostics:\n{text}"
         );
         assert!(
             !text.contains("[AFT"),
@@ -6038,7 +6038,7 @@ mod fresh_payload_tests {
         assert_header(&response, "FRESH", true);
         assert!(response.data.get("gaps").is_none(), "{}", response.data);
         let text = response.data["text"].as_str().unwrap();
-        let notice = "Complexity, Import cycles, Dead code, Duplicates and Unused exports: not checked for this scope; run aft_inspect without scope.";
+        let notice = "Dead code, Unused exports, Duplicates, Import cycles and Complexity: not checked for this scope; run aft_inspect without scope.";
         assert_eq!(text.matches(notice).count(), 1, "{text}");
         assert!(
             !text.contains("Dead code: 0") && !text.contains("Duplicates: 0"),

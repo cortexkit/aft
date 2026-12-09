@@ -88,7 +88,15 @@ pub(super) fn joined(values: &[impl AsRef<str>], conjunction: &str) -> String {
 fn ranked(gaps: &[Gap]) -> Option<&Gap> {
     gaps.iter()
         .filter(|gap| gap.rank != Rank::Informational)
-        .min_by_key(|gap| (gap.rank, std::cmp::Reverse(gap.files)))
+        .min_by(|a, b| gap_order(a, b))
+}
+
+fn gap_order(a: &Gap, b: &Gap) -> std::cmp::Ordering {
+    (a.rank, std::cmp::Reverse(a.files), a.line.as_str()).cmp(&(
+        b.rank,
+        std::cmp::Reverse(b.files),
+        b.line.as_str(),
+    ))
 }
 
 fn status(gaps: &[Gap]) -> String {
@@ -120,7 +128,7 @@ pub(in crate::commands) fn render(mut findings: Vec<String>, mut gaps: Vec<Gap>)
     if !gaps.is_empty() {
         findings.push(String::new());
         findings.push(GAP_HEADER.into());
-        gaps.sort_by_key(|gap| (gap.rank, std::cmp::Reverse(gap.files)));
+        gaps.sort_by(gap_order);
         findings.extend(gaps.into_iter().map(|gap| format!("- {}", gap.line)));
     }
     findings.join("\n")
