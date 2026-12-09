@@ -269,7 +269,11 @@ fn outside_workdir_uses_saved_read_and_write_grants() {
 
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    // Outside the project and outside the temp folder, which bash may write
+    // without a grant. Read at run time so the test binary embeds no checkout path.
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let outside = tempfile::tempdir_in(manifest_dir).unwrap();
     let dir = outside.path().canonicalize().unwrap();
     let ctx = local_context(project.path(), storage.path());
     ctx.update_config(|config| config.bash_permissions = true);
