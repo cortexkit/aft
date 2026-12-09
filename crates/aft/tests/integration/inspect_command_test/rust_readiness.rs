@@ -25,6 +25,74 @@ pub(super) fn assert_warming_rust_gap(response: &Value) {
     );
 }
 
+#[test]
+fn unscoped_inspect_names_rust_that_starts_after_its_startup_wait() {
+    use aft::commands::inspect::{
+        deferred_inspect_test_lock, handle_inspect_with_hang_budget_for_test,
+        install_deferred_inspect_body_gate_for_request_for_test,
+    };
+
+    const ID: &str = "late-rust-start-before-diagnostics";
+    let _gate_lock = deferred_inspect_test_lock();
+    let (temp, root, _) = single_crate_fixture(ID);
+    let ctx = configured_context(&root);
+    let initialize = temp.path().join("release-initialize");
+    let _release_on_drop = crate::helpers::ReleaseOnDrop::new(&initialize);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "1");
+    ctx.lsp().set_extra_env(
+        "AFT_FAKE_LSP_INIT_RELEASE_FILE",
+        initialize.to_str().unwrap(),
+    );
+
+    let (entered_diagnostics, collect) =
+        install_deferred_inspect_body_gate_for_request_for_test(&format!("{ID}:diagnostics"));
+    let response = thread::scope(|scope| {
+        let inspect = scope.spawn(|| {
+            handle_inspect_with_hang_budget_for_test(
+                &request(json!({"id": ID, "command": "inspect"})),
+                &ctx,
+                Duration::from_secs(35),
+            )
+        });
+        entered_diagnostics
+            .recv_timeout(Duration::from_secs(30))
+            .expect("inspect must reach diagnostics while initialize is held");
+        {
+            let lsp = ctx.lsp();
+            assert!(lsp.has_pending_startups());
+            assert!(lsp.active_server_keys().is_empty());
+        }
+        // The startup wait is over, but the detached handshake can still
+        // register a warming client before diagnostics takes its snapshot.
+        fs::write(&initialize, []).unwrap();
+        let status = collect_lsp_notifications(&ctx, "experimental/serverStatus", 1);
+        assert_eq!(status[0]["quiescent"], false);
+        {
+            let lsp = ctx.lsp();
+            assert!(lsp
+                .active_server_keys()
+                .iter()
+                .any(|key| key.kind == ServerKind::Rust && lsp.server_is_warming(key)));
+        }
+        collect.send(()).expect("diagnostics must still be gated");
+        serde_json::to_value(inspect.join().unwrap()).unwrap()
+    });
+
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_warming_rust_gap(&response);
+    assert!(!response["text"]
+        .as_str()
+        .unwrap()
+        .contains("Diagnostics: didn't finish this time"));
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert!(diagnostics["errors"].is_null(), "{response:#}");
+    let gaps = diagnostics["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{response:#}");
+    assert_eq!(gaps[0]["kind"], "failed_producer", "{response:#}");
+}
+
 /// A pending Rust check must not certify diagnostics for the current files.
 pub(super) fn reported_check_still_running(response: &Value) -> bool {
     let still_checking = response["gaps"]

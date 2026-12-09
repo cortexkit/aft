@@ -782,7 +782,7 @@ fn handle_inspect_payload(
             // Read the warm LSP store with named gaps for producers whose wait
             // expired. A blocking scoped request first has its started servers
             // analyze the scoped files within the remaining request budget.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(deadline) = request_deadline {
                 wait_at_deferred_inspect_body_gate_for_test(
                     deadline,
