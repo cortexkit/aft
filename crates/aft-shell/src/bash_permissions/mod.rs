@@ -35,6 +35,9 @@ mod path_resolution;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
+mod redirect_args;
+#[cfg(test)]
+mod redirect_args_tests;
 #[cfg(test)]
 mod review_eight_tests;
 #[cfg(test)]
