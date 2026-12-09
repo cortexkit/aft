@@ -943,6 +943,126 @@ fn federated_scope_cannot_use_saved_grants_or_act_as_a_worker() {
     );
 }
 
+#[test]
+fn outside_project_keeps_real_scope_grants_denials() {
+    use crate::access_policy::{ApprovalMode, ScopeGrantsDenial};
+    use aft_base::config::OutsideProject;
+
+    let _storage = crate::test_env::without_storage_override();
+    let (dir, ctx, head, worker) = fixture();
+    let outside = policy_path(&dir.path().join("undecided.txt"));
+    std::fs::write(&outside, "no saved grants").unwrap();
+    let run = basal_session_run(&head, false);
+    let mut flow = copied_identity(&run);
+    flow.run_owner = run.run_owner.clone();
+    flow.scope.as_mut().unwrap().attributes.flow_id = Some("flow-target-lease".into());
+    let mut federated = copied_identity(&worker);
+    federated.scope.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Federated;
+    for (identity, reason) in [
+        (RouteIdentity::new(Arc::new(flow)), ScopeGrantsDenial::Flow),
+        (
+            RouteIdentity::new(Arc::new(federated)),
+            ScopeGrantsDenial::UnknownScopeKind,
+        ),
+        (
+            with_carrier(&head, "reserved:occipital"),
+            ScopeGrantsDenial::NotSessionHost,
+        ),
+    ] {
+        for (setting, fallback) in [
+            (OutsideProject::Ask, AccessDecision::Ask),
+            (OutsideProject::Allow, AccessDecision::Allow),
+        ] {
+            ctx.update_config(|config| config.file_access.outside_project = setting);
+            let policy = call_policy::with_tool_call_policy(
+                &ctx,
+                &identity,
+                "outside-scope",
+                ask_route(&identity),
+                BindTrust::FirstParty,
+                "read",
+                json!({}),
+                |_| ctx.access_policy("outside-scope").unwrap(),
+                |result| result.unwrap(),
+            );
+            assert_ne!(policy.mode, ApprovalMode::FullAccess);
+            assert_eq!(policy.outside, fallback);
+            assert_eq!(policy.scope_grants_denial, Some(reason));
+            assert!(policy.grants.is_empty());
+            // The retained denial still applies after the caller's route guards are gone.
+            for operation in [AccessOperation::Read, AccessOperation::Write] {
+                assert_eq!(
+                    policy.decide(operation, &outside, false),
+                    AccessDecision::Ask,
+                    "{reason:?} {setting:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_project_keeps_untrusted_bind_decisions() {
+    use crate::access_policy::{ApprovalMode, AskRoute, OutsideRoots};
+    use aft_base::config::OutsideProject;
+
+    let (dir, ctx, head, _) = fixture();
+    let outside = policy_path(&dir.path().join("undecided.txt"));
+    std::fs::write(&outside, "no saved grants").unwrap();
+    for has_root in [true, false] {
+        ctx.update_config(|config| {
+            config.project_root = has_root.then(|| head.project_root.clone())
+        });
+        for (route, expected, code) in [
+            (
+                ask_route(&head),
+                AccessDecision::Deny(AccessDenial::OutsideRoots),
+                "path_outside_root",
+            ),
+            (
+                AskRoute::Elicitation { once: Vec::new() },
+                AccessDecision::Ask,
+                if has_root {
+                    crate::access_policy::ACCESS_ASK_REQUIRED
+                } else {
+                    "path_outside_root"
+                },
+            ),
+        ] {
+            for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+                ctx.update_config(|config| config.file_access.outside_project = setting);
+                call_policy::with_tool_call_policy(
+                    &ctx,
+                    &head,
+                    "untrusted-outside",
+                    route.clone(),
+                    BindTrust::Untrusted,
+                    "read",
+                    json!({}),
+                    |_| {
+                        assert_eq!(
+                            ctx.request_outside_roots("untrusted-outside"),
+                            OutsideRoots::Deny
+                        );
+                        let policy = ctx.access_policy("untrusted-outside").unwrap();
+                        assert_eq!(policy.mode, ApprovalMode::Ask);
+                        assert_eq!(policy.outside, expected);
+                        assert_eq!(
+                            policy.decide(AccessOperation::Read, &outside, false),
+                            expected
+                        );
+                        let refusal = ctx
+                            .validate_read_path("untrusted-outside", &head.session, &outside)
+                            .unwrap_err();
+                        assert_eq!(refusal.data["code"], code);
+                    },
+                    |result| result.unwrap(),
+                );
+            }
+        }
+    }
+}
+
 fn worker_at_parent_epoch(worker: &RouteIdentity, parent: &str, epoch: u64) -> RouteIdentity {
     let mut data = copied_identity(worker);
     let parent_stamp = data.scope.as_mut().unwrap().parent.as_mut().unwrap();

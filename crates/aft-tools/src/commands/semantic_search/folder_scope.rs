@@ -422,3 +422,24 @@ pub(super) fn grep(
     )
     .0
 }
+
+#[cfg(test)]
+#[test]
+fn outside_project_folder_scope_matches_ask() {
+    use crate::commands::callgraph_side_copies_tests::{request, Fixture};
+    use crate::config::OutsideProject;
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let req = request("aft_search", serde_json::json!({"path": f.side}));
+    let path = f.side.to_str().unwrap();
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        assert!(
+            matches!(resolve(&req, &ctx, &f.main, path), Ok(SearchPath::Root(root)) if root == f.side)
+        );
+    }
+    ctx.update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
+    let refusal = resolve(&req, &ctx, &f.main, path).err().unwrap();
+    assert_eq!(refusal.data["code"], "path_outside_root");
+}

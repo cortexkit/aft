@@ -440,6 +440,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     crate::bash_background::enter_runon_phase("permission_preflight");
     let host_requested =
         matches!(params.sandbox, Some(BashSandbox::Host)) || params.escape_sandbox.is_some();
+    let local_trusted_shell = !remote_requested
+        && remote.is_none()
+        && !crate::sandbox_spawn::principal_requires_strict(&principal);
     if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
         return Response::error(
             &req.id,
@@ -546,7 +549,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             // questions first, so the caller answers them before the person
             // is asked to approve the escape.
             if params.escape_sandbox.is_some() {
-                let asks = scanner_permission_asks(
+                let mut asks = scanner_permission_asks(
                     &params,
                     ctx,
                     analysis_command,
@@ -558,6 +561,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                 );
+                if local_trusted_shell {
+                    if let Err(response) = ctx.filter_bash_outside_asks(&req.id, &mut asks) {
+                        return response;
+                    }
+                }
                 if !permissions_granted_cover(&asks, &params.permissions_granted) {
                     return scanner_permission_required(&req.id, asks);
                 }
@@ -682,7 +690,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
-    let permission_asks = scanner_permission_asks(
+    let mut permission_asks = scanner_permission_asks(
         &params,
         ctx,
         analysis_command,
@@ -692,6 +700,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         launch_names.as_ref(),
         safe_locale,
     );
+    if local_trusted_shell {
+        if let Err(response) = ctx.filter_bash_outside_asks(&req.id, &mut permission_asks) {
+            return response;
+        }
+    }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {

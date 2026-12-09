@@ -131,11 +131,24 @@ fn confined_escape_matrix() {
 
 #[test]
 fn confined_never_asks() {
+    use aft_base::config::OutsideProject;
+
     let f = Fixture::new();
     let before = aft_engine::test_bridge::display_data::context::confinement::ask_calls();
-    for name in ["read", "grep", "glob", "outline"] {
-        let response = f.call(name, arguments(name, "../live/sentinel.rs"));
-        assert_eq!(response.data["code"], "path_outside_confined_root");
+    for has_root in [true, false] {
+        f.ctx
+            .update_config(|config| config.project_root = has_root.then(|| f.pin.clone()));
+        let run = |setting| {
+            f.ctx
+                .update_config(|config| config.file_access.outside_project = setting);
+            ["read", "grep", "glob", "outline"].map(|name| {
+                let response = f.call(name, arguments(name, "../live/sentinel.rs"));
+                assert!(!response.success);
+                assert_eq!(response.data["code"], "path_outside_confined_root");
+                response.data
+            })
+        };
+        assert_eq!(run(OutsideProject::Allow), run(OutsideProject::Ask));
     }
     assert_eq!(
         aft_engine::test_bridge::display_data::context::confinement::ask_calls(),

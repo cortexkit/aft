@@ -2416,6 +2416,8 @@ mod tests {
         std::fs::write(&file, "file").unwrap();
         let directory = outside.path().join("approved-directory");
         std::fs::create_dir(&directory).unwrap();
+        let ungranted = outside.path().join("ungranted-directory");
+        std::fs::create_dir(&ungranted).unwrap();
         let file_kind_directory = outside.path().join("file-kind-directory");
         std::fs::create_dir(&file_kind_directory).unwrap();
         let denied_directory = outside.path().join("denied-directory");
@@ -2464,26 +2466,41 @@ mod tests {
             policy.decide(AccessOperation::Read, &file, false),
             AccessDecision::Allow
         );
+        let ungranted = crate::policy_path::policy_path(&ungranted);
         assert_eq!(
-            policy.decide(
-                AccessOperation::Write,
-                &outside.path().join("sibling"),
-                false
-            ),
+            policy.decide(AccessOperation::Write, &ungranted, false),
             AccessDecision::Ask
         );
-        let profile = policy.compile_shell(temp, Vec::new(), Vec::new()).unwrap();
+        let ask = policy
+            .compile_shell(temp.clone(), Vec::new(), Vec::new())
+            .unwrap();
         assert_eq!(
-            profile.writable_roots,
+            ask.writable_roots,
             vec![
                 root.path().canonicalize().unwrap(),
                 directory.canonicalize().unwrap()
             ]
         );
-        assert!(!profile
-            .write_allow_roots()
-            .iter()
-            .any(|path| file.starts_with(path)));
+
+        policy.outside = AccessDecision::Allow;
+        assert_eq!(
+            policy.decide(AccessOperation::Write, &ungranted, false),
+            AccessDecision::Allow
+        );
+        let allow = policy.compile_shell(temp, Vec::new(), Vec::new()).unwrap();
+        assert_eq!(allow.writable_roots, ask.writable_roots);
+        assert_eq!(allow.data_policy.write_allow, ask.data_policy.write_allow);
+        for profile in [ask, allow] {
+            assert!(!profile
+                .write_allow_roots()
+                .iter()
+                .any(|path| file.starts_with(path) || ungranted.starts_with(path)));
+            assert!(!profile
+                .data_policy
+                .write_allow
+                .iter()
+                .any(|path| ungranted.starts_with(path)));
+        }
     }
 
     #[cfg(any(windows, target_os = "macos"))]

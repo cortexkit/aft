@@ -386,7 +386,7 @@ fn scan_at_depth(
             return vec![parse_failed_ask(true)];
         };
         if let Some(project_root) = local_project {
-            push_external_path(&mut asks, &mut seen, project_root, &resolved, None);
+            push_external_path(&mut asks, &mut seen, project_root, &resolved, false, None);
         }
     }
 
@@ -467,7 +467,14 @@ fn scan_at_depth(
             collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
                 RedirectTarget::Path { path, input_only } => {
                     let exemption = if input_only { read_exemption } else { None };
-                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        &path,
+                        input_only,
+                        exemption,
+                    );
                 }
                 RedirectTarget::RelativeToUnknown => {
                     unknown_cwd = true;
@@ -497,11 +504,8 @@ fn scan_at_depth(
         unreadable_head |= non_ascii_head;
         if let Some(project_root) = local_project {
             if FILE_COMMANDS.contains(&head) {
-                let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
-                    read_exemption
-                } else {
-                    None
-                };
+                let read_only = READ_ONLY_FILE_COMMANDS.contains(&head);
+                let exemption = if read_only { read_exemption } else { None };
                 for arg in path_args(&parts) {
                     match path_arg_target(arg, scan_cwd.as_deref()) {
                         PathArgTarget::Path(path) => {
@@ -510,6 +514,7 @@ fn scan_at_depth(
                                 &mut seen,
                                 project_root,
                                 &path,
+                                read_only,
                                 exemption,
                             );
                         }
@@ -534,7 +539,14 @@ fn scan_at_depth(
                     // Only a plain `<` input redirect reads its target; `>`, `>>`,
                     // `&>`, `<>` and friends can create or truncate it.
                     let exemption = if input_only { read_exemption } else { None };
-                    push_external_path(&mut asks, &mut seen, project_root, &path, exemption);
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        &path,
+                        input_only,
+                        exemption,
+                    );
                 }
                 RedirectTarget::RelativeToUnknown => {
                     unknown_cwd = true;
@@ -2250,6 +2262,7 @@ fn push_external_path(
     seen: &mut HashSet<String>,
     project_root: &Path,
     path: &Path,
+    read_only: bool,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
     if path.starts_with(project_root) || super::is_system_temp_path(path) {
@@ -2266,8 +2279,12 @@ fn push_external_path(
         } else {
             GrantKind::File
         },
-        // Folder eligibility is identical for read and write approvals.
-        operation: AccessOperation::Read,
+        // The operation is used for policy checks, not scanner retry matching.
+        operation: if read_only {
+            AccessOperation::Read
+        } else {
+            AccessOperation::Write
+        },
     };
     let scope = crate::access_policy::directory_scope(&grant);
     let pattern = match scope.kind {

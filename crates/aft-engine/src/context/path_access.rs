@@ -12,6 +12,75 @@ use crate::protocol::Response;
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
 
 impl super::AppContext {
+    /// Apply the file-access setting to named targets of a local shell scan.
+    /// The scanner's command asks and the sandbox's own rules still apply.
+    pub fn filter_bash_outside_asks(
+        &self,
+        req_id: &str,
+        asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+    ) -> Result<(), Response> {
+        use crate::access_policy::AskRoute;
+        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+
+        if self.request_force_restrict(req_id)
+            || !asks
+                .iter()
+                .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty())
+        {
+            return Ok(());
+        }
+        let config = self.config();
+        let Some(root) = &config.project_root else {
+            return Ok(());
+        };
+        let rule = OutsideRoots::from_config(&config);
+        if rule == OutsideRoots::Ask {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Allow
+            && matches!(
+                access_policy::current_ask_route(),
+                AskRoute::Plugin { .. }
+                    | AskRoute::Unavailable
+                    | AskRoute::Fork { .. }
+                    | AskRoute::Deny
+            )
+        {
+            // Plugin hosts must still see the external paths to apply their own rules.
+            return Ok(());
+        }
+        let policy = self.access_policy(req_id)?;
+        if rule == OutsideRoots::Allow && policy.scope_grants_denial.is_some() {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Deny {
+            for target in asks
+                .iter()
+                .filter(|ask| ask.kind == ExternalDirectory)
+                .flat_map(|ask| &ask.targets)
+            {
+                if policy.decide_capability(target.operation, target.kind, &target.path)
+                    != AccessDecision::Allow
+                {
+                    return Err(super::path_error_response(req_id, &target.path, root));
+                }
+            }
+            asks.retain(|ask| ask.kind != ExternalDirectory || ask.targets.is_empty());
+        } else {
+            asks.retain_mut(|ask| {
+                if ask.kind != ExternalDirectory || ask.targets.is_empty() {
+                    return true;
+                }
+                ask.targets.retain(|target| {
+                    policy.decide_resolved(target.operation, &target.path, false)
+                        != AccessDecision::Allow
+                });
+                !ask.targets.is_empty()
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn build_access_policy(
         &self,
         req_id: &str,
@@ -429,6 +498,76 @@ pub(super) fn floor_outside_root(
     let config = ctx.config();
     let root = ctx.resolved_path_restriction_root(config.project_root.as_ref()?);
     Some(super::path_error_response(req_id, original, &root))
+}
+
+#[cfg(test)]
+#[test]
+fn outside_project_keeps_restriction_readers_and_standalone_exemptions() {
+    use crate::config::{Config, OutsideProject};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let temp = dir.path().join("scratch");
+    for folder in [&root, &temp] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let blocked = dir.path().join("outside.txt");
+    std::fs::write(&blocked, "protected").unwrap();
+    let identity = crate::policy_path::policy_path(&blocked);
+    let ctx = super::AppContext::new(
+        Box::new(crate::language::StubProvider),
+        Config {
+            project_root: Some(root),
+            storage_dir: Some(dir.path().join("store")),
+            ..Config::default()
+        },
+    );
+    ctx.update_config(|config| config.sandbox.read_deny.push(blocked.clone()));
+    let owner = Arc::new(());
+    let _route = super::force_restrict_tests::plugin_route(&owner);
+    let _temp = access_policy::temp::override_roots_for_test(vec![temp.clone()]);
+
+    for (setting, rule) in [
+        (OutsideProject::Ask, OutsideRoots::Ask),
+        (OutsideProject::Allow, OutsideRoots::Allow),
+        (OutsideProject::Refuse, OutsideRoots::Deny),
+    ] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        assert_eq!(ctx.request_outside_roots("reader"), rule);
+        let restricted = rule == OutsideRoots::Deny;
+        assert_eq!(
+            ctx.path_restriction_context("reader", &blocked)
+                .unwrap()
+                .is_some(),
+            restricted
+        );
+        let policy = ctx.access_policy("reader").unwrap();
+        assert_eq!(
+            policy.decide(AccessOperation::Read, &identity, false),
+            AccessDecision::Deny(AccessDenial::Floor)
+        );
+        let floor = floor_outside_root(&ctx, "reader", &blocked, &identity, &policy);
+        assert_eq!(
+            floor.map(|response| response.data["code"].clone()),
+            restricted.then(|| serde_json::json!("path_outside_root"))
+        );
+        assert_eq!(
+            policy.standalone_temp_roots,
+            if restricted {
+                Vec::new()
+            } else {
+                vec![crate::policy_path::policy_path(&temp)]
+            }
+        );
+        let _forced = ctx.force_restrict_guard("reader");
+        assert_eq!(ctx.request_outside_roots("reader"), OutsideRoots::Deny);
+        assert!(ctx
+            .access_policy("reader")
+            .unwrap()
+            .standalone_temp_roots
+            .is_empty());
+    }
 }
 
 #[cfg(all(test, unix))]
