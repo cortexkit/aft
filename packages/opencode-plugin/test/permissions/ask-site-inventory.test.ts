@@ -19,6 +19,7 @@ const ASK_SITE_FIXTURE = {
   "src/tools/permissions.ts": [
     "context.ask(",
     "context.ask(",
+    "context.ask(", // OpenCode's external_directory decision when file_access.outside_project is "allow".
     "context.ask(",
     "context.ask(",
     "context.ask(",
