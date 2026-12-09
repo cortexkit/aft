@@ -14,6 +14,12 @@
 //! on. Unless the line stops on that failure, a later relative path may be
 //! read from either directory, so the scan keeps both and checks the path
 //! against each.
+//!
+//! A loop body runs again from wherever its previous pass ended. The scan
+//! walks a body once, so when a body can change the directory of the shell
+//! running the loop, an unknown directory joins the possible ones from the
+//! start of the loop on: a path anywhere in the loop, or after it, may be
+//! read from a directory a later pass started in.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,20 +29,62 @@ use tree_sitter::Node;
 /// More possible directories than this count as an unknown directory.
 const MAX_CANDIDATES: usize = 8;
 
+/// The `pushd` stack of one possible shell state.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct DirStack {
+    /// Directories saved by this line's own `pushd` commands, oldest first;
+    /// `None` for one the scan can't tell.
+    entries: Vec<Option<PathBuf>>,
+    /// Whether the stack held nothing below `entries`. True for a shell the
+    /// bash tool starts for this line; false once something the scan doesn't
+    /// follow (a function body, a sourced file, an unmodelled stack edit) may
+    /// have pushed directories of its own.
+    bottom_known: bool,
+}
+
+/// What a `popd` without arguments does with a [`DirStack`].
+pub(super) enum Popped {
+    /// It returns to this directory (`None`: one the scan can't tell).
+    To(Option<PathBuf>),
+    /// The stack is empty, so `popd` fails and the shell stays.
+    Empty,
+    /// The scan can't tell what the stack holds.
+    Unknown,
+}
+
+impl DirStack {
+    pub(super) fn push(&mut self, dir: Option<PathBuf>) {
+        self.entries.push(dir);
+    }
+
+    pub(super) fn pop(&mut self) -> Popped {
+        match self.entries.pop() {
+            Some(dir) => Popped::To(dir),
+            None if self.bottom_known => Popped::Empty,
+            None => Popped::Unknown,
+        }
+    }
+
+    /// Something the scan doesn't follow may have changed the stack.
+    pub(super) fn forget(&mut self) {
+        self.entries.clear();
+        self.bottom_known = false;
+    }
+}
+
 /// One directory the shell may be in at this point of the line.
 #[derive(Clone, PartialEq, Eq)]
 struct Candidate {
     /// `None` when the scan can't tell.
     cwd: Option<PathBuf>,
-    /// Directories saved by this line's own `pushd` commands, oldest first.
-    stack: Vec<Option<PathBuf>>,
+    stack: DirStack,
 }
 
 impl Candidate {
     fn unknown() -> Self {
         Self {
             cwd: None,
-            stack: Vec::new(),
+            stack: DirStack::default(),
         }
     }
 }
@@ -70,11 +118,16 @@ pub(super) enum Outcome {
 }
 
 impl TrackedCwd {
-    pub(super) fn new(cwd: Option<PathBuf>) -> Self {
+    /// `fresh_shell` is true when the line runs in a shell started for it,
+    /// whose `pushd` stack starts empty.
+    pub(super) fn new(cwd: Option<PathBuf>, fresh_shell: bool) -> Self {
         Self {
             candidates: vec![Candidate {
                 cwd,
-                stack: Vec::new(),
+                stack: DirStack {
+                    entries: Vec::new(),
+                    bottom_known: fresh_shell,
+                },
             }],
             pending: Vec::new(),
         }
@@ -114,12 +167,27 @@ impl TrackedCwd {
         self.candidates = vec![Candidate::unknown()];
     }
 
+    /// Something the scan can't follow may have pushed directories.
+    pub(super) fn forget_stacks(&mut self) {
+        let old = std::mem::take(&mut self.candidates);
+        for mut candidate in old {
+            candidate.stack.forget();
+            self.add(candidate);
+        }
+    }
+
+    /// An unknown directory joins the possible ones; the known ones stay so
+    /// their folder asks are kept.
+    fn add_unknown(&mut self) {
+        self.add(Candidate::unknown());
+    }
+
     /// Applies a directory change to every possible directory, then keeps
     /// the old ones as well wherever a failure of the change can reach.
     pub(super) fn change(
         &mut self,
         outcome: Outcome,
-        mut apply: impl FnMut(&mut Option<PathBuf>, &mut Vec<Option<PathBuf>>),
+        mut apply: impl FnMut(&mut Option<PathBuf>, &mut DirStack),
     ) {
         let old = std::mem::take(&mut self.candidates);
         for candidate in &old {
@@ -224,6 +292,8 @@ pub(super) fn outcome(node: Node<'_>, exits: &dyn Fn(Node<'_>) -> bool) -> Outco
         Some(Link::Or) => match links.get(index + 2) {
             Some(Link::Operand(handler))
                 if !matches!(links.get(index + 3), Some(Link::Pipe))
+                    && root.kind() == "list"
+                    && runs_whenever_reached(root)
                     && ends_shell(*handler, exits) =>
             {
                 Outcome::GuardedUntil(handler.end_byte())
@@ -234,20 +304,65 @@ pub(super) fn outcome(node: Node<'_>, exits: &dyn Fn(Node<'_>) -> bool) -> Outco
     }
 }
 
-/// `exit`, or a `{ …; }` group whose last command is `exit`.
+/// Whether the list `node` runs every time the scan's walk passes it: it is
+/// a statement of the line, of a child shell, or of a `{ …; }` group that
+/// itself always runs. A list inside `if`, `case`, a loop, a function body,
+/// an operand of `&&` or `||`, or a group with a redirect (which fails
+/// before the group runs) may be skipped, and then the `cd` before `|| exit`
+/// never happened while the line goes on.
+fn runs_whenever_reached(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return true;
+    };
+    match parent.kind() {
+        "program" | "subshell" | "command_substitution" => true,
+        "compound_statement" => runs_whenever_reached(parent),
+        _ => false,
+    }
+}
+
+/// `exit`, or a `{ …; }` group whose last command is `exit`, with no
+/// redirect on either (a redirect that fails skips the command and the
+/// shell goes on) and not started as a background job (`exit &` ends only
+/// that job).
 fn ends_shell(node: Node<'_>, exits: &dyn Fn(Node<'_>) -> bool) -> bool {
+    if has_redirect(node) {
+        return false;
+    }
     match node.kind() {
         "command" => exits(node),
         "compound_statement" => {
             let mut cursor = node.walk();
-            let last = node
-                .named_children(&mut cursor)
-                .filter(|child| child.kind() != "comment")
-                .last();
-            last.is_some_and(|last| ends_shell(last, exits))
+            let mut last = None;
+            let mut backgrounded = false;
+            for child in node.children(&mut cursor) {
+                if child.kind() == "&" && !child.is_named() {
+                    backgrounded = true;
+                } else if child.is_named() && child.kind() != "comment" {
+                    last = Some(child);
+                    backgrounded = false;
+                }
+            }
+            !backgrounded && last.is_some_and(|last| ends_shell(last, exits))
         }
         _ => false,
     }
+}
+
+/// Whether bash applies a redirect to `node` itself: one written on it, or
+/// one on the statement whose body it is.
+fn has_redirect(node: Node<'_>) -> bool {
+    let wrapped = node.parent().is_some_and(|parent| {
+        parent.kind() == "redirected_statement" && parent.child_by_field_name("body") == Some(node)
+    });
+    let mut cursor = node.walk();
+    let own = node.children(&mut cursor).any(|child| {
+        matches!(
+            child.kind(),
+            "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+        )
+    });
+    wrapped || own
 }
 
 /// One AND-OR list with its pipelines, flattened the way bash groups them.
@@ -349,37 +464,101 @@ fn child_shells(root: Node<'_>) -> HashSet<usize> {
     out
 }
 
+/// Whether `node` is a loop whose body bash may run more than once.
+fn is_loop(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "for_statement" | "c_style_for_statement" | "while_statement"
+    )
+}
+
+/// The loops, by id, holding a command for which `changes_dir` is true and
+/// that runs in the shell running the loop (not in a child shell or a
+/// function body inside it).
+fn loops_changing_directory(
+    root: Node<'_>,
+    child_shells: &HashSet<usize>,
+    changes_dir: &dyn Fn(Node<'_>) -> bool,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "command" && changes_dir(node) {
+            let mut current = node;
+            while !child_shells.contains(&current.id()) {
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                if parent.kind() == "function_definition" {
+                    break;
+                }
+                if is_loop(parent) {
+                    out.insert(parent.id());
+                }
+                current = parent;
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    out
+}
+
+/// What holds a node the scan reaches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enclosing {
+    Function,
+    ChildShell,
+    /// A loop whose body can change directory.
+    Loop,
+}
+
 /// The function bodies and child shells the scan is inside, outermost
 /// first. Each keeps the directories of the code around it, restored once
 /// the scan leaves it.
 pub(super) struct Scopes {
     open: Vec<(usize, TrackedCwd)>,
     child_shells: HashSet<usize>,
+    /// Loops whose body can change directory, by id.
+    directory_loops: HashSet<usize>,
+    /// The ones of those the scan has entered.
+    entered_loops: HashSet<usize>,
 }
 
 impl Scopes {
-    pub(super) fn new(root: Node<'_>) -> Self {
+    /// `changes_dir` tells whether a command can change the directory of
+    /// the shell that runs it.
+    pub(super) fn new(root: Node<'_>, changes_dir: &dyn Fn(Node<'_>) -> bool) -> Self {
+        let child_shells = child_shells(root);
         Self {
             open: Vec::new(),
-            child_shells: child_shells(root),
+            directory_loops: loops_changing_directory(root, &child_shells, changes_dir),
+            child_shells,
+            entered_loops: HashSet::new(),
         }
     }
 
     /// Switches `tracked` to the directories `node` runs in. A function
     /// body starts from `call_cwd`, the directory of every call, or an
-    /// unknown one, with an empty `pushd` stack. A child shell starts from
-    /// the directories around it. Leaving either restores those.
+    /// unknown one, with a `pushd` stack the scan can't tell. A child shell
+    /// starts from the directories around it. Leaving either restores
+    /// those. Entering a loop whose body can change directory adds an
+    /// unknown directory, which stays after the loop.
     pub(super) fn enter(
         &mut self,
         node: Node<'_>,
         call_cwd: Option<&Path>,
         tracked: &mut TrackedCwd,
     ) {
-        let scopes = self.enclosing(node);
+        let enclosing = self.enclosing(node);
         let kept = self
             .open
             .iter()
-            .zip(&scopes)
+            .zip(
+                enclosing
+                    .iter()
+                    .filter(|(_, kind)| *kind != Enclosing::Loop),
+            )
             .take_while(|((open, _), (scope, _))| open == scope)
             .count();
         while self.open.len() > kept {
@@ -389,32 +568,53 @@ impl Scopes {
             *tracked = outer;
         }
         tracked.advance(node.start_byte());
-        for (scope, function) in &scopes[kept..] {
-            let inner = if *function {
-                TrackedCwd::new(call_cwd.map(Path::to_owned))
-            } else {
-                tracked.child()
-            };
-            self.open.push((*scope, std::mem::replace(tracked, inner)));
+        // Walk outermost first so each loop's unknown directory reaches the
+        // scopes opened inside it. A loop around a scope that stays open was
+        // entered together with that scope.
+        let mut scopes = 0;
+        for (id, kind) in enclosing {
+            match kind {
+                Enclosing::Loop => {
+                    if self.entered_loops.insert(id) {
+                        tracked.add_unknown();
+                    }
+                }
+                Enclosing::Function | Enclosing::ChildShell => {
+                    scopes += 1;
+                    if scopes <= kept {
+                        continue;
+                    }
+                    let inner = if kind == Enclosing::Function {
+                        TrackedCwd::new(call_cwd.map(Path::to_owned), false)
+                    } else {
+                        tracked.child()
+                    };
+                    self.open.push((id, std::mem::replace(tracked, inner)));
+                }
+            }
         }
     }
 
-    /// The scopes holding `node` (or being `node`), outermost first, as node
-    /// ids, each marked `true` for a function body.
-    fn enclosing(&self, node: Node<'_>) -> Vec<(usize, bool)> {
+    /// What holds `node` (or is `node`, for a child shell), outermost
+    /// first, by node id. A loop counts only around `node`: a loop's own
+    /// redirects are opened once, before it runs.
+    fn enclosing(&self, node: Node<'_>) -> Vec<(usize, Enclosing)> {
         let mut out = Vec::new();
         if self.child_shells.contains(&node.id()) {
-            out.push((node.id(), false));
+            out.push((node.id(), Enclosing::ChildShell));
         }
         let mut child = node;
         while let Some(parent) = child.parent() {
             if parent.kind() == "function_definition"
                 && parent.child_by_field_name("body") == Some(child)
             {
-                out.push((parent.id(), true));
+                out.push((parent.id(), Enclosing::Function));
             }
             if self.child_shells.contains(&parent.id()) {
-                out.push((parent.id(), false));
+                out.push((parent.id(), Enclosing::ChildShell));
+            }
+            if self.directory_loops.contains(&parent.id()) {
+                out.push((parent.id(), Enclosing::Loop));
             }
             child = parent;
         }
