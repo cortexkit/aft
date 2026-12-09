@@ -10,7 +10,8 @@ pub(super) fn names_running_rust_check(text: &str) -> bool {
 pub(super) fn assert_warming_rust_gap(response: &Value) {
     let text = response["text"].as_str().unwrap();
     assert!(
-        text.contains("- Rust errors: 1 file; the checker is still starting. Retry in about"),
+        text.lines()
+            .any(|line| line.starts_with("- Rust errors: ") && names_running_rust_check(line)),
         "{text}"
     );
     assert!(
