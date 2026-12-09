@@ -4782,17 +4782,24 @@ fn main() {
                 .map_or(base_target, |target| root.join(target))
         };
         let shared_build = "{workspace-root}/shared/{workspace-path-hash}";
-        let lsp = if mode == "environment" {
-            serde_json::json!({"servers": {"rust": {"env": {
-                "CARGO_TARGET_DIR": base_target.to_string_lossy()
-            }}}})
-        } else if mode == "build-environment" {
-            serde_json::json!({"servers": {"rust": {"env": {
-                "CARGO_BUILD_BUILD_DIR": shared_build
-            }}}})
-        } else {
-            serde_json::json!({})
-        };
+        // The fixture has no dependencies, and testing Cargo's locks does not
+        // require rust-analyzer to load std sources. Cargo offline mode does not
+        // stop rust-analyzer from asking rustup to download a missing rust-src.
+        let mut env = serde_json::json!({"CARGO_NET_OFFLINE": "true"});
+        match mode {
+            "environment" => env["CARGO_TARGET_DIR"] = base_target.to_string_lossy().into(),
+            "build-environment" => env["CARGO_BUILD_BUILD_DIR"] = shared_build.into(),
+            _ => {}
+        }
+        let lsp = serde_json::json!({
+            "servers": {"rust": {
+                "env": env,
+                "initialization_options": serde_json::json!({
+                    "checkOnSave": true,
+                    "cargo": {"sysroot": null}
+                }).to_string()
+            }}
+        });
         let generated = Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
             .current_dir(&root)
@@ -4800,7 +4807,6 @@ fn main() {
             .unwrap();
         assert!(generated.status.success(), "{generated:?}");
         let ctx = configured_rust_context_with_lsp(&root, lsp);
-        enable_automatic_rust_checks(&ctx);
         let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
         let clean = poll_lsp_diagnostics(&ctx, &source, Duration::from_secs(90), |r| {
             r["complete"] == true
