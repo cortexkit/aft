@@ -624,6 +624,17 @@ pub struct AccessPolicy {
     linked_worktrees: Option<linked_worktree::Project>,
 }
 
+fn worker_checkout_identity(path: &Path) -> Option<PathBuf> {
+    crate::bounded_io::run(path, None, |path| {
+        // Resolve aliases above missing components, but do not treat a dangling
+        // symlink as a missing checkout folder.
+        Ok(aft_base::policy_path::canonicalize_lenient(&path)
+            .map(|path| crate::path_identity::normalize_path(&path)))
+    })
+    .ok()
+    .flatten()
+}
+
 impl AccessPolicy {
     pub fn set_linked_worktrees(&mut self, linked_worktrees: Option<linked_worktree::Project>) {
         self.linked_worktrees = linked_worktrees;
@@ -840,25 +851,30 @@ impl AccessPolicy {
         self.grants = stored;
     }
 
-    /// Return the worker's own checkout and the checkout folder named by an
-    /// outside path. The path must be absolute and normalized.
-    pub fn outside_worker_checkout<'p>(&self, path: &'p Path) -> Option<(&Path, &'p Path)> {
+    /// Return the worker's configured checkout and the resolved checkout folder
+    /// named by an outside path. The path must be absolute and normalized.
+    pub fn outside_worker_checkout(&self, path: &Path) -> Option<(&Path, PathBuf)> {
         if !self.worker || !path.is_absolute() {
             return None;
         }
         let checkout = self.roots.first()?.as_path();
-        if !checkout.is_absolute() || path.starts_with(checkout) {
+        if !checkout.is_absolute() {
             return None;
         }
+        let own_identity = worker_checkout_identity(checkout)?;
         // Use the worker's checkout depth instead of assuming a folder name
         // or a fixed number of grouping directories under worktrees.
         let depth = self
             .private_store_carveouts
             .iter()
-            .find_map(|base| checkout.strip_prefix(base).ok())?
+            .find_map(|base| own_identity.strip_prefix(base).ok())?
             .components()
             .count();
         if depth == 0 {
+            return None;
+        }
+        let path = worker_checkout_identity(path)?;
+        if path.starts_with(&own_identity) {
             return None;
         }
         let requested_depth = self
@@ -868,7 +884,7 @@ impl AccessPolicy {
             .components()
             .count();
         let requested_checkout = path.ancestors().nth(requested_depth.checked_sub(depth)?)?;
-        Some((checkout, requested_checkout))
+        Some((checkout, requested_checkout.to_path_buf()))
     }
 
     pub fn decide(
@@ -1658,7 +1674,7 @@ mod tests {
         for path in [&path, &other] {
             assert_eq!(
                 policy.outside_worker_checkout(path),
-                Some((own.as_path(), other.as_path()))
+                Some((own.as_path(), other.clone()))
             );
         }
         for path in [

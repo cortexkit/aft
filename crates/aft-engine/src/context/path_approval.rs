@@ -59,7 +59,7 @@ fn worker_checkout_refusal(
 ) -> Option<Response> {
     let spelled = crate::path_identity::normalize_path(requested);
     let (own_checkout, requested_checkout) = policy.outside_worker_checkout(&spelled)?;
-    let missing = crate::bounded_io::run(requested_checkout, None, |folder| {
+    let missing = crate::bounded_io::run(&requested_checkout, None, |folder| {
         // A dangling link is an existing entry, and an unreadable folder
         // is not proof of a typo. Only replace the ask on a definite miss.
         Ok(std::fs::symlink_metadata(folder)
@@ -300,6 +300,42 @@ mod access_policy_tests {
             std::fs::remove_dir(&sibling).unwrap();
             std::os::unix::fs::symlink(base.join("gone"), &sibling).unwrap();
             assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worker_checkout_is_refused_through_a_symlinked_data_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::path_identity::canonicalize_normalized(temp.path());
+        let data = home.join(".local/share/cortexkit");
+        let relocated_data = home.join("relocated-data");
+        let grouping = "alfonso/worktrees/repo/hash";
+        let real_base = relocated_data.join(grouping);
+        let own = real_base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&relocated_data, &data).unwrap();
+
+        let alias_base = data.join(grouping);
+        let typo = alias_base.join("typo/src/file.rs");
+        for root in [&own, &alias_base.join("own")] {
+            let mut policy = AccessPolicy::from_config(
+                &crate::config::Config::default(),
+                &home.join("storage"),
+                vec![root.clone()],
+                &home,
+            );
+            policy.install_scope_grants(Vec::new(), true);
+
+            let refusal = worker_checkout_refusal("test", &typo, &policy).unwrap();
+            assert_eq!(refusal.data["code"], "path_outside_checkout");
+            assert_eq!(refusal.data["message"], format!(
+                "{} is not in your checkout, and its checkout folder does not exist. Your checkout is {}; use a path inside it.",
+                typo.display(), root.display()
+            ));
+            let missing_in_own = alias_base.join("own/src/file.rs");
+            assert!(policy.outside_worker_checkout(&missing_in_own).is_none());
         }
     }
 }
