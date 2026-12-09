@@ -1,13 +1,12 @@
 #![doc(hidden)]
 
-use crate::access_policy::project_controls::{aft_controls, GIT_ENTRY};
-#[cfg(unix)]
 use crate::access_policy::project_controls::{
-    git_controls, EXECUTION_CONTROLS, GIT_INFO, MAX_CONTROL_DEPTH, MAX_CONTROL_ENTRIES,
+    aft_controls, EXECUTION_CONTROLS, GIT_ENTRY, MAX_CONTROL_DEPTH, MAX_CONTROL_ENTRIES,
 };
+#[cfg(unix)]
+use crate::access_policy::project_controls::{git_controls, GIT_INFO};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
@@ -26,6 +25,29 @@ pub(super) fn shell_denies(
     }
     Ok(denies)
 }
+
+#[cfg(any(windows, test))]
+pub(super) fn add_mxc_worker_controls(
+    profile: &mut crate::sandbox_profile::SandboxProfile,
+    roots: &[PathBuf],
+) -> Result<(), String> {
+    if profile.worker_jail && crate::access_policy::project_controls::enabled(profile.mode) {
+        let targets = project_link_denies(profile, roots)?;
+        // MXC can restrict the first absent name below an existing directory.
+        // Keep paths that don't exist yet so a worker can't create a control.
+        profile.write_deny.extend(
+            roots
+                .iter()
+                .flat_map(|root| EXECUTION_CONTROLS.iter().map(|name| root.join(name))),
+        );
+        profile.write_deny.extend(targets);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "windows_mxc/profile/project_controls_test.rs"]
+mod mxc_project_controls_test;
 
 #[cfg(unix)]
 pub(super) fn strict_control_roots(
@@ -46,6 +68,23 @@ pub(super) fn protect_project_link_targets(
     profile: &mut crate::sandbox_profile::SandboxProfile,
     control_roots: &[PathBuf],
 ) -> Result<(), String> {
+    let denies = project_link_denies(profile, control_roots)?;
+    if profile.mode == crate::config::SandboxMode::Standard {
+        // Standard's mounts are built from the write denies after this scan.
+        profile.write_deny.extend(denies);
+    } else {
+        if let Some(mounts) = &mut profile.linux_mounts {
+            mounts.read_only.extend(denies.iter().cloned());
+        }
+        profile.write_deny_nested.extend(denies);
+    }
+    Ok(())
+}
+
+fn project_link_denies(
+    profile: &crate::sandbox_profile::SandboxProfile,
+    control_roots: &[PathBuf],
+) -> Result<BTreeSet<PathBuf>, String> {
     let writable_dirs = profile
         .write_allow_roots()
         .into_iter()
@@ -62,19 +101,9 @@ pub(super) fn protect_project_link_targets(
             &profile.writable_files,
         )?);
     }
-    if profile.mode == crate::config::SandboxMode::Standard {
-        // Standard's mounts are built from the write denies after this scan.
-        profile.write_deny.extend(denies);
-    } else {
-        if let Some(mounts) = &mut profile.linux_mounts {
-            mounts.read_only.extend(denies.iter().cloned());
-        }
-        profile.write_deny_nested.extend(denies);
-    }
-    Ok(())
+    Ok(denies)
 }
 
-#[cfg(unix)]
 struct ProjectControlWalk<'a> {
     writable_dirs: &'a [PathBuf],
     writable_files: &'a [PathBuf],
@@ -83,7 +112,6 @@ struct ProjectControlWalk<'a> {
     denies: BTreeSet<PathBuf>,
 }
 
-#[cfg(unix)]
 impl<'a> ProjectControlWalk<'a> {
     fn scan(
         root: &Path,
@@ -114,18 +142,31 @@ impl<'a> ProjectControlWalk<'a> {
             self.denies.insert(path.clone());
         }
         let metadata = fs::symlink_metadata(&path).map_err(|error| inspect_error(&path, error))?;
-        if metadata.is_symlink() {
+        if is_control_link(&metadata) {
             return Err(link_refusal(&path));
         }
         if metadata.is_dir() && self.visited_dirs.insert(path.clone()) {
             let dir = crate::pinned_dir::PinnedDir::open(&path)
                 .map_err(|error| inspect_error(&path, error))?;
+            #[cfg(unix)]
             for entry in dir
                 .unix_entries()
                 .map_err(|error| inspect_error(&path, error))?
             {
                 let (name, _) = entry.map_err(|error| inspect_error(&path, error))?;
                 self.visit(&path, Path::new(&name), depth + 1)?;
+            }
+            #[cfg(windows)]
+            {
+                dir.ensure_current_identity()
+                    .map_err(|error| inspect_error(&path, error))?;
+                let entries = fs::read_dir(&path).map_err(|error| inspect_error(&path, error))?;
+                for entry in entries {
+                    let entry = entry.map_err(|error| inspect_error(&path, error))?;
+                    self.visit(&path, Path::new(&entry.file_name()), depth + 1)?;
+                }
+                dir.ensure_current_identity()
+                    .map_err(|error| inspect_error(&path, error))?;
             }
         }
         Ok(())
@@ -143,21 +184,31 @@ impl<'a> ProjectControlWalk<'a> {
         if depth > MAX_CONTROL_DEPTH {
             return Err(inspect_error(
                 path,
-                io::Error::from_raw_os_error(libc::E2BIG),
+                io::ErrorKind::ArgumentListTooLong.into(),
             ));
         }
         for component in spelling.components() {
             match component {
-                Component::RootDir => path.push("/"),
+                Component::RootDir => path.push(component),
                 Component::ParentDir => {
                     path.pop();
                 }
                 Component::CurDir => {}
+                #[cfg(windows)]
+                Component::Prefix(_) if spelling.is_absolute() => {
+                    path.clear();
+                    path.push(component);
+                }
+                #[cfg(windows)]
+                Component::Prefix(_) => {
+                    return Err(link_refusal(first_link.as_deref().unwrap_or(path)))
+                }
+                #[cfg(unix)]
                 Component::Prefix(_) => unreachable!("Unix paths have no prefix"),
                 Component::Normal(name) => {
                     path.push(name);
                     self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
-                        inspect_error(path, io::Error::from_raw_os_error(libc::E2BIG))
+                        inspect_error(path, io::ErrorKind::ArgumentListTooLong.into())
                     })?;
                     if !self.is_writable(path) {
                         // Absolute links can pass lexically through ancestors
@@ -166,21 +217,21 @@ impl<'a> ProjectControlWalk<'a> {
                             .writable_dirs
                             .iter()
                             .chain(self.writable_files)
-                            .any(|root| root.starts_with(&*path))
+                            .any(|root| control_path_under(root, path))
                         {
                             continue;
                         }
                         return Err(link_refusal(first_link.as_deref().unwrap_or(path)));
                     }
                     match fs::symlink_metadata(&path) {
-                        Ok(metadata) if metadata.is_symlink() => {
+                        Ok(metadata) if is_control_link(&metadata) => {
                             first_link.get_or_insert_with(|| path.clone());
                             let target =
                                 fs::read_link(&path).map_err(|error| inspect_error(path, error))?;
                             self.denies.insert(path.clone());
                             path.pop();
-                            // Bubblewrap cannot mount an absent target, and
-                            // resolving a host link could lead back into the jail.
+                            // An absent or ungranted link target cannot be
+                            // verified, including a chain back into the jail.
                             if !self.resolve(path, &target, depth + 1, first_link)?
                                 || !self.is_writable(path)
                             {
@@ -198,12 +249,37 @@ impl<'a> ProjectControlWalk<'a> {
     }
 
     fn is_writable(&self, path: &Path) -> bool {
-        self.writable_dirs.iter().any(|root| path.starts_with(root))
-            || self.writable_files.iter().any(|file| path == file)
+        self.writable_dirs
+            .iter()
+            .any(|root| control_path_under(path, root))
+            || self
+                .writable_files
+                .iter()
+                .any(|file| control_path_under(path, file) && control_path_under(file, path))
     }
 }
 
 #[cfg(unix)]
+fn control_path_under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+#[cfg(windows)]
+use aft_base::policy_path::contains_resolved as control_path_under;
+
+#[cfg(unix)]
+fn is_control_link(metadata: &fs::Metadata) -> bool {
+    metadata.is_symlink()
+}
+
+#[cfg(windows)]
+fn is_control_link(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // Directory junctions are reparse points, even when not reported as symlinks.
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 fn link_refusal(path: &Path) -> String {
     format!(
         "the sandbox can't protect {} because it is a symbolic link; replace it with a real file or folder",
@@ -211,7 +287,6 @@ fn link_refusal(path: &Path) -> String {
     )
 }
 
-#[cfg(unix)]
 fn inspect_error(path: &Path, error: io::Error) -> String {
     format!("cannot inspect protected path {}: {error}", path.display())
 }

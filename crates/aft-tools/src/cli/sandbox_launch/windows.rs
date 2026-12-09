@@ -106,6 +106,12 @@ impl Launch {
             "env": self.environment,
             "inheritDefaultEnv": false,
         });
+        // The task can snapshot its output as soon as the MXC child writes
+        // its exit marker. Log the request before starting the child.
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some() {
+            eprintln!("MXC filesystem request: {}", request["filesystem"]);
+        }
         let data = serde_json::to_vec(&json!({
             "protocol": 1,
             "request": request,
@@ -126,12 +132,6 @@ impl Launch {
             return Err(error.into());
         }
         let code = child.wait()?.code().unwrap_or(1);
-        #[cfg(feature = "test-hooks")]
-        if code == super::SANDBOX_UNAVAILABLE_EXIT_CODE
-            && std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some()
-        {
-            eprintln!("MXC filesystem request: {}", request["filesystem"]);
-        }
         if code == super::SANDBOX_UNAVAILABLE_EXIT_CODE
             && std::fs::read(&self.failure).is_ok_and(|bytes| bytes == b"sandbox_unavailable")
         {

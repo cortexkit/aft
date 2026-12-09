@@ -76,10 +76,14 @@ impl Fixture {
 }
 
 fn run(aft: &mut AftProcess, command: &str, background: bool) -> Value {
+    run_with_shell(aft, command, background, "powershell")
+}
+
+fn run_with_shell(aft: &mut AftProcess, command: &str, background: bool, shell: &str) -> Value {
     aft.send(
         &json!({
         "id": "windows-mxc-command", "method": "bash", "session_id": SESSION,
-        "params": {"command": command, "background": background, "foreground_orchestrate": true,
+        "params": {"command": command, "shell": shell, "background": background, "foreground_orchestrate": true,
                    "permissions_requested": true, "permissions_granted": [command], "compressed": false},
         })
         .to_string(),
@@ -88,6 +92,10 @@ fn run(aft: &mut AftProcess, command: &str, background: bool) -> Value {
 
 fn expect(aft: &mut AftProcess, command: &str, marker: &str, code: i64) {
     let response = run(aft, command, false);
+    expect_response(&response, command, marker, code);
+}
+
+fn expect_response(response: &Value, command: &str, marker: &str, code: i64) {
     let output = response["output"].as_str().unwrap_or_default();
     assert_eq!(
         response["exitCode"]
@@ -450,7 +458,7 @@ fn escape(aft: &mut AftProcess, command: &str, grant: Option<&str>) -> Value {
     aft.send(
         &json!({
             "id": "mxc-escape", "method": "bash", "session_id": SESSION,
-            "params": {"command": command, "escape_sandbox": "Read the blocked fixture once.",
+            "params": {"command": command, "shell": "powershell", "escape_sandbox": "Read the blocked fixture once.",
                        "foreground_orchestrate": true, "permissions_granted": permissions,
                        "env": {"AFT_ESCAPE_TEST": "approved", "sUbC_CrEdEnTiAl_Test": "must-not-leak"},
                        "compressed": false},
@@ -555,10 +563,7 @@ fn windows_mxc_git_bash_uses_the_portable_git_installation() {
     let bash =
         std::env::var_os("AFT_TEST_WINDOWS_MXC_BASH").expect("pinned Git Bash from CI setup");
     let mut aft = fixture.daemon_with_shell(false, 0, &bash);
-    expect(
-        &mut aft,
-        r#"printf 'MXC_GIT_BASH %s\n' "$BASH_VERSION""#,
-        "MXC_GIT_BASH 5.",
-        0,
-    );
+    let command = r#"printf 'MXC_GIT_BASH %s\n' "$BASH_VERSION""#;
+    let response = run_with_shell(&mut aft, command, false, "bash");
+    expect_response(&response, command, "MXC_GIT_BASH 5.", 0);
 }
