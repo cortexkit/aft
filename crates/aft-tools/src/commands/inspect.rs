@@ -149,6 +149,7 @@ struct DeferredInspectBodyGate {
     request_id: Option<String>,
     started: mpsc::SyncSender<()>,
     release: mpsc::Receiver<()>,
+    short_circuit_to_stat: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -156,9 +157,6 @@ static DEFERRED_INSPECT_BODY_GATE: LazyLock<Mutex<Option<DeferredInspectBodyGate
     LazyLock::new(|| Mutex::new(None));
 #[cfg(any(test, feature = "test-support"))]
 static DEFERRED_INSPECT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-#[cfg(any(test, feature = "test-support"))]
-static DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn deferred_inspect_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -169,19 +167,20 @@ pub fn deferred_inspect_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_body_gate_for_test() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    install_deferred_inspect_body_gate(None)
+    install_deferred_inspect_body_gate(None, false)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_body_gate_for_request_for_test(
     request_id: &str,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    install_deferred_inspect_body_gate(Some(request_id.to_string()))
+    install_deferred_inspect_body_gate(Some(request_id.to_string()), false)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn install_deferred_inspect_body_gate(
     request_id: Option<String>,
+    short_circuit_to_stat: bool,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (started_tx, started_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -191,14 +190,14 @@ fn install_deferred_inspect_body_gate(
         request_id,
         started: started_tx,
         release: release_rx,
+        short_circuit_to_stat,
     });
     (started_rx, release_tx)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_stat_gate_for_test() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT.store(true, std::sync::atomic::Ordering::SeqCst);
-    install_deferred_inspect_body_gate_for_test()
+    install_deferred_inspect_body_gate(None, true)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -226,18 +225,18 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     deadline: InspectRequestDeadline,
     request_id: &str,
     require_named_gate: bool,
-) {
+) -> bool {
     let mut slot = DEFERRED_INSPECT_BODY_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let expected = slot.as_ref().and_then(|gate| gate.request_id.as_deref());
     if !expected.map_or(!require_named_gate, |expected| expected == request_id) {
-        return;
+        return false;
     }
     let gate = slot.take();
     drop(slot);
     let Some(gate) = gate else {
-        return;
+        return false;
     };
     let _ = gate.started.send(());
     let hang_deadline = Instant::now() + Duration::from_secs(10);
@@ -246,10 +245,12 @@ fn wait_at_deferred_inspect_body_gate_for_test(
             || Instant::now() >= hang_deadline
             || !deadline.has_work_budget()
         {
-            return;
+            return gate.short_circuit_to_stat;
         }
         match gate.release.recv_timeout(Duration::from_millis(5)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return gate.short_circuit_to_stat
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -260,16 +261,7 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     _deadline: InspectRequestDeadline,
     _request_id: &str,
     _require_named_gate: bool,
-) {
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn take_deferred_inspect_stat_short_circuit_for_test() -> bool {
-    DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn take_deferred_inspect_stat_short_circuit_for_test() -> bool {
+) -> bool {
     false
 }
 
@@ -1583,7 +1575,8 @@ fn run_blocking_inspect_body(
             );
         }
     };
-    wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
+    let short_circuit_to_stat =
+        wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
     delay_inspect_body_from_env_for_test(deadline);
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -1595,7 +1588,7 @@ fn run_blocking_inspect_body(
             request_deadline_terminal(next_phase(&applicability), deadline),
         );
     }
-    if take_deferred_inspect_stat_short_circuit_for_test() {
+    if short_circuit_to_stat {
         let terminal =
             match verify_final_root_stats(&project_root, &initial_stats, &phase_log, deadline) {
                 Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
@@ -8380,11 +8373,10 @@ mod deferred_terminal_tests {
         let root = tempfile::tempdir().expect("temp root");
         std::fs::write(root.path().join("main.rs"), "fn main() {}\n").expect("fixture");
         let ctx = deferred_test_context(root.path());
-        let (started_rx, _release_tx) = install_deferred_inspect_body_gate_for_test();
-        let pending = match handle_inspect_deferred(
-            &inspect_request("inspect-standalone-cancel"),
-            Arc::clone(&ctx),
-        ) {
+        let request = inspect_request("inspect-standalone-cancel");
+        let (started_rx, _release_tx) =
+            install_deferred_inspect_body_gate_for_request_for_test(&request.id);
+        let pending = match handle_inspect_deferred(&request, Arc::clone(&ctx)) {
             DispatchOutcome::Deferred(pending) => pending,
             DispatchOutcome::Immediate(_) => panic!("inspect must defer"),
         };
@@ -8421,11 +8413,10 @@ mod deferred_terminal_tests {
         let file = root.path().join("README.md");
         std::fs::write(&file, "# Before\n").expect("fixture");
         let ctx = deferred_test_context(root.path());
-        let (started_rx, release_tx) = install_deferred_inspect_stat_gate_for_test();
-        let mut pending = match handle_inspect_deferred(
-            &inspect_request("inspect-mid-wait-mutation"),
-            Arc::clone(&ctx),
-        ) {
+        let request = inspect_request("inspect-mid-wait-mutation");
+        let (started_rx, release_tx) =
+            install_deferred_inspect_body_gate(Some(request.id.clone()), true);
+        let mut pending = match handle_inspect_deferred(&request, Arc::clone(&ctx)) {
             DispatchOutcome::Deferred(pending) => pending,
             DispatchOutcome::Immediate(_) => panic!("inspect must defer"),
         };
