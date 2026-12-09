@@ -10334,6 +10334,43 @@ mod grant_path_tests {
         assert_eq!(done.response_for_test().data["code"], "executor_busy");
     }
 
+    #[tokio::test]
+    async fn bash_admits_when_scheduler_lock_contention_clears() {
+        let (_dir, root) = super::super::test_support::test_root("bash-admission-retry");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), super::super::test_support::test_ctx());
+        let holder_executor = executor.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let watchdog = Duration::from_secs(30);
+        let holder = std::thread::spawn(move || {
+            holder_executor.hold_state_lock_for_test(|| {
+                held_tx.send(()).unwrap();
+                released
+                    .recv_timeout(watchdog)
+                    .expect("release admission lock");
+            });
+        });
+        held_rx.recv_timeout(watchdog).expect("hold admission lock");
+        let mut rx = deadline_test_call(
+            &executor,
+            &root,
+            |req, _| Response::ok(req.id, json!({"output":"admitted"})),
+            json!({"command":"printf admitted"}),
+        );
+        // Keep the lock held through the synchronous probe, but release it before
+        // the current-thread runtime can poll the deferred admission.
+        release.send(()).expect("the lock holder must not time out");
+        holder.join().unwrap();
+        let done = tokio::time::timeout(watchdog, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = done.response_for_test();
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["output"], "admitted");
+    }
+
     async fn deadline_queue_case(saturation: bool) {
         let (_dir, root) = super::super::test_support::test_root("bash-deadline");
         let ctx = super::super::test_support::test_ctx();
