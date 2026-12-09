@@ -584,6 +584,14 @@ enum FloorView {
     Shell,
 }
 
+#[derive(Clone, Copy)]
+enum PathCheck {
+    Unresolved,
+    Resolved,
+    StaticMember,
+    DelegatedCapability,
+}
+
 /// Whether the decision on this thread is being made by name alone (see
 /// [`AccessPolicy::decide_read_by_path`]), and whether it found it needs the
 /// file after all.
@@ -857,7 +865,7 @@ impl AccessPolicy {
             operation,
             path,
             owned_artifact,
-            false,
+            PathCheck::Unresolved,
             self.linked_worktrees.as_ref(),
             FloorView::FileTools,
         )
@@ -873,7 +881,7 @@ impl AccessPolicy {
             operation,
             path,
             owned_artifact,
-            true,
+            PathCheck::Resolved,
             self.linked_worktrees.as_ref(),
             FloorView::FileTools,
         )
@@ -896,7 +904,9 @@ impl AccessPolicy {
     /// The read decision for `path`, a resolved location, judged by its name
     /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
     /// read that names no owned artifact, except that nothing is read from
-    /// disk. It does not ask whether the file is a live database by its file
+    /// disk. Index members may use an existing grant, but the name-only check
+    /// does not ask about a new path or let `Allow` bypass that question.
+    /// It does not ask whether the file is a live database by its file
     /// identity, so the caller must check registered database names and files
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
@@ -909,7 +919,14 @@ impl AccessPolicy {
         }
         PATH_ONLY.with(|state| state.set(PathOnly::On));
         let _restore = Restore;
-        let decision = self.decide_resolved(AccessOperation::Read, path, false);
+        let decision = self.decide_inner(
+            AccessOperation::Read,
+            path,
+            false,
+            PathCheck::StaticMember,
+            self.linked_worktrees.as_ref(),
+            FloorView::FileTools,
+        );
         (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
     }
 
@@ -918,11 +935,11 @@ impl AccessPolicy {
         operation: AccessOperation,
         path: &Path,
         owned_artifact: bool,
-        resolved: bool,
+        check: PathCheck,
         linked_worktrees: Option<&linked_worktree::Project>,
         view: FloorView,
     ) -> AccessDecision {
-        let contains = if resolved {
+        let contains = if matches!(check, PathCheck::Resolved | PathCheck::StaticMember) {
             floor_contains_resolved
         } else {
             floor_contains
@@ -1006,10 +1023,16 @@ impl AccessPolicy {
         {
             AccessDecision::Allow
         } else {
-            // Only replace an ask that the route could otherwise answer. Saved
-            // grant denials still limit the caller to its existing Ask behavior.
+            // Allow skips a question for a named path. It doesn't stand in
+            // for a grant on an index member or a capability to delegate.
+            // Callers denied saved grants or unable to ask also keep their
+            // existing Ask behavior.
             let outside = if self.outside == AccessDecision::Allow
-                && (scope_denial.is_some() || route_requires_ask_refusal())
+                && (matches!(
+                    check,
+                    PathCheck::StaticMember | PathCheck::DelegatedCapability
+                ) || scope_denial.is_some()
+                    || route_requires_ask_refusal())
             {
                 AccessDecision::Ask
             } else {
@@ -1364,7 +1387,7 @@ impl AccessPolicy {
             AccessOperation::Write,
             path,
             false,
-            false,
+            PathCheck::Unresolved,
             self.linked_worktrees.as_ref(),
             view,
         )
@@ -1390,7 +1413,14 @@ impl AccessPolicy {
         view: FloorView,
     ) -> AccessDecision {
         if kind == GrantKind::File {
-            return self.decide_inner(operation, path, false, false, None, view);
+            return self.decide_inner(
+                operation,
+                path,
+                false,
+                PathCheck::DelegatedCapability,
+                None,
+                view,
+            );
         }
         if self
             .capability_floor_using(operation, kind, path, view)
@@ -1402,7 +1432,14 @@ impl AccessPolicy {
         tree_policy
             .grants
             .retain(|grant| grant.kind == GrantKind::Subtree);
-        tree_policy.decide_inner(operation, path, false, false, None, view)
+        tree_policy.decide_inner(
+            operation,
+            path,
+            false,
+            PathCheck::DelegatedCapability,
+            None,
+            view,
+        )
     }
 
     pub fn head_policy(&self, grant: &AccessGrant) -> HeadPolicy {
@@ -1619,6 +1656,41 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outside_project_allow_does_not_create_delegable_capabilities() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let root = base.join("project");
+        let mut config = Config {
+            project_root: Some(root.clone()),
+            ..Config::default()
+        };
+        for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+            config.file_access.outside_project = setting;
+            for kind in [GrantKind::File, GrantKind::Subtree] {
+                let mut policy = AccessPolicy::from_config(
+                    &config,
+                    &base.join("store"),
+                    vec![root.clone()],
+                    &base.join("home"),
+                );
+                let grant = AccessGrant {
+                    path: base.join("outside"),
+                    kind,
+                    operation: AccessOperation::Write,
+                };
+                assert_eq!(policy.head_policy(&grant), HeadPolicy::NotHeld);
+                policy.mode = ApprovalMode::FullAccess;
+                assert_eq!(policy.head_policy(&grant), HeadPolicy::Allow);
+                policy.mode = ApprovalMode::Ask;
+                policy.grants.push(grant.clone());
+                assert_eq!(policy.head_policy(&grant), HeadPolicy::Allow);
+            }
+        }
+    }
+
     #[test]
     fn outside_project_allow_keeps_earlier_refusals_and_refuse_keeps_grants() {
         use super::*;

@@ -174,6 +174,44 @@ fn outside_project_keeps_routes_that_cannot_ask() {
 }
 
 #[test]
+fn outside_project_static_index_members_still_need_a_grant() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::data_layer::host::IndexHost;
+
+    let f = Fixture::new();
+    let identity = crate::policy_path::policy_path(&f.target);
+    let owner = Arc::new(());
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = plugin_route(&owner);
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        let policy = f.ctx.access_policy("members").unwrap();
+        assert_eq!(
+            f.ctx.static_read_decision("members", &policy, &identity),
+            None
+        );
+        let check = f
+            .ctx
+            .external_grep_member_check("members", "session", identity.parent());
+        assert!(!check(&identity, true), "static read under {setting:?}");
+        assert!(!check(&identity, false), "live read under {setting:?}");
+    }
+    let _approved = access_policy::ask_route_guard(Some(AskRoute::Plugin {
+        scope: access_policy::plugin::Scope::new(&owner, "session"),
+        once: vec![AccessGrant {
+            path: identity.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        }],
+    }));
+    let check = f
+        .ctx
+        .external_grep_member_check("members", "session", identity.parent());
+    assert!(check(&identity, true));
+    assert!(check(&identity, false));
+}
+
+#[test]
 fn outside_project_rootless_and_forced_decisions() {
     let f = Fixture::new();
     for has_root in [true, false] {
