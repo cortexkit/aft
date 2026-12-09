@@ -105,9 +105,17 @@ fn simple_commands_in_a_function_body_run_in_the_directory_of_the_call() {
         assert!(!unreadable(&asks), "{line:?}: {asks:?}");
         assert!(unknown_cwd(&asks), "{line:?}: {asks:?}");
     }
-    // A `cd` in the body is followed inside the body.
+    // A `cd` in the body is followed inside the body. The line changes
+    // directory, so the body starts in an unknown directory, and only an
+    // absolute `cd` target gives it a known one again. On Windows
+    // `/outside` has no drive letter, so it is not absolute there and the
+    // directory stays unknown, which asks as well.
     let asks = scan("f() { cd /outside; rm x; }; f");
-    assert!(reports(&asks, "outside/x"), "{asks:?}");
+    if cfg!(windows) {
+        assert!(unknown_cwd(&asks), "{asks:?}");
+    } else {
+        assert!(reports(&asks, "outside/x"), "{asks:?}");
+    }
     let asks = scan("f() { rm /outside/x; }; f");
     assert!(reports(&asks, "outside/x"), "{asks:?}");
     // With no directory change anywhere, the body runs where the line starts.
