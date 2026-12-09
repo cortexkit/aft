@@ -95,6 +95,9 @@ pub(super) fn check(
     if super::redirect_args::orphaned(root) {
         return None;
     }
+    if joins_lines(root, source) {
+        return None;
+    }
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,
@@ -129,6 +132,36 @@ pub(super) fn check(
     } else {
         Some(readable)
     }
+}
+
+/// Whether the tree runs one simple command, or one statement's redirects,
+/// across an unescaped newline. Bash ends a command at that newline. The
+/// grammar can still join the lines after a pipeline whose first stage has a
+/// redirect: in `a 2>&1 | b | c⏎d⏎rm -rf y 2>&1 | e` it reads `c d rm -rf
+/// y` as one `c` command, so no rule on `d` or `rm` would apply.
+fn joins_lines(node: Node<'_>, source: &str) -> bool {
+    // A heredoc body sits between its opener and the next line's words.
+    if matches!(node.kind(), "command" | "redirected_statement")
+        && !children(node).any(|child| child.kind() == "heredoc_redirect")
+    {
+        let mut end = None;
+        for child in children(node) {
+            if let Some(end) = end {
+                let gap = source.get(end..child.start_byte()).unwrap_or("\n");
+                let unescaped = gap.match_indices('\n').any(|(at, _)| {
+                    at.checked_sub(1)
+                        .map_or(end == 0 || !source[..end].ends_with('\\'), |before| {
+                            gap.as_bytes()[before] != b'\\'
+                        })
+                });
+                if unescaped {
+                    return true;
+                }
+            }
+            end = Some(child.end_byte());
+        }
+    }
+    children(node).any(|child| joins_lines(child, source))
 }
 
 fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {

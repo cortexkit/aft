@@ -566,3 +566,51 @@ fn runon_write_guard_reads_the_same_redirects() {
         );
     }
 }
+
+/// The grammar can join the lines after a pipeline whose first stage has a
+/// redirect into one command, so the later lines' commands would get no
+/// patterns of their own. Bash ends a command at the newline.
+#[test]
+fn a_command_never_continues_past_a_newline() {
+    for (joined, separated) in [
+        (
+            "a 2>&1 | b | c\nd\nrm -rf y 2>&1 | e",
+            "a 2>&1 | b | c; d; rm -rf y 2>&1 | e",
+        ),
+        (
+            "a 2>&1 | grep b | head -20\necho X\nrm -rf y 2>&1 | grep c | head",
+            "a 2>&1 | grep b | head -20; echo X; rm -rf y 2>&1 | grep c | head",
+        ),
+        (
+            "set -eo pipefail\ncargo fmt --check\necho FMT_OK\n\
+             cargo clippy --locked --all-targets -- -D warnings 2>&1 \
+             | grep -E \"^(warning|error)|Finished\" | head -20\necho CLIPPY_DONE\n\
+             rm -rf target 2>&1 | grep -E \"^test result|FAILED|panicked\" | head\n\
+             echo TESTS_DONE",
+            "set -eo pipefail; cargo fmt --check; echo FMT_OK; \
+             cargo clippy --locked --all-targets -- -D warnings 2>&1 \
+             | grep -E \"^(warning|error)|Finished\" | head -20; echo CLIPPY_DONE; \
+             rm -rf target 2>&1 | grep -E \"^test result|FAILED|panicked\" | head; \
+             echo TESTS_DONE",
+        ),
+    ] {
+        let asks = scan(joined);
+        assert!(
+            unreadable(&asks) || verdict(joined, DENY) == "deny",
+            "{joined:?}: {asks:?}"
+        );
+        assert_eq!(verdict(separated, DENY), "deny", "{separated:?}");
+    }
+    // Newlines the grammar reads correctly keep the line readable.
+    for line in [
+        "a 2>&1 | b\nrm -rf y 2>&1 | e",
+        "a 2>&1 | b | c\nrm -rf y | e",
+        "rm \\\n  -rf y 2>&1 | e",
+        "echo a &&\nrm -rf y 2>&1",
+        "{\n  echo a\n} > /dev/null\nrm -rf y 2>&1",
+    ] {
+        let asks = scan(line);
+        assert!(!unreadable(&asks), "{line:?}: {asks:?}");
+        assert_eq!(verdict(line, DENY), "deny", "{line:?}: {asks:?}");
+    }
+}
