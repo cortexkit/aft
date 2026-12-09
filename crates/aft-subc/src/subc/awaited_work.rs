@@ -716,6 +716,9 @@ impl Promotion {
     // timer beats that job, it prepares the same task before returning its ID.
     pub(super) fn prepare(&self, registry: &BgTaskRegistry, key: &str) {
         self.prepared.get_or_init(|| {
+            // A startup receipt can expose the ID before its task is in the
+            // registry. Fall back rather than wait on stalled startup or send
+            // Open without a task record to recover it after a restart.
             registry.prepare_awaited_promotion(
                 key,
                 &self.candidate.scope.identity.session,
@@ -727,7 +730,12 @@ impl Promotion {
     // Only the path returning a promoted task ID may send the orchestrator's
     // Open request. If promotion fails or the module loop answers for cancellation
     // or shutdown, clear any prepared state without asking for an awaited item.
-    pub(super) async fn before_reply(&self, registry: &BgTaskRegistry, key: &str, promotes: bool) {
+    pub(super) async fn before_reply(
+        &self,
+        registry: &BgTaskRegistry,
+        key: &str,
+        promotes: bool,
+    ) -> bool {
         if self.prepared.get().is_none() {
             let (promotion, registry, key) = (self.clone(), registry.clone(), key.to_owned());
             let _ = tokio::task::spawn_blocking(move || {
@@ -740,8 +748,9 @@ impl Promotion {
             .await;
         }
         if self.prepared.get() == Some(&true) {
-            self.candidate.open(registry, key, promotes).await;
+            return self.candidate.open(registry, key, promotes).await;
         }
+        false
     }
 }
 
