@@ -369,7 +369,7 @@ fn disabled_read_refuses_before_the_fetch_seam_runs() {
     assert_eq!(error.code(), "gh_read_disabled");
     assert_eq!(
         error.to_string(),
-        "GitHub reads are disabled; set github.read: true in aft.jsonc"
+        "GitHub reads are disabled for this session. Ask the person to enable GitHub reads if you need to open this issue or pull request."
     );
     assert_eq!(fetcher.0.load(Ordering::SeqCst), 0);
 }

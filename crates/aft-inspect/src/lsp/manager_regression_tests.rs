@@ -78,7 +78,9 @@ fn server_capacity_counts_reservations_refuses_without_caching_and_retries() {
             else {
                 panic!("capacity must refuse start")
             };
-            assert!(reason.contains("language server limit reached (lsp.max_servers=2); all running servers are starting or have pending requests"));
+            assert!(reason.contains(
+                "All language-server slots are busy. Retry later or narrow the request."
+            ));
             assert!(manager.failure_to_replay(&key).is_none());
         }
         assert!(manager.server_count() <= 2);
@@ -96,7 +98,10 @@ fn server_capacity_counts_reservations_refuses_without_caching_and_retries() {
     let LspError::ServerNotReady(reason) = error.error else {
         panic!("expected capacity reason")
     };
-    assert_eq!(reason, "language server limit reached (lsp.max_servers=2); all running servers are starting or have pending requests");
+    assert_eq!(
+        reason,
+        "All language-server slots are busy. Retry later or narrow the request."
+    );
     manager.release_start_reservation(&keys[0]);
     let retry = ServerKey {
         kind: def.kind.clone(),

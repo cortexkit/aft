@@ -965,8 +965,16 @@ fn assert_subc_head_blocking_wait_detaches(wait: bool) {
             assert_eq!(structured["status"], "running", "{}", frame_body(&reply));
             let task = extract_task_id(&reply);
             let text = tool_response_text(&reply);
-            assert!(text.contains("still running after 1.5s"), "{text}");
-            assert!(text.contains("it was not killed"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "The wait ended; the command is still running in the background as {task}."
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("A completion notice will bring the result."),
+                "{text}"
+            );
             assert!(text.contains("AFT kills this task at "), "{text}");
             assert!(text.contains("Recent output:\nstarted"), "{text}");
             assert!(
@@ -1246,7 +1254,7 @@ fn subc_worker_bash_watch_hands_back_at_the_worker_wait_limit() {
             assert!(text.contains("Recent output:\nstill-going"), "{text}");
             let expected_deadline_source = match structured["hard_kill"]["source"].as_str() {
                 Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",
-                Some("default") => "(its default background limit), but each wait you make on it moves that kill to at least the worker wait limit (`bash.worker_wait_max_ms`) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit",
+                Some("default") => "(its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command.",
                 source => panic!("unexpected default deadline source: {source:?}: {structured}"),
             };
             assert!(text.contains(expected_deadline_source), "{text}");

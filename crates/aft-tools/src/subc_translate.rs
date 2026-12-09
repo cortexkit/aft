@@ -3606,10 +3606,10 @@ mod tests {
             let error = subc_translate_owned(tool, args.clone(), project)
                 .expect_err(&format!("{tool} {args}"));
             assert_eq!(error.code, "github_resource_not_file", "{tool} {args}");
-            assert!(
-                error.message.contains("github.write"),
-                "{tool}: refusal must say how GitHub writes work: {}",
-                error.message
+            assert_eq!(
+                error.message,
+                "Nothing changed: this tool requires a local file. To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address. If comment writes are unavailable, ask the person to enable them and reconnect the session.",
+                "{tool}: refusal must say how GitHub writes work"
             );
         }
     }
