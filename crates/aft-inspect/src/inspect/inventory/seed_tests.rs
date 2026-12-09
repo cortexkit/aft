@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::data_layer::runtime::{hold_builds_for_test, DataCheckout, Fresh};
 
-use super::{canonicalize_normalized, InspectInventory};
+use super::{canonicalize_normalized, InspectInventory, SIBLING_WAIT_CAP_FOR_TEST};
 
 fn git(root: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
@@ -97,7 +97,8 @@ fn first_sibling_inventory_walks_if_the_view_times_out_and_uses_it_if_published(
     // Drop the hold only once the census observes a candidate and starts
     // waiting; a census that did not wait would have to walk the folder.
     // The wait covers the sibling's build after the hold drops, which takes
-    // several seconds on a slow hosted Windows runner.
+    // several seconds on a slow hosted Windows runner, so lift the 1 s cap.
+    SIBLING_WAIT_CAP_FOR_TEST.with(|cap| cap.set(Some(Duration::from_secs(30))));
     let inventory = InspectInventory::from_bound_checkout(
         &b,
         &sibling,
