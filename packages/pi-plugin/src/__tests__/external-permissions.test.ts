@@ -1,25 +1,21 @@
 /**
  * Pi external-directory isolation on AFT tools.
  *
- * Contract (issue #125): `restrict_to_project_root` is AFT's full-isolation
- * knob, deliberately NOT conflated with any per-call permission prompt. Pi has
- * no host-level permission/allow-list to bubble to, so the knob is binary:
- *   - restrict_to_project_root: true  → ordinary out-of-root paths are
- *     HARD-BLOCKED before the tool runs. Read-only tools first query Rust's
- *     registry to allow exact session-owned bash artifacts, not their directories.
- *   - restrict_to_project_root: false → external paths are allowed; the tool
- *     proceeds to the bridge (Rust accepts them).
- * In-root paths are always allowed and never blocked.
+ * With `outside_project: refuse`, Pi blocks ordinary outside paths before
+ * dispatch. Read-only tools can still query the engine for exact session-owned
+ * artifacts. With `ask` or `allow`, Pi leaves the decision to the engine.
  */
 
 /// <reference path="../bun-test.d.ts" />
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BinaryBridge } from "@cortexkit/aft-bridge";
+import { registerPiToolSurface, resolvePiToolSurface } from "../tool-registration.js";
 import { registerAstTools } from "../tools/ast.js";
+import { registerConflictsTool } from "../tools/conflicts.js";
 import { registerFsTools } from "../tools/fs.js";
 import { registerHoistedTools } from "../tools/hoisted.js";
 import { registerInspectTool } from "../tools/inspect.js";
@@ -46,14 +42,42 @@ afterAll(() => {
 });
 
 function restrictedContext(bridge: BinaryBridge): PluginContext {
-  return makePluginContext(bridge, { config: { restrict_to_project_root: true } });
+  return makePluginContext(bridge, { config: { file_access: { outside_project: "refuse" } } });
 }
 
-// The thrown denial is the agent-facing surface; assert its actionable shape.
-const BLOCK_MESSAGE = /restrict_to_project_root/;
+const BLOCK_MESSAGE = /is outside the project\. This call cannot ask for access\.$/;
 
-describe("AFT external-directory isolation (restrict_to_project_root)", () => {
-  test("restrict=true HARD-BLOCKS external paths on every path tool before any bridge call", async () => {
+describe("AFT external-directory isolation", () => {
+  for (const outside_project of ["refuse", "ask", "allow"] as const) {
+    test(`outside_project=${outside_project} on an outside file never prompts in preflight`, async () => {
+      const { api, tools } = makeMockApi();
+      const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
+      const ctx = makePluginContext(bridge, { config: { file_access: { outside_project } } });
+      registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
+      const confirm = mock(async () => true);
+      const extCtx = Object.assign(makeExtContext(projectRoot), {
+        hasUI: true,
+        mode: "tui",
+        ui: { confirm },
+      });
+      const path = "/outside/notes.txt";
+      const write = executeTool(tools.get("write")!, { path, content: "updated" }, extCtx);
+
+      if (outside_project === "refuse") {
+        await expect(write).rejects.toThrow(
+          `Blocked: '${path}' is outside the project. This call cannot ask for access.`,
+        );
+        expect(calls).toEqual([]);
+      } else {
+        await write;
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({ command: "tool_call", params: { name: "write" } });
+      }
+      expect(confirm).not.toHaveBeenCalled();
+    });
+  }
+
+  test("refuse hard-blocks external paths before dispatching the tool", async () => {
     const cases = [
       {
         label: "aft_safety undo",
@@ -96,6 +120,11 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
         params: { scope: "/outside/scope" },
       },
       {
+        label: "aft_conflicts",
+        toolName: "aft_conflicts",
+        params: { path: "/outside/repo" },
+      },
+      {
         label: "aft_delete",
         toolName: "aft_delete",
         params: { files: ["/outside/delete.ts"] },
@@ -135,6 +164,7 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
       }
       if (entry.label === "aft_callgraph") registerNavigateTool(api, restrictedContext(bridge));
       if (entry.label === "aft_inspect") registerInspectTool(api, restrictedContext(bridge));
+      if (entry.label === "aft_conflicts") registerConflictsTool(api, restrictedContext(bridge));
       if (entry.label === "aft_delete") {
         registerFsTools(api, restrictedContext(bridge), { delete: true, move: false });
       }
@@ -144,27 +174,14 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
 
       await expect(
         executeTool(tools.get(entry.toolName)!, entry.params, makeExtContext(projectRoot)),
-        `${entry.label} must hard-block external path under restrict=true`,
+        `${entry.label} must hard-block external path under refuse`,
       ).rejects.toThrow(BLOCK_MESSAGE);
-      // The mutating bridge command must never run for a blocked external path.
-      // (Safety undo/restore may preview first; assert the terminal op did not fire.)
-      const terminalCommands = new Set([
-        "extract_function",
-        "undo",
-        "ast_search",
-        "ast_replace",
-        "outline",
-        "zoom",
-        "callers",
-        "inspect",
-        "delete_file",
-        "move_file",
-      ]);
-      expect(calls.some((call) => terminalCommands.has(call.command))).toBe(false);
+      // Undo can preview affected paths, but the tool call must never run.
+      expect(calls.some(({ command }) => command === "tool_call")).toBe(false);
     }
   });
 
-  test("restrict=true blocks unowned hoisted reads and write/edit external paths", async () => {
+  test("refuse blocks unowned hoisted reads and write/edit external paths", async () => {
     const pathForms = [
       "/outside/hoisted.ts",
       "../outside/hoisted.ts",

@@ -242,7 +242,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
             ? await Promise.all(fileInputs.map((file) => resolvePathArg(extCtx.cwd, file)))
             : undefined;
         const bridge = bridgeFor(ctx, extCtx.cwd);
-        const restrictToProjectRoot = ctx.config.restrict_to_project_root ?? false;
+        const restrictToProjectRoot = ctx.config.file_access?.outside_project === "refuse";
 
         if (params.op === "undo") {
           const previewReq: Record<string, unknown> = {};

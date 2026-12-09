@@ -76,7 +76,7 @@ All keys are optional. Example:
 
   // When true, write-capable commands reject paths outside project_root.
   // Defaults to false to match Pi's built-in behavior.
-  "restrict_to_project_root": false,
+  "file_access": { "outside_project": "ask" },
 
   // Background indexes, all on by default. The local semantic backend may
   // download an ONNX runtime and model and use CPU.

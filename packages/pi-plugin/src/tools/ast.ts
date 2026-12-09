@@ -355,7 +355,7 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         await assertAstPathsPermission(
           extCtx,
           paths,
-          ctx.config.restrict_to_project_root ?? false,
+          ctx.config.file_access?.outside_project === "refuse",
           ctx,
         );
 
@@ -400,7 +400,11 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         extCtx,
       ) {
         const paths = await resolveAstPaths(extCtx, params.paths);
-        await assertAstPathsPermission(extCtx, paths, ctx.config.restrict_to_project_root ?? false);
+        await assertAstPathsPermission(
+          extCtx,
+          paths,
+          ctx.config.file_access?.outside_project === "refuse",
+        );
 
         const bridge = bridgeFor(ctx, extCtx.cwd);
         const rawArgs: Record<string, unknown> = {

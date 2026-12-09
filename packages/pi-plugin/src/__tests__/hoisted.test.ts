@@ -1055,15 +1055,14 @@ describe("hoisted tool adapters", () => {
       restrictToProjectRoot: true,
     });
 
-    // restrict_to_project_root is AFT's full-isolation knob — NOT a per-call
-    // prompt. An external path is hard-blocked with a clear, actionable error
-    // (Pi's tool-result surface) and never reaches the bridge. No ui.confirm.
     const externalPath = join(tmpdir(), `aft-external-${process.pid}-${Date.now()}.txt`);
     const extCtx = { cwd: root, hasUI: false };
 
     await expect(
       executeTool(tools.get("write")!, { filePath: externalPath, content: "x" }, extCtx as never),
-    ).rejects.toThrow(/restrict_to_project_root/);
+    ).rejects.toThrow(
+      `Blocked: '${externalPath}' is outside the project. This call cannot ask for access.`,
+    );
     expect(calls).toEqual([]);
   });
 

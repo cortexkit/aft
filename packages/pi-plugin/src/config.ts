@@ -181,7 +181,7 @@ export interface PiConfig {
    * Default true. On, Pi's own terminal UI asks; print, JSON and RPC sessions
    * are never asked (no answer is waited for) and allow it without asking. Off, outside
    * access is allowed without asking everywhere. Credentials, AFT's data
-   * folder, `sandbox.read_deny` and `restrict_to_project_root: true` refuse
+   * folder, `sandbox.read_deny` and `file_access.outside_project: refuse` refuse
    * either way. Does not apply on OMP, where OMP's approval mode decides.
    * A project config may turn it on, never off.
    */
@@ -505,8 +505,6 @@ export interface AftConfig {
    */
   disabled_tools?: string[];
   file_access?: { outside_project?: OutsideProject };
-  // The host permission readers still accept this in-memory field; it is not read from files.
-  restrict_to_project_root?: boolean;
   /** Background indexes. Each defaults on; a project config can only turn one off. */
   indexes?: RawIndexesConfig;
   /** User-tier standing roots; project config cannot configure this machine state. */
@@ -2230,10 +2228,6 @@ function getProjectLspStrippedKeys(lsp?: LspConfig): string[] {
  * Anything NOT in this list flows from user config only. This is the
  * strict-allowlist trust boundary — adding a new field requires explicit
  * security review of whether a hostile repo could weaponize it.
- *
- * Previously `restrict_to_project_root` and `url_fetch_allow_private` flowed
- * through the implicit `...safeOverride` spread, allowing project config to
- * weaken security boundaries.
  *
  * (Note: `storage_dir` is not a config-schema field — the plugin always sets
  * it at configure time. It cannot be set from any aft.jsonc file.)

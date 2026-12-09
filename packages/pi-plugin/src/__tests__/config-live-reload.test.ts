@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
 import {
+  AftConfigSchema,
   getConfigLoadSources,
   getConfigLoadTexts,
   loadAftConfig,
@@ -89,15 +90,15 @@ describe.serial("Pi live config reload", () => {
     expect(f.notices[0]).toContain("invalid_security_config:sandbox");
   });
   test("refreshed read schemas retain later live path restrictions", async () => {
-    const f = await fixture('{"revision_reads":false,"restrict_to_project_root":false}');
-    writeFileSync(f.userPath, '{"revision_reads":true,"restrict_to_project_root":false}');
+    const f = await fixture('{"revision_reads":false,"file_access":{"outside_project":"ask"}}');
+    writeFileSync(f.userPath, '{"revision_reads":true,"file_access":{"outside_project":"ask"}}');
     f.reload.reload();
     const refreshed = f.tools.get("read")!;
-    writeFileSync(f.userPath, '{"revision_reads":true,"restrict_to_project_root":true}');
+    writeFileSync(f.userPath, '{"revision_reads":true,"file_access":{"outside_project":"refuse"}}');
     f.reload.reload();
     await expect(
       executeTool(refreshed, { path: join(f.root, "outside.txt") }, makeExtContext(f.projectDir)),
-    ).rejects.toThrow("restrict_to_project_root");
+    ).rejects.toThrow("is outside the project. This call cannot ask for access.");
   });
   test("revision_reads replaces captured host schemas in both directions", async () => {
     const f = await fixture('{"revision_reads":false}');
@@ -115,24 +116,24 @@ describe.serial("Pi live config reload", () => {
       }
     }
   });
-  test("a restrict_to_project_root edit reaches the registered hoisted tools", async () => {
-    const f = await fixture('{ "restrict_to_project_root": false }');
-    const { api, tools } = makeMockApi();
-    registerPiToolSurface(api, f.ctx, resolvePiToolSurface(f.ctx.config));
+  test("an outside_project edit reaches the registered hoisted tools", async () => {
+    const f = await fixture('{ "file_access": { "outside_project": "ask" } }');
     const outside = join(f.root, "elsewhere", "file.txt");
     const write = () =>
       executeTool(
-        tools.get("write")!,
+        f.tools.get("write")!,
         { path: outside, content: "x" },
         makeExtContext(f.projectDir),
       );
 
     await expect(write()).resolves.toBeDefined();
 
-    writeFileSync(f.userPath, '{ "restrict_to_project_root": true }');
-    expect(f.reload.reload()?.applied).toEqual(["restrict_to_project_root"]);
+    writeFileSync(f.userPath, '{ "file_access": { "outside_project": "refuse" } }');
+    expect(f.reload.reload()?.applied).toEqual(["file_access.outside_project"]);
 
-    await expect(write()).rejects.toThrow("restrict_to_project_root");
+    await expect(write()).rejects.toThrow(
+      `Blocked: '${outside}' is outside the project. This call cannot ask for access.`,
+    );
   });
 
   test("a bash wait setting applies live and a restart-only one does not", async () => {
@@ -173,10 +174,31 @@ describe.serial("Pi live config reload", () => {
   });
 
   test("an invalid edit keeps the last valid config", async () => {
-    const f = await fixture('{ "restrict_to_project_root": true }');
-    writeFileSync(f.userPath, '{ "restrict_to_project_root": "yes" }');
+    const f = await fixture('{ "file_access": { "outside_project": "refuse" } }');
+    writeFileSync(f.userPath, '{ "file_access": { "outside_project": "yes" } }');
     f.reload.reload();
-    expect(f.ctx.config.restrict_to_project_root).toBe(true);
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
     expect(f.notices).toHaveLength(1);
+  });
+
+  test("only the user can set outside_project", async () => {
+    const f = await fixture(
+      '{"file_access":{"outside_project":"refuse"}}',
+      '{"file_access":{"outside_project":"allow"},"harnesses":{"pi":{"file_access":{"outside_project":"ask"},"format_on_edit":false}}}',
+    );
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
+    expect(f.ctx.config.format_on_edit).toBe(false);
+  });
+
+  test("the Pi schema accepts outside_project values, not the retired key", () => {
+    for (const outside_project of ["allow", "ask", "refuse"]) {
+      const file_access = { outside_project };
+      expect(AftConfigSchema.safeParse({ file_access }).success).toBe(true);
+      expect(AftConfigSchema.safeParse({ harnesses: { pi: { file_access } } }).success).toBe(true);
+    }
+    expect(AftConfigSchema.safeParse({ restrict_to_project_root: true }).success).toBe(false);
+    expect(
+      AftConfigSchema.safeParse({ harnesses: { pi: { restrict_to_project_root: true } } }).success,
+    ).toBe(false);
   });
 });

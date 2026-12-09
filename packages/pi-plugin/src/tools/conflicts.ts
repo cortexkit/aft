@@ -94,11 +94,8 @@ export function registerConflictsTool(pi: ExtensionAPI, ctx: PluginContext): voi
         const reqParams: Record<string, unknown> = {};
         const path = (params as { path?: unknown })?.path;
         if (typeof path === "string" && path.trim() !== "") {
-          // Gate the repo/worktree path like Pi's other path-taking tools (only
-          // prompts when restrict_to_project_root is true), and resolve tilde/
-          // relative the same way Rust will.
           await assertExternalDirectoryPermission(extCtx, path, {
-            restrictToProjectRoot: ctx.config.restrict_to_project_root ?? false,
+            restrictToProjectRoot: ctx.config.file_access?.outside_project === "refuse",
           });
           reqParams.path = await resolvePathArg(extCtx.cwd, path);
         }

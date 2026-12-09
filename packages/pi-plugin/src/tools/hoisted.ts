@@ -226,14 +226,9 @@ async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string
 }
 
 /**
- * Enforce AFT's `restrict_to_project_root` isolation for an out-of-root target.
- *
- * Pi has no host-level permission/allow-list system to bubble to. So the knob
- * is binary: when `restrict_to_project_root` is false (Pi default) the path is
- * allowed (Rust accepts it); when true, the path is hard-blocked with a clear,
- * actionable error — never a prompt. A per-call grant could never override the
- * Rust-side boundary anyway, which is exactly the issue #125 footgun this
- * avoids. The thrown error surfaces as the tool result (Pi's user surface).
+ * When `file_access.outside_project` is `refuse`, block targets outside the
+ * project before sending the tool call. For `ask` and `allow`, leave the
+ * decision to the engine: Pi has no host permission rules to consult here.
  */
 export async function assertExternalDirectoryPermission(
   extCtx: { cwd: string },
@@ -245,23 +240,10 @@ export async function assertExternalDirectoryPermission(
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
   if (containsPath(extCtx.cwd, absoluteTarget)) return;
 
-  // User has explicitly opted out of path restriction (the Pi default).
-  // Pi has no host-level external_directory allow-list to consult, so a
-  // ui.confirm prompt has no policy behind it — it would just nag the
-  // user on every external path. Defer to Rust, which will accept the
-  // path because `restrict_to_project_root` is false.
   if (options.restrictToProjectRoot === false) return;
 
-  // restrict_to_project_root is AFT's full-isolation knob — NOT a per-call
-  // permission. When it's on, an out-of-root path is hard-blocked: do NOT
-  // prompt (a grant could never override the Rust-side boundary anyway — that
-  // produced issue #125's "approved but still fails"). Throw the clear,
-  // actionable denial; Pi renders it as the tool result, which IS the user
-  // surface here (no separate ignored-panel channel like OpenCode).
   throw new Error(
-    `Blocked: '${absoluteTarget}' is outside the project root and restrict_to_project_root is ` +
-      "enabled (AFT full isolation). Not overridable per-call; set restrict_to_project_root: false " +
-      "in aft.jsonc to allow external paths.",
+    `Blocked: '${absoluteTarget}' is outside the project. This call cannot ask for access.`,
   );
 }
 
@@ -270,7 +252,7 @@ export async function assertExternalReadPermission(
   ctx: PluginContext,
   extCtx: ExtensionContext,
   target: string,
-  restrictToProjectRoot = ctx.config.restrict_to_project_root ?? false,
+  restrictToProjectRoot = ctx.config.file_access?.outside_project === "refuse",
 ): Promise<void> {
   const expanded = normalizePathInput(target);
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
@@ -488,18 +470,7 @@ export interface ToolSurfaceFlags {
   hoistWrite: boolean;
   hoistEdit: boolean;
   hoistGrep: boolean;
-  /**
-   * Mirrors the user's `restrict_to_project_root` AFT config (Pi default
-   * `false`). When false, the user has explicitly opted into "no
-   * restriction" — Pi has no host-level external_directory allow-list, so
-   * a `ui.confirm` prompt has no policy to consult and would only annoy
-   * the user. When true, Rust hard-rejects out-of-root paths before the
-   * plugin layer sees them anyway, so the prompt is also unreachable. We
-   * pass this through so `assertExternalDirectoryPermission` can skip the
-   * prompt in the false case (the common one) and the helper stays in
-   * place as a safety net for unusual contexts that opt into restriction
-   * but still want a chance to allow a one-off external write.
-   */
+  /** True when `file_access.outside_project` is `refuse`. */
   restrictToProjectRoot: boolean;
 }
 

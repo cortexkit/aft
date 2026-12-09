@@ -163,7 +163,7 @@ export function piHashlineDowngrade(
 export function withLiveRestriction(surface: PiToolSurface, ctx: PluginContext): PiToolSurface {
   return Object.defineProperty({ ...surface }, "restrictToProjectRoot", {
     enumerable: true,
-    get: () => ctx.config.restrict_to_project_root ?? false,
+    get: () => ctx.config.file_access?.outside_project === "refuse",
   });
 }
 
@@ -186,7 +186,7 @@ export function resolvePiToolSurface(config: AftConfig, pi?: ExtensionAPI): PiTo
     hoistWrite: ok("write"),
     hoistEdit: ok("edit"),
     hoistGrep: ok("grep"),
-    restrictToProjectRoot: config.restrict_to_project_root ?? false,
+    restrictToProjectRoot: config.file_access?.outside_project === "refuse",
     outline: ok("aft_outline"),
     zoom: ok("aft_zoom"),
     semantic: ok("aft_search"),

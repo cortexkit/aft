@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
+import type { AftConfig } from "../config.js";
 import * as logger from "../logger.js";
 import { registerPiToolSurface, resolvePiToolSurface } from "../tool-registration.js";
 import { makeContext, mockTheme, renderToString } from "./render-test-helpers.js";
@@ -51,11 +52,11 @@ function setup(
 ) {
   const { api, tools } = makeMockApi();
   const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "AFT", output: "AFT" }));
-  const config = {
+  const config: AftConfig = {
     disabled_tools: [],
     bash: true,
     github: { read: true, write: true },
-    restrict_to_project_root: restrictToProjectRoot,
+    file_access: { outside_project: restrictToProjectRoot ? "refuse" : "ask" },
   };
   const ctx = makePluginContext(bridge, {
     config,
@@ -597,7 +598,7 @@ describe("OMP internal URL hand-back", () => {
       const outside = { ...padded, path: ["src", "../outside with spaces", "tests"] };
       expect(approval(prepareArguments(outside))).toBe("exec");
       await expect(executeTool(tool, outside, s.extCtx)).rejects.toThrow(
-        /outside with spaces.*outside the project root/,
+        /outside with spaces.*is outside the project\. This call cannot ask for access\./,
       );
       expect(s.calls.slice(3).map(({ command, params }) => [command, params.path])).toEqual([
         ["bash_artifact_owned", join(s.root, "../outside with spaces")],

@@ -126,8 +126,8 @@ describe("aft_safety adapter", () => {
     });
   });
 
-  for (const restrictToProjectRoot of [true, false]) {
-    test(`restore checks every preview path with restriction ${restrictToProjectRoot}`, async () => {
+  for (const outside_project of ["refuse", "ask"] as const) {
+    test(`restore checks every preview path with outside_project=${outside_project}`, async () => {
       const { api, tools } = makeMockApi();
       const externalFile = resolve(process.cwd(), "../outside/secrets/x");
       const { bridge, calls } = makeMockBridge((command) =>
@@ -137,15 +137,15 @@ describe("aft_safety adapter", () => {
       );
       registerSafetyTool(
         api,
-        makePluginContext(bridge, { config: { restrict_to_project_root: restrictToProjectRoot } }),
+        makePluginContext(bridge, { config: { file_access: { outside_project } } }),
       );
       const restore = executeTool(
         tools.get("aft_safety")!,
         { op: "restore", name: "mixed" },
         makeExtContext(),
       );
-      if (restrictToProjectRoot) {
-        await expect(restore).rejects.toThrow(`'${externalFile}' is outside the project root`);
+      if (outside_project === "refuse") {
+        await expect(restore).rejects.toThrow(`'${externalFile}' is outside the project.`);
         expect(calls.map((call) => call.command)).toEqual(["checkpoint_paths"]);
       } else {
         await restore;
@@ -164,7 +164,7 @@ describe("aft_safety adapter", () => {
     );
     registerSafetyTool(
       api,
-      makePluginContext(bridge, { config: { restrict_to_project_root: true } }),
+      makePluginContext(bridge, { config: { file_access: { outside_project: "refuse" } } }),
     );
     await executeTool(
       tools.get("aft_safety")!,
@@ -202,8 +202,8 @@ describe("aft_safety adapter", () => {
 
   // A deleted directory is no longer on disk, so only the engine's list of
   // the saved paths it would remove shows what the purge reaches.
-  for (const restrictToProjectRoot of [true, false]) {
-    test(`purge checks every saved path the engine lists with restriction ${restrictToProjectRoot}`, async () => {
+  for (const outside_project of ["refuse", "ask"] as const) {
+    test(`purge checks every saved path the engine lists with outside_project=${outside_project}`, async () => {
       const { api, tools } = makeMockApi();
       const externalFile = resolve(process.cwd(), "../outside/secrets/x");
       const { bridge, calls } = makeMockBridge((command) =>
@@ -213,15 +213,15 @@ describe("aft_safety adapter", () => {
       );
       registerSafetyTool(
         api,
-        makePluginContext(bridge, { config: { restrict_to_project_root: restrictToProjectRoot } }),
+        makePluginContext(bridge, { config: { file_access: { outside_project } } }),
       );
       const purge = executeTool(
         tools.get("aft_safety")!,
         { op: "purge", filePath: "deleted" },
         makeExtContext(),
       );
-      if (restrictToProjectRoot) {
-        await expect(purge).rejects.toThrow(`'${externalFile}' is outside the project root`);
+      if (outside_project === "refuse") {
+        await expect(purge).rejects.toThrow(`'${externalFile}' is outside the project.`);
         expect(calls.map((call) => call.command)).toEqual(["safety_purge_paths"]);
       } else {
         await purge;
@@ -230,22 +230,22 @@ describe("aft_safety adapter", () => {
     });
   }
 
-  for (const restrictToProjectRoot of [true, false]) {
-    test(`purge outside the project root with restriction ${restrictToProjectRoot}`, async () => {
+  for (const outside_project of ["refuse", "ask"] as const) {
+    test(`purge outside the project root with outside_project=${outside_project}`, async () => {
       const { api, tools } = makeMockApi();
       const externalDir = resolve(process.cwd(), "../outside/secrets");
       const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "purged" }));
       registerSafetyTool(
         api,
-        makePluginContext(bridge, { config: { restrict_to_project_root: restrictToProjectRoot } }),
+        makePluginContext(bridge, { config: { file_access: { outside_project } } }),
       );
       const purge = executeTool(
         tools.get("aft_safety")!,
         { op: "purge", filePath: externalDir },
         makeExtContext(),
       );
-      if (restrictToProjectRoot) {
-        await expect(purge).rejects.toThrow(`'${externalDir}' is outside the project root`);
+      if (outside_project === "refuse") {
+        await expect(purge).rejects.toThrow(`'${externalDir}' is outside the project.`);
         expect(calls).toHaveLength(0);
       } else {
         await purge;
