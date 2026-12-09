@@ -57,6 +57,7 @@ pub struct BgTask {
     /// Lets the watchdog's per-tick exit-marker check skip the full marker
     /// read while the marker is still the empty file it found last time.
     pub(super) exit_marker_probe: Mutex<super::super::persistence::ExitMarkerProbe>,
+    pub(super) poll_artifacts: poll_artifacts::TaskPollObservations,
     #[cfg(unix)]
     pub(super) adopted_exit: Mutex<super::super::exit_observer::AdoptedExit>,
     pub(crate) state: Mutex<BgTaskState>,
@@ -106,6 +107,7 @@ pub struct BgTask {
 
 impl BgTask {
     pub(super) fn mark_terminal_now(&self) {
+        self.poll_artifacts.clear_preview();
         #[cfg(unix)]
         self.finish_local_capture_command();
         if let Ok(mut terminal_at) = self.terminal_at.lock() {

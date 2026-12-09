@@ -107,19 +107,28 @@ fn background_poll_work_counts_by_caller() {
         eprintln!("{caller}: {TASKS} tasks, {WATCHERS} watchers, {POLLS} polls: {counts:?}");
         counts
     };
-    measure("pattern-watch scan (shared)", &mut || {
+    let watch = measure("pattern-watch scan (shared)", &mut || {
         for task in &tasks {
             assert!(registry.scan_task_watch_output(task));
         }
     });
-    measure("status snapshot (no preview)", &mut || {
+    assert_eq!(
+        watch.parses,
+        TASKS * 2,
+        "only the first scan should open each stream"
+    );
+    let status = measure("status snapshot (no preview)", &mut || {
         for _ in 0..WATCHERS {
             for task in &tasks {
                 assert!(!task.snapshot(0).sandbox_unavailable);
             }
         }
     });
-    measure("status snapshot (128-byte preview)", &mut || {
+    assert_eq!(
+        status.opens, 0,
+        "an empty marker cannot report sandbox failure"
+    );
+    let preview = measure("status snapshot (128-byte preview)", &mut || {
         for _ in 0..WATCHERS {
             for task in &tasks {
                 let snapshot = task.snapshot(128);
@@ -128,6 +137,11 @@ fn background_poll_work_counts_by_caller() {
             }
         }
     });
+    assert_eq!(
+        preview.parses,
+        TASKS * 2,
+        "observers should reuse the first preview"
+    );
     let mut feed_cache = Default::default();
     measure("live shells feed (shared snapshot cache)", &mut || {
         assert_eq!(
@@ -140,6 +154,54 @@ fn background_poll_work_counts_by_caller() {
     measure("cleanup (not expired)", &mut || {
         registry.cleanup_finished(Duration::from_secs(60 * 60));
     });
+
+    let changed = &tasks[0];
+    append(&changed.paths.stdout, b"new output\n");
+    let watch = measure("pattern-watch scan (one task appended)", &mut || {
+        for task in &tasks {
+            assert!(registry.scan_task_watch_output(task));
+        }
+    });
+    assert_eq!(watch.parses, 2);
+    let preview = measure("status snapshot (one task appended)", &mut || {
+        for task in &tasks {
+            assert_eq!(
+                task.snapshot(128).output_preview.contains("new output"),
+                task.task_id == changed.task_id
+            );
+        }
+    });
+    assert_eq!(preview.parses, 2);
+
+    // A replacement may have the same size and timestamp as its predecessor.
+    let path = &changed.paths.stdout;
+    let replacement = path.with_extension("replacement");
+    let modified = filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap());
+    fs::write(&replacement, b"loud! output\nnew output\n").unwrap();
+    filetime::set_file_mtime(&replacement, modified).unwrap();
+    fs::rename(replacement, path).unwrap();
+    assert!(changed
+        .snapshot(128)
+        .output_preview
+        .contains("loud! output"));
+
+    // A cached preview must not bypass the resolver's duplicate-layout check.
+    let flat_record = changed
+        .paths
+        .session_dir
+        .join(format!("{}.json", changed.task_id));
+    fs::copy(&changed.paths.json, &flat_record).unwrap();
+    let refused = changed.snapshot(128);
+    assert!(refused.output_truncated);
+    assert!(!refused.output_preview.contains("loud! output"));
+    fs::remove_file(flat_record).unwrap();
+    assert!(changed
+        .snapshot(128)
+        .output_preview
+        .contains("loud! output"));
+
+    fs::write(&changed.paths.sandbox_unavailable, b"sandbox_unavailable").unwrap();
+    assert!(changed.snapshot(0).sandbox_unavailable);
 }
 
 #[test]
@@ -147,6 +209,7 @@ fn an_unreadable_stderr_capture_does_not_stop_stdout_matches() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, _db, frames) = registry_with_db_and_frames(dir.path());
     let (task, _watch) = watched_task(dir.path(), &registry);
+    assert!(registry.scan_task_watch_output(&task));
     fs::remove_file(&task.paths.stderr).unwrap();
     append(&task.paths.stdout, b"READY now\n");
 
