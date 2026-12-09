@@ -1323,6 +1323,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                   printf '%s [aft] WARN cookie-unseen\n' "$stamp"
                 } > "$TMPDIR/.tmpfake/logs/aft.stderr.log"
                 printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e.rs:1:2:\\nmodule_warming live=false cookie-unseen\\n" >&2
+                printf "thread 'cookie-unseen' (42) panicked at /cookie-unseen/crates/aft/tests/rest/../tool_provider_subc_e2e/hosted_meaning.rs:83:9:\\ncookie-unseen\\n" >&2
+                printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e/cookie-unseen.rs:1:2:\\ncookie-unseen\\n" >&2
                 exit "$FIXTURE_EXIT"
                 '''))
             cargo = base / "cargo"
@@ -1346,6 +1348,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             self.assertEqual(set(logs), {"daemon.log", "modules.log", "test.stderr.log", "timeline.log"})
             self.assertIn("route.open accepted", logs["daemon.log"])
             self.assertIn("panic at tool_provider_subc_e2e.rs:1:2", logs["test.stderr.log"])
+            self.assertIn("panic at tool_provider_subc_e2e/hosted_meaning.rs:83:9 (message omitted)",
+                          logs["test.stderr.log"])
             self.assertIn("module_warming", logs["test.stderr.log"])
             self.assertIn("aft_stderr WARN (details omitted)", logs["modules.log"])
             for phase in ("test_start", "image_deploy_start", "daemon_connection_published", "aft_authenticated",
