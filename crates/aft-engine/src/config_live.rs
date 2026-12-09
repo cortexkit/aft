@@ -1137,6 +1137,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("sandbox.profile.head", sandbox.profile.head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
+    live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
     live!("bash.rewrite", experimental_bash_rewrite);

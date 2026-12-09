@@ -192,7 +192,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 76, 33]);
+    assert_eq!(counts, [15, 78, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -683,6 +683,37 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
             "{value}"
         );
     }
+}
+
+#[test]
+fn card_check_declaration_is_advanced_live_and_user_only() {
+    let schema = validated();
+    let section = &schema.normalized()["properties"]["approvals"];
+    let check = &section["properties"]["card_check"];
+    assert_eq!(section["title"], "Approvals");
+    assert_eq!(section["description"], "Settings for AFT approval cards.");
+    assert_eq!(check["title"], "Approval card check");
+    assert_eq!(check["description"], "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.");
+    assert_eq!(check["default"], "tap");
+    assert_eq!(check["x-ck-level"], "advanced");
+    assert_eq!(check["x-ck-apply"], "live");
+    assert_eq!(check["x-ck-layers"], json!(["user"]));
+    let context = ValidationContext::default();
+    for mode in ["tap", "tap_and_check"] {
+        let value = json!({"approvals":{"card_check":mode}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &value, &context).is_err());
+        }
+        let harness = json!({"harnesses":{"opencode":value}});
+        assert!(schema
+            .validate_layer(Layer::User, &harness, &context)
+            .is_err());
+    }
+    let invalid = json!({"approvals":{"card_check":"unknown"}});
+    assert!(schema
+        .validate_layer(Layer::User, &invalid, &context)
+        .is_err());
 }
 
 #[test]

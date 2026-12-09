@@ -539,9 +539,16 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     let saved_call_key = {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
-        let Prep::Ask(prep) =
-            escape::prepare(&conn, &identity, "bash", &arguments, &before_restart, None).unwrap()
-        else {
+        let Prep::Ask(prep) = escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &arguments,
+            &before_restart,
+            None,
+            consent::CardCheck::Tap,
+        )
+        .unwrap() else {
             panic!("the saved card was not opened");
         };
         prep.call_key
@@ -940,6 +947,32 @@ fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
         };
         assert_roundtrip::<escape::AnswerRecord>(record);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn card_check_sandbox_escape_serializes_presence_in_the_outer_object_only() {
+    let (response, _) = request_plan("test", "printf sample", Path::new("/example/project"));
+    let permission = escape::requested_permission(&response).unwrap();
+    let tap = escape::request_params("example", &permission, consent::CardCheck::Tap);
+    let checked = escape::request_params("example", &permission, consent::CardCheck::TapAndCheck);
+    // AFT-authored comparison for consent-requester-v2's card-presence/v1 extension:
+    // require_presence belongs beside kind, not inside sandbox_escape.
+    let fields = r#"{"background":false,"call_key":"example","command":"printf sample","cwd":"/example/project","escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}"#;
+    let old_wire = format!(
+        r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","sandbox_escape":{fields}}}}}"#
+    );
+    let new_wire = format!(
+        r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","require_presence":true,"sandbox_escape":{fields}}}}}"#
+    );
+    assert_eq!(
+        encode("consent.request", &tap).unwrap(),
+        old_wire.as_bytes()
+    );
+    assert_eq!(
+        encode("consent.request", &checked).unwrap(),
+        new_wire.as_bytes()
+    );
 }
 
 #[cfg(unix)]

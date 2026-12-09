@@ -40,6 +40,8 @@ pub struct CardFields {
 #[serde(deny_unknown_fields)]
 pub struct CardRequest {
     pub kind: CardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_presence: Option<bool>,
     pub sandbox_escape: CardFields,
 }
 
@@ -250,9 +252,14 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     }
 }
 
-pub fn request_params(call_key: &str, permission: &Permission) -> Value {
+pub(super) fn request_params(
+    call_key: &str,
+    permission: &Permission,
+    card_check: CardCheck,
+) -> Value {
     let request = CardRequest {
         kind: CardKind::SandboxEscape,
+        require_presence: (card_check == CardCheck::TapAndCheck).then_some(true),
         sandbox_escape: fields(call_key, permission),
     };
     debug_assert!(request.sandbox_escape.validate().is_ok());
@@ -307,6 +314,7 @@ pub(super) fn prepare(
     arguments: &Value,
     permission: &Permission,
     own_holder: Option<&str>,
+    card_check: CardCheck,
 ) -> rusqlite::Result<Prep> {
     let consent = consent_identity(identity).expect("sandbox escape preflight requires a head");
     let stamp = head_stamp(consent).expect("a head identity has a head stamp");
@@ -320,7 +328,10 @@ pub(super) fn prepare(
     if let Some(record) = asks::get(conn, &key)? {
         if let (Some(call_key), Some(request), Some(grant)) = (
             record.call_key.clone(),
-            record.request.clone(),
+            record
+                .request
+                .clone()
+                .filter(|request| presence::matches(request, card_check)),
             record.pending.clone(),
         ) {
             let grant = refreshed_grant(conn, &key, &call_key, &request, grant, permission)?;
@@ -336,12 +347,12 @@ pub(super) fn prepare(
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
             return Ok(Prep::Busy);
         }
-        if !record.holder_is_live() {
+        if record.call_key.is_none() && !record.holder_is_live() {
             asks::discard(conn, &key)?;
         }
     }
     let call_key = new_call_key();
-    let request = request_params(&call_key, permission);
+    let request = request_params(&call_key, permission, card_check);
     asks::open_permission(
         conn,
         &key,
@@ -412,7 +423,15 @@ fn refreshed_grant(
     if !is_escape(&saved)
         || !is_escape(fresh)
         || saved == *fresh
-        || request_params(call_key, fresh) != *request
+        || request_params(
+            call_key,
+            fresh,
+            if presence::required(request) {
+                CardCheck::TapAndCheck
+            } else {
+                CardCheck::Tap
+            },
+        ) != *request
     {
         return Ok(saved);
     }

@@ -1,5 +1,8 @@
 use super::*;
 use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as _};
+#[cfg(unix)]
+#[path = "card_check_tests.rs"]
+mod card_check_tests;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
@@ -17,7 +20,6 @@ mod program_approvals {
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
     include!("consent_speech_end_tests.rs");
-
     #[cfg(test)]
     mod outside_project_bash {
         use super::*;
@@ -285,7 +287,7 @@ mod program_approvals {
         })).unwrap()
     }
 
-    async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
+    pub(super) async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
         let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
             .await
             .unwrap()
@@ -301,7 +303,7 @@ mod program_approvals {
         );
     }
 
-    async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
+    pub(super) async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
         let key = tool_provider::LedgerEdge::key(identity, &format!("program-{corr}"));
         let entry = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1180,7 +1182,6 @@ fn fixture_with_worker_directory(
         deadlines: StdMutex::default(),
     }
 }
-
 impl Drop for Fixture {
     fn drop(&mut self) {
         install_test_transport(None);
@@ -1188,7 +1189,6 @@ impl Drop for Fixture {
         SETTLED_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
     }
 }
-
 fn read_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     crate::commands::read::handle_read(&request, ctx)
 }

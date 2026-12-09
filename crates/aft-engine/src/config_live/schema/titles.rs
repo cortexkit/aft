@@ -20,6 +20,8 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "checker" => Some("Type checker per language"),
         "configure_warnings_delivery" => Some("Missing tool warnings"),
         "disabled_tools" => Some("Disabled tools"),
+        "approvals" => Some("Approvals"),
+        "approvals.card_check" => Some("Approval card check"),
         "file_access" => Some("File access"),
         "file_access.outside_project" => Some("Access outside the project"),
         "indexes" => Some("Background indexes"),

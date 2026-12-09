@@ -716,6 +716,22 @@ pub struct SandboxConfig {
     pub read_deny: Vec<PathBuf>,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CardCheck {
+    #[default]
+    Tap,
+    TapAndCheck,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub card_check: CardCheck,
+}
+
 impl SandboxConfig {
     pub fn head_enabled(&self) -> bool {
         self.profile.head != SandboxMode::Off
@@ -1150,6 +1166,7 @@ pub struct Config {
     pub bash_permissions: bool,
     /// Native sandbox policy for first-party bash and PTY processes.
     pub sandbox: SandboxConfig,
+    pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
     /// Maximum file size to fully index in bytes (default: 1MB).
@@ -1273,6 +1290,7 @@ impl Default for Config {
             shell: ShellConfig::default(),
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
+            approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
             search_index_max_file_size: 1_048_576,
             semantic: SemanticBackendConfig::default(),

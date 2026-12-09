@@ -1,5 +1,7 @@
 : all
 /$schema: all
+/approvals: user
+/approvals/card_check: user
 /auto_update: user
 /backup: all
 /backup/enabled: user

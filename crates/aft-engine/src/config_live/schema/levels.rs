@@ -60,7 +60,9 @@ fn approved_level(path: &str) -> Level {
         | "github.read"
         | "indexes.semantic"
         | "sandbox.profile" => Level::Simple,
-        "backup"
+        "approvals"
+        | "approvals.card_check"
+        | "backup"
         | "backup.max_depth"
         | "backup.max_file_size"
         | "bash"

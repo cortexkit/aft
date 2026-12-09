@@ -9,6 +9,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "github",
         "gh_shim",
         "auto_update",
+        "approvals",
         "index.roots",
         "shell.env_provider",
         "lsp.servers",

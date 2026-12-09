@@ -21,7 +21,10 @@ impl consent::ConsentTransport for Cingulate {
                 // The fake is strict about the requester contract, not just the
                 // transport envelope. Extra fields would be rejected in service.
                 let fields = call.params.as_object().unwrap();
-                assert_eq!(fields.len(), 8);
+                assert_eq!(
+                    fields.len(),
+                    8 + usize::from(presence::required(&call.params))
+                );
                 assert_eq!(fields["kind"], "tool_permission");
                 assert!(matches!(
                     fields["operation"].as_str(),
@@ -59,6 +62,10 @@ impl consent::ConsentTransport for Cingulate {
             method => panic!("unexpected request: {method}"),
         }
     }
+
+    fn supports_card_presence(&self, _: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { true })
+    }
 }
 
 struct Fixture {
@@ -78,7 +85,11 @@ impl Fixture {
         let db = Arc::new(StdMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
-        let mut auth = Authorizer::new(Some(db.clone()), dir.path().join("connection.json"));
+        let mut auth = Authorizer::new(
+            Some(db.clone()),
+            dir.path().join("connection.json"),
+            Arc::new(|_| Some(CardCheck::Tap)),
+        );
         let (send, cards) = mpsc::unbounded_channel();
         auth.transport = Some(Arc::new(Cingulate {
             cards: send,
@@ -204,6 +215,80 @@ async fn refusal(result: oneshot::Receiver<Decision>) -> ErrorBody {
 }
 
 #[tokio::test]
+async fn card_check_remote_tightening_separates_groups_and_refuses_all_old_answers() {
+    for worker in [false, true] {
+        let mut f = Fixture::new();
+        let strict = Arc::new(AtomicBool::new(false));
+        let live = Arc::clone(&strict);
+        f.auth.card_check = Arc::new(move |_| {
+            Some(if live.load(Ordering::SeqCst) {
+                CardCheck::TapAndCheck
+            } else {
+                CardCheck::Tap
+            })
+        });
+        let call = if worker {
+            f.worker("remote-worker", Mode::Read)
+        } else {
+            f.call("read", Mode::Read)
+        };
+        let first = f.request(call.clone()).await;
+        let second = f.request(call.clone()).await;
+        let (old_card, old_answer) = f.card().await;
+        assert!(old_card.params.get("require_presence").is_none());
+
+        strict.store(true, Ordering::SeqCst);
+        let third = f.request(call.clone()).await;
+        let (new_card, new_answer) = f.card().await;
+        assert_eq!(new_card.params["require_presence"], true);
+        assert_ne!(old_card.params["call_key"], new_card.params["call_key"]);
+
+        allow(old_answer, true);
+        f.finish().await;
+        assert_eq!(refusal(first).await.message, presence::ANSWER_REFUSAL);
+        assert_eq!(refusal(second).await.message, presence::ANSWER_REFUSAL);
+        assert!(f.list(None).is_empty());
+        assert!(f.auth.worker_grants.is_empty());
+
+        // The new card asks for a check, but this allow_scope reply omits presence: verified.
+        allow(new_answer, true);
+        f.finish().await;
+        assert_eq!(refusal(third).await.message, presence::ANSWER_REFUSAL);
+        assert!(f.list(None).is_empty());
+        assert!(f.auth.worker_grants.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn card_check_remote_next_waiter_after_once_reads_the_new_setting() {
+    let mut f = Fixture::new();
+    let call = f.call("read", Mode::Read);
+    let first = f.request(call.clone()).await;
+    let next = f.request(call).await;
+    let (old_card, old_answer) = f.card().await;
+    assert!(old_card.params.get("require_presence").is_none());
+
+    // Keep Tap while receiving and applying the Once answer, then require a check
+    // before preparing the next waiter's card.
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    f.auth.card_check = Arc::new(move |_| {
+        Some(if reads.fetch_add(1, Ordering::SeqCst) < 2 {
+            CardCheck::Tap
+        } else {
+            CardCheck::TapAndCheck
+        })
+    });
+    allow(old_answer, false);
+    f.finish().await;
+    assert_eq!(authority(first).await, Authorization::Once);
+    let (new_card, new_answer) = f.card().await;
+    assert_eq!(new_card.params["require_presence"], true);
+    new_answer.send(json!({"state":"settled","answered_by":"user","outcome":"allow_once","presence":"verified"})).unwrap();
+    f.finish().await;
+    assert_eq!(authority(next).await, Authorization::Once);
+}
+
+#[tokio::test]
 async fn non_user_answer_denies_all_waiters_and_fresh_card_uses_remote_scope_and_agent_id() {
     let mut f = Fixture::new();
     let first = f.call("read", Mode::Read);
@@ -214,6 +299,20 @@ async fn non_user_answer_denies_all_waiters_and_fresh_card_uses_remote_scope_and
     assert_eq!(card.scope, asking_scope);
     assert_eq!(card.session, "remote-caller-session");
     assert_eq!(card.project_root, f.root.as_path());
+    let path = f.root.as_path().to_str().unwrap();
+    let label = f.root.as_path().file_name().unwrap().to_string_lossy();
+    let tap_wire = format!(
+        r#"{{"method":"consent.request","params":{{"args_hash":"abc123","call_key":{first_key},"kind":"tool_permission","operation":"read","paths":{},"pattern":{},"reason":{},"tool":"read"}}}}"#,
+        json!([path]),
+        json!(format!("{path}/**")),
+        json!(format!(
+            "{CALLER} on Computer A wants to read files in {label}."
+        )),
+    );
+    assert_eq!(
+        consent::encode(card.method, &card.params).unwrap(),
+        tap_wire.as_bytes()
+    );
     assert_eq!(
         card.params["pattern"],
         format!("{}/**", f.root.as_path().display())
@@ -457,7 +556,7 @@ async fn approved_worker_run_retains_remote_probe_only_until_grant_ends() {
     let registry = f.registry.clone();
     let decision = TEST_REGISTRY
         .scope(Arc::new(move || registry.lock().unwrap().clone()), async {
-            f.auth.request_with_lifetime(call, true, lifetime)
+            f.auth.request_with_lifetime(call, &f.root, true, lifetime)
         })
         .await;
     let (_, answer) = f.card().await;

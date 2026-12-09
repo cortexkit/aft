@@ -13,8 +13,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    expand_index_root_path, normalize_git_co_author, BackupConfig, Config, GhShimConfig, GitConfig,
-    GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
+    expand_index_root_path, normalize_git_co_author, BackupConfig, CardCheck, Config, GhShimConfig,
+    GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
     InspectCategories, InspectConfig, OutsideProject, ProjectFilters, RemoteExecConfig,
     RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig, SemanticBackend,
     SemanticBackendConfig, UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS,
@@ -213,6 +213,8 @@ pub struct RawAftConfig {
         description = "Choose how strictly AFT limits what agent shell commands can read and write."
     )]
     pub sandbox: Option<RawSandbox>,
+    #[schemars(description = "Settings for AFT approval cards.")]
+    pub approvals: Option<RawApprovals>,
     #[schemars(
         description = "Control how agents run shell commands and how AFT handles their output."
     )]
@@ -953,6 +955,15 @@ pub struct RawRemoteExec {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawApprovals {
+    #[schemars(
+        description = "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
+    )]
+    pub card_check: Option<CardCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawSandbox {
     #[schemars(description = "Choose the sandbox level for each kind of session.")]
@@ -1219,6 +1230,14 @@ fn resolve_parsed_config<'a>(
         sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
+            if raw
+                .approvals
+                .as_ref()
+                .and_then(|approvals| approvals.card_check)
+                .is_some()
+            {
+                merged.approvals = raw.approvals.take();
+            }
             merge_trusted_config(&mut merged, raw);
             lsp_user_max_servers = merged
                 .lsp
@@ -2186,6 +2205,22 @@ fn apply_harness_override(
                 push_drop(
                     dropped,
                     "bash.project_filters",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
+            if override_config
+                .approvals
+                .take()
+                .is_some_and(|approvals| approvals.card_check.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "approvals.card_check",
                     &tier.tier,
                     if trusted {
                         TOP_LEVEL_ONLY_REASON
@@ -3188,6 +3223,14 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
+        .approvals
+        .as_ref()
+        .and_then(|approvals| approvals.card_check)
+        .is_some()
+    {
+        push_drop(dropped, "approvals.card_check", tier, USER_ONLY_REASON);
+    }
+    if raw
         .dev
         .as_ref()
         .is_some_and(|dev| dev.text_overrides.is_some())
@@ -3548,6 +3591,11 @@ fn apply_resolved_config(
 
     config.git = resolve_git_config(raw.git.as_ref());
     config.sandbox = resolve_sandbox_config(raw.sandbox.as_ref());
+    config.approvals.card_check = raw
+        .approvals
+        .as_ref()
+        .and_then(|approvals| approvals.card_check)
+        .unwrap_or_default();
     config.remote_exec = resolve_remote_exec_config(raw);
     resolve_lsp_config(raw, config);
     resolve_bash_fields(raw, config, warnings);
@@ -7414,6 +7462,51 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn card_check_is_user_top_level_only() {
+        let harness = Some(&Harness::Opencode);
+        for (project, harness_override) in [
+            (r#"{"approvals":{"card_check":"tap_and_check"}}"#, false),
+            (
+                r#"{"harnesses":{"opencode":{"approvals":{"card_check":"tap_and_check"},"bash":{"compress":false}}}}"#,
+                true,
+            ),
+        ] {
+            let result = resolve_config_for_harness(&[tier("project", project)], harness);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.config.approvals.card_check, CardCheck::Tap);
+            if harness_override {
+                assert!(!result.config.experimental_bash_compress);
+            }
+            assert!(result
+                .dropped
+                .iter()
+                .any(|drop| drop.key == "approvals.card_check"
+                    && drop.tier == "project"
+                    && drop.reason == USER_ONLY_REASON));
+        }
+        let user = tier(
+            "user",
+            r#"{"approvals":{"card_check":"tap_and_check"},"harnesses":{"opencode":{"approvals":{"card_check":"tap"},"bash":{"compress":false}}}}"#,
+        );
+        let result = resolve_config_for_harness(
+            &[
+                user,
+                tier("project", r#"{"approvals":{"card_check":"tap"}}"#),
+            ],
+            harness,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.approvals.card_check, CardCheck::TapAndCheck);
+        assert!(!result.config.experimental_bash_compress);
+        assert!(result
+            .dropped
+            .iter()
+            .any(|drop| drop.key == "approvals.card_check"
+                && drop.tier == "user"
+                && drop.reason == TOP_LEVEL_ONLY_REASON));
     }
 
     #[test]
