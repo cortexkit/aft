@@ -1377,6 +1377,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn synchronous_inspect_updates_status_for_pending_file_changes() {
+        use aft_engine::test_bridge::search_misc::watcher::note_unflushed_paths;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("note.rs");
+        std::fs::write(&file, "// TODO: edit the note\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                ..Default::default()
+            },
+        );
+        let inspect = |request_id: &str| {
+            let args = json!({"scope":"note.rs", "sections":["todos"]});
+            let tool_ctx = ToolCallContext {
+                project_root: root.clone(),
+                request_id: request_id.into(),
+                ..Default::default()
+            };
+            let ToolCallOutcome::Unary(result) = run_tool_call(
+                "inspect",
+                args.clone(),
+                &crate::subc_format::FormatContext::from_tool_call("inspect", &args, &root),
+                &tool_ctx,
+                &ctx,
+                &|_, _| panic!("expected the synchronous inspect handler"),
+                None,
+                None,
+            ) else {
+                panic!("expected a unary response");
+            };
+            assert!(result.response.success, "{:?}", result.response);
+            result
+        };
+        let fresh = inspect("watcher-current");
+        assert_eq!(fresh.text.lines().next(), Some("FRESH"), "{}", fresh.text);
+
+        note_unflushed_paths(&ctx.watcher_counters(), [&file]);
+        assert!(ctx.watcher_query_has_pending_changes());
+        let pending = inspect("watcher-pending");
+        let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
+        assert_eq!(pending.response.data["complete"], false);
+        assert_eq!(
+            pending.text.lines().next(),
+            Some(format!("PARTIAL: {gap}").as_str()),
+            "{}",
+            pending.text
+        );
+        assert!(
+            pending.text.contains(&format!("\nNot checked:\n- {gap}")),
+            "{}",
+            pending.text
+        );
+    }
+
+    #[test]
     fn refusal_delivers_pending_notice_without_rewording() {
         use aft_base::pending_notices::{Notice, Target};
 

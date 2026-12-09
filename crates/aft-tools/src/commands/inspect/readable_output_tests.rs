@@ -285,3 +285,49 @@ fn inspect_shows_the_cached_result_with_age_without_certifying_it() {
         .get("count")
         .is_none());
 }
+
+#[test]
+fn inspect_discloses_a_capped_page_of_cached_findings() {
+    let items = (1..=30)
+        .map(|index| serde_json::json!({"file": "src/cache.rs", "symbol": format!("item_{index:02}")}))
+        .collect::<Vec<_>>();
+    let mut payloads = fresh_payloads_for_all_categories();
+    payloads.insert(
+        InspectCategory::DeadCode,
+        serde_json::json!({
+            "unavailable": true, "complete": false,
+            "building": {"state": "building"},
+            "last_complete": {"age_s": 60, "payload": {"count": 30, "items": items}},
+        }),
+    );
+    let sections = Sections {
+        detail_categories: [InspectCategory::DeadCode].into_iter().collect(),
+    };
+    let sample = header_response(&payloads, &sections);
+    let text = render_inspect_text_with_rows(
+        sample.data["summary"].as_object().unwrap(),
+        sample.data["details"].as_object().unwrap(),
+        None,
+        &sections,
+        &[],
+        5,
+        5,
+    );
+    let rows = text
+        .lines()
+        .filter(|line| line.starts_with("  src/cache.rs::"));
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [
+            "  src/cache.rs::item_06",
+            "  src/cache.rs::item_07",
+            "  src/cache.rs::item_08",
+            "  src/cache.rs::item_09",
+            "  src/cache.rs::item_10",
+        ]
+    );
+    assert!(
+        text.contains("item_10\nshown 5 of 30 items (cap) · narrow: topK, scope, sections"),
+        "{text}"
+    );
+}
