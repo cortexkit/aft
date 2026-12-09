@@ -152,7 +152,8 @@ fn redirects_on_a_function_definition_are_checked() {
         assert!(
             external_targets(&asks)
                 .iter()
-                .any(|target| target.ends_with("outside/keys")),
+                // Windows reports the target with its own separator.
+                .any(|target| target.replace('\\', "/").ends_with("outside/keys")),
             "{line:?}: {asks:?}"
         );
         assert_eq!(
