@@ -417,12 +417,14 @@ fn scan_at_depth(
     // directory; otherwise the scan can't tell.
     let call_cwd = scan_cwd.clone().filter(|_| !readable.changes_cwd());
     let functions = super::function_scope::names(root, source);
-    let mut scopes = super::function_scope::FunctionScopes::default();
-    let mut unknown_cwd = false;
-    // Directories pushed by `pushd` earlier in this command line. The shell's
+    let mut scopes = super::tracked_cwd::Scopes::new(root);
+    // The directories the shell may be in at each command, with the
+    // directories pushed by `pushd` earlier in this command line. The shell's
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
-    let mut directory_stack = Vec::new();
+    let mut tracked = super::tracked_cwd::TrackedCwd::new(scan_cwd.clone());
+    let exits = |node: Node<'_>| readable.head(node) == Some("exit") && !functions.contains("exit");
+    let mut unknown_cwd = false;
     let mut unreadable_head = false;
     // Bash opens a compound command's redirects just before the command
     // runs, so check each one in the directory of that moment: before the
@@ -456,26 +458,12 @@ fn scan_at_depth(
         while let Some((statement, subject)) =
             compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
         {
-            scopes.enter(
-                subject,
-                call_cwd.as_deref(),
-                &mut scan_cwd,
-                &mut directory_stack,
-            );
-            open_compound(
-                statement,
-                scan_cwd.as_deref(),
-                &mut asks,
-                &mut seen,
-                &mut unknown_cwd,
-            );
+            scopes.enter(subject, call_cwd.as_deref(), &mut tracked);
+            for cwd in tracked.bases() {
+                open_compound(statement, cwd, &mut asks, &mut seen, &mut unknown_cwd);
+            }
         }
-        scopes.enter(
-            node,
-            call_cwd.as_deref(),
-            &mut scan_cwd,
-            &mut directory_stack,
-        );
+        scopes.enter(node, call_cwd.as_deref(), &mut tracked);
         let bracket = readable.head(node) == Some("[");
         // Readability already refused unclear boundaries after a redirect
         // target; check again so argv can't silently lose a word.
@@ -531,25 +519,24 @@ fn scan_at_depth(
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
         if cwd_builtin {
             if let Some(project_root) = local_project {
-                collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
-                    push_redirect_target(
-                        &mut asks,
-                        &mut seen,
-                        project_root,
-                        read_exemption,
-                        &mut unknown_cwd,
-                        target,
-                    )
-                });
+                for cwd in tracked.bases() {
+                    collect_redirection_targets(source, node, cwd, |target| {
+                        push_redirect_target(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            read_exemption,
+                            &mut unknown_cwd,
+                            target,
+                        )
+                    });
+                }
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 if !signal_trap {
-                    track_cwd_change(
-                        head,
-                        &parts,
-                        home.as_deref(),
-                        &mut scan_cwd,
-                        &mut directory_stack,
-                    );
+                    let outcome = super::tracked_cwd::outcome(node, &exits);
+                    tracked.change(outcome, |cwd, stack| {
+                        track_cwd_change(head, &parts, home.as_deref(), cwd, stack)
+                    });
                 }
             }
             // Alone, these change only the directory the scan follows, so
@@ -559,7 +546,7 @@ fn scan_at_depth(
                 continue;
             }
         } else {
-            unknown_cwd |= initially_known_cwd && scan_cwd.is_none();
+            unknown_cwd |= initially_known_cwd && tracked.is_unknown();
         }
         // macOS and Windows match names with Unicode case folding, so a
         // non-ASCII name such as `ſh` can run `sh`. Which program it runs
@@ -575,8 +562,10 @@ fn scan_at_depth(
                 } else {
                     None
                 };
-                for arg in path_args(&parts) {
-                    match path_arg_target(arg, scan_cwd.as_deref()) {
+                for (arg, cwd) in path_args(&parts)
+                    .flat_map(|arg| tracked.bases().into_iter().map(move |cwd| (arg, cwd)))
+                {
+                    match path_arg_target(arg, cwd) {
                         PathArgTarget::Path(path) => {
                             push_external_path(
                                 &mut asks,
@@ -602,24 +591,25 @@ fn scan_at_depth(
                 }
             }
 
-            collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
-                push_redirect_target(
-                    &mut asks,
-                    &mut seen,
-                    project_root,
-                    read_exemption,
-                    &mut unknown_cwd,
-                    target,
-                )
-            });
+            for cwd in tracked.bases() {
+                collect_redirection_targets(source, node, cwd, |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown_cwd,
+                        target,
+                    )
+                });
+            }
         }
         // A call runs the function's body here, after its arguments and
         // redirects are read. When anything in the line can change
         // directory, the body may have done so, which leaves the directory
         // after the call unknown.
         if readable.changes_cwd() && function_call {
-            scan_cwd = None;
-            directory_stack.clear();
+            tracked.forget();
         }
         // The `command` builtin runs `cd`, `pushd` and `popd` in this shell,
         // never a function of that name, so follow them as if written bare.
@@ -627,7 +617,10 @@ fn scan_at_depth(
         // `/usr/bin/command` runs a program in a child process.
         if decoded == "command" && !function_call && !signal_trap && local_project.is_some() {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            track_command_cwd_change(&parts, home.as_deref(), &mut scan_cwd, &mut directory_stack);
+            let outcome = super::tracked_cwd::outcome(node, &exits);
+            tracked.change(outcome, |cwd, stack| {
+                track_command_cwd_change(&parts, home.as_deref(), cwd, stack)
+            });
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
@@ -722,19 +715,10 @@ fn scan_at_depth(
     }
 
     for (statement, subject) in compound {
-        scopes.enter(
-            subject,
-            call_cwd.as_deref(),
-            &mut scan_cwd,
-            &mut directory_stack,
-        );
-        open_compound(
-            statement,
-            scan_cwd.as_deref(),
-            &mut asks,
-            &mut seen,
-            &mut unknown_cwd,
-        );
+        scopes.enter(subject, call_cwd.as_deref(), &mut tracked);
+        for cwd in tracked.bases() {
+            open_compound(statement, cwd, &mut asks, &mut seen, &mut unknown_cwd);
+        }
     }
 
     if let Some(project_root) = local_project {
@@ -2279,6 +2263,9 @@ fn track_cwd_change(
             .and_then(|arg| arg_path(arg, cwd.as_deref()))
     };
     match head {
+        // Bash refuses `cd` with more than one operand ("too many
+        // arguments") and stays where it was.
+        "cd" if cd_operands(parts) > 1 => {}
         "cd" => {
             *scan_cwd = if options_only {
                 // A bare `cd` goes to the home directory.
@@ -2354,6 +2341,25 @@ fn track_command_cwd_change(
         }
     }
 }
+/// The operands of a `cd` call: options end at `--` or at the first word
+/// that is not an option, and every word after that is an operand.
+fn cd_operands(parts: &[Part]) -> usize {
+    let mut options = true;
+    let mut operands = 0;
+    for part in parts.iter().skip(1) {
+        let word = unquote(&part.text);
+        if options && word == "--" {
+            options = false;
+        } else if options && word.starts_with('-') && word.len() > 1 {
+            continue;
+        } else {
+            options = false;
+            operands += 1;
+        }
+    }
+    operands
+}
+
 fn path_args(parts: &[Part]) -> impl Iterator<Item = &str> {
     let head = parts.first().map(|part| part.text.as_str()).unwrap_or("");
     parts.iter().skip(1).filter_map(move |part| {
