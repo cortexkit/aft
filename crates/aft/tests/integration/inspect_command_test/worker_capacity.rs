@@ -31,10 +31,7 @@ fn rust_worker_inspect_capacity_refusal_is_partial_and_names_cap() {
             "sections": "diagnostics", "worker_session": true,
         }),
     );
-    assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
-    let text = response["text"].as_str().unwrap();
-    assert!(text.contains("rust_analyzer_capacity_exhausted"), "{text}");
-    assert!(text.contains("cap=2"), "{text}");
+    assert_capacity_gap(&response, "cap=2");
     assert_eq!(ctx.lsp().server_count(), 0);
 }
 
@@ -53,10 +50,7 @@ fn rust_worker_inspect_capacity_zero_reports_partial_without_spawn() {
             "sections": "diagnostics", "worker_session": true,
         }),
     );
-    assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
-    let text = response["text"].as_str().unwrap();
-    assert!(text.contains("rust_analyzer_capacity_exhausted"), "{text}");
-    assert!(text.contains("cap=0 reached (current=0)"), "{text}");
+    assert_capacity_gap(&response, "cap=0 reached (current=0)");
     assert_eq!(ctx.lsp().server_count(), 0);
 }
 
@@ -79,9 +73,8 @@ fn shared_rust_analyzer_policy(worker_first: bool) {
     };
     if worker_first {
         let response = inspect("worker", true);
-        assert!(response["text"]
-            .as_str()
-            .unwrap()
+        assert!(response
+            .to_string()
             .contains("rust_analyzer_capacity_exhausted"));
         assert_eq!(ctx.lsp().server_count(), 0);
     }
@@ -179,4 +172,25 @@ fn shared_rust_analyzer_policy_head_inspect_waits_for_retiring_worker() {
     );
     assert_eq!(ctx.lsp().server_count(), 1);
     assert!(!ctx.lsp().rust_cargo_disabled_for_worker());
+}
+
+fn assert_capacity_gap(response: &Value, cap: &str) {
+    assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.lines().any(|line| line
+            == "- Rust errors: 1 file; the Rust checker was busy. Retry in about a minute."),
+        "{text}"
+    );
+    assert!(
+        response["summary"]["diagnostics"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|gap| [gap["reason"].as_str(), gap["cause"]["reason"].as_str()])
+            .flatten()
+            .any(|reason| reason.contains("rust_analyzer_capacity_exhausted")
+                && reason.contains(cap)),
+        "{response:#}"
+    );
 }

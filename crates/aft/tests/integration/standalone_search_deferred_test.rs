@@ -1504,19 +1504,17 @@ fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
         !response.to_string().contains("\"producer\":\"typescript\""),
         "{response:#}"
     );
-    let text = response["text"].as_str().unwrap();
-    assert!(text.starts_with("PARTIAL"), "{response:#}");
-    assert!(text.contains("still indexing after"), "{response:#}");
-    let diagnostics = &response["summary"]["diagnostics"];
-    assert!(diagnostics["errors"].is_null(), "{response:#}");
     assert!(
-        diagnostics["gaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|gap| { gap["file"] == "crates/lib.rs" && gap["cause"]["producer"] == "rust" }),
+        response["gaps"].as_array().unwrap().iter().any(|gap| {
+            gap["producer"] == "rust"
+                && gap["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("still indexing after"))
+        }),
         "{response:#}"
     );
+    assert!(response["summary"]["diagnostics"]["errors"].is_null());
+    let text = response["text"].as_str().unwrap();
     // A scoped inspect no longer writes its scoped counts into the project
     // status bar, so on a fresh project with nothing known project-wide the
     // bar may be absent. When it is shown, diagnostics must read as unknown,
@@ -1563,8 +1561,23 @@ fn assert_completed_check_with_warming_analyzer(response: &Value) {
     );
     let text = response["text"].as_str().unwrap();
     assert!(text.starts_with("PARTIAL"), "{text}");
-    assert!(text.contains("workspace analysis is warming"), "{text}");
-    assert!(text.contains("from the last completed check"), "{text}");
+    assert!(
+        text.contains("- Rust errors: 1 file; the checker is still starting. Retry in about"),
+        "{text}"
+    );
+    let notes = diagnostics["notes"].as_array().unwrap();
+    for expected in [
+        "workspace analysis is warming",
+        "from the last completed check",
+    ] {
+        assert!(
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.contains(expected)),
+            "{response:#}"
+        );
+    }
 }
 
 #[cfg(unix)]

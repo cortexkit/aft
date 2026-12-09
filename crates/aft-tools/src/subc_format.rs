@@ -447,7 +447,9 @@ pub(crate) fn format_response_unbounded(
             };
         }
     }
-    crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    if bare_name != "inspect" || !has_current_inspect_header(&text) {
+        crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    }
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
         text = prepend_callgraph_skipped_denied(text, data);
@@ -3219,6 +3221,9 @@ fn format_inspect(response: &Response) -> String {
         return text;
     }
     let body = if let Some(text) = response.data.get("text").and_then(Value::as_str) {
+        if has_current_inspect_header(text) {
+            return text.to_string();
+        }
         if response.data["inspect_terminal"] == "partial" {
             text.to_string()
         } else {
@@ -3237,6 +3242,10 @@ fn format_inspect(response: &Response) -> String {
         Some(_) => body,
         None => body,
     }
+}
+
+fn has_current_inspect_header(text: &str) -> bool {
+    text == "FRESH" || text.starts_with("FRESH\n") || text.starts_with("PARTIAL: ")
 }
 
 #[cfg(test)]
