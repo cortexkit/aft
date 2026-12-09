@@ -523,7 +523,12 @@ fn scan_at_depth(
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
-        let cwd_builtin = CWD_COMMANDS.contains(&decoded);
+        // A function the line defines takes precedence over the `cd`,
+        // `pushd` and `popd` builtins in bash, so a command with one of the
+        // line's function names is a call of that function, whatever its
+        // name. Decide that before following any directory change.
+        let function_call = functions.contains(decoded);
+        let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
         if cwd_builtin {
             if let Some(project_root) = local_project {
                 collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| {
@@ -612,9 +617,17 @@ fn scan_at_depth(
         // redirects are read. When anything in the line can change
         // directory, the body may have done so, which leaves the directory
         // after the call unknown.
-        if readable.changes_cwd() && functions.contains(decoded) {
+        if readable.changes_cwd() && function_call {
             scan_cwd = None;
             directory_stack.clear();
+        }
+        // The `command` builtin runs `cd`, `pushd` and `popd` in this shell,
+        // never a function of that name, so follow them as if written bare.
+        // Only the bare spelling names the builtin; a path such as
+        // `/usr/bin/command` runs a program in a child process.
+        if decoded == "command" && !function_call && !signal_trap && local_project.is_some() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            track_command_cwd_change(&parts, home.as_deref(), &mut scan_cwd, &mut directory_stack);
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
@@ -2307,6 +2320,40 @@ fn track_cwd_change(
     }
 }
 
+/// Follows the directory change of `command cd ...`, `command pushd ...` or
+/// `command popd ...` (also behind further `command` words), given the words
+/// of the `command` call. `-v` and `-V` only print, and any other program
+/// runs in a child process. A word the scan can't read as a literal could
+/// name one of these builtins, and an option it doesn't model could change
+/// how the rest is read, so both leave the directory unknown.
+fn track_command_cwd_change(
+    parts: &[Part],
+    home: Option<&Path>,
+    scan_cwd: &mut Option<PathBuf>,
+    directory_stack: &mut Vec<Option<PathBuf>>,
+) {
+    for (index, part) in parts.iter().enumerate().skip(1) {
+        let word = crate::bash_parse::parse(&part.text).and_then(|mut parsed| {
+            let single =
+                parsed.args.len() == 1 && parsed.appends_to.is_none() && parsed.heredoc.is_none();
+            single.then(|| parsed.args.remove(0))
+        });
+        match word.as_deref() {
+            Some("command") => {}
+            Some(name @ ("cd" | "pushd" | "popd")) => {
+                track_cwd_change(name, &parts[index..], home, scan_cwd, directory_stack);
+                return;
+            }
+            Some("-v" | "-V") => return,
+            Some(word) if !word.starts_with('-') => return,
+            _ => {
+                directory_stack.clear();
+                *scan_cwd = None;
+                return;
+            }
+        }
+    }
+}
 fn path_args(parts: &[Part]) -> impl Iterator<Item = &str> {
     let head = parts.first().map(|part| part.text.as_str()).unwrap_or("");
     parts.iter().skip(1).filter_map(move |part| {
