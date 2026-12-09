@@ -4,6 +4,7 @@ import { tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
 import type { ZodType } from "zod";
 
+import type { HostPermissionRule } from "../../permissions/bash-policy.js";
 import { PermissionStepAbort } from "../../permissions/v2.js";
 import { renameV2ToolReferences, v2HostToolName } from "../../v2-host-tool-names.js";
 
@@ -61,6 +62,7 @@ export interface V2DefinitionRuntime extends V2ExecutionContext {
   worktree: string;
   abort: AbortSignal;
   metadata(update: Record<string, unknown>): void;
+  hostPermissionRules?: () => Promise<HostPermissionRule[] | undefined>;
   /** A child signal can interrupt sibling batch assertions without aborting the whole tool. */
   ask(request: V2PermissionRequest, permissionSignal?: AbortSignal): Promise<void>;
 }
@@ -82,6 +84,10 @@ export interface V2ToolConsumers {
     context: V2ExecutionContext,
     signal?: AbortSignal,
   ) => Promise<void>;
+  hostPermissionRules?: (
+    context: V2ExecutionContext,
+    signal: AbortSignal,
+  ) => Promise<HostPermissionRule[] | undefined>;
   /** Runs bash through the dedicated V2 executor while preserving the shared schema. */
   executeBash?: (execution: V2BashExecution) => Promise<ToolResult>;
 }
@@ -381,6 +387,7 @@ function runtimeFor(
     worktree,
     abort: signal,
     effectAbort: signal,
+    hostPermissionRules: consumers.hostPermissionRules?.bind(undefined, context, signal),
     metadata: (update) => {
       void Effect.runPromise(
         context.progress(

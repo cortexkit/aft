@@ -838,13 +838,16 @@ describe("permission audit regressions", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("aft_search external path hard-blocks under restrict_to_project_root", async () => {
+  test("aft_search external path hard-blocks under outside_project: refuse", async () => {
     const { project, external } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];
     const { calls, tools } = createHarness((ctx) =>
       semanticTools({
         ...ctx,
-        config: { ...ctx.config, restrict_to_project_root: true } as PluginContext["config"],
+        config: {
+          ...ctx.config,
+          file_access: { outside_project: "refuse" },
+        } as PluginContext["config"],
       }),
     );
 
@@ -853,7 +856,9 @@ describe("permission audit regressions", () => {
       createSdkContext(project, recordingAsk(askCalls)),
     );
 
-    expect(parsePermissionDenied(raw).message).toContain("restrict_to_project_root");
+    expect(parsePermissionDenied(raw).message).toContain(
+      "is outside the project. This call cannot ask for access.",
+    );
     expect(askCalls).toEqual([
       expect.objectContaining({
         permission: "aft_search",
@@ -1049,7 +1054,7 @@ describe("permission audit regressions", () => {
     expect(askCalls).toHaveLength(0);
   });
 
-  test("restrict_to_project_root blocks external paths without bubbling an ask", async () => {
+  test("outside_project: refuse blocks external paths without bubbling an ask", async () => {
     const { project, external } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];
     const promptCalls: unknown[] = [];
@@ -1059,7 +1064,7 @@ describe("permission audit regressions", () => {
       session: { prompt: (input: unknown) => promptCalls.push(input) },
     };
     const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool, client);
-    ctx.config = { restrict_to_project_root: true } as PluginContext["config"];
+    ctx.config = { file_access: { outside_project: "refuse" } } as PluginContext["config"];
 
     const denial = await assertExternalDirectoryPermission(
       ctx,
@@ -1069,13 +1074,27 @@ describe("permission audit regressions", () => {
 
     // Blocked + agent-facing denial, and NO external_directory prompt bubbled.
     expect(typeof denial).toBe("string");
-    expect(denial).toContain("restrict_to_project_root");
+    expect(denial).toBe(
+      `Blocked: '${path.join(external, "secret.txt")}' is outside the project. This call cannot ask for access.`,
+    );
     expect(askCalls).toHaveLength(0);
     // User-facing ignored panel fired once.
     expect(promptCalls).toHaveLength(1);
+    expect(promptCalls[0]).toMatchObject({
+      body: {
+        parts: [
+          {
+            text:
+              `AFT blocked access to a path outside the project:\n${path.join(external, "secret.txt")}\n` +
+              "To let AFT ask for access, set `file_access.outside_project` to `ask` in your user settings. " +
+              "OpenCode's permission rules still apply.",
+          },
+        ],
+      },
+    });
   });
 
-  test("restrict_to_project_root notice is throttled to once per session", async () => {
+  test("outside_project: refuse notice is throttled to once per session", async () => {
     const { project, external } = await makeProjectAndExternalDirs();
     const context = createSdkContext(project, recordingAsk([]), "restrict-throttle-sess");
     const promptCalls: unknown[] = [];
@@ -1084,7 +1103,7 @@ describe("permission audit regressions", () => {
       session: { prompt: (input: unknown) => promptCalls.push(input) },
     };
     const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool, client);
-    ctx.config = { restrict_to_project_root: true } as PluginContext["config"];
+    ctx.config = { file_access: { outside_project: "refuse" } } as PluginContext["config"];
 
     const a = await assertExternalDirectoryPermission(ctx, context, path.join(external, "a.txt"));
     const b = await assertExternalDirectoryPermission(ctx, context, path.join(external, "b.txt"));
@@ -1095,7 +1114,7 @@ describe("permission audit regressions", () => {
     expect(promptCalls).toHaveLength(1);
   });
 
-  test("restrict_to_project_root denies an ordinary external read the server does not own", async () => {
+  test("outside_project: refuse denies an ordinary external read the server does not own", async () => {
     // During a live config change this plugin may already restrict while the
     // server does not yet, so the read exemption must be a positive
     // ownership answer, not a hand-off to the server.
@@ -1105,7 +1124,10 @@ describe("permission audit regressions", () => {
       (ctx) =>
         hoistedTools({
           ...ctx,
-          config: { ...ctx.config, restrict_to_project_root: true } as PluginContext["config"],
+          config: {
+            ...ctx.config,
+            file_access: { outside_project: "refuse" },
+          } as PluginContext["config"],
         }),
       (command) =>
         command === "bash_artifact_owned"
@@ -1118,18 +1140,21 @@ describe("permission audit regressions", () => {
       createSdkContext(project, recordingAsk(askCalls)),
     );
 
-    expect(String(raw)).toContain("restrict_to_project_root");
+    expect(String(raw)).toContain("is outside the project. This call cannot ask for access.");
     expect(calls.map((call) => call.command)).not.toContain("read");
   });
 
-  test("restrict_to_project_root still lets a session's own bash artifact be read", async () => {
+  test("outside_project: refuse still lets a session's own bash artifact be read", async () => {
     const { project, external } = await makeProjectAndExternalDirs();
     const artifact = path.join(external, "bash-tasks", "bgb-1", "stdout");
     const { calls, tools } = createHarness(
       (ctx) =>
         hoistedTools({
           ...ctx,
-          config: { ...ctx.config, restrict_to_project_root: true } as PluginContext["config"],
+          config: {
+            ...ctx.config,
+            file_access: { outside_project: "refuse" },
+          } as PluginContext["config"],
         }),
       (command, params) =>
         command === "bash_artifact_owned"
@@ -1142,7 +1167,7 @@ describe("permission audit regressions", () => {
     expect(calls.map((call) => call.command)).toContain("read");
   });
 
-  test("restrict_to_project_root denies a worktree path outside the session directory", async () => {
+  test("outside_project: refuse denies a worktree path outside the session directory", async () => {
     const { project } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];
     const worktree = path.dirname(project);
@@ -1152,7 +1177,7 @@ describe("permission audit regressions", () => {
       directory: project,
     } as ToolContext;
     const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool);
-    ctx.config = { restrict_to_project_root: true } as PluginContext["config"];
+    ctx.config = { file_access: { outside_project: "refuse" } } as PluginContext["config"];
     // The session's own directory is the project; the OpenCode worktree
     // around it is wider.
     _resetSessionDirectoryCacheForTest();
@@ -1168,15 +1193,15 @@ describe("permission audit regressions", () => {
     _resetSessionDirectoryCacheForTest();
 
     expect(typeof denial).toBe("string");
-    expect(denial).toContain("restrict_to_project_root");
+    expect(denial).toContain("is outside the project. This call cannot ask for access.");
   });
 
-  test("restrict_to_project_root allows in-root paths untouched", async () => {
+  test("outside_project: refuse allows in-root paths untouched", async () => {
     const { project } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];
     const context = createSdkContext(project, recordingAsk(askCalls));
     const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool);
-    ctx.config = { restrict_to_project_root: true } as PluginContext["config"];
+    ctx.config = { file_access: { outside_project: "refuse" } } as PluginContext["config"];
 
     const denial = await assertExternalDirectoryPermission(
       ctx,
@@ -1193,7 +1218,7 @@ describe("permission audit regressions", () => {
     const askCalls: AskCall[] = [];
     const context = createSdkContext(project, recordingAsk(askCalls));
     const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool);
-    ctx.config = { restrict_to_project_root: false } as PluginContext["config"];
+    ctx.config = { file_access: { outside_project: "ask" } } as PluginContext["config"];
 
     const denial = await assertExternalDirectoryPermission(
       ctx,
@@ -1882,7 +1907,7 @@ describe("session-owned bash artifact reads", () => {
       const asks: AskCall[] = [];
       const { tools } = createHarness(
         (ctx) => {
-          ctx.config.restrict_to_project_root = true;
+          ctx.config.file_access = { outside_project: "refuse" };
           return {
             ...searchTools(ctx),
             ...readingTools(ctx),
@@ -2037,7 +2062,7 @@ test("session removal releases the restriction-notice throttle", async () => {
     session: { prompt: (input: unknown) => prompts.push(input) },
   };
   const ctx = createPluginContext({ getBridge: () => ({}) } as unknown as BridgePool, client);
-  ctx.config = { restrict_to_project_root: true } as PluginContext["config"];
+  ctx.config = { file_access: { outside_project: "refuse" } } as PluginContext["config"];
   await assertExternalDirectoryPermission(ctx, context, path.join(external, "a.txt"));
   await assertExternalDirectoryPermission(ctx, context, path.join(external, "b.txt"));
   expect(prompts).toHaveLength(1);

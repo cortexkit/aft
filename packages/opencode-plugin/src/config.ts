@@ -827,8 +827,6 @@ type ParsedAftConfig = z.infer<typeof AftConfigSchema>;
 // In-memory callers can still pass the former shorthand to the merge helpers.
 export type AftConfig = Omit<ParsedAftConfig, "bash"> & {
   bash?: ParsedAftConfig["bash"] | boolean;
-  // The host permission readers still accept this in-memory field; it is not read from files.
-  restrict_to_project_root?: boolean;
 };
 /**
  * `remote_exec` after the tiers are merged: `project_off` records that a
@@ -2167,10 +2165,6 @@ function getProjectLspStrippedKeys(lsp: AftConfig["lsp"]): string[] {
  * Anything NOT in this list flows from user config only. This is the
  * strict-allowlist trust boundary — adding a new field requires explicit
  * security review of whether a hostile repo could weaponize it.
- *
- * Previously `restrict_to_project_root` and `url_fetch_allow_private` flowed
- * through the implicit `...safeOverride` spread, allowing project config to
- * weaken security boundaries.
  *
  * (Note: `storage_dir` is not a config-schema field — the plugin always sets
  * it at configure time. It cannot be set from any aft.jsonc file.)

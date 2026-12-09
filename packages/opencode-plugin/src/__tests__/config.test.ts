@@ -1365,6 +1365,19 @@ describe("loadAftConfig", () => {
     expect(result.stderr).not.toContain("diagnostics_on_edit from project config");
   });
 
+  test("the OpenCode schema accepts outside_project values, not the retired flag", () => {
+    for (const outside_project of ["allow", "ask", "refuse"]) {
+      expect(AftConfigSchema.parse({ file_access: { outside_project } }).file_access).toEqual({
+        outside_project,
+      });
+    }
+    expect(AftConfigSchema.safeParse({ restrict_to_project_root: true }).success).toBe(false);
+    expect(
+      AftConfigSchema.safeParse({ harnesses: { opencode: { restrict_to_project_root: true } } })
+        .success,
+    ).toBe(false);
+  });
+
   test("project config cannot set file_access.outside_project (strict allowlist)", () => {
     const fixture = createConfigFixture();
     writeFileSync(

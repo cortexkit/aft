@@ -27,7 +27,7 @@ describe.skipIf(!binary.binaryPath)("outside-file always scope", () => {
         childEnvironmentRoot: environment,
         fixtureNames: [],
         configOverrides: configureParamsFromLegacyOverrides({
-          restrict_to_project_root: false,
+          file_access: { outside_project: "ask" },
           bash_permissions: true,
         }),
       });
