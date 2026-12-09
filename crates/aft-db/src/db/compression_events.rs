@@ -32,13 +32,19 @@ impl CompressionAggregate {
     }
 
     fn add_event(&mut self, row: &CompressionEventRow<'_>) {
-        self.events = self.events.saturating_add(1);
-        self.original_tokens = self
-            .original_tokens
-            .saturating_add(u64::from(row.original_tokens));
+        self.add_totals(Self {
+            events: 1,
+            original_tokens: u64::from(row.original_tokens),
+            compressed_tokens: u64::from(row.compressed_tokens),
+        });
+    }
+
+    fn add_totals(&mut self, other: Self) {
+        self.events = self.events.saturating_add(other.events);
+        self.original_tokens = self.original_tokens.saturating_add(other.original_tokens);
         self.compressed_tokens = self
             .compressed_tokens
-            .saturating_add(u64::from(row.compressed_tokens));
+            .saturating_add(other.compressed_tokens);
     }
 }
 
@@ -89,9 +95,10 @@ struct CompressionAggregateCacheInner {
 /// Process-local compression totals backed by the durable event table.
 ///
 /// Status reads validate entries with the table's maximum row id, an indexed
-/// lookup that detects writes from other AFT processes. Full aggregate scans run
-/// only for a cold or stale key. Successful local inserts advance warm entries
-/// directly while the caller still owns the database connection mutex.
+/// lookup that detects writes from other AFT processes. Refreshes can add just
+/// the new raw rows to a warm total when retention has not changed its rollups.
+/// Successful local inserts can advance warm entries directly while the caller
+/// still owns the database connection mutex.
 #[derive(Debug, Default)]
 pub struct CompressionAggregateCache {
     inner: Mutex<CompressionAggregateCacheInner>,
@@ -143,8 +150,14 @@ impl CompressionAggregateCache {
         };
         // Do not hold the cache mutex during SQL: a busy-connection status
         // reader must be able to serve the last exact values immediately.
-        let project = match current_aggregate(conn, cached_project, &project_key, None, watermark)?
-        {
+        let project = match current_aggregate(
+            conn,
+            cached_project,
+            &project_key,
+            None,
+            watermark,
+            AggregateRead::IncludeNewRows,
+        )? {
             Some(project) => project,
             None => {
                 self.note_aggregate_scan();
@@ -157,6 +170,7 @@ impl CompressionAggregateCache {
             &project_key,
             Some(session_id),
             watermark,
+            AggregateRead::IncludeNewRows,
         )? {
             Some(session) => session,
             None => {
@@ -202,8 +216,22 @@ impl CompressionAggregateCache {
                 inner.sessions.get(&session_key).copied(),
             )
         };
-        let project = current_aggregate(conn, project, &project_key, None, watermark)?;
-        let session = current_aggregate(conn, session, &project_key, Some(session_id), watermark)?;
+        let project = current_aggregate(
+            conn,
+            project,
+            &project_key,
+            None,
+            watermark,
+            AggregateRead::ValidateOnly,
+        )?;
+        let session = current_aggregate(
+            conn,
+            session,
+            &project_key,
+            Some(session_id),
+            watermark,
+            AggregateRead::ValidateOnly,
+        )?;
         if let Some(read) = read {
             read.commit()?;
         }
@@ -285,30 +313,23 @@ impl CompressionAggregateCache {
 
     /// Apply a row that was inserted successfully on `conn`.
     ///
-    /// A warm entry is advanced only when its watermark matches the row that
-    /// immediately preceded `inserted_row_id`. If another process wrote first,
-    /// the entry remains stale and the next status read rebuilds it from SQL.
+    /// Only advance an adjacent row id: a gap can be an ignored duplicate, or
+    /// an external event that retention folded before this call. Let refresh
+    /// reconcile gaps from a SQLite snapshot instead of trusting the raw table
+    /// to still contain every intervening event.
     pub fn record_successful_insert(
         &self,
         conn: &Connection,
         row: &CompressionEventRow<'_>,
         inserted_row_id: i64,
     ) {
-        let previous_watermark = compression_event_watermark_before(conn, inserted_row_id);
+        let previous_watermark = inserted_row_id - 1;
         let project_key = ProjectAggregateKey::new(row.harness, row.project_key);
         let session_key = row
             .session_id
             .map(|session_id| SessionAggregateKey::new(row.harness, row.project_key, session_id));
         let mut inner = self.inner.lock();
         reset_for_connection_change(&mut inner, conn);
-
-        let Ok(previous_watermark) = previous_watermark else {
-            *inner = CompressionAggregateCacheInner {
-                connection_identity: inner.connection_identity,
-                ..CompressionAggregateCacheInner::default()
-            };
-            return;
-        };
 
         for (key, cached) in &mut inner.projects {
             if cached.watermark != previous_watermark {
@@ -440,11 +461,7 @@ fn read_aggregate(
 ) -> rusqlite::Result<CachedAggregate> {
     let read = |row: &rusqlite::Row<'_>| {
         Ok(CachedAggregate {
-            aggregate: CompressionAggregate {
-                events: row.get::<_, i64>(0)? as u64,
-                original_tokens: row.get::<_, i64>(1)? as u64,
-                compressed_tokens: row.get::<_, i64>(2)? as u64,
-            },
+            aggregate: read_aggregate_row(row)?,
             rolled_up_events: row.get(3)?,
             watermark,
         })
@@ -460,6 +477,14 @@ fn read_aggregate(
     }
 }
 
+fn read_aggregate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CompressionAggregate> {
+    Ok(CompressionAggregate {
+        events: row.get::<_, i64>(0)? as u64,
+        original_tokens: row.get::<_, i64>(1)? as u64,
+        compressed_tokens: row.get::<_, i64>(2)? as u64,
+    })
+}
+
 const PROJECT_RAW_ADVANCED_SQL: &str = "SELECT EXISTS (
     SELECT 1 FROM compression_events INDEXED BY idx_compression_project_key
     WHERE harness = ?1 AND project_key = ?2 AND id > ?3
@@ -469,12 +494,28 @@ const SESSION_RAW_ADVANCED_SQL: &str = "SELECT EXISTS (
     WHERE harness = ?1 AND project_key = ?2 AND id > ?3 AND session_id = ?4
 )";
 
+const PROJECT_RAW_DELTA_SQL: &str = "
+    SELECT COUNT(*), COALESCE(SUM(original_tokens), 0), COALESCE(SUM(compressed_tokens), 0)
+    FROM compression_events INDEXED BY idx_compression_project_key
+    WHERE harness = ?1 AND project_key = ?2 AND id > ?3";
+const SESSION_RAW_DELTA_SQL: &str = "
+    SELECT COUNT(*), COALESCE(SUM(original_tokens), 0), COALESCE(SUM(compressed_tokens), 0)
+    FROM compression_events INDEXED BY idx_compression_session
+    WHERE harness = ?1 AND project_key = ?2 AND id > ?3 AND session_id = ?4";
+
+#[derive(PartialEq, Eq)]
+enum AggregateRead {
+    ValidateOnly,
+    IncludeNewRows,
+}
+
 fn current_aggregate(
     conn: &Connection,
     cached: Option<CachedAggregate>,
     key: &ProjectAggregateKey,
     session: Option<&str>,
     watermark: i64,
+    mode: AggregateRead,
 ) -> rusqlite::Result<Option<CachedAggregate>> {
     let Some(cached) = cached else {
         return Ok(None);
@@ -482,20 +523,24 @@ fn current_aggregate(
     if cached.watermark == watermark {
         return Ok(Some(cached));
     }
-    let read_bool = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
-    let raw_advanced = if let Some(session) = session {
-        conn.prepare_cached(SESSION_RAW_ADVANCED_SQL)?.query_row(
-            params![key.harness, key.project_key, cached.watermark, session],
-            read_bool,
-        )?
-    } else {
-        conn.prepare_cached(PROJECT_RAW_ADVANCED_SQL)?.query_row(
-            params![key.harness, key.project_key, cached.watermark],
-            read_bool,
-        )?
-    };
-    if raw_advanced {
+    if cached.watermark > watermark {
         return Ok(None);
+    }
+    let tail_params = params![key.harness, key.project_key, cached.watermark];
+    if mode == AggregateRead::ValidateOnly {
+        let read_bool = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
+        let raw_advanced = if let Some(session) = session {
+            conn.prepare_cached(SESSION_RAW_ADVANCED_SQL)?.query_row(
+                params![key.harness, key.project_key, cached.watermark, session],
+                read_bool,
+            )?
+        } else {
+            conn.prepare_cached(PROJECT_RAW_ADVANCED_SQL)?
+                .query_row(tail_params, read_bool)?
+        };
+        if raw_advanced {
+            return Ok(None);
+        }
     }
     // Retention can fold a newly inserted, backdated event before a reader
     // observes it. Folded counts only grow and the primary key bounds this
@@ -513,12 +558,26 @@ fn current_aggregate(
             row.get::<_, i64>(0)
         })?
     };
-    Ok(
-        (rolled_up_events == cached.rolled_up_events).then_some(CachedAggregate {
-            watermark,
-            ..cached
-        }),
-    )
+    if rolled_up_events != cached.rolled_up_events {
+        return Ok(None);
+    }
+    let mut next = CachedAggregate {
+        watermark,
+        ..cached
+    };
+    if mode == AggregateRead::IncludeNewRows {
+        let delta = if let Some(session) = session {
+            conn.prepare_cached(SESSION_RAW_DELTA_SQL)?.query_row(
+                params![key.harness, key.project_key, cached.watermark, session],
+                read_aggregate_row,
+            )?
+        } else {
+            conn.prepare_cached(PROJECT_RAW_DELTA_SQL)?
+                .query_row(tail_params, read_aggregate_row)?
+        };
+        next.aggregate.add_totals(delta);
+    }
+    Ok(Some(next))
 }
 
 fn reset_for_connection_change(inner: &mut CompressionAggregateCacheInner, conn: &Connection) {
@@ -535,17 +594,6 @@ fn compression_event_watermark(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM compression_events",
         [],
-        |row| row.get(0),
-    )
-}
-
-fn compression_event_watermark_before(
-    conn: &Connection,
-    inserted_row_id: i64,
-) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT COALESCE(MAX(id), 0) FROM compression_events WHERE id < ?1",
-        [inserted_row_id],
         |row| row.get(0),
     )
 }
@@ -572,8 +620,8 @@ const RETENTION_COUNT_LOCK_RETRY_BUDGET_MICROS: u128 = 10_000;
 const RETENTION_MUTATION_BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 // The count budget above is deliberately short, so losing the mutex to a
 // request or to the write-ledger fold (started on the same tick) is routine.
-// A skipped sweep retries after this delay instead of a full minute later.
-const RETENTION_SKIP_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+// Retry a skipped sweep or a full compression batch sooner than a minute.
+const RETENTION_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 // Consecutive skipped sweeps (about five minutes of retries) after which
 // retention reports itself starved at WARN, once per streak.
 const RETENTION_STARVATION_WARN_SKIPS: u64 = 60;
@@ -669,6 +717,7 @@ pub struct RetentionSweep {
     pub passes: usize,
     pub bash_tasks_removed: usize,
     pub compression_events_removed: usize,
+    pub last_compression_batch_full: bool,
     pub worst_count_lock_micros: u128,
     pub worst_selection_lock_micros: u128,
     pub worst_mutation_lock_micros: u128,
@@ -1216,6 +1265,7 @@ pub fn prune_retention_sweep_observed(
     let mut passes = 0usize;
     let mut bash_tasks_removed = 0usize;
     let mut compression_events_removed = 0usize;
+    let mut last_compression_batch_full = false;
     let mut worst_count_lock_micros = initial_count_lock_micros;
     let mut worst_selection_lock_micros = 0u128;
     let mut worst_mutation_lock_micros = 0u128;
@@ -1229,6 +1279,8 @@ pub fn prune_retention_sweep_observed(
         bash_tasks_removed = bash_tasks_removed.saturating_add(pass.tick.bash_tasks.removed);
         compression_events_removed =
             compression_events_removed.saturating_add(pass.tick.compression_events_removed);
+        last_compression_batch_full =
+            pass.tick.compression_events_removed == RETENTION_BATCH as usize;
         worst_selection_lock_micros =
             worst_selection_lock_micros.max(pass.timings.selection_lock_micros);
         worst_mutation_lock_micros =
@@ -1280,6 +1332,7 @@ pub fn prune_retention_sweep_observed(
         passes,
         bash_tasks_removed,
         compression_events_removed,
+        last_compression_batch_full,
         worst_count_lock_micros,
         worst_selection_lock_micros,
         worst_mutation_lock_micros,
@@ -1290,7 +1343,7 @@ pub fn prune_retention_sweep_observed(
 
 /// Schedule bounded retention away from the daemon and standalone request loops.
 /// A process can have only one sweep in flight and attempts at most once a
-/// minute, or a few seconds after a sweep skipped for lack of the mutex.
+/// minute unless the last sweep was skipped or filled a compression batch.
 pub fn maybe_spawn_retention(
     db: Option<std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>>,
     guard: impl FnOnce() -> RetentionGuard,
@@ -1490,10 +1543,15 @@ fn log_completed_retention_sweep(sweep: &RetentionSweep) {
     }
 }
 
-fn note_completed_sweep(sweep: &RetentionSweep, _next_due: &Mutex<Option<std::time::Instant>>) {
+fn note_completed_sweep(sweep: &RetentionSweep, next_due: &Mutex<Option<std::time::Instant>>) {
     use std::sync::atomic::Ordering;
 
     RETENTION_CONSECUTIVE_SKIPS.store(0, Ordering::Relaxed);
+    // Let compression catch up without changing the Bash task budget or
+    // holding the write lock for multiple compression batches at once.
+    if sweep.last_compression_batch_full {
+        schedule_retention_retry(next_due);
+    }
     log_completed_retention_sweep(sweep);
 }
 
@@ -1507,13 +1565,17 @@ fn note_skipped_sweep() -> bool {
     let streak = RETENTION_CONSECUTIVE_SKIPS
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
+    schedule_retention_retry(retention_next_due());
+    streak == RETENTION_STARVATION_WARN_SKIPS
+}
+
+fn schedule_retention_retry(next_due: &Mutex<Option<std::time::Instant>>) {
     let retry_at =
-        std::time::Instant::now() + RETENTION_SKIP_RETRY.min(crate::db::maintenance_interval());
-    let mut next_due = retention_next_due().lock();
+        std::time::Instant::now() + RETENTION_RETRY.min(crate::db::maintenance_interval());
+    let mut next_due = next_due.lock();
     if next_due.is_none_or(|due| retry_at < due) {
         *next_due = Some(retry_at);
     }
-    streak == RETENTION_STARVATION_WARN_SKIPS
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1534,6 +1596,7 @@ pub mod tests {
             passes: 1,
             bash_tasks_removed,
             compression_events_removed,
+            last_compression_batch_full: false,
             worst_count_lock_micros: 1,
             worst_selection_lock_micros: 1,
             worst_mutation_lock_micros: 1,
@@ -2008,6 +2071,26 @@ pub mod tests {
             }
         }
         assert_eq!(cache.aggregate_scan_count_for_test() - warm_scans, 0);
+
+        let mut first = row("project-a", "first", 90, 30, 10);
+        first.session_id = Some("new-worker");
+        insert_compression_event(&workers[0].1, &first).unwrap();
+        let conn = db.lock().unwrap();
+        let totals = cache
+            .aggregates_for_session(&conn, "opencode", "project-a", "new-worker")
+            .unwrap();
+        assert_eq!(totals.0.events, 41);
+        assert_eq!(totals.1.events, 1);
+        assert_eq!(cache.aggregate_scan_count_for_test() - warm_scans, 1);
+
+        cache.clear();
+        assert_eq!(
+            cache
+                .aggregates_for_session(&conn, "opencode", "project-a", "new-worker")
+                .unwrap(),
+            totals
+        );
+        assert_eq!(cache.aggregate_scan_count_for_test() - warm_scans, 3);
     }
 
     #[test]
@@ -2089,6 +2172,18 @@ pub mod tests {
             ),
             (
                 SESSION_RAW_ADVANCED_SQL,
+                params!["opencode", "project-a", 100, "session-1"],
+                "idx_compression_session",
+                true,
+            ),
+            (
+                PROJECT_RAW_DELTA_SQL,
+                params!["opencode", "project-a", 100],
+                "idx_compression_project_key",
+                true,
+            ),
+            (
+                SESSION_RAW_DELTA_SQL,
                 params!["opencode", "project-a", 100, "session-1"],
                 "idx_compression_session",
                 true,
