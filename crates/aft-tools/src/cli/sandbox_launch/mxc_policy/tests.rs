@@ -138,3 +138,76 @@ fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
         ])
     );
 }
+
+/// A data store holding a worker checkout three levels down, a sibling at each
+/// level, an exactly granted task file and a task directory with a grant inside.
+fn denied_store_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let checkout = store.join("share/worktrees/checkout");
+    for dir in [
+        checkout.join("sub"),
+        store.join("other"),
+        store.join("share/sibling"),
+        store.join("share/worktrees/peer"),
+        store.join("tasks/io/temp"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(store.join("secret.txt"), "secret").unwrap();
+    std::fs::write(store.join("command.ps1"), "script").unwrap();
+    (root, store, checkout)
+}
+
+fn filesystem(rw: &[PathBuf], ro: &[PathBuf], denied: &[PathBuf]) -> Value {
+    json!({"readwritePaths": rw, "readonlyPaths": ro, "deniedPaths": denied})
+}
+
+#[test]
+fn mxc_policy_cwd_ancestors_deny_their_other_children_instead_of_themselves() {
+    let (_root, store, checkout) = denied_store_fixture();
+    let unrelated = path("home/.ssh");
+    let mut policy = filesystem(
+        &[checkout.clone(), store.join("tasks/io/temp")],
+        &[checkout.join(".mcp.json"), store.join("command.ps1")],
+        &[store.clone(), unrelated.clone()],
+    );
+    open_denied_cwd_ancestors(&mut policy, &checkout.join("sub")).unwrap();
+    let denied: BTreeSet<PathBuf> = serde_json::from_value(policy["deniedPaths"].clone()).unwrap();
+    // Everything beside the path down to the checkout stays denied, including
+    // the task directory whose own grant sits beneath its deny, as before.
+    assert_eq!(
+        denied,
+        BTreeSet::from([
+            store.join("other"),
+            store.join("secret.txt"),
+            store.join("share/sibling"),
+            store.join("share/worktrees/peer"),
+            store.join("tasks"),
+            unrelated,
+        ])
+    );
+    assert_eq!(
+        policy["readwritePaths"],
+        json!([checkout, store.join("tasks/io/temp")])
+    );
+}
+
+#[test]
+fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
+    let (_root, store, checkout) = denied_store_fixture();
+    // A broader grant would reach the ancestors once their deny is lifted.
+    let broader = store.parent().unwrap().to_path_buf();
+    for (rw, cwd) in [
+        (vec![checkout.clone(), broader.clone()], checkout.clone()),
+        // A working directory outside every grant, or a grant with no denied
+        // ancestor, leaves the policy as compiled.
+        (vec![checkout.clone()], store.join("other")),
+        (vec![broader.clone()], broader.clone()),
+    ] {
+        let original = filesystem(&rw, &[], &[store.clone()]);
+        let mut policy = original.clone();
+        open_denied_cwd_ancestors(&mut policy, &cwd).unwrap();
+        assert_eq!(policy, original, "{}", cwd.display());
+    }
+}

@@ -163,6 +163,74 @@ pub(super) fn compile(
     })))
 }
 
+/// Let the shell use a working directory granted back inside a denied directory.
+///
+/// ProcessContainer honours a read/write grant beneath a denied directory, but
+/// PowerShell then starts with no current location: it cannot resolve a working
+/// directory whose ancestor is denied, so `$PWD` is empty and `.\program` fails.
+/// `cmd.exe` is unaffected. Replace each denied ancestor of the working
+/// directory's grant with denies of its existing children, keeping only the path
+/// down to the grant open. The ancestors themselves stay ungranted.
+///
+/// The rewrite is skipped while another grant covers one of those ancestors,
+/// because lifting the deny would then expose the ancestor through that grant.
+/// A child that is itself exactly granted keeps its grant and gets no deny, as
+/// before. Entries created in an ancestor after the launch are not denied by
+/// name; they get only the access the ancestor's own permissions give.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn open_denied_cwd_ancestors(filesystem: &mut Value, cwd: &Path) -> std::io::Result<()> {
+    let list = |field: &str| -> std::io::Result<BTreeSet<PathBuf>> {
+        serde_json::from_value(filesystem[field].clone()).map_err(std::io::Error::other)
+    };
+    let rw = list("readwritePaths")?;
+    let ro = list("readonlyPaths")?;
+    let mut denied = list("deniedPaths")?;
+    let Some(grant) = rw
+        .iter()
+        .filter(|grant| under(cwd, grant))
+        .max_by_key(|grant| grant.components().count())
+    else {
+        return Ok(());
+    };
+    let Some(top) = denied
+        .iter()
+        .filter(|deny| under(grant, deny) && !under(deny, grant))
+        .min_by_key(|deny| deny.components().count())
+    else {
+        return Ok(());
+    };
+    // Spell the ancestors as the grant does so the child entries match it.
+    let ancestors = grant
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| under(ancestor, top))
+        .collect::<Vec<_>>();
+    if ancestors.iter().any(|ancestor| {
+        rw.iter()
+            .chain(&ro)
+            .any(|other| other != grant && under(ancestor, other))
+    }) {
+        return Ok(());
+    }
+    let mut children = Vec::new();
+    for ancestor in &ancestors {
+        for entry in std::fs::read_dir(ancestor)? {
+            let child = ancestor.join(entry?.file_name());
+            let exactly_granted = rw
+                .iter()
+                .chain(&ro)
+                .any(|path| under(&child, path) && under(path, &child));
+            if !under(grant, &child) && !exactly_granted {
+                children.push(child);
+            }
+        }
+    }
+    denied.retain(|deny| !(under(grant, deny) && !under(deny, grant)));
+    denied.extend(children);
+    filesystem["deniedPaths"] = serde_json::to_value(denied).map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 fn within_private_exception<'a>(
     path: &Path,
     denies: &[PathBuf],

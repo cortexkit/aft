@@ -94,6 +94,12 @@ impl Launch {
         let mut request = mxc_policy::compile(&profile, egress)?
             .ok_or_else(|| io::Error::other("MXC needs an active sandbox level"))?;
         filesystem::prepare(&mut request["filesystem"])?;
+        // Compare the working directory by its resolved spelling, as the policy
+        // paths are; the child still starts in the directory as spelled.
+        let cwd = std::fs::canonicalize(&self.cwd)
+            .map(|path| aft_base::windows_path::normalize_windows_path(&path))
+            .unwrap_or_else(|_| self.cwd.clone());
+        mxc_policy::open_denied_cwd_ancestors(&mut request["filesystem"], &cwd)?;
         request["process"] = json!({
             "commandLine": self.command_line,
             "cwd": self.cwd,

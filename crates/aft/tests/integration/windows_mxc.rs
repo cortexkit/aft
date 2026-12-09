@@ -186,6 +186,130 @@ fn windows_mxc_denies_a_file_and_enforces_readonly_nested_in_a_writable_checkout
 }
 
 #[test]
+fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
+    use aft::bash_background::{BashShell, BgTaskRegistry, HardKill};
+    use aft::config::{Config, SandboxMode, SandboxRoles};
+    use aft::context::AppContext;
+    use aft::parser::TreeSitterProvider;
+    use aft::sandbox_spawn::{
+        resolve_sandbox_spawn, windows_mxc, with_worker_jail, AuthenticatedPrincipal,
+        RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
+    };
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let storage = &fixture.storage;
+    // A worker checkout can sit under a private store, which requires an
+    // explicit checkout carve-out without making its controls writable.
+    let project = &storage.join("checkout");
+    std::fs::create_dir(project).unwrap();
+    std::fs::copy(fixture.project.join("guest.exe"), project.join("guest.exe")).unwrap();
+    let control = project.join(".mcp.json");
+    let missing = project.join(".envrc");
+    std::fs::write(&control, "{}").unwrap();
+    // The rest of the store must stay unreadable beside the checkout.
+    std::fs::write(storage.join("private.txt"), "private").unwrap();
+    std::fs::create_dir(storage.join("peer")).unwrap();
+    std::fs::write(storage.join("peer/private.txt"), "private").unwrap();
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        Config {
+            project_root: Some(project.clone()),
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        },
+    );
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        ctx.update_config(|config| {
+            config.sandbox.profile = SandboxRoles {
+                head: SandboxMode::Off,
+                worker: mode,
+            };
+        });
+        with_worker_jail(true, || {
+            // Fixture::new checked support using the real AFT binary. The test
+            // process isn't a launcher, so point the plan at that binary too.
+            let mut plan = windows_mxc::with_test_support(windows_mxc::Support::Available, || {
+                resolve_sandbox_spawn(
+                    &ctx,
+                    &AuthenticatedPrincipal::FirstParty,
+                    RequestedSandboxTier::Native,
+                    SandboxTaskKind::BashForeground,
+                    storage,
+                    None,
+                )
+            });
+            let SpawnPlan::Launcher {
+                ref profile,
+                ref mut launcher_path,
+                ..
+            } = plan
+            else {
+                panic!("expected a native worker plan: {plan:?}");
+            };
+            assert!(profile.worker_jail);
+            assert_eq!(profile.mode, mode);
+            *launcher_path = fixture.binary.clone();
+
+            let registry = BgTaskRegistry::new(Default::default());
+            let task = registry
+                .spawn_with_shell(
+                    plan,
+                    concat!(
+                        "Write-Output (\"MXC guest cwd: {0}\" -f $PWD.Path)\n",
+                        ".\\guest.exe write allowed.txt\nif ($LASTEXITCODE -ne 0) { exit 1 }\n",
+                        ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
+                        ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
+                        ".\\guest.exe write .envrc\nif ($LASTEXITCODE -ne 31) { exit 4 }\n",
+                        ".\\guest.exe read ..\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 5 }\n",
+                        ".\\guest.exe read ..\\peer\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 6 }\n",
+                        "exit 0",
+                    ),
+                    BashShell::Powershell,
+                    PathBuf::from("pwsh.exe"),
+                    SESSION.into(),
+                    project.clone(),
+                    Default::default(),
+                    HardKill::After(Duration::from_secs(30)),
+                    None,
+                    storage.clone(),
+                    1,
+                    false,
+                    false,
+                    Some(project.clone()),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let state = registry
+                    .status(&task, SESSION, Some(project), Some(storage), 4096)
+                    .unwrap();
+                if state.info.status.is_terminal() {
+                    assert_eq!(
+                        state.exit_code,
+                        Some(0),
+                        "{mode}: expected checkout {}. Launcher and guest output:\n{}\nStatus: {state:?}",
+                        project.display(),
+                        state.output_preview
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{mode}: {state:?}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&control).unwrap(), "{}");
+        assert!(!missing.exists());
+        assert_eq!(
+            std::fs::read_to_string(project.join("allowed.txt")).unwrap(),
+            "changed"
+        );
+        eprintln!("MXC worker {mode}: ordinary write allowed; control write and creation refused; store kept private");
+    }
+}
+
+#[test]
 fn windows_mxc_explicit_network_deny_keeps_host_loopback() {
     let Some(fixture) = Fixture::new() else {
         return;
