@@ -106,10 +106,10 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
             "no workspace root marker found (looked for tsconfig.json, package.json)",
             &["standalone.ts"],
         ),
-        serde_json::json!({"kind": "checking_producer", "producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 5 s; the last full check here took 45s; retry"}),
+        serde_json::json!({"kind": "checking_producer", "producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 177 s; the last full check here took 3 m 37 s; retry"}),
         serde_json::json!({"kind": "cargo_check_disabled_for_worker", "reason_code": "cargo_check_disabled_for_worker", "producer": "rust", "root": ".", "reason": "cargo_check_disabled_for_worker: compile diagnostics are rust-analyzer-only for this session", "suggestion": "Run cargo check via runon: \"linux,4c\" for compiler diagnostics."}),
     ];
-    gaps.push(serde_json::json!({"kind": "uncovered_file", "file": "src/main.rs", "reason": "no LSP producer has a current diagnostic report for this file", "cause": {"producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 5 s; the last full check here took 45s; retry"}}));
+    gaps.push(serde_json::json!({"kind": "uncovered_file", "file": "src/main.rs", "reason": "no LSP producer has a current diagnostic report for this file", "cause": {"producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 177 s; the last full check here took 3 m 37 s; retry"}}));
     payloads.insert(InspectCategory::Diagnostics, diagnostics(Vec::new(), gaps));
     let outcome = header_response(&payloads, &Sections::summary_only());
     let text = outcome.data["text"].as_str().unwrap();

@@ -122,14 +122,13 @@ fn cargo_estimate_ms(reason: &str) -> Option<u64> {
         .split_once(" s; the last full check here took ")?;
     let elapsed = elapsed.parse::<u64>().ok()?;
     let last = last.split(';').next()?;
-    let total_ms = if let Some(ms) = last.strip_suffix("ms") {
-        ms.parse::<u64>().ok()?
-    } else if let Some(seconds) = last.strip_suffix(" s").or_else(|| last.strip_suffix('s')) {
-        seconds.parse::<u64>().ok()?.saturating_mul(1000)
-    } else {
-        return None;
-    };
-    total_ms.checked_sub(elapsed.saturating_mul(1000))
+    let (minutes, seconds) = last.split_once(" m ").unwrap_or(("0", last));
+    let minutes = minutes.parse::<u64>().ok()?;
+    let seconds = seconds.strip_suffix(" s")?.parse::<u64>().ok()?;
+    let total = minutes.saturating_mul(60).saturating_add(seconds);
+    total
+        .checked_sub(elapsed)
+        .map(|seconds| seconds.saturating_mul(1000))
 }
 
 pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {

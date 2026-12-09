@@ -198,14 +198,15 @@ fn render_default_diagnostics(lines: &mut Vec<String>, summary: &Value, items: &
         lines.push(format!("+{more} more; see sections: [\"diagnostics\"]."));
     }
     if lines.is_empty() {
-        let checked = summary["by_producer"]
-            .as_object()
+        let mut coverage = std::collections::BTreeMap::new();
+        for (producer, counts) in summary["by_producer"].as_object().into_iter().flatten() {
+            let language = text_gaps::diagnostic_language(producer);
+            *coverage.entry(language).or_insert(true) &=
+                counts["errors"] == 0 && counts["warnings"] == 0;
+        }
+        let checked = coverage
             .into_iter()
-            .flatten()
-            .filter(|(_, counts)| counts["errors"] == 0 && counts["warnings"] == 0)
-            .map(|(producer, _)| text_gaps::diagnostic_language(producer))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
+            .filter_map(|(language, clean)| clean.then_some(language))
             .collect::<Vec<_>>();
         if !checked.is_empty() {
             lines.push(format!(

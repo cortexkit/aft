@@ -7116,14 +7116,8 @@ mod fresh_payload_tests {
             InspectCategory::Diagnostics,
             uncovered_diagnostics_payload(),
         );
-        let payload = build_inspect_payload(
-            &snapshot(),
-            &payloads,
-            &Sections::summary_only(),
-            20,
-            &ctx,
-            None,
-        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
         let text = payload["text"].as_str().expect("text");
         assert!(!text.contains("(cap)"), "{text}");
         assert!(

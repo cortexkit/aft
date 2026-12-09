@@ -248,12 +248,37 @@ fn parent_gap(gap: &Value) -> text_gaps::Gap {
         Some("parent_child_unavailable") => format!("{category}: no result for {repo}."),
         _ => format!("{repo}: {reason}"),
     };
-    text_gaps::Gap::missing_result(line)
+    if category == "Diagnostics" {
+        text_gaps::Gap::diagnostics(line)
+    } else {
+        text_gaps::Gap::missing_result(line)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn parent_inspect_explains_missing_results_after_findings() {
+        use super::{parent_gap, text_gaps};
+        use serde_json::json;
+
+        let gaps = [
+            json!({"kind":"parent_child_unavailable", "path":"app", "reason":"dead_code: inspect results unreadable: error opening store"}),
+            json!({"kind":"parent_inspect_category", "path":"app", "reason":"diagnostics: computed only by a session opened in this repository"}),
+        ];
+        let mut gaps = gaps.iter().map(parent_gap).collect::<Vec<_>>();
+        gaps.push(text_gaps::Gap::off("duplicates"));
+        let text = text_gaps::render(vec!["Dead code: 2".into()], gaps);
+        assert_eq!(text, concat!(
+            "PARTIAL: Diagnostics: not checked in app; open that repository to check it. 1 more gap at the end.\n\n",
+            "Dead code: 2\n\nNot checked:\n",
+            "- Diagnostics: not checked in app; open that repository to check it.\n",
+            "- Dead code: no result for app.\n",
+            "- Duplicates: off for this project."
+        ));
+    }
 
     #[test]
     fn inspect_merge_sums_counts_and_prefixes_item_paths() {

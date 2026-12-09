@@ -44,6 +44,10 @@ impl Gap {
         Self::new(Rank::MissingResult, line)
     }
 
+    pub(in crate::commands) fn diagnostics(line: String) -> Self {
+        Self::new(Rank::Diagnostics, line)
+    }
+
     pub(in crate::commands) fn off(category: &str) -> Self {
         Self::new(
             Rank::Informational,
