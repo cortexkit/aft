@@ -491,8 +491,19 @@
           "items": {
             "type": "string"
           }
+        },
+        "escape": {
+          "description": "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.",
+          "type": "string",
+          "enum": [
+            "allow",
+            "ask"
+          ],
+          "default": "ask",
+          "title": "Sandbox escape"
         }
-      }
+      },
+      "title": "Command sandbox"
     },
     "approvals": {
       "description": "Settings for AFT approval cards.",
@@ -1470,7 +1481,8 @@
                   "type": "string"
                 }
               }
-            }
+            },
+            "title": "Command sandbox"
           },
           "bash": {
             "description": "Control how agents run shell commands and how AFT handles their output.",
