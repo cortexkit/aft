@@ -1,11 +1,14 @@
-use super::{App, ManagementAdmission, Response};
+use super::{App, Executor, ManagementAdmission, ProjectRootId, RawRequest, Response};
 use crate::data_layer::checkout::disk_retry::PausedFamily;
 use serde_json::{json, Value};
+use std::path::Path;
 use subc_protocol::{peer::OperatorApp, scope::ScopeStamp, ErrorBody, Principal};
 
 const DESKTOP_APP: &str = "alfonso-desktop";
 const OPERATOR_CARRIER_MESSAGE: &str =
     "is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`";
+
+pub(super) mod copy_session;
 
 #[derive(Default)]
 pub(super) struct ManagementIdentity {
@@ -90,6 +93,55 @@ pub(super) fn index_disk_pauses(snapshot: impl FnOnce() -> Vec<PausedFamily>) ->
         "management-index-disk-pauses",
         json!({ "families": snapshot() }),
     )
+}
+
+pub(super) fn health_digest(executor: &Executor, request: Option<&Value>) -> Response {
+    use crate::commands::health_digest::{self, HEALTH_DIGEST_OPERATION};
+    let params = request
+        .and_then(|value| value.get("params"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(params) = params.as_object() else {
+        return Response::error(
+            "management-health-digest",
+            "invalid_request",
+            "health.digest params must be an object",
+        );
+    };
+    let root = params
+        .get("project_root")
+        .or_else(|| params.get("root"))
+        .and_then(Value::as_str);
+    let Some(root) = root else {
+        return Response::error(
+            "management-health-digest",
+            "invalid_request",
+            "health.digest requires params.project_root",
+        );
+    };
+    let mut request = params.clone();
+    request.insert("id".to_string(), json!("management-health-digest"));
+    request.insert("command".to_string(), json!(HEALTH_DIGEST_OPERATION));
+    let request = match serde_json::from_value::<RawRequest>(Value::Object(request)) {
+        Ok(request) => request,
+        Err(error) => {
+            return Response::error(
+                "management-health-digest",
+                "invalid_request",
+                format!(
+                    "health.digest params do not decode: {}",
+                    super::brief_decode_error(&error)
+                ),
+            )
+        }
+    };
+    match ProjectRootId::from_path(Path::new(root))
+        .ok()
+        .and_then(|root| executor.actor_context(&root))
+    {
+        Some(ctx) => health_digest::handle_health_digest(&request, &ctx),
+        None => health_digest::root_not_bound_response(&request, root),
+    }
 }
 
 #[cfg(test)]

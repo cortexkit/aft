@@ -1971,6 +1971,7 @@ pub struct App {
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
     active_watchers: AtomicUsize,
@@ -2874,6 +2875,7 @@ impl AppContext {
         #[cfg(any(test, feature = "test-support"))]
         let config = app.isolate_test_config(config);
         let mut config = config;
+        config.attach_provider_vault(app.provider_vault.get());
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -2884,14 +2886,7 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(any(test, feature = "test-support"))]
-        let backup = if app.has_isolated_test_storage() {
-            BackupStore::new_for_unit_test()
-        } else {
-            BackupStore::new()
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let backup = BackupStore::new();
+        let (backup, checkpoint_store) = runtime_handles::history_stores(&app, &config);
         let watcher_counters = config
             .project_root
             .as_deref()
@@ -2923,7 +2918,6 @@ impl AppContext {
         let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
         runtime_handles::configure_background_scope(&bash_background, &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
-        let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
         let config = Arc::new(RwLock::new(Arc::new(config)));
@@ -5621,6 +5615,7 @@ impl AppContext {
                 return None;
             };
             let mut next = next;
+            next.attach_provider_vault(self.app.provider_vault.get());
             next.aft_search_registered = next.tool_registered("aft_search");
             #[cfg(any(test, feature = "test-support"))]
             let next = self.app.isolate_test_config(next);

@@ -185,15 +185,22 @@ fn runtime_notes(aft: &mut AftProcess, file: &Path) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct TypeScript5InspectReadiness {
+struct TypeScriptInspectReadiness {
     timed_out: Vec<(String, String)>, // (root, file)
 }
 
-const TS5_SYNC_TIMEOUT: &str = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.";
+const TS_SYNC_TIMEOUT_PREFIX: &str = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"";
 const TS5_WRITE_DIAGNOSTICS_WAIT: Duration = Duration::from_secs(30);
 
-impl TypeScript5InspectReadiness {
-    fn still_pending(&mut self, report: &Value) -> bool {
+fn is_typescript_sync_timeout(reason: &str, sdk_majors: &[&str]) -> bool {
+    reason
+        .strip_prefix(TS_SYNC_TIMEOUT_PREFIX)
+        .and_then(|version| version.split_once('.'))
+        .is_some_and(|(major, _)| sdk_majors.contains(&major))
+}
+
+impl TypeScriptInspectReadiness {
+    fn still_pending(&mut self, report: &Value, sdk_majors: &[&str]) -> bool {
         let Some(gaps) = report["gaps"].as_array() else {
             return false;
         };
@@ -206,7 +213,7 @@ impl TypeScript5InspectReadiness {
                 && cause["producer"] == "typescript"
                 && cause["reason"]
                     .as_str()
-                    .is_some_and(|reason| reason.starts_with(TS5_SYNC_TIMEOUT))
+                    .is_some_and(|reason| is_typescript_sync_timeout(reason, sdk_majors))
             {
                 if let (Some(root), Some(file)) = (cause["root"].as_str(), gap["file"].as_str()) {
                     let scope = (root.to_owned(), file.to_owned());
@@ -232,7 +239,7 @@ impl TypeScript5InspectReadiness {
                             cause["root"] == *root && gap["file"] == *file
                         })
                         && cause["reason"].as_str().is_some_and(|reason| {
-                            reason.starts_with(TS5_SYNC_TIMEOUT) || matches!(
+                            is_typescript_sync_timeout(reason, sdk_majors) || matches!(
                                 reason,
                                 "server not responding"
                                     | "could not open the file for analysis: server not ready: server not responding"
@@ -245,24 +252,25 @@ impl TypeScript5InspectReadiness {
     }
 }
 
-fn inspect_waiting_for_typescript_5(
+fn inspect_waiting_for_typescript(
     test: &str,
     timeout: Duration,
+    sdk_majors: &[&str],
     inspect: impl FnMut() -> Value,
 ) -> Value {
-    let mut readiness = TypeScript5InspectReadiness::default();
+    let mut readiness = TypeScriptInspectReadiness::default();
     let mut retries = 0;
     let result = crate::helpers::poll_inspect_for(inspect, test, timeout, |report| {
         // A silent client refuses sends until its next LSP frame. Keep the
         // first inspect responsible for opening the workspace, and re-ask only
-        // while the report shows the specific cold TS 5 diagnostic gap.
-        let pending = readiness.still_pending(report);
+        // while the report shows cold sync gaps from the fixture's SDKs.
+        let pending = readiness.still_pending(report, sdk_majors);
         if pending {
             retries += 1;
         }
         !pending
     });
-    eprintln!("{test}: TS 5 cold inspect retries: {retries}");
+    eprintln!("{test}: TypeScript cold inspect retries: {retries}");
     result
 }
 
@@ -279,40 +287,80 @@ fn typescript_5_inspect_readiness_retries_only_the_timed_out_files() {
         })
     };
     let report = |gaps: Vec<Value>| json!({ "complete": false, "gaps": gaps });
-    let mut readiness = TypeScript5InspectReadiness::default();
-    assert!(!readiness.still_pending(&report(vec![unresponsive.clone()])));
+    let mut readiness = TypeScriptInspectReadiness::default();
+    let mut pending = |gaps| readiness.still_pending(&report(gaps), &["5"]);
+    assert!(!pending(vec![unresponsive.clone()]));
 
     let timeout = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect";
-    assert!(!readiness.still_pending(&report(vec![uncovered(
+    assert!(!pending(vec![uncovered(
         "old.ts",
         ".",
         &timeout.replace("5.9.3", "4.9.5"),
-    )])));
-    assert!(readiness.still_pending(&report(vec![
+    )]));
+    assert!(pending(vec![
         unresponsive.clone(),
         uncovered("current.ts", ".", timeout),
-    ])));
+    ]));
     for reason in [
         "server not responding",
         "could not open the file for analysis: server not ready: server not responding",
         "typescript_sync_failed: server not ready: server not responding; retry aft_inspect",
     ] {
-        assert!(readiness.still_pending(&report(vec![
+        assert!(pending(vec![
             unresponsive.clone(),
             uncovered("current.ts", ".", reason),
-        ])));
+        ]));
     }
     for (file, root, reason) in [
         ("old.ts", ".", "server not responding"),
         ("current.ts", "other-root", "server not responding"),
         ("current.ts", ".", "server exited"),
     ] {
-        assert!(!readiness.still_pending(&report(vec![
+        assert!(!pending(vec![
             unresponsive.clone(),
             uncovered(file, root, reason),
-        ])));
+        ]));
     }
-    assert!(!readiness.still_pending(&json!({ "complete": true })));
+    assert!(!readiness.still_pending(&json!({ "complete": true }), &["5"]));
+}
+
+#[test]
+fn typescript_mixed_inspect_waits_for_both_sdks_on_the_same_root() {
+    let unresponsive = json!({
+        "kind": "failed_producer", "producer": "typescript", "root": ".",
+        "reason": "server not responding"
+    });
+    let report = |old: &str, current: &str| {
+        let uncovered = |file: &str, reason: &str| {
+            json!({
+                "kind": "uncovered_file", "file": file,
+                "cause": { "producer": "typescript", "root": ".", "reason": reason }
+            })
+        };
+        json!({ "complete": false, "gaps": [
+            unresponsive, unresponsive,
+            uncovered("packages/current/src/index.ts", current),
+            uncovered("packages/current-copy/src/index.ts", current),
+            uncovered("packages/old/src/index.ts", old)
+        ] })
+    };
+    let complete = json!({ "complete": true });
+    let mut reports = [
+        report(
+            "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"4.9.5\")); retry aft_inspect",
+            "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect",
+        ),
+        report("server not responding", "server not responding"),
+        complete.clone(),
+    ]
+    .into_iter();
+    let response = inspect_waiting_for_typescript(
+        "authoritative TS 4 and 5 diagnostics on the same root",
+        Duration::from_secs(30),
+        &["4", "5"],
+        || reports.next().expect("retried after both SDKs answered"),
+    );
+    assert_eq!(response, complete);
 }
 
 #[test]
@@ -463,9 +511,10 @@ fn inspect_diagnostics(aft: &mut AftProcess, file: &Path) -> Value {
 }
 
 fn inspect_before_typescript_5_write(inspect: impl FnMut() -> Value) -> Value {
-    inspect_waiting_for_typescript_5(
+    inspect_waiting_for_typescript(
         "authoritative TS 5 diagnostics before a write",
         TS5_WRITE_DIAGNOSTICS_WAIT,
+        &["5"],
         inspect,
     )
 }
@@ -494,20 +543,23 @@ fn typescript_5_inspect_recovers_after_a_retry_while_server_is_silent() {
     let response = inspect_before_typescript_5_write(|| {
         attempts += 1;
         let report = inspect_diagnostics(&mut aft, &importer);
-        let has_cause = |prefix| {
+        let has_cause = |matches_reason: fn(&str) -> bool| {
             report["gaps"].as_array().into_iter().flatten().any(|gap| {
                 gap["kind"] == "uncovered_file"
                     && gap["file"] == "lib/use.ts"
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.starts_with(prefix))
+                    && gap["cause"]["reason"].as_str().is_some_and(matches_reason)
             })
         };
         match attempts {
-            1 => assert!(has_cause(TS5_SYNC_TIMEOUT), "first inspect: {report:#}"),
+            1 => assert!(
+                has_cause(|reason| is_typescript_sync_timeout(reason, &["5"])),
+                "first inspect: {report:#}"
+            ),
             2 => {
                 assert!(
-                    has_cause("typescript_sync_failed: server not ready: server not responding"),
+                    has_cause(|reason| reason.starts_with(
+                        "typescript_sync_failed: server not ready: server not responding"
+                    )),
                     "immediate retry: {report:#}"
                 );
                 // The second inspect has returned; only now may the same
@@ -550,7 +602,7 @@ fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
     // readable without an ask only because it sits under AFT's TMPDIR. This
     // fixture's own temp directory still gives its server a private temp dir.
     let mut aft = spawn_configured_with_tmp(&root, &[ts5.join(".bin")], &parent);
-    let response = inspect_waiting_for_typescript_5(test, Duration::from_secs(180), || {
+    let response = inspect_waiting_for_typescript(test, Duration::from_secs(180), &["5"], || {
         aft.send(
             &json!({
                 "id": "inspect-external", "command": "inspect", "scope": broken,
@@ -841,11 +893,16 @@ fn typescript_4_and_5_shared_root_preserves_version_specific_diagnostics() {
         files.push(file);
     }
     let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
-    let response = inspect_waiting_for_typescript_5(test, Duration::from_secs(180), || {
-        aft.send(&json!({
-        "id": "sdk-parity", "command": "inspect", "scope": files, "sections": ["diagnostics"]
-    }).to_string())
-    });
+    let response =
+        inspect_waiting_for_typescript(test, Duration::from_secs(180), &["4", "5"], || {
+            aft.send(
+                &json!({
+                    "id": "sdk-parity", "command": "inspect", "scope": files,
+                    "sections": ["diagnostics"]
+                })
+                .to_string(),
+            )
+        });
     assert_eq!(response["complete"], true, "{response:#}");
     let messages = response["details"]["diagnostics"].to_string();
     assert!(

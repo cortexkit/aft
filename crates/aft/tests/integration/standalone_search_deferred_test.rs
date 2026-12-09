@@ -1281,9 +1281,13 @@ const WARMING_DIAGNOSTICS_BUDGET_MS: u64 = 10_000;
 /// The bound is that budget itself, so a loaded runner's slower reply still
 /// passes while a reply that waited the full budget fails.
 fn assert_returned_without_waiting_for_diagnostics(elapsed: Duration) {
+    assert_returned_within_budget(elapsed, WARMING_DIAGNOSTICS_BUDGET_MS);
+}
+
+fn assert_returned_within_budget(elapsed: Duration, budget_ms: u64) {
     assert!(
-        elapsed < Duration::from_millis(WARMING_DIAGNOSTICS_BUDGET_MS),
-        "inspect waited {elapsed:?}, as long as its {WARMING_DIAGNOSTICS_BUDGET_MS} ms diagnostics budget"
+        elapsed < Duration::from_millis(budget_ms),
+        "inspect waited {elapsed:?}, as long as its {budget_ms} ms diagnostics budget"
     );
 }
 
@@ -1379,19 +1383,33 @@ fn warming_rust_inspect_response(
             thread::sleep(Duration::from_millis(10));
         }
     }
-    let started = Instant::now();
-    let response = aft.send_with_timeout(
-        &json!({
-            "id": "partial-inspect", "command": "inspect", "scope": "crates"
-        })
-        .to_string(),
-        Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5),
-    );
-    eprintln!(
-        "partial inspect elapsed={:?} response={response:#}",
-        started.elapsed()
-    );
-    let elapsed = started.elapsed();
+    let response_timeout = Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5);
+    let check_watchdog = Instant::now() + Duration::from_secs(60);
+    let pause = Duration::from_millis(50);
+    let mut attempt = 0;
+    let (response, elapsed) = loop {
+        attempt += 1;
+        let started = Instant::now();
+        let response = aft.send_with_timeout(
+            &json!({
+                "id": format!("partial-inspect-{attempt}"), "command": "inspect", "scope": "crates"
+            })
+            .to_string(),
+            response_timeout,
+        );
+        let elapsed = started.elapsed();
+        eprintln!("partial inspect attempt={attempt} elapsed={elapsed:?} response={response:#}");
+        // The fake Cargo marker only says the child ran. Inspect must accept
+        // the check result before its counts can appear alongside warming LSP.
+        if rust_env.get("AFT_FAKE_CARGO_CHECK").is_none() || !warming_check_pending(&response) {
+            break (response, elapsed);
+        }
+        assert!(
+            check_watchdog.saturating_duration_since(Instant::now()) >= response_timeout + pause,
+            "inspect did not report the completed Cargo check: {response:#}"
+        );
+        thread::sleep(pause);
+    };
     if rust_env.get("AFT_FAKE_CARGO_CHECK").is_some() {
         assert_eq!(fs::read_to_string(check_marker).unwrap(), "checked\n");
     }
@@ -1399,33 +1417,116 @@ fn warming_rust_inspect_response(
     (response, elapsed)
 }
 
+fn warming_check_pending(response: &Value) -> bool {
+    if response["success"] != true || response["complete"] != false {
+        return false;
+    }
+    let Some(gaps) = response["gaps"].as_array() else {
+        return false;
+    };
+    // The request deadline can publish a fallback even if the Cargo child
+    // already ran. Once the files are counted, the fallback lists them as
+    // uncovered without attributing the gaps to a diagnostics producer.
+    let budget_gap = |gap: &Value| {
+        gap["kind"] == "analysis_incomplete"
+            && gap["reason"] == "analysis did not finish within its wait budget"
+    };
+    if gaps.iter().any(budget_gap)
+        && gaps.iter().all(|gap| {
+            budget_gap(gap)
+                || (gap["kind"] == "scope_inventory_pending"
+                    && gap["reason"] == "directory files not yet counted")
+                || (gap["kind"] == "uncovered_file"
+                    && gap["reason"]
+                        == "no diagnostics for the current file content arrived in time; retry aft_inspect"
+                    && gap.get("cause").is_none())
+        })
+    {
+        return true;
+    }
+
+    let check_pending = |gap: &Value| {
+        gap["kind"] == "checking_producer"
+            && gap["producer"] == "rust"
+            && matches!(
+                gap["reason"].as_str(),
+                Some("cargo check running for aft_inspect; retry" | "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect")
+            )
+    };
+    gaps.iter().any(check_pending)
+        && gaps.iter().all(|gap| {
+            gap["categories"] == json!(["diagnostics"])
+                && (check_pending(gap)
+                    || (gap["kind"] == "uncovered_file"
+                        && gap["file"] == "crates/lib.rs"
+                        && gap["cause"]["producer"] == "rust"))
+        })
+}
+
+#[test]
+fn standalone_inspect_warming_retry_accepts_deadline_gaps_after_inventory() {
+    let budget = json!({
+        "kind": "analysis_incomplete",
+        "reason": "analysis did not finish within its wait budget",
+        "categories": ["diagnostics"]
+    });
+    let uncovered = json!({
+        "kind": "uncovered_file",
+        "file": "crates/lib.rs",
+        "reason": "no diagnostics for the current file content arrived in time; retry aft_inspect",
+        "categories": ["diagnostics"]
+    });
+    let mut response = json!({"success": true, "complete": false, "gaps": [budget, uncovered]});
+    assert!(warming_check_pending(&response), "{response:#}");
+
+    for (field, value) in [
+        ("kind", json!("failed_producer")),
+        ("reason", json!("workspace analysis is warming")),
+        ("cause", json!({"producer": "rust"})),
+    ] {
+        let mut unrelated = response.clone();
+        unrelated["gaps"][1][field] = value;
+        assert!(!warming_check_pending(&unrelated), "{unrelated:#}");
+    }
+    response["gaps"].as_array_mut().unwrap().remove(0);
+    assert!(!warming_check_pending(&response), "{response:#}");
+}
+
 #[test]
 fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
     // Without Cargo.toml, an analyzer still indexing cannot confirm complete diagnostics.
-    let (response, elapsed) =
-        warming_rust_inspect_response(false, WARMING_DIAGNOSTICS_BUDGET_MS, json!({}));
+    // Use the full 20-second inspect request budget so startup and response
+    // assembly have room on either side of the analyzer's quiescence wait.
+    let (response, elapsed) = warming_rust_inspect_response(false, 20_000, json!({}));
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["complete"], false);
     assert!(
         !response.to_string().contains("\"producer\":\"typescript\""),
         "{response:#}"
     );
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
+    let text = response["text"].as_str().unwrap();
+    assert!(text.starts_with("PARTIAL"), "{response:#}");
+    assert!(text.contains("still indexing after"), "{response:#}");
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert!(diagnostics["errors"].is_null(), "{response:#}");
+    assert!(
+        diagnostics["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| { gap["file"] == "crates/lib.rs" && gap["cause"]["producer"] == "rust" }),
+        "{response:#}"
+    );
     // A scoped inspect no longer writes its scoped counts into the project
     // status bar, so on a fresh project with nothing known project-wide the
     // bar may be absent. When it is shown, diagnostics must read as unknown,
     // never as a made-up numeric error count.
-    let text = response["text"].as_str().unwrap();
     assert!(
         !text.contains("[AFT ") || text.contains("[AFT E? W?"),
         "{response:#}"
     );
     assert!(!text.contains("[AFT E0"), "{response:#}");
-    assert_returned_without_waiting_for_diagnostics(elapsed);
+    assert_returned_within_budget(elapsed, 20_000);
 }
 
 #[test]

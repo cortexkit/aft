@@ -20,7 +20,8 @@ pub mod latency;
 #[path = "agent_data/ordinary_backup_format_tests.rs"]
 mod ordinary_format_tests;
 #[path = "agent_data/backup.rs"]
-mod portable;
+pub(crate) mod portable;
+mod post_state;
 pub mod purge;
 mod status_inventory;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod status_inventory_tests;
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+use post_state::PostStateDurability;
 #[doc(hidden)]
 pub use status_inventory::StatusInventory;
 
@@ -3197,7 +3199,7 @@ impl BackupStore {
             None => PathFingerprint::of_path(key),
         };
         stack[index].post_state = Some(state);
-        let result = self.write_post_states(session, key, &stack);
+        let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
         if result.is_ok() {
             self.mirror_stack_to_db(
                 session,
@@ -3215,46 +3217,6 @@ impl BackupStore {
         }
         self.restore_in_memory_stack(session, key, Some(stack));
         result
-    }
-
-    fn write_post_states(
-        &self,
-        session: &str,
-        key: &Path,
-        stack: &[BackupEntry],
-    ) -> Result<(), AftError> {
-        let Some(session_dir) = self.session_dir(session) else {
-            return Ok(());
-        };
-        let dir = session_dir.join(Self::path_hash(key));
-        let states: HashMap<_, _> = stack
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .post_state
-                    .as_ref()
-                    .map(|state| (entry.backup_id.clone(), state.to_meta_string()))
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&states).map_err(|error| AftError::IoError {
-            path: dir.display().to_string(),
-            message: error.to_string(),
-        })?;
-        // The unsynced annotation must never replace durable stack metadata:
-        // power loss may tear this file, losing fingerprints but not undo entries.
-        write_temp_atomic_rename(&dir, "post-state.json", &bytes, false).map_err(|error| {
-            AftError::IoError {
-                path: dir.join("post-state.json").display().to_string(),
-                message: error.to_string(),
-            }
-        })?;
-        crate::write_ledger::credit(
-            crate::write_ledger::Domain::Backups,
-            key.display().to_string(),
-            bytes.len() as u64,
-            0,
-        );
-        Ok(())
     }
 
     /// Cheap check that this process's copy of a stack is still what disk
@@ -5006,7 +4968,7 @@ impl BackupStore {
         // Old metadata can still contain fingerprints. New annotations are
         // best-effort and keyed by entry id, so stale sidecar rows cannot stamp
         // a different entry. A torn sidecar is an empty annotation, not an error.
-        let states = read_history_file(dir.join("post-state.json"))
+        let states = read_history_file(dir.join(post_state::FILE_NAME))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<HashMap<String, String>>(&bytes).ok())
             .unwrap_or_default();
@@ -5084,7 +5046,13 @@ impl BackupStore {
         key: &Path,
         stack: &[BackupEntry],
     ) -> Result<(), AftError> {
-        self.write_snapshot_to_disk_locked_with_db_plan(session, key, stack, DbMirrorPlan::Full)
+        self.write_snapshot_to_disk_locked_with_db_plan(
+            session,
+            key,
+            stack,
+            DbMirrorPlan::Full,
+            PostStateDurability::BestEffort,
+        )
     }
 
     fn write_appended_snapshot_to_disk_locked(
@@ -5105,6 +5073,7 @@ impl BackupStore {
                 new_entry,
                 restamped,
             },
+            PostStateDurability::BestEffort,
         )
     }
 
@@ -5114,6 +5083,7 @@ impl BackupStore {
         key: &Path,
         stack: &[BackupEntry],
         db_plan: DbMirrorPlan<'_>,
+        post_state_durability: PostStateDurability,
     ) -> Result<(), AftError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.fail_next_disk_write {
@@ -5251,16 +5221,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
         drop(device_flush);
-        // Rewriting from retained entries prunes stale sidecar rows. Failure
-        // loses only annotations; the stack has already committed durably.
-        let post_state = latency::time(latency::Part::PostState);
-        if let Err(error) = self.write_post_states(session, key, retained) {
-            crate::slog_warn!(
-                "backup fingerprints not recorded for {}: {error}",
-                key.display()
-            );
-        }
-        drop(post_state);
+        self.persist_stack_post_states(session, key, retained, post_state_durability)?;
 
         let prune = latency::time(latency::Part::Prune);
         prune_unreferenced_backup_files(&dir, &referenced_content).map_err(|error| {
