@@ -42,7 +42,125 @@ fn fixture() -> (tempfile::TempDir, crate::db::TrackedConnection) {
 }
 
 #[test]
-fn scope_config_reopens_legacy_relaxed_roles_as_standard() {
+fn scope_config_written_by_main_is_readable_on_rollback() {
+    use crate::config::SandboxMode;
+
+    // The sandbox and retired LSP portion of the Config reader at 77625289d0.
+    // That reader defaults missing fields and ignores unknown fields.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct LegacyConfig {
+        sandbox: LegacySandbox,
+        lsp_paths_extra: Vec<PathBuf>,
+        lsp_auto_install_binaries: std::collections::HashSet<String>,
+        lsp_inflight_installs: std::collections::HashSet<String>,
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct LegacySandbox {
+        profile: LegacyRoles,
+        write_allow: Vec<PathBuf>,
+        read_deny: Vec<PathBuf>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    struct LegacyRoles {
+        worker: LegacyMode,
+        head: LegacyMode,
+    }
+
+    impl Default for LegacyRoles {
+        fn default() -> Self {
+            Self {
+                worker: LegacyMode::Relaxed,
+                head: LegacyMode::Off,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum LegacyMode {
+        Off,
+        Relaxed,
+        Strict,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let scope = key("head", 7);
+    let mut config = Config {
+        project_root: Some(dir.path().join("project")),
+        restrict_to_project_root: true,
+        ..Config::default()
+    };
+    config.sandbox.write_allow = vec![dir.path().join("work")];
+    config.sandbox.read_deny = vec![dir.path().join("secrets")];
+    for (worker, head, old_worker, old_head) in [
+        (
+            SandboxMode::Standard,
+            SandboxMode::Credentials,
+            LegacyMode::Relaxed,
+            LegacyMode::Strict,
+        ),
+        (
+            SandboxMode::Credentials,
+            SandboxMode::Strict,
+            LegacyMode::Strict,
+            LegacyMode::Strict,
+        ),
+        (
+            SandboxMode::Strict,
+            SandboxMode::Off,
+            LegacyMode::Strict,
+            LegacyMode::Off,
+        ),
+        (
+            SandboxMode::Off,
+            SandboxMode::Standard,
+            LegacyMode::Off,
+            LegacyMode::Relaxed,
+        ),
+    ] {
+        config.sandbox.profile.worker = worker;
+        config.sandbox.profile.head = head;
+        register_scope(&conn, &scope, None, &config).unwrap();
+
+        let json = stored_scope_config(&conn);
+        let legacy: LegacyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(legacy.sandbox.profile.worker, old_worker);
+        assert_eq!(legacy.sandbox.profile.head, old_head);
+        assert_eq!(legacy.sandbox.write_allow, config.sandbox.write_allow);
+        assert_eq!(legacy.sandbox.read_deny, config.sandbox.read_deny);
+        assert!(legacy.lsp_paths_extra.is_empty());
+        assert!(legacy.lsp_auto_install_binaries.is_empty());
+        assert!(legacy.lsp_inflight_installs.is_empty());
+
+        let snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for field in [
+            "lsp_paths_extra",
+            "lsp_auto_install_binaries",
+            "lsp_inflight_installs",
+        ] {
+            assert_eq!(snapshot.get(field), Some(&serde_json::json!([])), "{field}");
+        }
+
+        let restored = store::scope_config(&conn, &scope).unwrap().unwrap();
+        assert_eq!(restored.sandbox, config.sandbox);
+        assert_eq!(restored.project_root, config.project_root);
+        assert!(restored.restrict_to_project_root);
+    }
+}
+
+fn stored_scope_config(conn: &Connection) -> String {
+    conn.query_row("SELECT config FROM access_scopes", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn scope_config_reopens_snapshots_without_exact_levels() {
     use crate::config::SandboxMode;
 
     let dir = tempfile::tempdir().unwrap();
@@ -50,35 +168,81 @@ fn scope_config_reopens_legacy_relaxed_roles_as_standard() {
     let conn = crate::db::open(&path).unwrap();
     let scope = key("head", 7);
     let mut config = Config::default();
-    config.sandbox.profile.worker = SandboxMode::Strict;
-    config.sandbox.profile.head = SandboxMode::Strict;
     config.sandbox.write_allow = vec![dir.path().join("relaxed")];
     register_scope(&conn, &scope, None, &config).unwrap();
 
-    let read_row = |conn: &Connection| {
-        conn.query_row("SELECT config FROM access_scopes", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .unwrap()
-    };
-    let current = read_row(&conn);
-    let strict_roles = r#""profile":{"worker":"strict","head":"strict"}"#;
-    assert!(current.contains(strict_roles));
-    let legacy = current.replacen(
-        strict_roles,
-        r#""profile":{"worker":"relaxed","head":"relaxed"}"#,
-        1,
-    );
-    conn.execute("UPDATE access_scopes SET config=?1", [&legacy])
-        .unwrap();
     drop(conn);
 
     let reopened = crate::db::open(&path).unwrap();
-    let restored = store::scope_config(&reopened, &scope).unwrap().unwrap();
+    for (worker, head, expected_worker, expected_head) in [
+        (
+            "relaxed",
+            "strict",
+            SandboxMode::Standard,
+            SandboxMode::Strict,
+        ),
+        ("off", "relaxed", SandboxMode::Off, SandboxMode::Standard),
+        (
+            "standard",
+            "credentials",
+            SandboxMode::Standard,
+            SandboxMode::Credentials,
+        ),
+    ] {
+        let snapshot = serde_json::json!({"sandbox": {
+            "profile": {"worker": worker, "head": head},
+            "write_allow": config.sandbox.write_allow,
+        }})
+        .to_string();
+        reopened
+            .execute("UPDATE access_scopes SET config=?1", [&snapshot])
+            .unwrap();
+
+        let restored = store::scope_config(&reopened, &scope).unwrap().unwrap();
+        assert_eq!(restored.sandbox.profile.worker, expected_worker);
+        assert_eq!(restored.sandbox.profile.head, expected_head);
+        assert_eq!(restored.sandbox.write_allow, config.sandbox.write_allow);
+        assert_eq!(stored_scope_config(&reopened), snapshot);
+    }
+}
+
+#[test]
+fn scope_config_only_falls_back_when_exact_levels_are_absent() {
+    use crate::config::SandboxMode;
+
+    let (_dir, conn) = fixture();
+    let scope = key("head", 7);
+    let set_sandbox = |sandbox: serde_json::Value| {
+        let snapshot = serde_json::json!({"sandbox": sandbox}).to_string();
+        conn.execute(
+            "UPDATE access_scopes SET config=?1 WHERE scope_ref='head'",
+            [&snapshot],
+        )
+        .unwrap();
+    };
+
+    set_sandbox(serde_json::json!({
+        "profile": {"worker": "future", "head": "strict"},
+        "levels": {"worker": "standard", "head": "credentials"},
+    }));
+    let restored = store::scope_config(&conn, &scope).unwrap().unwrap();
     assert_eq!(restored.sandbox.profile.worker, SandboxMode::Standard);
-    assert_eq!(restored.sandbox.profile.head, SandboxMode::Standard);
-    assert_eq!(restored.sandbox.write_allow, config.sandbox.write_allow);
-    assert_eq!(read_row(&reopened), legacy);
+    assert_eq!(restored.sandbox.profile.head, SandboxMode::Credentials);
+
+    for levels in [
+        serde_json::Value::Null,
+        serde_json::json!({"worker": "standard"}),
+        serde_json::json!({"worker": "off", "head": "future"}),
+    ] {
+        set_sandbox(serde_json::json!({
+            "profile": {"worker": "relaxed", "head": "strict"},
+            "levels": levels,
+        }));
+        assert!(matches!(
+            store::scope_config(&conn, &scope),
+            Err(rusqlite::Error::FromSqlConversionFailure(..))
+        ));
+    }
 }
 
 #[test]
