@@ -12,6 +12,8 @@
 use std::path::Path;
 
 /// What the shell that runs the line makes of a path written in it.
+// Only Windows builds map paths; elsewhere every path is `Same`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Native {
     /// A path Windows reads the same way, or any path on another system.
