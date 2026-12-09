@@ -13,6 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use super::redirect_args_tests::{scan, unreadable};
+#[cfg(unix)]
+use super::review_twenty_four_tests::unknown_cwd;
 use super::review_twenty_four_tests::{failures, reads_inside};
 #[cfg(unix)]
 use super::PermissionAsk;
@@ -320,6 +322,47 @@ fn paths_after_a_command_that_may_create_symlinks_are_unknown() {
     ] {
         let asks = scan(line);
         assert!(reads_inside(&asks), "{line:?}: {asks:?}");
+    }
+}
+
+/// On a real folder the link's own name doesn't exist yet when the scan
+/// reads the line; the folder ask names where bash writes.
+#[cfg(unix)]
+#[test]
+fn a_link_the_line_creates_is_followed_on_a_real_folder() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let workspace = project.parent().unwrap();
+    for (id, line, written) in [
+        (
+            "S1",
+            "cd sub && ln -s .. up && cd .. && x > sub/up/../w",
+            "w",
+        ),
+        ("S3", "cd sub && ln -s .. up && x > up/../w", "w"),
+        (
+            "S5",
+            "mkdir -p a/b && cd a/b && ln -s ../.. up && cd ../.. && x > a/b/up/../w",
+            "w",
+        ),
+        ("outside", "ln -s ../other l2 && cp rc l2/", "other"),
+        (
+            "into a folder",
+            "ln -s ../../other sub/l && x > sub/l/w",
+            "other/w",
+        ),
+    ] {
+        let asks = scan(line);
+        let expected = workspace.join(written);
+        let targets: Vec<_> = asks.iter().flat_map(|ask| ask.targets.iter()).collect();
+        assert!(
+            targets.iter().any(|target| target.path == expected),
+            "{id} {line:?}: {asks:?}"
+        );
+        assert!(
+            !unknown_cwd(&asks) && !unreadable(&asks),
+            "{id} {line:?}: {asks:?}"
+        );
     }
 }
 

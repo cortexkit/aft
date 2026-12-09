@@ -446,7 +446,10 @@ fn placements<'a>(
                 && itself
                     .symlink_metadata()
                     .is_ok_and(|metadata| metadata.is_symlink());
-            let is_folder = super::scan::resolve_physical(&joined)?.is_dir();
+            // Whether the name is a folder now, on disk: in a later pass the
+            // link this command makes is among the assumed ones, and must
+            // not decide where it goes itself.
+            let is_folder = itself.is_dir();
             if is_folder && !no_target_directory && !replaced {
                 Some(vec![into(name, source)?])
             } else {
