@@ -135,8 +135,21 @@ fn path_arguments_and_redirect_targets_are_read_after_quote_removal() {
     ];
     let wrong = failures(&rows, scan, asks_for_outside);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    for line in ["x > \"\\.\\.\"/w", "x > '\\.\\.'/w", "cat \\~/x"] {
-        assert!(reads_inside(&scan(line)), "{line:?}: {:?}", scan(line));
+    // Both quoted redirects keep the backslashes. Windows treats them as
+    // path separators, making the target rooted rather than project-relative.
+    for (line, windows_target) in [
+        (r#"x > "\.\."/w"#, Some("/w")),
+        (r"x > '\.\.'/w", Some("/w")),
+        (r"cat \~/x", None),
+    ] {
+        let asks = scan(line);
+        let correct = match (cfg!(windows), windows_target) {
+            (true, Some(target)) => {
+                reports(&asks, target) && !unreadable(&asks) && !unknown_cwd(&asks)
+            }
+            _ => reads_inside(&asks),
+        };
+        assert!(correct, "{line:?}: {asks:?}");
     }
 }
 
