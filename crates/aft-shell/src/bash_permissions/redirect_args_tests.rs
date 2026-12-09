@@ -9,9 +9,9 @@ use std::path::Path;
 
 use super::{scan::scan_with_project_root, PermissionAsk, PermissionKind};
 
-const PROJECT: &str = "/workspace/project";
+pub(super) const PROJECT: &str = "/workspace/project";
 
-fn scan(line: &str) -> Vec<PermissionAsk> {
+pub(super) fn scan(line: &str) -> Vec<PermissionAsk> {
     let project = Path::new(PROJECT);
     scan_with_project_root(line, project, project)
 }
@@ -42,7 +42,7 @@ fn wildcard(text: &str, pattern: &str) -> bool {
 /// The host's verdict for a line: the last matching rule wins for each bash
 /// pattern, any deny denies, and an unreadable line or an external folder
 /// asks unless a pattern is denied.
-fn verdict(line: &str, rules: &[(&str, &str)]) -> &'static str {
+pub(super) fn verdict(line: &str, rules: &[(&str, &str)]) -> &'static str {
     let mut verdict = "allow";
     for ask in scan(line) {
         if ask.kind != PermissionKind::Bash {
@@ -70,7 +70,7 @@ fn verdict(line: &str, rules: &[(&str, &str)]) -> &'static str {
     verdict
 }
 
-const DENY: &[(&str, &str)] = &[
+pub(super) const DENY: &[(&str, &str)] = &[
     ("*", "allow"),
     ("git push *", "deny"),
     ("rm -rf *", "deny"),
@@ -295,7 +295,7 @@ fn a_directory_change_reads_its_operand_after_a_redirect() {
     );
 }
 
-fn unreadable(asks: &[PermissionAsk]) -> bool {
+pub(super) fn unreadable(asks: &[PermissionAsk]) -> bool {
     asks.iter()
         .any(|ask| ask.unreadable && ask.patterns == ["*"])
 }

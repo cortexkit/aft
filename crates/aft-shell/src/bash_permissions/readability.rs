@@ -7,6 +7,7 @@ use std::path::Path;
 use tree_sitter::Node;
 
 mod commands;
+mod lines;
 mod numbers;
 mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
@@ -21,6 +22,7 @@ pub(super) struct Readable {
     delegated: HashMap<usize, Vec<super::indirect::Script>>,
     code_files: HashMap<usize, Vec<super::indirect::CodeFile>>,
     cwd_effects: HashSet<usize>,
+    changes_cwd: bool,
     may_change_exports: bool,
     write_dirs: Vec<(String, Option<Range<usize>>)>,
     signal_trap: bool,
@@ -49,6 +51,14 @@ impl Readable {
 
     pub(super) fn unknown_cwd_effect(&self, node: Node<'_>) -> bool {
         self.cwd_effects.contains(&node.start_byte())
+    }
+
+    /// Whether any command in the line, at any depth, may change this
+    /// shell's directory (`cd`, `pushd`, `popd`, `source`, a trap, the
+    /// `command` builtin) or runs code the scan delegates. Calls of the
+    /// line's own functions are not counted; their bodies are scanned.
+    pub(super) fn changes_cwd(&self) -> bool {
+        self.changes_cwd
     }
 
     /// A trap handler installed for a signal other than EXIT can run between
@@ -95,7 +105,8 @@ pub(super) fn check(
     if super::redirect_args::orphaned(root) {
         return None;
     }
-    if joins_lines(root, source) {
+    // A newline the grammar reads differently from bash can hide commands.
+    if lines::joins_lines(root, source) {
         return None;
     }
     let classify = |launch_names: Option<&HashSet<String>>| {
@@ -132,36 +143,6 @@ pub(super) fn check(
     } else {
         Some(readable)
     }
-}
-
-/// Whether the tree runs one simple command, or one statement's redirects,
-/// across an unescaped newline. Bash ends a command at that newline. The
-/// grammar can still join the lines after a pipeline whose first stage has a
-/// redirect: in `a 2>&1 | b | c⏎d⏎rm -rf y 2>&1 | e` it reads `c d rm -rf
-/// y` as one `c` command, so no rule on `d` or `rm` would apply.
-fn joins_lines(node: Node<'_>, source: &str) -> bool {
-    // A heredoc body sits between its opener and the next line's words.
-    if matches!(node.kind(), "command" | "redirected_statement")
-        && !children(node).any(|child| child.kind() == "heredoc_redirect")
-    {
-        let mut end = None;
-        for child in children(node) {
-            if let Some(end) = end {
-                let gap = source.get(end..child.start_byte()).unwrap_or("\n");
-                let unescaped = gap.match_indices('\n').any(|(at, _)| {
-                    at.checked_sub(1)
-                        .map_or(end == 0 || !source[..end].ends_with('\\'), |before| {
-                            gap.as_bytes()[before] != b'\\'
-                        })
-                });
-                if unescaped {
-                    return true;
-                }
-            }
-            end = Some(child.end_byte());
-        }
-    }
-    children(node).any(|child| joins_lines(child, source))
 }
 
 fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {
