@@ -1523,7 +1523,7 @@ mod tests {
                     "mode": if pty { "pty" } else { "pipes" },
                     "_bash_duplicate_warning": "Duplicate running command: earlier-task",
                     "_bash_env_keys": {"lines": [
-                        "Configured bash.env keys applied (values not shown): BUILD_LABEL (user)."
+                        "Applied these environment variables; values are hidden: BUILD_LABEL (user)."
                     ]},
                 }),
             );
@@ -1548,7 +1548,7 @@ mod tests {
             );
             assert!(
                 output.contains(
-                    "Configured bash.env keys applied (values not shown): BUILD_LABEL (user)."
+                    "Applied these environment variables; values are hidden: BUILD_LABEL (user)."
                 ),
                 "{output}"
             );
@@ -2197,8 +2197,9 @@ mod tests {
         task.output_preview = format!("line 1\nline 2\n{trailer}");
         task.bash_output_list_envelope = Some(envelope);
         let mut response = foreground_result_response("req", task);
-        let keys =
-            ["Configured bash.env keys applied (values not shown): API_KEY (user).".to_string()];
+        let keys = [
+            "Applied these environment variables; values are hidden: API_KEY (user).".to_string(),
+        ];
 
         append_bash_reply_notices(
             &mut response,
@@ -2211,7 +2212,7 @@ mod tests {
             output,
             format!(
                 "line 1\nline 2\nSame command as the previous call.\n\
-                 Configured bash.env keys applied (values not shown): API_KEY (user).\n\
+                 Applied these environment variables; values are hidden: API_KEY (user).\n\
                  [task bash-test]\n{trailer}"
             )
         );
