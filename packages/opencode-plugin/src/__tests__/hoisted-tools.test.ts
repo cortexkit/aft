@@ -298,7 +298,7 @@ describe("Hoisted tool execute handlers", () => {
         command === "bash_artifact_owned"
           ? { success: true, owned: true }
           : { success: true, text: "1: full bash output\n" },
-      { restrict_to_project_root: true } as PluginContext["config"],
+      { file_access: { outside_project: "refuse" } } as PluginContext["config"],
     );
 
     const result = await tools.read.execute({ filePath: artifactPath }, sdkCtx);

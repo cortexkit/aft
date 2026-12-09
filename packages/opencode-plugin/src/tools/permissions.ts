@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { execFile, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 
+import { hostRuleEffect, v1HostPermissionRules } from "../permissions/bash-policy.js";
 import { PermissionStepAbort } from "../permissions/v2.js";
 import { sendIgnoredMessage } from "../shared/ignored-message.js";
 import type { PluginContext } from "../types.js";
@@ -95,7 +96,7 @@ export function permissionRuleDenial(permission: string, root?: string): string 
 }
 
 /**
- * Throttle for the user-facing "restrict_to_project_root blocked this" panel.
+ * Throttle for the user-facing outside-project refusal panel.
  * An agent that probes several external paths shouldn't spawn a panel per path;
  * we surface the notice at most once per session per 5 minutes. Keyed by
  * sessionID. Module-level is acceptable here: this is best-effort UI-noise
@@ -135,10 +136,9 @@ export type AftSearchExternalPermissionDenial = PermissionAskFailure & {
 
 function restrictNoticeWording(target: string): string {
   return (
-    `AFT blocked access to a path outside the project:\n  ${target}\n` +
-    "`restrict_to_project_root` is enabled (full isolation), so AFT does not access paths " +
-    "outside the project root. To allow external paths, set `restrict_to_project_root: false` " +
-    "in your aft.jsonc."
+    `AFT blocked access to a path outside the project:\n${target}\n` +
+    "To let AFT ask for access, set `file_access.outside_project` to `ask` in your user settings. " +
+    "OpenCode's permission rules still apply."
   );
 }
 
@@ -158,13 +158,8 @@ function notifyRestrictBlocked(ctx: PluginContext, context: ToolContext, target:
   });
 }
 
-/** Agent-facing denial returned when restrict_to_project_root blocks a path. */
 function restrictDenialMessage(target: string): string {
-  return (
-    `Blocked: '${target}' is outside the project root and restrict_to_project_root is enabled ` +
-    "(AFT full isolation). Not overridable per-call; set restrict_to_project_root: false in " +
-    "aft.jsonc to allow external paths."
-  );
+  return `Blocked: '${target}' is outside the project. This call cannot ask for access.`;
 }
 
 /**
@@ -427,10 +422,31 @@ export const _permissionsInternalsForTest = {
   normalizePathPattern,
 };
 
+async function outsideHostRule(
+  ctx: PluginContext,
+  context: ToolContext,
+  permission: "external_directory" | "aft_search_external",
+  resource: string,
+) {
+  const runtime = context as ToolRuntime;
+  const rules =
+    runtime.hostVersion === 2
+      ? await runtime.hostPermissionRules?.()
+      : await v1HostPermissionRules(ctx.client, context);
+  return hostRuleEffect(rules, permission, resource);
+}
+
+function outsideDirectoryPattern(root: string): string {
+  return process.platform === "win32"
+    ? normalizePathPattern(path.join(root, "*"))
+    : path.join(root, "*").replaceAll("\\", "/");
+}
+
 /**
- * Preserve the plugin's hard restriction during configuration reloads. Outside
- * access prompts are decided by the engine and presented by the bridge loop;
- * lexical plugin containment must not approve a symlink's outside target.
+ * Enforce `file_access.outside_project: refuse` even if a live config reload
+ * has not reached the engine yet. Under `ask` the engine decides which paths
+ * need a prompt; under `allow` it does not ask, so check OpenCode's rules here.
+ * Canonicalize first so an in-project symlink cannot hide an outside target.
  *
  * Returns `undefined` on allow (or when target is inside project), or a
  * denial message string on deny so callers can wrap with
@@ -456,9 +472,7 @@ export async function assertExternalDirectoryPermission(
   const rawWorktree = (context as { worktree?: string }).worktree;
   const worktree = rawWorktree && rawWorktree !== "/" ? normalizePath(rawWorktree) : rawWorktree;
 
-  // Read once: a live config reload may replace `ctx.config` while this
-  // check awaits the server.
-  const restrictToProjectRoot = ctx.config.restrict_to_project_root === true;
+  const outsideProject = ctx.config.file_access?.outside_project;
 
   if (directory && containsPath(directory, absoluteTarget)) return undefined;
   // Non-git projects set worktree to "/" which matches ANY absolute path.
@@ -467,7 +481,7 @@ export async function assertExternalDirectoryPermission(
   // path outside the project root is outside AFT's root too, so it is denied
   // below rather than let through.
   if (
-    !restrictToProjectRoot &&
+    outsideProject !== "refuse" &&
     worktree &&
     worktree !== "/" &&
     worktree !== directory &&
@@ -476,20 +490,13 @@ export async function assertExternalDirectoryPermission(
     return undefined;
   }
 
-  // restrict_to_project_root is AFT's full-isolation knob — deliberately NOT
-  // conflated with OpenCode's external_directory permission. When it's on, an
-  // out-of-root path is hard-blocked at the plugin layer: we do NOT bubble an
-  // external_directory prompt (a grant could never override the Rust-side
-  // boundary anyway — that produced the issue #125 "approved but still fails"
-  // footgun). Instead the agent gets a clear denial and the user gets a
-  // throttled informational panel explaining the restriction.
-  if (restrictToProjectRoot) {
+  if (outsideProject === "refuse") {
     // A session-owned bash artifact lives outside the project by design. Only
     // a read the server confirms as one of this session's artifacts passes;
     // every other external read is denied here even if the server's own
     // restriction is momentarily off (a live config change reaches this
     // plugin and the server at slightly different times, and each side must
-    // enforce its own `true`).
+    // enforce its own refusal).
     if (
       options?.serverValidatedRead === true &&
       (await isSessionOwnedBashArtifact(ctx, context, absoluteTarget))
@@ -500,7 +507,34 @@ export async function assertExternalDirectoryPermission(
     return restrictDenialMessage(absoluteTarget);
   }
 
-  return undefined;
+  if (outsideProject !== "allow") return undefined;
+
+  const permission = "external_directory";
+  const isDirectory = options?.kind === "directory";
+  const resource = isDirectory ? outsideDirectoryPattern(absoluteTarget) : absoluteTarget;
+  const parentDir = isDirectory ? absoluteTarget : path.dirname(absoluteTarget);
+  const rule = await outsideHostRule(ctx, context, permission, resource);
+  if (rule === "deny") return permissionRuleDenial(permission, parentDir);
+  if (rule === null || rule === "allow") return undefined;
+  // If the host did not expose its rules, let it make its usual decision.
+  if (typeof context.ask !== "function") return UNSUPPORTED_ASK_HOST;
+  try {
+    await runAsk(
+      context.ask({
+        permission,
+        patterns: [resource],
+        always: [resource],
+        metadata: { filepath: absoluteTarget, parentDir },
+      }),
+    );
+    return undefined;
+  } catch (error) {
+    if ((context as ToolRuntime).hostVersion === 2) throw error;
+    const failure = classifyPermissionError(error, "Permission denied (external directory).");
+    return failure.kind === "rule_denied"
+      ? permissionRuleDenial(permission, parentDir)
+      : failure.message;
+  }
 }
 
 /** Spawned `git rev-parse` probes; tests use it to pin when the probe is needed. */
@@ -710,7 +744,8 @@ export async function assertAftSearchExternalPermission(
     return undefined;
   }
 
-  if (ctx.config.restrict_to_project_root === true) {
+  const outsideProject = ctx.config.file_access?.outside_project;
+  if (outsideProject === "refuse") {
     notifyRestrictBlocked(ctx, context, externalRoot);
     return {
       kind: "feedback",
@@ -718,6 +753,21 @@ export async function assertAftSearchExternalPermission(
       permission: "aft_search_external",
       root: externalRoot,
     };
+  }
+
+  const rawGlob = outsideDirectoryPattern(externalRoot);
+  if (outsideProject === "allow") {
+    const permission = "aft_search_external";
+    const rule = await outsideHostRule(ctx, context, permission, rawGlob);
+    if (rule === "deny") {
+      return {
+        kind: "rule_denied",
+        message: permissionRuleDenial(permission, externalRoot),
+        permission,
+        root: externalRoot,
+      };
+    }
+    if (rule === null || rule === "allow") return undefined;
   }
 
   if (typeof context.ask !== "function") {
@@ -739,10 +789,6 @@ export async function assertAftSearchExternalPermission(
   const pending = cacheDecisions ? aftSearchExternalPendingAsks.get(cacheKey) : undefined;
   if (pending) return pending;
 
-  const rawGlob =
-    process.platform === "win32"
-      ? normalizePathPattern(path.join(externalRoot, "*"))
-      : path.join(externalRoot, "*").replaceAll("\\", "/");
   const askPromise = Promise.resolve().then(async () => {
     try {
       await runAsk(

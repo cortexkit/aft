@@ -21,7 +21,7 @@ const baseResponse = Object.freeze({
   features: {
     format_on_edit: false,
     validate_on_edit: "off",
-    restrict_to_project_root: false,
+    file_access: { outside_project: "ask" },
     search_index: true,
     semantic_search: true,
   },
@@ -47,6 +47,15 @@ const baseResponse = Object.freeze({
 });
 
 describe("coerceAftStatus", () => {
+  test("reports file_access.outside_project and ignores the retired flag", () => {
+    for (const outside_project of ["allow", "ask", "refuse"] as const) {
+      const { features } = coerceAftStatus({ features: { file_access: { outside_project } } });
+      expect(features.file_access.outside_project).toBe(outside_project);
+    }
+    const { features } = coerceAftStatus({ features: { restrict_to_project_root: true } });
+    expect(features.file_access.outside_project).toBe("ask");
+    expect(features).not.toHaveProperty("restrict_to_project_root");
+  });
   test("preserves known checkpoint counts and keeps null or missing counts unknown", () => {
     for (const [input, expected] of [
       [7, 7],

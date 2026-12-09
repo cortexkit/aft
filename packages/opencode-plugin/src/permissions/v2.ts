@@ -4,7 +4,11 @@ import type { SessionDomain } from "@opencode/plugin/effect/session";
 import { Cause, Effect } from "effect";
 
 import type { V2ExecutionContext, V2PermissionRequest } from "../tools/definitions/v2.js";
-import { hasBashRestrictions } from "./bash-policy.js";
+import {
+  type HostPermissionRule,
+  hasBashRestrictions,
+  readHostPermissionRules,
+} from "./bash-policy.js";
 import {
   isUnreadableCommandRequest,
   keepsUnreadablePrompt,
@@ -35,24 +39,22 @@ function nativeOpaqueShellGuard(version: string | undefined): boolean {
   return !!parsed && (Number(parsed[1]) > 4 || (Number(parsed[1]) === 4 && Number(parsed[2]) >= 4));
 }
 
-async function mayDeferUnreadableToHost(
+export async function v2HostPermissionRules(
   host: V2PermissionHostContext,
-  sessionID: AssertInput["sessionID"],
-  agent: AssertInput["agent"],
+  context: Pick<V2ExecutionContext, "sessionID" | "agent">,
   signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (!nativeOpaqueShellGuard(host.app?.version) || !host.session?.get || !host.agent?.get) {
-    return false;
-  }
+): Promise<HostPermissionRule[] | undefined> {
+  if (!context.sessionID || !host.session?.get || !host.agent?.get) return undefined;
+  const sessionID = context.sessionID as AssertInput["sessionID"];
   const sessions = host.session;
   const agents = host.agent;
   try {
     return await Effect.runPromise(
       Effect.gen(function* () {
         const session = yield* sessions.get({ sessionID });
-        if (session?.id !== sessionID || !session.location?.directory) return false;
-        const agentID = agent ?? session.agent;
-        if (!agentID) return false;
+        if (session?.id !== sessionID || !session.location?.directory) return undefined;
+        const agentID = (context.agent as AssertInput["agent"]) ?? session.agent;
+        if (!agentID) return undefined;
         const configured = yield* agents.get({
           agentID,
           location: {
@@ -63,19 +65,24 @@ async function mayDeferUnreadableToHost(
         const location = configured?.location;
         const workspaceID =
           location && "workspaceID" in location ? location.workspaceID : undefined;
-        return (
-          configured?.data?.id === agentID &&
-          location?.directory === session.location.directory &&
-          workspaceID === session.location.workspaceID &&
-          hasBashRestrictions(configured.data.permissions, 2) === false &&
-          hasBashRestrictions(session.permissions === undefined ? [] : session.permissions, 2) ===
-            false
+        if (
+          configured?.data?.id !== agentID ||
+          location?.directory !== session.location.directory ||
+          workspaceID !== session.location.workspaceID
+        ) {
+          return undefined;
+        }
+        const fromAgent = readHostPermissionRules(configured.data.permissions, 2);
+        const fromSession = readHostPermissionRules(
+          session.permissions === undefined ? [] : session.permissions,
+          2,
         );
+        return fromAgent && fromSession ? [...fromAgent, ...fromSession] : undefined;
       }).pipe(Effect.timeout("1 second")),
       { signal },
     );
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -102,10 +109,11 @@ export async function requestPermission(
   const callID = requiredContextID(context, "id");
   const agent = context.agent as AssertInput["agent"];
   const unreadable = isUnreadableCommandRequest(request);
-  const useNativeGuard =
-    unreadable &&
-    !keepsUnreadablePrompt(request) &&
-    (await mayDeferUnreadableToHost(host, sessionID, agent, signal));
+  const rules =
+    unreadable && !keepsUnreadablePrompt(request) && nativeOpaqueShellGuard(host.app?.version)
+      ? await v2HostPermissionRules(host, context, signal)
+      : undefined;
+  const useNativeGuard = rules !== undefined && !hasBashRestrictions(rules);
   // The host checks for a string, not its contents. Use a marker without
   // introducing any new permission-dialog wording.
   const metadata = useNativeGuard
