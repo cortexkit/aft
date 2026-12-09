@@ -151,6 +151,71 @@ fn mxc_policy_worker_controls_stay_readonly_in_private_checkout() {
 }
 
 #[test]
+fn mxc_policy_worker_checkout_is_granted_in_fixture_and_alfonso_layouts() {
+    use aft_base::config::Config;
+    use aft_base::cortexkit_data::{HOME_DATA_DIR, WORKTREES};
+    use aft_db::access_policy::AccessPolicy;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let storage = root.join("storage");
+    let temp = storage.join("mxc-temp");
+    let data = home.join(HOME_DATA_DIR);
+    std::fs::create_dir_all(&temp).unwrap();
+
+    for (private_store, checkout) in [
+        (storage.clone(), storage.join("checkout")),
+        (data.clone(), data.join(WORKTREES).join("checkout")),
+    ] {
+        std::fs::create_dir_all(&checkout).unwrap();
+        let checkout = checkout.canonicalize().unwrap();
+        let controls = [checkout.join(".mcp.json"), checkout.join(".envrc")];
+        std::fs::write(&controls[0], "{}").unwrap();
+        let config = Config {
+            project_root: Some(checkout.clone()),
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        };
+        let mut access =
+            AccessPolicy::from_config(&config, &storage, vec![checkout.clone()], &home);
+        // The Windows resolver explicitly grants the resolved checkout, even
+        // when the session or the agent's data store contains it.
+        access.private_stores.deny.push(storage.clone());
+        access.private_stores.read_allow.push(checkout.clone());
+        access.private_stores.write_allow.push(checkout.clone());
+        let mut profile = access
+            .compile_shell(temp.clone(), Vec::new(), Vec::new())
+            .unwrap();
+        profile.worker_jail = true;
+        profile.write_deny.extend(controls.clone());
+
+        for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+            profile.mode = mode;
+            let canonical = profile.clone().canonicalize_for_launch().unwrap();
+            let compiled = compile(&canonical, Egress::Allow).unwrap().unwrap();
+            let filesystem = &compiled["filesystem"];
+            assert!(
+                paths(&compiled, "readwritePaths").contains(&checkout),
+                "{mode}: {filesystem}"
+            );
+            for control in &controls {
+                assert!(
+                    paths(&compiled, "readonlyPaths").contains(control),
+                    "{mode}: {filesystem}"
+                );
+            }
+            let denied = paths(&compiled, "deniedPaths");
+            assert!(denied.contains(&private_store), "{mode}: {filesystem}");
+            assert!(
+                denied.iter().all(|deny| !under(deny, &checkout)),
+                "{mode}: {filesystem}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
     let mut profile = profile(SandboxMode::Credentials);
     let home = path("work/.cargo");

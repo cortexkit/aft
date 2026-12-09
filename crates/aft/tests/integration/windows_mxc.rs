@@ -253,6 +253,7 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
                 .spawn_with_shell(
                     plan,
                     concat!(
+                        "Write-Output (\"MXC guest cwd: {0}\" -f $PWD.Path)\n",
                         ".\\guest.exe write allowed.txt\nif ($LASTEXITCODE -ne 0) { exit 1 }\n",
                         ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
                         ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
@@ -282,7 +283,8 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
                     assert_eq!(
                         state.exit_code,
                         Some(0),
-                        "{mode}: {state:?}\n{}",
+                        "{mode}: expected checkout {}. Launcher and guest output:\n{}\nStatus: {state:?}",
+                        project.display(),
                         state.output_preview
                     );
                     break;
