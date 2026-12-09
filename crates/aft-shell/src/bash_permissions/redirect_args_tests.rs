@@ -161,8 +161,14 @@ fn a_redirect_after_the_last_word_reads_as_before() {
         "cat <<EOF\nbody\nEOF",
     ] {
         let asks = scan(line);
+        // Only the Bash ask matters here: on Windows /tmp/x is outside the
+        // system temp folder, so it also gets an external-directory ask.
+        let bash: Vec<_> = asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::Bash)
+            .collect();
         assert!(
-            matches!(asks.as_slice(), [ask] if ask.patterns == [line] && !ask.unreadable),
+            matches!(bash.as_slice(), [ask] if ask.patterns == [line] && !ask.unreadable),
             "{line:?}: {asks:?}"
         );
     }
