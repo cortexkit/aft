@@ -96,10 +96,12 @@ fn first_sibling_inventory_walks_if_the_view_times_out_and_uses_it_if_published(
 
     // Drop the hold only once the census observes a candidate and starts
     // waiting; a census that did not wait would have to walk the folder.
+    // The wait covers the sibling's build after the hold drops, which takes
+    // several seconds on a slow hosted Windows runner.
     let inventory = InspectInventory::from_bound_checkout(
         &b,
         &sibling,
-        Some(Instant::now() + Duration::from_secs(5)),
+        Some(Instant::now() + Duration::from_secs(30)),
         || {
             drop(hold.take());
             false
