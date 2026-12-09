@@ -64,6 +64,9 @@ fn issue_table_rows_read_like_bash() {
         ("echo ===", true, "echo *"),
         ("echo !=", true, "echo *"),
         ("echo =", true, "echo *"),
+        // The shell passes `==` as an argument to `[`, not a comparison
+        // operator. The builtin can reject its argv without a shell parse error.
+        ("[ a == ]", true, "[[] *"),
         ("[ 1 == 1 ]", true, "[[] *"),
         ("[[ a == a ]]", true, "[[][[] *"),
     ] {
@@ -158,7 +161,6 @@ fn shapes_where_bash_splits_the_line_differently_stay_unreadable() {
         // Comparisons inside conditions keep their own rules.
         "[[ a == ]]",
         "(( a == ))",
-        "[ a == ]",
     ] {
         let asks = asks(command);
         if !unreadable(&asks) {

@@ -106,24 +106,65 @@ fn issue_if_condition_keeps_the_branch_visible() {
 }
 
 #[test]
-fn real_output_redirects_are_checked_inside_and_after_the_bracket() {
+fn real_redirects_are_checked_without_eating_bracket_arguments() {
     let cwd = Path::new("/workspace/project");
-    for program in ["[", "test"] {
-        for operands in ["a > /outside/output ]", "a ] > /outside/output"] {
-            let line = format!("{program} {operands}");
-            let asks = scan(&line, cwd);
-            assert_bash_patterns(&asks, &[&line, &format!("{program} a ']'")]);
-            assert!(
-                asks.iter().any(|ask| {
-                    ask.kind == PermissionKind::ExternalDirectory
-                        && ask
-                            .targets
-                            .iter()
-                            .any(|target| target.path.ends_with("outside/output"))
-                }),
-                "{line}: {asks:?}"
-            );
+    for (line, command, canonical, writes) in [
+        (
+            "[ a > /outside/output ]",
+            "[ a > /outside/output ]",
+            "[ a ']'",
+            true,
+        ),
+        (
+            "[ a ] > /outside/output",
+            "[ a ] > /outside/output",
+            "[ a ']'",
+            true,
+        ),
+        (
+            "[ a < /outside/output ]",
+            "[ a < /outside/output ]",
+            "[ a ']'",
+            false,
+        ),
+        (
+            "! [ a > /outside/output ]",
+            "[ a > /outside/output ]",
+            "[ a ']'",
+            true,
+        ),
+        (
+            "[ -n > /outside/output /other/operand ]",
+            "[ -n > /outside/output /other/operand ]",
+            "[ -n /other/operand ']'",
+            true,
+        ),
+    ] {
+        let asks = scan(line, cwd);
+        assert_bash_patterns(&asks, &[command, canonical]);
+        let paths: Vec<_> = asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+            .flat_map(|ask| ask.targets.iter().map(|target| target.path.as_path()))
+            .collect();
+        assert!(
+            matches!(paths.as_slice(), [path] if path.ends_with("outside/output")),
+            "{line}: {asks:?}"
+        );
+        #[cfg(unix)]
+        {
+            let targets = super::writes::literal_write_targets(line, cwd, &|_| false);
+            if writes {
+                assert!(
+                    matches!(targets.as_slice(), [target] if target.path.ends_with("outside/output")),
+                    "{line}"
+                );
+            } else {
+                assert!(targets.is_empty(), "{line}");
+            }
         }
+        #[cfg(not(unix))]
+        let _ = writes;
     }
 }
 
@@ -214,4 +255,11 @@ fn repairing_a_bracket_command_never_accepts_a_parse_error() {
             matches!(scan(line, cwd).as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"])
         );
     }
+}
+
+#[test]
+fn operators_after_a_redirect_still_need_safe_operands() {
+    let cwd = Path::new(".");
+    let line = r"[ > /outside/output -v 'items[$(echo marker)]' ]";
+    assert!(matches!(scan(line, cwd).as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]));
 }
