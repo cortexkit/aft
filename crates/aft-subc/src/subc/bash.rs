@@ -3122,7 +3122,7 @@ pub(super) fn submit_deferred_bash(
                         let result = if caller_waits {
                             let result = bash_result_from_response(response, &format_context);
                             let awaited = awaited_promotion.as_ref().filter(|_| !cancel.drain.is_active());
-                            Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None).await)
+                             Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None, reply_budget).await)
                         } else {
                             None
                         };
@@ -3272,6 +3272,7 @@ pub(super) fn submit_deferred_bash(
                             spawn_ctx.bash_background(),
                             awaited,
                             None,
+                            reply_budget,
                         )
                         .await,
                     )
@@ -3519,7 +3520,7 @@ pub(super) fn submit_deferred_bash(
                             if let Some(repeat) = repeat_for_deadline {
                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
-                            let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None).await;
+                            let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None, reply_budget).await;
                             detach_held_bash_in_background(deadline_target, false);
                             send_bash_deferred_completion(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), false).await;
                         }
@@ -4396,7 +4397,7 @@ async fn run_deferred_bash_wait(
                     response = await_executor_response(poll_rx, request_id.clone()) => response,
                     _ = claim.module_loop_claimed() => {
                         if let Some(awaited) = &awaited_promotion {
-                            awaited.before_reply(&registry, &task_id, false).await;
+                            awaited.before_reply(&registry, &task_id, None).await;
                         }
                         send_bash_deferred_completion(
                             &completion_tx,
@@ -4453,6 +4454,7 @@ async fn run_deferred_bash_wait(
                             &task_id,
                             &session_id,
                             awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::TimedHandback)),
+                            reply_budget,
                         )
                         .await;
                         break;
@@ -4510,6 +4512,7 @@ async fn run_deferred_bash_wait(
                             &task_id,
                             &session_id,
                             awaited_promotion.as_ref(),
+                            reply_budget,
                         )
                         .await;
                         break;
@@ -4764,6 +4767,7 @@ async fn send_ready_bash_result(
     task_id: &str,
     session_id: &str,
     awaited_promotion: Option<&AwaitedPromotion>,
+    reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
     // Capture is not a second blocking-call deadline. Inspect it only when the
     // normal wait is ready to answer, and preserve that answer with a warning.
@@ -4775,6 +4779,7 @@ async fn send_ready_bash_result(
             ctx.bash_background(),
             awaited_promotion,
             Some(task_id),
+            reply_budget,
         )
         .await;
         let result = observe_completed_bash_result(result, ctx, format_context, repeat);
@@ -4809,7 +4814,7 @@ async fn send_ready_bash_result(
     } else if claim.claimed_by_module_loop() {
         if let Some(awaited) = awaited_promotion {
             awaited
-                .before_reply(ctx.bash_background(), task_id, false)
+                .before_reply(ctx.bash_background(), task_id, None)
                 .await;
         }
         send_bash_deferred_completion(
@@ -4862,11 +4867,14 @@ async fn finalize_timed_promotion_reply(
     registry: &crate::bash_background::BgTaskRegistry,
     awaited: Option<&AwaitedPromotion>,
     prepared_key: Option<&str>,
+    reply_budget: crate::blocking_wait::ReplyBudget,
 ) -> ToolCallResult {
     let task = promoted_task(&result.response);
     let key = prepared_key.or(task);
     if let (Some(awaited), Some(key)) = (awaited, key) {
-        let opened = awaited.before_reply(registry, key, task == Some(key)).await;
+        let opened = awaited
+            .before_reply(registry, key, (task == Some(key)).then_some(reply_budget))
+            .await;
         // The text is unchanged for both outcomes. The Open result, not the
         // task's running status, tells us how its completion will be delivered.
         log::debug!("awaited-work promotion for {key}: opened={opened}");
@@ -4897,7 +4905,8 @@ pub(super) async fn committed_startup_reply_for_test(
         crate::bash_background::BashStartupStep::SpawnPreparation,
     );
     let result = bash_result_from_response(response, &Default::default());
-    finalize_timed_promotion_reply(result, registry, Some(awaited), None).await
+    finalize_timed_promotion_reply(result, registry, Some(awaited), None, Instant::now().into())
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5741,6 +5750,7 @@ mod grant_path_tests {
                 "late-task",
                 "late-session",
                 None,
+                Instant::now().into(),
             ))
         });
         assert_eq!(lines.len(), 1, "one canonical warning: {lines:?}");
@@ -5910,6 +5920,7 @@ mod grant_path_tests {
             "late-task",
             "late-session",
             None,
+            Instant::now().into(),
         )
         .await;
         let done = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())

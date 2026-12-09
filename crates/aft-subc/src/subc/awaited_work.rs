@@ -16,6 +16,7 @@ use super::rich_ui::display::AwaitedCards;
 use crate::bash_background::registry::awaited_work::{Event, OpenReplay, SessionScope, Sink};
 use crate::bash_background::registry::BgTask;
 use crate::bash_background::{BgTaskRegistry, OpenOutcome};
+use crate::blocking_wait::ReplyBudget;
 use crate::protocol::PushFrame;
 
 const ORCHESTRATOR: &str = "prefrontal";
@@ -26,6 +27,9 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 const FIRST_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 const CARD_PREPARATION_LIMIT: Duration = Duration::from_millis(50);
+// Match the foreground handoff's two-poll grace. Unlike the startup watchdog's
+// inline settle wait, a promotion can already answer with a task ID.
+const PROMOTION_REPLY_GRACE: Duration = super::PENDING_POLL_INTERVAL.saturating_mul(2);
 
 struct RetryLog(Option<tokio::time::Instant>);
 
@@ -103,7 +107,22 @@ trait Wire: Send + Sync {
         &self,
         body: Vec<u8>,
         scope: Option<&SessionScope>,
+        fallback: Option<&CancellationToken>,
     ) -> Result<Vec<u8>, Failure>;
+}
+
+async fn until_fallback<F: std::future::Future>(
+    fallback: Option<&CancellationToken>,
+    work: F,
+) -> Option<F::Output> {
+    let Some(fallback) = fallback else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        biased;
+        _ = fallback.cancelled() => None,
+        output = work => Some(output),
+    }
 }
 
 struct DaemonWire {
@@ -117,6 +136,7 @@ impl Wire for DaemonWire {
         &self,
         body: Vec<u8>,
         scope: Option<&SessionScope>,
+        fallback: Option<&CancellationToken>,
     ) -> Result<Vec<u8>, Failure> {
         let Some(scope) = scope else {
             return self
@@ -125,33 +145,40 @@ impl Wire for DaemonWire {
                 .await
                 .map_err(Into::into);
         };
-        let route = self
-            .consumer
-            .open_route_scoped(
+        let route = until_fallback(
+            fallback,
+            self.consumer.open_route_scoped(
                 target(),
                 scope.identity.clone(),
                 scope.scope.clone(),
                 options(),
-            )
-            .await
-            .map_err(|error| match error {
-                other
-                    if other.route_open_refusal().is_some_and(|body| {
-                        body.code == subc_protocol::error_codes::SCOPE_ENDED
-                    }) =>
-                {
-                    Failure::Refused("session_ended".into())
-                }
-                CallError::Module(body) => Failure::Refused(body.code),
-                other => Failure::Transport(other.to_string()),
-            })?;
-        let result = self.consumer.request(&route, body, options()).await;
+            ),
+        )
+        .await
+        .ok_or_else(|| Failure::Transport("promotion reply sent before Open".into()))?
+        .map_err(|error| match error {
+            other
+                if other
+                    .route_open_refusal()
+                    .is_some_and(|body| body.code == subc_protocol::error_codes::SCOPE_ENDED) =>
+            {
+                Failure::Refused("session_ended".into())
+            }
+            CallError::Module(body) => Failure::Refused(body.code),
+            other => Failure::Transport(other.to_string()),
+        })?;
+        let result = until_fallback(fallback, self.consumer.request(&route, body, options())).await;
+        // Stop waiting for the Open independently of closing its scoped route.
+        // The registration lock stays held until the close, so replay can use a fresh route.
         let _ = tokio::time::timeout(
             CALL_TIMEOUT,
             self.consumer.close_handle(&route, Default::default()),
         )
         .await;
-        result.map_err(Into::into)
+        match result {
+            Some(result) => result.map_err(Into::into),
+            None => Err(Failure::Unknown("promotion reply sent during Open".into())),
+        }
     }
 }
 
@@ -222,10 +249,19 @@ impl Service {
         req: &Request,
         scope: Option<&SessionScope>,
     ) -> Result<T, Failure> {
+        Self::call_with_fallback(wire, req, scope, None).await
+    }
+
+    async fn call_with_fallback<T: DeserializeOwned>(
+        wire: &dyn Wire,
+        req: &Request,
+        scope: Option<&SessionScope>,
+        fallback: Option<&CancellationToken>,
+    ) -> Result<T, Failure> {
         req.validate()
             .map_err(|error| Failure::Refused(error.code.as_str().to_owned()))?;
         let body = serde_json::to_vec(req).expect("serializable awaited-work request");
-        let reply = wire.request(body, scope).await?;
+        let reply = wire.request(body, scope, fallback).await?;
         serde_json::from_slice(&reply).map_err(|error| Failure::Unknown(error.to_string()))
     }
 
@@ -694,6 +730,7 @@ pub(super) struct Candidate {
 pub(super) struct Promotion {
     candidate: Candidate,
     prepared: Arc<std::sync::OnceLock<bool>>,
+    fallback: CancellationToken,
 }
 
 impl Promotion {
@@ -708,6 +745,7 @@ impl Promotion {
         Some(Self {
             candidate: Candidate::for_worker(scope, session, args)?,
             prepared: Arc::new(std::sync::OnceLock::new()),
+            fallback: CancellationToken::new(),
         })
     }
 
@@ -723,6 +761,7 @@ impl Promotion {
                 key,
                 &self.candidate.scope.identity.session,
                 self.candidate.service.clone(),
+                || !self.fallback.is_cancelled(),
             )
         });
     }
@@ -731,6 +770,35 @@ impl Promotion {
     // Open request. If promotion fails or the module loop answers for cancellation
     // or shutdown, clear any prepared state without asking for an awaited item.
     pub(super) async fn before_reply(
+        &self,
+        registry: &BgTaskRegistry,
+        key: &str,
+        promoted_reply_budget: Option<ReplyBudget>,
+    ) -> bool {
+        let Some(budget) = promoted_reply_budget else {
+            return self.finish_registration(registry, key, false).await;
+        };
+        let deadline = budget.cap(budget.now() + PROMOTION_REPLY_GRACE);
+        let fallback = self.fallback.clone().drop_guard();
+        let expired = budget.now() >= deadline;
+        if expired {
+            self.fallback.cancel();
+        }
+        let (promotion, registry, key) = (self.clone(), registry.clone(), key.to_owned());
+        // A blocking prepare or save cannot be stopped. Leave one owner to clear
+        // the opening state once it returns, even if the reply has already gone out.
+        let registration =
+            tokio::spawn(async move { promotion.finish_registration(&registry, &key, true).await });
+        if !expired {
+            if let Ok(Ok(opened)) = budget.timeout_at(deadline, registration).await {
+                fallback.disarm();
+                return opened;
+            }
+        }
+        false
+    }
+
+    async fn finish_registration(
         &self,
         registry: &BgTaskRegistry,
         key: &str,
@@ -748,7 +816,10 @@ impl Promotion {
             .await;
         }
         if self.prepared.get() == Some(&true) {
-            return self.candidate.open(registry, key, promotes).await;
+            return self
+                .candidate
+                .open_with_fallback(registry, key, promotes, Some(self.fallback.clone()))
+                .await;
         }
         false
     }
@@ -825,6 +896,17 @@ impl Candidate {
         key: &str,
         caller_waits: bool,
     ) -> bool {
+        self.open_with_fallback(registry, key, caller_waits, None)
+            .await
+    }
+
+    async fn open_with_fallback(
+        &self,
+        registry: &BgTaskRegistry,
+        key: &str,
+        caller_waits: bool,
+        fallback: Option<CancellationToken>,
+    ) -> bool {
         let task_registry = registry.clone();
         let task = key.to_owned();
         if !tokio::task::spawn_blocking(move || task_registry.has_awaited_open_pending(&task))
@@ -834,9 +916,12 @@ impl Candidate {
             return false;
         }
         let gate = if caller_waits {
-            tokio::time::timeout(CALL_TIMEOUT, self.service.registrations.lock())
-                .await
-                .ok()
+            until_fallback(
+                fallback.as_ref(),
+                tokio::time::timeout(CALL_TIMEOUT, self.service.registrations.lock()),
+            )
+            .await
+            .and_then(Result::ok)
         } else {
             None
         };
@@ -856,7 +941,14 @@ impl Candidate {
             .await;
             if matches!(saved, Ok(Ok(()))) {
                 let request = open_request(&open, &self.service.instance, key);
-                match Service::call::<ItemReply>(wire.as_ref(), &request, Some(&open.scope)).await {
+                match Service::call_with_fallback::<ItemReply>(
+                    wire.as_ref(),
+                    &request,
+                    Some(&open.scope),
+                    fallback.as_ref(),
+                )
+                .await
+                {
                     Ok(reply) if reply.item.key != key => outcome = OpenOutcome::Unknown,
                     Ok(reply) if !reply.item.state.is_ended() => outcome = OpenOutcome::Opened,
                     Ok(_) => {}
@@ -879,9 +971,21 @@ impl Candidate {
         let key = key.to_owned();
         // Defer orchestrator reconciliation until the launch reply and the
         // saved state agree on whether the worker gets the ordinary held result.
-        tokio::task::spawn_blocking(move || registry.settle_awaited_open(&key, outcome))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            registry.settle_awaited_open_with(&key, || {
+                if fallback
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                    && matches!(outcome, OpenOutcome::Opened)
+                {
+                    OpenOutcome::Unknown
+                } else {
+                    outcome
+                }
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -1012,7 +1116,11 @@ async fn refresh(
         management: route,
     });
     let reply = wire
-        .request(br#"{"method":"role.describe","params":{}}"#.to_vec(), None)
+        .request(
+            br#"{"method":"role.describe","params":{}}"#.to_vec(),
+            None,
+            None,
+        )
         .await?;
     let reply: Value =
         serde_json::from_slice(&reply).map_err(|error| Failure::Transport(error.to_string()))?;

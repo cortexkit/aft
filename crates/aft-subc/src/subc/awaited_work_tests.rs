@@ -115,7 +115,13 @@ mod bash_background {
             &self,
             body: Vec<u8>,
             scope: Option<&SessionScope>,
+            fallback: Option<&CancellationToken>,
         ) -> Result<Vec<u8>, Failure> {
+            if fallback.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Failure::Transport(
+                    "promotion reply sent before Open".into(),
+                ));
+            }
             let req: Request = serde_json::from_slice(&body).expect("contract request");
             req.validate().expect("valid request");
             self.calls.send((req.clone(), scope.cloned())).unwrap();
@@ -193,7 +199,12 @@ mod bash_background {
                         reply["item"]["label"] = json!(open.label);
                         return Ok(serde_json::to_vec(&reply).unwrap());
                     }
-                    self.allow_open.notified().await;
+                    if until_fallback(fallback, self.allow_open.notified())
+                        .await
+                        .is_none()
+                    {
+                        return Err(Failure::Unknown("promotion reply sent during Open".into()));
+                    }
                     match self.answer {
                         Answer::Open => (open.key, Some(open.label), 0),
                         Answer::Refuse => {
@@ -619,7 +630,8 @@ mod bash_background {
         mpsc::UnboundedReceiver<PushFrame>,
     ) {
         // Drive the deadline explicitly before the foreground poll can promote.
-        f.ctx.update_config(|config| config.foreground_wait_window_ms = 8_000);
+        f.ctx
+            .update_config(|config| config.foreground_wait_window_ms = 8_000);
         let (legacy, legacy_rx) = mpsc::unbounded_channel();
         f.ctx
             .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
@@ -670,8 +682,12 @@ mod bash_background {
         let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv()).await;
         drop(unlock_tx);
         holder.await.unwrap();
-        let promotion = promotion.expect("promotion reply waited for the task lock").unwrap();
-        assert_eq!(promotion.response_for_test().data["task_id"], key);
+        let promotion = promotion
+            .expect("promotion reply waited for the task lock")
+            .unwrap();
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], key);
+        assert_eq!(response.data["status"], "running");
         assert_legacy_promotion_completion(&f, &mut legacy, &key).await;
         no_more(&mut calls).await;
         assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
@@ -695,8 +711,12 @@ mod bash_background {
             .await
             .expect("promotion reply waited for the unanswered Open")
             .unwrap();
-        assert_eq!(promotion.response_for_test().data["task_id"], open.key);
-        assert!(matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key));
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], open.key);
+        assert_eq!(response.data["status"], "running");
+        assert!(
+            matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key)
+        );
         assert_legacy_promotion_completion(&f, &mut legacy, &open.key).await;
 
         // The original request commits after the reply, with no acknowledgement.
@@ -704,16 +724,20 @@ mod bash_background {
         fake.listed.lock().push(open.key.clone());
         fake.replay_offline.store(false, Ordering::SeqCst);
         service.cleanup_wake.send_replace(());
-        loop {
-            match call(&mut calls).await {
-                (Request::Open(replay), Some(_)) => assert_eq!(replay.key, open.key),
-                (Request::Cancel(cancel), None) => {
-                    assert_eq!(cancel.key, open.key);
-                    break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match call(&mut calls).await {
+                    (Request::Open(replay), Some(_)) => assert_eq!(replay.key, open.key),
+                    (Request::Cancel(cancel), None) => {
+                        assert_eq!(cancel.key, open.key);
+                        break;
+                    }
+                    _ => panic!("expected cleanup, not a second completion"),
                 }
-                _ => panic!("expected cleanup, not a second completion"),
             }
-        }
+        })
+        .await
+        .expect("late Open was not cancelled");
         no_more(&mut calls).await;
         assert!(fake.sealed.lock().contains(&open.key));
         assert_eq!(fake.existing_open_replies.load(Ordering::SeqCst), 1);
