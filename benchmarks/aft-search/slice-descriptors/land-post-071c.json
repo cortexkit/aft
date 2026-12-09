@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Post-0.71.0 batch: shell bookkeeping and inspect projection speedups, size-tiered vector merges, worker promotion as awaited work, bubblewrap docs, rebind-wait test, status compression deltas, yielded bash display records, worker control-file protection, head rust-analyzer policy, headless standing roots, shells.stop, readable aft_inspect output, Windows MXC sandbox. No search ranking changes."
+}
