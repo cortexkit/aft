@@ -143,6 +143,140 @@ fn routed(ctx: &AppContext, req: &RawRequest) -> Response {
         .expect("a parent folder answers this command itself")
 }
 
+struct InspectAggregates(Value);
+
+impl crate::data_layer::parent_session::InspectCacheView for InspectAggregates {
+    fn project_aggregate(
+        &self,
+        category: crate::inspect_category::InspectCategory,
+        _config: &crate::config::Config,
+    ) -> Result<Option<Value>, String> {
+        Ok(self.0.get(category.as_str()).cloned())
+    }
+}
+
+fn with_parent_inspect(run: impl FnOnce(&AppContext, &crate::parent_search::ParentSession)) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let root = base.join("projects");
+    let storage = base.join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    for name in ["alpha", "beta"] {
+        init_repo(&root.join(name), name);
+    }
+    let parent = {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        configure(&root, &storage, false)
+    };
+    let session = parent_session(&parent);
+    session.pause_refresh(true);
+    assert_eq!(session.children().len(), 2);
+    run(&parent, &session);
+}
+
+fn set_parent_inspect_results(
+    session: &crate::parent_search::ParentSession,
+    alpha: Value,
+    beta: Value,
+) {
+    for child in session.children() {
+        let payload = match child.relative.to_str().unwrap() {
+            "alpha" => alpha.clone(),
+            "beta" => beta.clone(),
+            other => panic!("unexpected child: {other}"),
+        };
+        *child.inspect.write().unwrap() = Some(Arc::new(InspectAggregates(payload)));
+    }
+}
+
+fn parent_inspect(ctx: &AppContext, sections: &[&str]) -> Response {
+    routed(
+        ctx,
+        &request(json!({"id":"parent-inspect", "command":"inspect", "sections":sections})),
+    )
+}
+
+#[test]
+fn parent_inspect_reports_child_coverage_without_masking_it_with_a_complete_peer() {
+    with_parent_inspect(|parent, session| {
+        let sections = ["dead_code", "unused_exports", "complexity"];
+        let complete = json!({
+            "dead_code": {"count":1, "complete":true, "callgraph_available":true},
+            "unused_exports": {"count":1, "complete":true},
+            "complexity": {"count":1, "complete":true, "threshold":10},
+        });
+        set_parent_inspect_results(session, complete.clone(), complete.clone());
+        let reply = parent_inspect(parent, &sections);
+        let text = reply.data["text"].as_str().unwrap();
+        assert_eq!(reply.data["complete"], true, "{text}");
+        assert_eq!(text.lines().next(), Some("FRESH"));
+        assert!(!text.contains("Not checked:"), "{text}");
+
+        let mut alpha = complete.clone();
+        alpha["dead_code"] = json!({"callgraph_available":false});
+        alpha["complexity"]["complete"] = false.into();
+        let mut beta = complete;
+        beta["unused_exports"]["complete"] = false.into();
+        beta["complexity"]["complete"] = false.into();
+        set_parent_inspect_results(session, alpha, beta);
+        let reply = parent_inspect(parent, &sections);
+        let text = reply.data["text"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some("PARTIAL: Complexity: not checked in alpha and beta; open those repositories to check it. 2 more gaps at the end."));
+        let (_, gaps) = text.split_once("\nNot checked:\n").unwrap();
+        for expected in [
+            "- Complexity: not checked in alpha and beta; open those repositories to check it.",
+            "- Dead code: no result for alpha.",
+            "- Unused exports: not checked in beta; open that repository to check it.",
+        ] {
+            assert!(gaps.lines().any(|line| line == expected), "{text}");
+        }
+        assert_eq!(reply.data["complete"], false, "{text}");
+    });
+}
+
+#[test]
+fn parent_inspect_keeps_the_import_cycle_count_without_detail_rows() {
+    with_parent_inspect(|parent, session| {
+        set_parent_inspect_results(
+            session,
+            json!({"cycles":{"count":2,"largest":3}}),
+            json!({"cycles":{"count":1,"largest":2}}),
+        );
+        let reply = parent_inspect(parent, &["cycles"]);
+        let text = reply.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("Import cycles: 3 import cycles (largest: 3 files)"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn parent_inspect_keeps_a_shared_complexity_cutoff_and_names_mismatches() {
+    with_parent_inspect(|parent, session| {
+        let alpha = json!({"complexity":{"count":2,"threshold":10}});
+        let mut beta = json!({"complexity":{"count":3,"threshold":10}});
+        set_parent_inspect_results(session, alpha.clone(), beta.clone());
+        let reply = parent_inspect(parent, &["complexity"]);
+        let text = reply.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("Complexity: 5 functions at 10 or more."),
+            "{text}"
+        );
+        assert_eq!(reply.data["summary"]["complexity"]["threshold"], 10);
+
+        beta["complexity"]["threshold"] = 15.into();
+        set_parent_inspect_results(session, alpha, beta);
+        let reply = parent_inspect(parent, &["complexity"]);
+        let text = reply.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("Complexity: 5 functions counted using different cutoffs (10 and 15)."),
+            "{text}"
+        );
+        assert!(reply.data["summary"]["complexity"]["threshold"].is_null());
+    });
+}
+
 fn search(ctx: &AppContext, params: Value) -> Response {
     let mut req = request(json!({"id":"parent-search", "command":"semantic_search"}));
     req.params = params;

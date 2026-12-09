@@ -47,7 +47,7 @@ use aft::bash_background::BgTaskRegistry;
 use aft::config::Config;
 use aft::context::{App, AppContext, SemanticIndexStatus};
 use aft::log_ctx;
-use aft::lsp::child_registry::LspChildRegistry;
+use aft::lsp::{child_registry::LspChildRegistry, manager::RustAnalyzerSession};
 use aft::protocol::{EchoParams, PushFrame, RawRequest, Response};
 use aft::response_finalize::{DispatchOutcome, PendingResponse, PendingResponses};
 use aft::runtime_registry::RuntimeRegistry;
@@ -296,6 +296,8 @@ mod db_unit_test_fence {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform
     // gives a request the same stack instead of the operating system's
     // main-thread default. The name stays "main" so panic messages and logs
@@ -310,6 +312,36 @@ fn main() -> std::process::ExitCode {
         // The panic hook already reported it on the entry thread; unwinding
         // here keeps the exit status of a panicking `main`.
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(windows)]
+fn clear_stdio_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // On Windows a subprocess can inherit AFT's original protocol pipes even
+    // when it gets different standard handles. A detached task holding a
+    // writer then prevents the client from seeing EOF after AFT exits. Change
+    // the flags before launching children; explicitly inherited stdio still
+    // works because Command duplicates the handles for that child.
+    for (name, handle) in [
+        ("stdin", io::stdin().as_raw_handle()),
+        ("stdout", io::stdout().as_raw_handle()),
+        ("stderr", io::stderr().as_raw_handle()),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            let error = io::Error::last_os_error();
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[aft] could not prevent {name} handle inheritance: {error}"
+            );
+        }
     }
 }
 
@@ -2058,12 +2090,16 @@ fn dispatch_outcome(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
 }
 
 fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
-    // Inspect applies worker policy inside its independently timed deferred body.
-    if req.worker_session()
-        && req.command != "inspect"
-        && deferred_tool_call_name(&req) != Some("inspect")
-    {
-        ctx.disable_rust_cargo_for_worker();
+    // Inspect applies the policy inside its independently timed deferred body.
+    let name = tool_call_name(&req).unwrap_or(&req.command);
+    if !matches!(name, "inspect" | "aft_inspect") {
+        if req.worker_session() {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Worker);
+        } else if aft::tool_gate::gating_name(name, &req.params).is_some()
+            || aft::commands::lsp_navigation::is_lsp_navigation_command(name)
+        {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Head);
+        }
     }
     // The request is admitted here: pin the published config so every handler
     // below, and every worker thread a deferred handler starts, uses this
@@ -2872,10 +2908,7 @@ mod pending_response_tests {
             .collect()
     }
 
-    #[cfg(unix)]
     const WAIT_DETACH_COMMAND: &str = "sleep 1.5 && echo detached";
-    #[cfg(windows)]
-    const WAIT_DETACH_COMMAND: &str = "Start-Sleep -Milliseconds 1500; Write-Output detached";
 
     fn wait_for_snapshot(
         ctx: &AppContext,

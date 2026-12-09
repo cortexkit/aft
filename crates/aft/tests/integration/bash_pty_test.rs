@@ -26,11 +26,7 @@ fn spawned_paths(storage: &std::path::Path, task_id: &str) -> TaskPaths {
 }
 
 fn pty_completed_print_command(text: &str) -> String {
-    if cfg!(windows) {
-        format!("cmd /c echo {text}")
-    } else {
-        format!("printf {text}")
-    }
+    format!("printf {text}")
 }
 
 fn base_task(
@@ -695,7 +691,22 @@ fn windows_piped_stdin_remains_eof_without_bootstrap_gate() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let registry = registry();
-    let task_id = registry.spawn(aft::sandbox_spawn::SpawnPlan::Unsandboxed, "if ([Console]::OpenStandardInput().ReadByte() -ne -1) { exit 42 }; [Console]::Write('stdin-eof')", SESSION.into(), project.path().to_path_buf(), Default::default(), aft::bash_background::HardKill::After(Duration::from_secs(30)), None, storage.path().to_path_buf(), 10, true, false, Some(project.path().to_path_buf())).unwrap();
+    let task_id = registry
+        .spawn(
+            aft::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "if IFS= read -r line; then exit 42; fi; printf stdin-eof",
+            SESSION.into(),
+            project.path().to_path_buf(),
+            Default::default(),
+            aft::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            storage.path().to_path_buf(),
+            10,
+            true,
+            false,
+            Some(project.path().to_path_buf()),
+        )
+        .unwrap();
     let snapshot = wait_for_status(&registry, &task_id, BgTaskStatus::Completed);
     assert!(
         snapshot.output_preview.contains("stdin-eof"),
@@ -980,7 +991,7 @@ fn pty_kill_terminates_pwsh_infinite_loop() {
         &registry,
         storage.path(),
         project.path(),
-        "pwsh -NoProfile -Command while($true){Start-Sleep -Milliseconds 100}",
+        "pwsh -NoProfile -Command 'while ($true) { Start-Sleep -Milliseconds 100 }'",
         Duration::from_secs(30),
     );
 
@@ -998,7 +1009,7 @@ fn pty_kill_terminates_pwsh_infinite_loop_within_bounded_time() {
         &registry,
         storage.path(),
         project.path(),
-        "pwsh -NoProfile -Command while($true){Start-Sleep -Milliseconds 100}",
+        "pwsh -NoProfile -Command 'while ($true) { Start-Sleep -Milliseconds 100 }'",
         Duration::from_secs(30),
     );
 
@@ -1011,9 +1022,8 @@ fn pty_kill_terminates_pwsh_infinite_loop_within_bounded_time() {
     );
 }
 
-// POSIX-only harness: spawns `cat`, which is not a Windows PowerShell command.
-// Skip on Windows — the kill-marker invariant is covered on Unix; the real
-// Windows kill path is gated by pty_kill_terminates_pwsh_infinite_loop.
+// The kill-marker invariant is covered on Unix; the Windows kill path is
+// covered separately by pty_kill_terminates_pwsh_infinite_loop.
 #[cfg_attr(
     windows,
     ignore = "POSIX-only harness (`cat`); Unix covers the invariant"

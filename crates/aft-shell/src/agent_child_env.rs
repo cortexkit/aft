@@ -14,6 +14,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+mod launch_names;
+#[cfg(test)]
+pub(crate) use launch_names::bounded_bash_names;
+#[doc(hidden)]
+pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
+
 #[cfg(unix)]
 pub(crate) mod worker_shell;
 
@@ -2547,8 +2553,9 @@ mod tests {
             .next()
             .unwrap();
         let detached = format!(
-            "{registry}\n{}",
-            include_str!("bash_background/scope_spawn.rs").replace("\r\n", "\n")
+            "{registry}\n{}\n{}",
+            include_str!("bash_background/scope_spawn.rs").replace("\r\n", "\n"),
+            include_str!("bash_background/windows_piped_spawn.rs").replace("\r\n", "\n")
         );
         let pty_source = include_str!("bash_background/pty_process.rs").replace("\r\n", "\n");
         let pty = pty_source

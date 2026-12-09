@@ -387,6 +387,25 @@ fn align_callback_counts_as_set(expected: &Value, actual: &mut Value) {
 }
 
 fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
+    let todo_scope = match name {
+        "clean/inspect-todos" => Some(3),
+        "invalid-utf8/inspect-todos" => Some(4),
+        _ => None,
+    };
+    if let Some(files) = todo_scope {
+        let text = format!(
+            concat!(
+                "FRESH\n\nscope: 1 root, {} files\n\n",
+                "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n",
+                "  a.ts:1 TODO parity marker\n\n",
+                "Not checked:\n- Diagnostics: off for this project.",
+            ),
+            files
+        );
+        align_inspect_text(name, reference, found, &text);
+        return;
+    }
+
     // Inspect no longer counts the extra line at EOF (3dfbb334a8).
     const LOC: &str = "/summary/metrics/loc";
     let (pointer, before, after) = match name {
@@ -408,9 +427,8 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         "invalid-utf8/inspect-dead-code" => false,
         _ => return,
     };
-    // The pinned recording predates #1688, which deliberately reports
-    // symbol-count completeness in the metrics fields, the partial headline,
-    // and the incomplete-metrics line.
+    // The pinned recording predates reporting symbol-count completeness in
+    // the metrics fields and gaps.
     let mut additions = json!({
         "symbols_complete": symbols_complete,
         "symbols_counted_files": 3,
@@ -428,19 +446,6 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         let gaps = found["gaps"].as_array_mut().expect("expected inspect gaps");
         assert_eq!(gaps.first(), Some(&gap), "{name}: metrics gap");
         gaps.remove(0);
-
-        let text = found["text"].as_str().expect("expected inspect text");
-        let text = text
-            .strip_prefix(concat!(
-                "PARTIAL — ",
-                "metrics incomplete: 1 file skipped (analysis did not finish); "
-            ))
-            .expect("expected metrics gap at the start of the partial headline");
-        let (headline, body) = text.split_once('\n').expect("expected inspect headline");
-        let body = body
-            .strip_prefix("Incomplete metrics: 1 file skipped (analysis did not finish)\n")
-            .expect("expected incomplete metrics line just after the headline");
-        found["text"] = json!(format!("PARTIAL — {headline}\n{body}"));
     }
     let metrics = found["summary"]["metrics"]
         .as_object_mut()
@@ -454,6 +459,36 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         assert_eq!(metrics.get(key), Some(value), "{name}: metrics {key}");
     }
     metrics.retain(|key, _| !additions.contains_key(key));
+
+    const FINDINGS: &str = concat!(
+        "Duplicates: 0 duplicated lines (0.0% of 6 analyzed lines) across 0 files, 0 groups\n",
+        "Complexity: 0 functions at 10 or more.\n",
+        "Dead code: 1 (TypeScript 1):\n  a.ts::origin\n",
+        "Unused exports: 1:\n  a.ts::origin\n",
+        "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n\n",
+        "Not checked:\n",
+    );
+    let (header, gaps) = if symbols_complete {
+        ("FRESH", "")
+    } else {
+        (
+            "PARTIAL: Complexity: 1 file couldn't be read. 2 more gaps at the end.",
+            concat!(
+                "- Complexity: 1 file couldn't be read: b.rs.\n",
+                "- Duplicates: 1 file couldn't be read: b.rs.\n",
+                "- Metrics: 1 file couldn't be read: b.rs.\n",
+            ),
+        )
+    };
+    let inspect_text = format!("{header}\n\n{FINDINGS}{gaps}- Diagnostics: off for this project.");
+    align_inspect_text(name, reference, found, &inspect_text);
+}
+
+fn align_inspect_text(name: &str, reference: &Value, found: &mut Value, text: &str) {
+    assert_eq!(found["text"].as_str(), Some(text), "{name}");
+    // The rest still uses the pinned main
+    // response, including the structured details and the order of its fields.
+    found["text"] = reference["text"].clone();
 }
 
 fn compare_recordings(expected: &str, actual: &str) -> Vec<String> {

@@ -58,13 +58,18 @@ fn exit_status_matrix(form: &str) {
             .send(&json!({"id": "exit-status", "command": "bash", "params": params}).to_string());
         assert_eq!(spawned["success"], true, "{spawned}");
         let task_id = spawned["task_id"].as_str().expect("task id");
+        let output_mode = if cfg!(windows) && form == "pty" {
+            "both"
+        } else {
+            "raw"
+        };
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             let status = aft.send(
                 &json!({
                     "id": "exit-status-result",
                     "command": "bash_status",
-                    "params": { "task_id": task_id, "output_mode": "raw" },
+                    "params": { "task_id": task_id, "output_mode": output_mode },
                 })
                 .to_string(),
             );
@@ -96,6 +101,18 @@ fn exit_status_matrix(form: &str) {
         } else {
             plain_output.contains(expected_output)
         };
+        let pty_startup_hidden = if cfg!(windows) && form == "pty" && expected_output == "hi" {
+            !output.contains("aft-memory-ready")
+                && !output.split('\x07').any(|part| {
+                    part.rsplit_once("\x1b]0;")
+                        .is_some_and(|(_, title)| title.to_ascii_lowercase().ends_with("\\cmd.exe"))
+                })
+                && status["pty_screen"]
+                    .as_str()
+                    .is_some_and(|screen| screen.lines().any(|line| line.trim() == "hi"))
+        } else {
+            true
+        };
         if status["status"]
             != if expected_code == 0 {
                 "completed"
@@ -104,6 +121,7 @@ fn exit_status_matrix(form: &str) {
             }
             || status["exit_code"] != expected_code
             || !output_matches
+            || !pty_startup_hidden
         {
             failures.push(
                 json!({"command": command, "expected_code": expected_code, "result": status}),

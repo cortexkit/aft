@@ -1488,9 +1488,11 @@ function formatCompletion(completion: BgCompletion): string {
   const descendantWarning = completion.live_descendants_summary
     ? `    ${completion.live_descendants_summary}`
     : "";
+  const reason =
+    completion.status_reason === "stopped_by_person" ? undefined : completion.status_reason;
   const captureWarning =
-    completion.output_incomplete || (completion.status === "failed" && completion.status_reason)
-      ? `    [${completion.status_reason || "PTY output may be incomplete"}]`
+    completion.output_incomplete || (completion.status === "failed" && reason)
+      ? `    [${reason || "PTY output may be incomplete"}]`
       : "";
   return [
     header,
@@ -1524,6 +1526,9 @@ function formatOutputPreview(completion: BgCompletion): string {
 
 function formatStatus(completion: BgCompletion): string {
   if (completion.status === "timed_out" || completion.status === "timeout") return "timed out";
+  if (completion.status === "killed" && completion.status_reason === "stopped_by_person") {
+    return "killed, stopped by the person";
+  }
   if (completion.status === "killed") return "killed";
   if (completion.exit_code !== null) return `exit ${completion.exit_code}`;
   return completion.status;

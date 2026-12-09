@@ -54,7 +54,7 @@ impl State {
     }
 
     pub(super) fn replace(&mut self, rows: Vec<Row>, status: Status) {
-        let mut incoming: BTreeMap<_, _> = rows
+        let incoming: BTreeMap<_, _> = rows
             .into_iter()
             .map(|row| (row.task_id.clone(), row))
             .collect();
@@ -65,13 +65,17 @@ impl State {
                 self.push(Change::Remove(row));
             }
         }
-        for (id, row) in std::mem::take(&mut incoming) {
-            if self.rows.get(&id) != Some(&row) {
-                let before = self.rows.insert(id, row.clone());
-                self.push(Change::Upsert { before, row });
-            }
+        for row in incoming.into_values() {
+            self.upsert(row);
         }
         self.update_status(status);
+    }
+
+    pub(super) fn upsert(&mut self, row: Row) {
+        if self.rows.get(&row.task_id) != Some(&row) {
+            let before = self.rows.insert(row.task_id.clone(), row.clone());
+            self.push(Change::Upsert { before, row });
+        }
     }
 
     pub(super) fn update_status(&mut self, status: Status) {
@@ -276,6 +280,7 @@ mod tests {
             output_bytes: Offsets::default(),
             exit: None,
             end_reason: None,
+            stopped_by: None,
         }
     }
 

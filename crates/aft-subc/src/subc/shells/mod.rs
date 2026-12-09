@@ -1,4 +1,4 @@
-//! Read-only operator views of AFT's shell registry.
+//! Operator views of AFT's shell registry and the desktop's Stop operation.
 mod admission;
 mod capture;
 mod output;

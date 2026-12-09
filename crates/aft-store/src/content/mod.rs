@@ -25,8 +25,11 @@
 //! bundles) get a record holding only their markers ([`RecordBody::Markers`]).
 
 pub mod codec;
+mod projection;
 mod sections;
 mod stage;
+
+pub use projection::CallSymbols;
 
 pub use sections::{
     ContentReadError, ContentSectionsBuilder, ContentSegment, EncodedRecord, KNOWN,
@@ -384,6 +387,55 @@ const HAS_OUTLINE: u8 = 1;
 /// facts, after the outline when there is one.
 const HAS_DEAD_CODE: u8 = 2;
 
+struct ParsedParts {
+    entries: bool,
+    outline: bool,
+    dead_code: bool,
+    static_dispatch: bool,
+    rust_scopes: bool,
+    todos: Option<TodoMarkers>,
+}
+
+fn parsed_parts(head: &mut Decoder<'_>, kind: u8) -> Result<Option<ParsedParts>, DecodeError> {
+    let rust_scopes = kind == PARSED_WITH_RUST_SCOPES;
+    let mut static_dispatch = kind == PARSED_WITH_STATIC_DISPATCH;
+    let flagged_todos = static_dispatch || rust_scopes;
+    let mut todos = None;
+    let (entries, outline, dead_code) = match kind {
+        PARSED_WITH_TODOS | PARSED_WITH_STATIC_DISPATCH | PARSED_WITH_RUST_SCOPES => {
+            let flags = head.byte()?;
+            let allowed = HAS_OUTLINE
+                | HAS_DEAD_CODE
+                | if flagged_todos { STATIC_HAS_TODOS } else { 0 }
+                | if rust_scopes { HAS_STATIC_DISPATCH } else { 0 };
+            if flags & !allowed != 0 {
+                return Err(DecodeError("parsed record flags"));
+            }
+            static_dispatch |= flags & HAS_STATIC_DISPATCH != 0;
+            if !flagged_todos || flags & STATIC_HAS_TODOS != 0 {
+                todos = Some(decode_todos(head)?);
+            }
+            (true, flags & HAS_OUTLINE != 0, flags & HAS_DEAD_CODE != 0)
+        }
+        PARSED => (false, false, false),
+        PARSED_WITH_OUTLINE => (false, true, false),
+        PARSED_WITH_ENTRIES => (true, false, false),
+        PARSED_WITH_ENTRIES_AND_OUTLINE => (true, true, false),
+        PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE => (true, true, true),
+        PARSED_WITH_ENTRIES_AND_DEAD_CODE => (true, false, true),
+        CONFIG | CONFIG_WITH_TODOS | MARKERS => return Ok(None),
+        _ => return Err(DecodeError("record kind")),
+    };
+    Ok(Some(ParsedParts {
+        entries,
+        outline,
+        dead_code,
+        static_dispatch,
+        rust_scopes,
+        todos,
+    }))
+}
+
 impl ContentRecord {
     /// The surface part's bytes and the body part's bytes. A configuration
     /// or markers-only record has an empty body part. A record without TODO
@@ -492,73 +544,26 @@ impl ContentRecord {
                 }
                 RecordBody::Markers
             }
-            kind @ (PARSED
-            | PARSED_WITH_OUTLINE
-            | PARSED_WITH_ENTRIES
-            | PARSED_WITH_ENTRIES_AND_OUTLINE
-            | PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE
-            | PARSED_WITH_ENTRIES_AND_DEAD_CODE
-            | PARSED_WITH_TODOS
-            | PARSED_WITH_RUST_SCOPES
-            | PARSED_WITH_STATIC_DISPATCH) => {
-                // What the kind says follows: entry facts after the surface,
-                // and an outline and dead-code facts at the body's end.
-                let rust_scopes = kind == PARSED_WITH_RUST_SCOPES;
-                let mut static_dispatch = kind == PARSED_WITH_STATIC_DISPATCH;
-                let flagged_todos = static_dispatch || rust_scopes;
-                let (entries, outline, dead_code) = if kind == PARSED_WITH_TODOS || flagged_todos {
-                    let flags = head.byte()?;
-                    let allowed = HAS_OUTLINE
-                        | HAS_DEAD_CODE
-                        | if flagged_todos { STATIC_HAS_TODOS } else { 0 }
-                        | if rust_scopes { HAS_STATIC_DISPATCH } else { 0 };
-                    if flags & !allowed != 0 {
-                        return Err(DecodeError("parsed record flags"));
-                    }
-                    static_dispatch |= flags & HAS_STATIC_DISPATCH != 0;
-                    if !flagged_todos || flags & STATIC_HAS_TODOS != 0 {
-                        todos = Some(decode_todos(&mut head)?);
-                    }
-                    (true, flags & HAS_OUTLINE != 0, flags & HAS_DEAD_CODE != 0)
-                } else {
-                    (
-                        matches!(
-                            kind,
-                            PARSED_WITH_ENTRIES
-                                | PARSED_WITH_ENTRIES_AND_OUTLINE
-                                | PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE
-                                | PARSED_WITH_ENTRIES_AND_DEAD_CODE
-                        ),
-                        matches!(
-                            kind,
-                            PARSED_WITH_OUTLINE
-                                | PARSED_WITH_ENTRIES_AND_OUTLINE
-                                | PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE
-                        ),
-                        matches!(
-                            kind,
-                            PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE
-                                | PARSED_WITH_ENTRIES_AND_DEAD_CODE
-                        ),
-                    )
-                };
-                let mut surface = decode_surface(&mut head)?;
-                if entries {
+            kind => {
+                let parts = parsed_parts(&mut head, kind)?.ok_or(DecodeError("record kind"))?;
+                todos = parts.todos;
+                let mut surface = decode_surface(&mut head, true)?;
+                if parts.entries {
                     decode_entries(&mut head, &mut surface)?;
                 }
                 head.finish()?;
                 let mut tail = Decoder::new(body)?;
-                let mut body = decode_body(&mut tail)?;
-                if outline {
-                    body.outline = Some(decode_outline(&mut tail)?);
+                let mut body = decode_body(&mut tail, true, true)?;
+                if parts.outline {
+                    body.outline = Some(decode_outline(&mut tail, true)?);
                 }
-                if dead_code {
+                if parts.dead_code {
                     body.dead_code = Some(tail.blob()?.to_vec());
                 }
-                if static_dispatch {
+                if parts.static_dispatch {
                     body.static_dispatch = Some(tail.blob()?.to_vec());
                 }
-                if rust_scopes {
+                if parts.rust_scopes {
                     body.rust_scopes = Some(tail.blob()?.to_vec());
                 }
                 tail.finish()?;
@@ -567,7 +572,6 @@ impl ContentRecord {
                     body: Box::new(body),
                 }
             }
-            _ => return Err(DecodeError("record kind")),
         };
         Ok(Self {
             language,
@@ -706,7 +710,7 @@ fn encode_surface(out: &mut Encoder, surface: &Surface) {
     }
 }
 
-fn decode_surface(input: &mut Decoder<'_>) -> Result<Surface, DecodeError> {
+fn decode_surface(input: &mut Decoder<'_>, keep_all: bool) -> Result<Surface, DecodeError> {
     let count = input.count()?;
     let mut symbols = Vec::with_capacity(count);
     for _ in 0..count {
@@ -733,24 +737,20 @@ fn decode_surface(input: &mut Decoder<'_>) -> Result<Surface, DecodeError> {
         });
     }
     let default_export_symbol = input.opt_string()?;
-    let exported_symbols = input.strings()?;
-    let callable_symbols = input.strings()?;
+    let exported_symbols = input.list(keep_all, Decoder::string)?;
+    let callable_symbols = input.list(keep_all, Decoder::string)?;
     let entry_point_symbols = input.strings()?;
     let go_package = input.opt_string()?;
-    let count = input.count()?;
-    let mut types = Vec::with_capacity(count);
-    for _ in 0..count {
-        types.push(TypeFact {
+    let types = input.list(keep_all, |input| {
+        Ok(TypeFact {
             name: input.string()?,
             bases: input.strings()?,
             interface: input.bool()?,
             closed: input.bool()?,
-        });
-    }
-    let count = input.count()?;
-    let mut methods = Vec::with_capacity(count);
-    for _ in 0..count {
-        methods.push(MethodFact {
+        })
+    })?;
+    let methods = input.list(keep_all, |input| {
+        Ok(MethodFact {
             owner: input.string()?,
             trait_name: input.opt_string()?,
             name: input.string()?,
@@ -758,25 +758,21 @@ fn decode_surface(input: &mut Decoder<'_>) -> Result<Surface, DecodeError> {
             has_body: input.bool()?,
             shape: input.string()?,
             private: input.bool()?,
-        });
-    }
-    let count = input.count()?;
-    let mut fields = Vec::with_capacity(count);
-    for _ in 0..count {
-        fields.push(FieldFact {
+        })
+    })?;
+    let fields = input.list(keep_all, |input| {
+        Ok(FieldFact {
             owner: input.string()?,
             name: input.string()?,
             ty: input.string()?,
-        });
-    }
-    let count = input.count()?;
-    let mut returns = Vec::with_capacity(count);
-    for _ in 0..count {
-        returns.push(ReturnFact {
+        })
+    })?;
+    let returns = input.list(keep_all, |input| {
+        Ok(ReturnFact {
             symbol: input.string()?,
             ty: input.string()?,
-        });
-    }
+        })
+    })?;
     Ok(Surface {
         symbols,
         default_export_symbol,
@@ -889,11 +885,13 @@ fn encode_body(out: &mut Encoder, body: &Body) {
     }
 }
 
-fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
-    let count = input.count()?;
-    let mut imports = Vec::with_capacity(count);
-    for _ in 0..count {
-        imports.push(Import {
+fn decode_body(
+    input: &mut Decoder<'_>,
+    keep_body: bool,
+    keep_references: bool,
+) -> Result<Body, DecodeError> {
+    let imports = input.list(keep_body, |input| {
+        Ok(Import {
             ordinal: input.u32()?,
             module_path: input.string()?,
             names: input.strings()?,
@@ -904,11 +902,9 @@ fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
             raw_text: input.string()?,
             type_only: input.bool()?,
             side_effect: input.bool()?,
-        });
-    }
-    let count = input.count()?;
-    let mut python_bindings = Vec::with_capacity(count);
-    for _ in 0..count {
+        })
+    })?;
+    let python_bindings = input.list(keep_body, |input| {
         let byte_start = input.u64()?;
         let byte_end = input.u64()?;
         let target = if input.bool()? {
@@ -916,16 +912,14 @@ fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
         } else {
             None
         };
-        python_bindings.push(PythonBinding {
+        Ok(PythonBinding {
             byte_start,
             byte_end,
             target,
-        });
-    }
-    let count = input.count()?;
-    let mut references = Vec::with_capacity(count);
-    for _ in 0..count {
-        references.push(Reference {
+        })
+    })?;
+    let references = input.list(keep_references, |input| {
+        Ok(Reference {
             ordinal: input.u32()?,
             kind: RefKind::from_code(input.byte()?)?,
             caller_symbol: input.opt_string()?,
@@ -941,20 +935,18 @@ fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
             namespace_alias: input.opt_string()?,
             wildcard: input.bool()?,
             import_kind: input.opt_string()?,
-        });
-    }
-    let count = input.count()?;
-    let mut call_sites = Vec::with_capacity(count);
-    for _ in 0..count {
-        call_sites.push(CallSite {
+        })
+    })?;
+    let call_sites = input.list(keep_body, |input| {
+        Ok(CallSite {
             ordinal: input.u32()?,
             caller: input.opt_string()?,
             line: input.u32()?,
             member: input.opt_string()?,
             receiver: input.opt_string()?,
             dynamic: input.bool()?,
-        });
-    }
+        })
+    })?;
     Ok(Body {
         imports,
         python_bindings,
@@ -968,11 +960,9 @@ fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
 }
 
 /// The outline a body of a [`PARSED_WITH_OUTLINE`] record ends with.
-fn decode_outline(input: &mut Decoder<'_>) -> Result<Vec<OutlineSymbol>, DecodeError> {
-    let count = input.count()?;
-    let mut outline = Vec::with_capacity(count);
-    for _ in 0..count {
-        outline.push(OutlineSymbol {
+fn decode_outline(input: &mut Decoder<'_>, keep: bool) -> Result<Vec<OutlineSymbol>, DecodeError> {
+    input.list(keep, |input| {
+        Ok(OutlineSymbol {
             name: input.string()?,
             kind: input.string()?,
             start_line: input.u32()?,
@@ -983,9 +973,8 @@ fn decode_outline(input: &mut Decoder<'_>) -> Result<Vec<OutlineSymbol>, DecodeE
             scope_chain: input.strings()?,
             exported: input.bool()?,
             parent: input.opt_string()?,
-        });
-    }
-    Ok(outline)
+        })
+    })
 }
 
 crate::heap_bytes_none!(RecordKey, RefKind);
@@ -1271,6 +1260,40 @@ mod tests {
                 assert_eq!(ContentRecord::todos_of(&head).unwrap(), record.todos);
                 assert!(ContentRecord::decode(&head, &tail[..tail.len() - 1]).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn call_graph_projections_match_record_with_optional_parts() {
+        for flags in 0u8..32 {
+            let mut record = sample();
+            let RecordBody::Parsed { body, surface } = &mut record.data else {
+                unreachable!("sample is parsed");
+            };
+            surface.entry_point_symbols = vec!["Store::open".into()];
+            body.outline = (flags & 1 != 0).then(outline);
+            body.dead_code = (flags & 2 != 0).then(|| b"syntax facts".to_vec());
+            body.static_dispatch = (flags & 4 != 0).then(|| b"dispatch facts".to_vec());
+            body.rust_scopes = (flags & 8 != 0).then(|| b"scopes".to_vec());
+            record.todos = (flags & 16 != 0).then(|| todos("rust"));
+
+            let (head, tail) = record.encode();
+            let RecordBody::Parsed { body, surface } = &record.data else {
+                unreachable!("sample is parsed");
+            };
+            let projected = ContentRecord::call_symbols_of(&head).unwrap().unwrap();
+            assert_eq!(projected.language, record.language);
+            assert_eq!(projected.symbols, surface.symbols);
+            assert_eq!(projected.entry_point_symbols, surface.entry_point_symbols);
+            assert_eq!(
+                ContentRecord::call_references_of(&tail).unwrap(),
+                body.references
+            );
+            assert_eq!(
+                ContentRecord::dead_code_facts_of(&head, &tail).unwrap(),
+                body.dead_code.as_deref()
+            );
+            assert!(ContentRecord::dead_code_facts_of(&head, &tail[..tail.len() - 1]).is_err());
         }
     }
 

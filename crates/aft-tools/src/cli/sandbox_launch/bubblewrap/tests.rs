@@ -119,12 +119,48 @@ fn bwrap_core_strict_fallback_restores_checkout_relative_kube_mandatory_deny() {
     let inner = prepare_inner(profile.clone(), &snapshot);
     assert_eq!(snapshot.mounts[&kube], Mount::EmptyFile);
     assert!(inner.profile.write_deny.is_empty());
-    let (fallback, listing_dirs) = fallback_profile(profile).unwrap();
-    let error = landlock_backend::apply(&fallback, &listing_dirs).unwrap_err();
+    let (fallback, listing_dirs) = fallback_profile(profile, Fallback::Missing).unwrap();
+    let error = landlock_backend::apply(
+        &fallback,
+        &listing_dirs,
+        fallback_exact_write_denies(&fallback),
+    )
+    .unwrap_err();
     assert!(
         error.contains("overlaps mandatory deny") && error.contains("kube/dev"),
         "{error}"
     );
+}
+
+#[test]
+fn bwrap_core_project_controls_bind_existing_targets_and_report_absent_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = fixture(&root, mode);
+        profile.worker_jail = true;
+        let project = &profile.writable_roots[0];
+        let config = project.join(".mcp.json");
+        let editor = project.join(".vscode");
+        seed(&config);
+        profile.data_policy.write_allow.push(project.clone());
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            read_only: vec![config.clone(), editor.clone()],
+            ..Default::default()
+        });
+        let snapshot = Snapshot::take(&profile, &executable).unwrap();
+        assert_eq!(snapshot.mounts[&config], Mount::ReadOnly);
+        assert!(!snapshot.mounts.contains_key(&editor));
+        assert_eq!(
+            snapshot.unenforced,
+            [format!(
+                "standard_control_target_absent_on_bwrap:{}",
+                editor.display()
+            )]
+        );
+        assert!(!editor.exists());
+    }
 }
 
 #[test]
@@ -616,7 +652,9 @@ fn bwrap_core_reports_unenforced_worker_session_bus() {
         let worker = prepare_inner(profile, &snapshot).mount_report();
         assert_eq!(
             worker,
-            format!("sandbox-launch: profile={mode} backend=bwrap unenforced=[session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect")
+            format!(
+                "sandbox-launch: profile={mode} backend=bwrap unenforced=[session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
+            )
         );
     }
 }

@@ -74,6 +74,23 @@ fn bwrap_symlinked_checkout_control_file_refuses_standard_and_strict() {
 }
 
 #[test]
+fn bwrap_core_worker_control_link_in_writable_cache_refuses_launch() {
+    let linked = Linked::new();
+    let cache = linked.base.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let link = cache.join("selected.json");
+    let target = linked.checkout.join("settings.json");
+    seed(&target);
+    symlink(target, &link).unwrap();
+
+    let mut profile = linked.profile(SandboxMode::Strict, vec![link.clone()]);
+    profile.cache_roots.push(cache);
+    assert!(reports_replaceable_link(&take(&profile).unwrap()));
+    profile.worker_jail = true;
+    assert_eq!(take(&profile).unwrap_err(), refusal(&link));
+}
+
+#[test]
 fn bwrap_symlinked_control_directory_refuses_the_launch() {
     let linked = Linked::new();
     let hooks = linked.checkout.join(".git/hooks");

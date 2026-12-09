@@ -300,7 +300,7 @@ pub(super) fn terminate_pty_task(
 /// Otherwise the command may still be running, so the kill is reported as
 /// unconfirmed rather than killed.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn taskkill_outcome_note(
+pub(super) fn taskkill_outcome_note(
     taskkill_succeeded: bool,
     process_gone: impl FnOnce() -> bool,
 ) -> Option<String> {
@@ -346,6 +346,10 @@ pub(super) fn unconfirmed_kill_reason(
 
 /// Whether a kill note says the kill was not confirmed.
 fn note_is_unconfirmed(note: &str) -> bool {
+    #[cfg(windows)]
+    if note.starts_with(super::windows_kill::UNCONFIRMED) {
+        return true;
+    }
     #[cfg(unix)]
     if note == KILL_WITHHELD_NOTE {
         return true;
@@ -390,6 +394,8 @@ fn undelivered_kill_reason(metadata: &PersistedTask, paths: &TaskPaths) -> Strin
 /// interrupted and that left no exit marker.
 #[derive(Debug)]
 pub(super) enum ReplayKill {
+    #[cfg(windows)]
+    WindowsJob,
     /// The task's own Linux scope, found under the name AFT gave it.
     #[cfg(target_os = "linux")]
     Scope(super::super::task_scope::ScopeHandle),
@@ -446,6 +452,10 @@ impl BgTaskRegistry {
 
     /// What a restart may signal for this task.
     pub(super) fn replay_kill(&self, metadata: &PersistedTask) -> ReplayKill {
+        #[cfg(windows)]
+        if metadata.windows_job {
+            return ReplayKill::WindowsJob;
+        }
         #[cfg(target_os = "linux")]
         match self.kill_scope_handle(metadata) {
             Ok(Some(scope)) => return ReplayKill::Scope(scope),
@@ -477,6 +487,19 @@ impl BgTaskRegistry {
     ) {
         let reason = "resume_interrupted_kill";
         let note = match self.replay_kill(metadata) {
+            #[cfg(windows)]
+            ReplayKill::WindowsJob => {
+                let pid = super::windows_kill::verified_root(metadata);
+                super::windows_kill::terminate(
+                    metadata,
+                    None,
+                    pid,
+                    &mut || {
+                        log_bash_kill(&metadata.task_id, pid, None, reason);
+                    },
+                    |pid| !is_process_alive(pid),
+                )
+            }
             #[cfg(target_os = "linux")]
             ReplayKill::Scope(scope) => {
                 if !scope.has_members() {
@@ -668,6 +691,22 @@ impl BgTaskRegistry {
             Ok(state) => state.metadata.clone(),
             Err(_) => return (Err("background task lock poisoned".into()), None),
         };
+        #[cfg(windows)]
+        if metadata.windows_job {
+            let pid = child
+                .as_ref()
+                .map(|child| child.id())
+                .or_else(|| super::windows_kill::verified_root(&metadata));
+            log_bash_kill(&metadata.task_id, pid, None, reason);
+            let note = super::windows_kill::terminate(
+                &metadata,
+                task.windows_job.as_deref(),
+                pid,
+                before_first_signal,
+                |pid| !is_process_alive(pid),
+            );
+            return (Ok(()), note);
+        }
         #[cfg(target_os = "linux")]
         if let Ok(Some(scope)) = self.kill_scope_handle(&metadata) {
             log_bash_kill(&task.task_id, child_pid, pgid, reason);
@@ -728,6 +767,16 @@ impl BgTaskRegistry {
             // signal sent even when no SIGTERM could be.
             commit();
             return note;
+        }
+        #[cfg(windows)]
+        if metadata.windows_job {
+            return super::windows_kill::terminate(
+                &metadata,
+                task.windows_job.as_deref(),
+                super::windows_kill::verified_root(&metadata),
+                &mut commit,
+                |pid| !is_process_alive(pid),
+            );
         }
         terminate_pty_task(&metadata, pid, evidence, &mut commit)
     }
@@ -1438,6 +1487,61 @@ mod tests {
             .identities
             .iter()
             .any(|identity| identity.pid == pgid as u32 && identity.started_at_ms != 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn person_stop_waits_for_an_agent_kill_and_keeps_its_reason() {
+        use std::time::Duration;
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let id = registry
+            .spawn(
+                SpawnPlan::Unsandboxed,
+                "exec sleep 30",
+                "session".into(),
+                dir.path().into(),
+                HashMap::new(),
+                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                None,
+                dir.path().into(),
+                8,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let (agent_started, release_agent) = install_kill_signal_gate_for_test(&id);
+        let (person_waiting, release_person) =
+            install_kill_signal_gate_for_test(&format!("{id}:awaiting-other-kill"));
+        let agent = {
+            let registry = registry.clone();
+            let id = id.clone();
+            std::thread::spawn(move || registry.kill_for_reply(&id, "session").unwrap())
+        };
+        agent_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reader = registry.shell_reader(&id).unwrap();
+        let person = std::thread::spawn(move || reader.stop_by_person());
+        person_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_person.send(()).unwrap();
+        release_agent.send(()).unwrap();
+        assert_eq!(
+            person.join().unwrap(),
+            Some(super::super::ShellStop::Stopped)
+        );
+        let agent = agent.join().unwrap();
+        assert_eq!(agent.info.status, BgTaskStatus::Killed);
+        assert_eq!(agent.info.status_reason, None);
+        assert_eq!(
+            registry
+                .shell_reader(&id)
+                .unwrap()
+                .live_snapshot()
+                .unwrap()
+                .metadata
+                .status_reason,
+            None
+        );
     }
 
     /// A kill's claim on `kill_in_flight` is released even when the kill

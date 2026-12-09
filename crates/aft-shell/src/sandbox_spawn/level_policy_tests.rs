@@ -362,6 +362,10 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
     symlink(home.join(".kube/other/future"), home.join(".kube/config")).unwrap();
 
     let (ctx, project, io, _fixture) = unix_fixture(&base);
+    let mcp_config = project.join(".mcp.json");
+    let editor_config = project.join(".vscode");
+    std::fs::write(&mcp_config, "{}\n").unwrap();
+    assert!(!editor_config.exists());
     let checkout_kube = project.join("kube/inside");
     if cfg!(target_os = "linux") {
         std::fs::create_dir(project.join("kube")).unwrap();
@@ -470,6 +474,24 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
                 assert_eq!(profile.mode, mode);
                 let read: BTreeSet<_> = profile.read_deny.iter().cloned().collect();
                 let write: BTreeSet<_> = profile.write_deny.iter().cloned().collect();
+                let protects_checkout =
+                    worker && matches!(mode, SandboxMode::Standard | SandboxMode::Strict);
+                for path in [&mcp_config, &editor_config] {
+                    assert_eq!(
+                        write.contains(path) || profile.write_deny_nested.contains(path),
+                        protects_checkout,
+                        "{mode} worker={worker}: {path:?}"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(
+                        profile
+                            .linux_mounts
+                            .as_ref()
+                            .is_some_and(|mounts| mounts.read_only.contains(path)),
+                        protects_checkout,
+                        "{mode} worker={worker}: read-only bind for {path:?}"
+                    );
+                }
                 if matches!(mode, SandboxMode::Standard | SandboxMode::Strict) {
                     #[cfg(target_os = "linux")]
                     let startup_denies = &profile.linux_mounts.as_ref().unwrap().read_only;

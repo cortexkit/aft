@@ -500,21 +500,23 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), SandboxLaunchE
 
 #[cfg(target_os = "linux")]
 fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
-    apply_linux_sandbox(profile, &[])
+    apply_linux_sandbox(profile, &[], &[])
 }
 
 #[cfg(target_os = "linux")]
 fn apply_linux_sandbox(
     profile: &SandboxProfile,
     listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
 ) -> Result<(), SandboxLaunchError> {
     if profile.mode == aft::config::SandboxMode::Off {
         emit_off_worker_gh_warning(profile);
         return Ok(());
     }
-    let applied = landlock_backend::apply(profile, listing_dirs).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-    })?;
+    let applied =
+        landlock_backend::apply(profile, listing_dirs, exact_write_denies).map_err(|error| {
+            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
+        })?;
     emit_linux_warning(profile, applied);
     verify_worker_gh_fence(profile)
 }

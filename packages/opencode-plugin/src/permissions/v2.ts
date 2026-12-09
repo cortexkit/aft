@@ -1,8 +1,15 @@
+import type { AgentDomain } from "@opencode/plugin/effect/agent";
 import type { PermissionDomain } from "@opencode/plugin/effect/permission";
+import type { SessionDomain } from "@opencode/plugin/effect/session";
 import { Cause, Effect } from "effect";
 
 import type { V2ExecutionContext, V2PermissionRequest } from "../tools/definitions/v2.js";
-import { isUnreadableCommandRequest, whileUnreadableCommandIsAsked } from "./unreadable.js";
+import { hasBashRestrictions } from "./bash-policy.js";
+import {
+  isUnreadableCommandRequest,
+  keepsUnreadablePrompt,
+  whileUnreadableCommandIsAsked,
+} from "./unreadable.js";
 
 type AssertInput = Parameters<PermissionDomain["assert"]>[0];
 /** Rejecting a prompt without feedback ends the model's current step, not just the tool call. */
@@ -15,6 +22,61 @@ export class PermissionStepAbort extends Error {
 /** The host evaluates rules and hooks before prompting only when approval is required. */
 export interface V2PermissionHostContext {
   readonly permission: Pick<PermissionDomain, "assert">;
+  readonly app?: { readonly version?: string };
+  readonly agent?: Pick<AgentDomain, "get">;
+  readonly session?: Pick<SessionDomain, "get">;
+}
+
+function nativeOpaqueShellGuard(version: string | undefined): boolean {
+  // OpenCode v2.4.4, packages/core/src/managed-policy.ts:73-89, is the first
+  // stable release that checks hidden shell commands against managed policy.
+  if (typeof version !== "string") return false;
+  const parsed = /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[\w.-]+)?$/.exec(version);
+  return !!parsed && (Number(parsed[1]) > 4 || (Number(parsed[1]) === 4 && Number(parsed[2]) >= 4));
+}
+
+async function mayDeferUnreadableToHost(
+  host: V2PermissionHostContext,
+  sessionID: AssertInput["sessionID"],
+  agent: AssertInput["agent"],
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  if (!nativeOpaqueShellGuard(host.app?.version) || !host.session?.get || !host.agent?.get) {
+    return false;
+  }
+  const sessions = host.session;
+  const agents = host.agent;
+  try {
+    return await Effect.runPromise(
+      Effect.gen(function* () {
+        const session = yield* sessions.get({ sessionID });
+        if (session?.id !== sessionID || !session.location?.directory) return false;
+        const agentID = agent ?? session.agent;
+        if (!agentID) return false;
+        const configured = yield* agents.get({
+          agentID,
+          location: {
+            directory: session.location.directory,
+            ...(session.location.workspaceID ? { workspace: session.location.workspaceID } : {}),
+          },
+        });
+        const location = configured?.location;
+        const workspaceID =
+          location && "workspaceID" in location ? location.workspaceID : undefined;
+        return (
+          configured?.data?.id === agentID &&
+          location?.directory === session.location.directory &&
+          workspaceID === session.location.workspaceID &&
+          hasBashRestrictions(configured.data.permissions, 2) === false &&
+          hasBashRestrictions(session.permissions === undefined ? [] : session.permissions, 2) ===
+            false
+        );
+      }).pipe(Effect.timeout("1 second")),
+      { signal },
+    );
+  } catch {
+    return false;
+  }
 }
 
 function requiredContextID(
@@ -38,27 +100,40 @@ export async function requestPermission(
   const sessionID = requiredContextID(context, "sessionID") as AssertInput["sessionID"];
   const messageID = requiredContextID(context, "messageID");
   const callID = requiredContextID(context, "id");
+  const agent = context.agent as AssertInput["agent"];
+  const unreadable = isUnreadableCommandRequest(request);
+  const useNativeGuard =
+    unreadable &&
+    !keepsUnreadablePrompt(request) &&
+    (await mayDeferUnreadableToHost(host, sessionID, agent, signal));
+  // The host checks for a string, not its contents. Use a marker without
+  // introducing any new permission-dialog wording.
+  const metadata = useNativeGuard
+    ? {
+        ...request.metadata,
+        reason: typeof request.metadata.reason === "string" ? request.metadata.reason : "",
+      }
+    : request.metadata;
   const assert = () =>
     Effect.runPromiseExit(
       host.permission.assert({
         sessionID,
-        ...(context.agent ? { agent: context.agent as AssertInput["agent"] } : {}),
+        ...(agent ? { agent } : {}),
         action: request.permission,
         resources:
           request.permission === "read"
             ? request.patterns.map((path) => path.replaceAll("\\", "/"))
             : [...request.patterns],
         save: [...request.always],
-        ...(Object.keys(request.metadata).length ? { metadata: { ...request.metadata } } : {}),
+        ...(Object.keys(metadata).length ? { metadata: { ...metadata } } : {}),
         source: { type: "tool", messageID, id: callID },
       }),
       { signal },
     );
-  // A command the scanner could not parse must reach the person even under
-  // an allow rule; the permission.evaluate hook reads this record.
-  const result = isUnreadableCommandRequest(request)
-    ? await whileUnreadableCommandIsAsked(messageID, callID, assert)
-    : await assert();
+  const result =
+    unreadable && !useNativeGuard
+      ? await whileUnreadableCommandIsAsked(messageID, callID, assert)
+      : await assert();
   if (result._tag === "Failure") {
     const error = Cause.squash(result.cause);
     if (

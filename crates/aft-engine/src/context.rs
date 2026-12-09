@@ -2502,7 +2502,7 @@ pub struct AppContext {
     lsp_manager: Arc<parking_lot::Mutex<LspManager>>,
     /// The LSP manager's "a worker used this root" flag, readable without the
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
-    lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    lsp_rust_worker_policy: Arc<crate::lsp::manager::RustAnalyzerPolicy>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
     project_applicability: Arc<lsp_applicability::ProjectApplicability>,
     installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,
@@ -2886,14 +2886,7 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(any(test, feature = "test-support"))]
-        let backup = if app.has_isolated_test_storage() {
-            BackupStore::new_for_unit_test()
-        } else {
-            BackupStore::new()
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let backup = BackupStore::new();
+        let (backup, checkpoint_store) = runtime_handles::history_stores(&app, &config);
         let watcher_counters = config
             .project_root
             .as_deref()
@@ -2925,7 +2918,6 @@ impl AppContext {
         let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
         runtime_handles::configure_background_scope(&bash_background, &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
-        let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
         let config = Arc::new(RwLock::new(Arc::new(config)));
@@ -9089,6 +9081,7 @@ impl AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
+        let worker_control_mode = path_access::worker_control_mode(self, worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let linked_worktrees = if outside_ask && linked_worktree::in_head_scope() {
             roots
@@ -9108,6 +9101,7 @@ impl AppContext {
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
             policy.install_scope_grants(grants, worker);
+            policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;
             if standalone && outside_ask {
                 policy.standalone_temp_roots =
@@ -9140,19 +9134,6 @@ impl AppContext {
         Some(root)
     }
 
-    fn current_call_is_worker(&self) -> bool {
-        let Some(scope) = crate::access_policy::current_scope() else {
-            return false;
-        };
-        let Some(db) = self.db() else {
-            return false;
-        };
-        let Ok(conn) = db.lock() else {
-            return false;
-        };
-        crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
-    }
-
     fn worker_root_search_refusal(
         &self,
         req_id: &str,
@@ -9162,7 +9143,7 @@ impl AppContext {
         search_tool?;
         if !relative_components_under_root(&normalize_path(original))
             .is_some_and(|relative| relative.as_os_str().is_empty())
-            || !self.current_call_is_worker()
+            || !path_access::current_call_is_worker(self)
             || !matches!(
                 crate::access_policy::current_ask_route(),
                 crate::access_policy::AskRoute::Consent { .. }
@@ -9347,13 +9328,15 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
-            if preserve_final {
-                policy.decide_tree_write(&identity)
-            } else if operation == AccessOperation::Read {
-                policy.decide_resolved(operation, &identity, owned_artifact)
-            } else {
-                policy.decide(operation, &identity, owned_artifact)
-            }
+            path_access::decide(
+                self,
+                policy,
+                original,
+                &identity,
+                operation,
+                preserve_final,
+                owned_artifact,
+            )
         };
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -9412,14 +9395,7 @@ impl AppContext {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
                 crate::access_policy::current_ask_route()
             {
-                let reason = match denial {
-                    AccessDenial::Floor => "denied_floor",
-                    AccessDenial::OutsideRoots => "outside_roots_denied",
-                    AccessDenial::ReadOnly => "access_read_only",
-                    AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
-                    AccessDenial::ScopeGrants(_) => "scope_grants_denied",
-                };
-                scope.log_retry_refusal(operation, &identity, reason);
+                scope.log_retry_refusal(operation, &identity, path_access::refusal_reason(denial));
             }
         }
         if decision == AccessDecision::Deny(AccessDenial::Floor)
@@ -9493,6 +9469,16 @@ impl AppContext {
                 "denied_floor",
                 policy.floor_denial_message(operation, &identity, original, owned_artifact),
             )),
+            AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                Err(path_access::project_control_refusal(self, req_id, original))
+            }
+            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
+                Err(crate::bounded_io::access_error(
+                    req_id,
+                    original,
+                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+                ))
+            }
             AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
                 let root = self
                     .config()

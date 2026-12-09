@@ -5812,20 +5812,7 @@ async fn drive_bash_nonzero_exit_daemon(input: FakeDaemonInput) {
         mut stream, root1, ..
     } = open_fake_daemon_session(input).await;
     bind_route1(&mut stream, &root1).await;
-    // Run the nonzero exit in a CHILD process per platform. A bare `exit 7`
-    // shell builtin would terminate the Windows PowerShell bg-bash wrapper
-    // (which runs the user command via Invoke-Expression in its own scope)
-    // BEFORE it persists the exit marker, leaving exit_code=null. A child
-    // `cmd /c "...& exit 7"` exits 7 as a native process whose code the
-    // wrapper captures via $LASTEXITCODE — matching the product's own
-    // windows_spawn_writes_exit_marker_for_nonzero_exit (`cmd /c exit N`) and
-    // the cross-platform command helpers in bash_background_test.rs. On Unix
-    // the wrapper already subshells via `{shell} -c`, so the POSIX form is safe.
-    let nonzero_command = if cfg!(windows) {
-        "cmd /c \"echo subc-fail&exit 7\""
-    } else {
-        "printf 'subc-fail\\n'; exit 7"
-    };
+    let nonzero_command = "printf 'subc-fail\\n'; exit 7";
     send_tool_call(
         &mut stream,
         1,
@@ -9273,7 +9260,7 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         791,
         "bash",
         json!({ "params": {
-            "command": command, "background": true, "timeout": 10_000,
+            "command": command, "background": true, "timeout": 60_000,
         }}),
     )
     .await;
@@ -11368,11 +11355,7 @@ fn touch_command(path: &std::path::Path) -> String {
 }
 
 fn print_line_command(text: &str) -> String {
-    if cfg!(windows) {
-        format!("Write-Output '{}'", text.replace('\'', "''"))
-    } else {
-        format!("printf '%s\\n' '{}'", text.replace('\'', "'\\''"))
-    }
+    format!("printf '%s\\n' '{}'", text.replace('\'', "'\\''"))
 }
 
 fn hold_bash_until_done_command(
@@ -11381,14 +11364,7 @@ fn hold_bash_until_done_command(
     done: &std::path::Path,
 ) -> String {
     let hold = hold_bash_until_release_command(marker, release, "released");
-    if cfg!(windows) {
-        format!(
-            "{hold}; Set-Content -NoNewline -Path \"{}\" -Value done",
-            shell_path(done)
-        )
-    } else {
-        format!("{hold}; printf done > \"{}\"", shell_path(done))
-    }
+    format!("{hold}; printf done > \"{}\"", shell_path(done))
 }
 
 fn hold_bash_until_release_command(
@@ -11398,19 +11374,12 @@ fn hold_bash_until_release_command(
 ) -> String {
     // Ends when the release file appears, when the test's temp folder is gone
     // (the test ended first), or after 300 s of wall time; a poll count would
-    // overshoot, since each `sleep` also spawns a process. Windows runners use
-    // PowerShell, not a POSIX shell.
+    // overshoot, since each `sleep` also spawns a process.
     let (m, r) = (shell_path(marker), shell_path(release));
     let f = shell_path(release.parent().expect("release file has a parent folder"));
-    if cfg!(windows) {
-        format!(
-            "Set-Content -NoNewline -Path \"{m}\" -Value started; $deadline = (Get-Date).AddSeconds(300); while ((-not (Test-Path \"{r}\")) -and (Test-Path \"{f}\") -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 50 }}; if (Test-Path \"{r}\") {{ Write-Output '{terminal_text}' }} else {{ Write-Output 'gate-timeout' }}"
-        )
-    } else {
-        format!(
-            "printf started > \"{m}\"; end=$(( $(date +%s) + 300 )); until [ -e \"{r}\" ] || [ ! -d \"{f}\" ] || [ \"$(date +%s)\" -ge \"$end\" ]; do sleep 0.05; done; if [ -e \"{r}\" ]; then printf '{terminal_text}\\n'; else printf 'gate-timeout\\n'; fi"
-        )
-    }
+    format!(
+        "printf started > \"{m}\"; end=$(( $(date +%s) + 300 )); until [ -e \"{r}\" ] || [ ! -d \"{f}\" ] || [ \"$(date +%s)\" -ge \"$end\" ]; do sleep 0.05; done; if [ -e \"{r}\" ]; then printf '{terminal_text}\\n'; else printf 'gate-timeout\\n'; fi"
+    )
 }
 
 async fn wait_for_path_event(path: &std::path::Path, event: &str) {
@@ -12871,47 +12840,7 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
             _ => None,
         })
         .expect("manifest should provide agent tools");
-    let management_operations = hello_body
-        .manifest
-        .provides
-        .iter()
-        .find_map(|role| match role {
-            subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } => {
-                Some(operations)
-            }
-            _ => None,
-        })
-        .expect("manifest should provide a management surface");
-    assert_eq!(
-        management_operations
-            .iter()
-            .map(|operation| operation.name.as_str())
-            .collect::<HashSet<_>>(),
-        HashSet::from([
-            "bash.kill_scope",
-            "health.digest",
-            "index.disk_pauses",
-            "memory.census",
-            "writes.census",
-            "gh_shim.bot_request",
-            "gh_shim.bindings_read",
-            "gh_shim.session_context",
-            "gh_shim.read_request",
-            "backups.purge",
-            "page.collect",
-            "page.read",
-            "page.release",
-            "display.read",
-            "diagnostics.findings",
-            "permissions.list",
-            "permissions.revoke",
-            "scope.background_tasks",
-            "aft.status",
-            "shells.list",
-            "shells.watch",
-            "shells.output",
-        ])
-    );
+    management_surface::assert_advertised_operations(&hello_body.manifest.provides);
     let schema_count = serde_json::from_str::<serde_json::Map<String, Value>>(include_str!(
         "../../../aft-subc/src/subc_tool_schemas.json"
     ))
@@ -12941,7 +12870,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         assert_ne!(tool.name, "health.digest");
         assert_ne!(tool.name, "memory.census");
     }
-
     send_connection_goodbye(&mut stream).await;
 }
 

@@ -781,31 +781,38 @@ pub fn blob_from_record(record: &ContentRecord) -> Result<CallgraphBlob, Manifes
             refs: body
                 .references
                 .iter()
-                .map(|reference| {
-                    Ok(BlobRef {
-                        ordinal: reference.ordinal,
-                        kind: blob_ref_kind(reference.kind),
-                        caller_symbol: reference.caller_symbol.clone(),
-                        short_name: reference.short_name.clone(),
-                        full_ref: reference.full_ref.clone(),
-                        module_path: reference.module_path.clone(),
-                        line: reference.line,
-                        byte_start: offset(reference.byte_start)?,
-                        byte_end: offset(reference.byte_end)?,
-                        path_override: reference.path_override.clone(),
-                        local_name: reference.local_name.clone(),
-                        requested_name: reference.requested_name.clone(),
-                        namespace_alias: reference.namespace_alias.clone(),
-                        wildcard: reference.wildcard,
-                        import_kind: reference.import_kind.clone(),
-                    })
-                })
+                .cloned()
+                .map(blob_reference)
                 .collect::<Result<_, ManifestJoinError>>()?,
         }),
     })
 }
 
-fn symbol(symbol: &BlobSymbol) -> Symbol {
+pub(crate) fn blob_reference(reference: Reference) -> Result<BlobRef, ManifestJoinError> {
+    let offset = |value: u64| {
+        usize::try_from(value)
+            .map_err(|_| ManifestJoinError::InvalidBlob(format!("offset {value} exceeds usize")))
+    };
+    Ok(BlobRef {
+        ordinal: reference.ordinal,
+        kind: blob_ref_kind(reference.kind),
+        caller_symbol: reference.caller_symbol,
+        short_name: reference.short_name,
+        full_ref: reference.full_ref,
+        module_path: reference.module_path,
+        line: reference.line,
+        byte_start: offset(reference.byte_start)?,
+        byte_end: offset(reference.byte_end)?,
+        path_override: reference.path_override,
+        local_name: reference.local_name,
+        requested_name: reference.requested_name,
+        namespace_alias: reference.namespace_alias,
+        wildcard: reference.wildcard,
+        import_kind: reference.import_kind,
+    })
+}
+
+pub(crate) fn symbol(symbol: &BlobSymbol) -> Symbol {
     Symbol {
         is_test: symbol.is_test,
         ordinal: symbol.ordinal,

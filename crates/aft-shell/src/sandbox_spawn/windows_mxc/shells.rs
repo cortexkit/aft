@@ -21,7 +21,8 @@ fn detect() -> Result<WindowsShell, Support> {
         let version = version.status.success().then_some(version.stdout)?;
         supported_git(std::str::from_utf8(&version).ok()?).then_some(bash)
     });
-    let shells = crate::windows_shell::shell_candidates();
+    let shells =
+        crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash);
     let prefer_bash = shells.first().is_some_and(|shell| match shell {
         WindowsShell::Posix(path) => git_bash.as_ref().is_some_and(|git_bash| {
             path.canonicalize()
