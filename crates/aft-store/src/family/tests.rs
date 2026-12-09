@@ -38,6 +38,77 @@ fn open(dir: &Path) -> Family {
     Family::open(dir, family_id()).unwrap()
 }
 
+fn linked_graph_sample(family: &Family) -> u64 {
+    let usage = measure_disk_usage(
+        family.dir(),
+        family.id(),
+        None,
+        256,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(usage.stop, None);
+    usage.bytes
+}
+
+#[test]
+fn disk_usage_counts_a_current_segment_and_its_kept_graph_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let mut writer = family.try_write().unwrap().unwrap();
+    let id = segment(&mut writer, b"projection on disk").unwrap();
+    writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    let kept = family.dir().join("kept/checkout");
+    std::fs::create_dir_all(&kept).unwrap();
+    let before = linked_graph_sample(&family);
+
+    std::fs::hard_link(family.layout.segment(id), kept.join("graph.seg")).unwrap();
+    assert_eq!(linked_graph_sample(&family), before);
+}
+
+#[test]
+fn disk_usage_counts_the_kept_graph_when_its_segment_is_retired_and_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let mut writer = family.try_write().unwrap().unwrap();
+    let id = segment(&mut writer, b"projection on disk").unwrap();
+    writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    let lease = family.snapshot().unwrap();
+    let kept = family.dir().join("kept/checkout");
+    std::fs::create_dir_all(&kept).unwrap();
+    let graph = kept.join("graph.seg");
+    let canonical = family.layout.segment(id);
+    writer
+        .publish(&Publication {
+            remove_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    writer.reclaim().unwrap();
+    assert!(canonical.exists());
+
+    let before_link = linked_graph_sample(&family);
+    std::fs::hard_link(&canonical, &graph).unwrap();
+    assert_eq!(linked_graph_sample(&family), before_link);
+    drop(lease);
+    writer.reclaim().unwrap();
+    assert!(!canonical.exists());
+    let with_graph = linked_graph_sample(&family);
+    let graph_len = std::fs::metadata(&graph).unwrap().len();
+    std::fs::remove_file(graph).unwrap();
+    assert_eq!(with_graph, linked_graph_sample(&family) + graph_len);
+}
+
 /// Writes one segment holding `bytes` and returns its id, staged.
 fn segment(session: &mut WriteSession<'_>, bytes: &[u8]) -> Result<SegmentId, FamilyError> {
     let mut pending = session.create_segment()?;

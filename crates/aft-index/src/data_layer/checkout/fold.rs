@@ -29,7 +29,7 @@ use aft_store::content::{ContentSegment, RecordKey};
 use aft_store::family::{Publication, Snapshot, WriteSession};
 use aft_store::graph::{FragmentKey, GraphSegment};
 use aft_store::ids::{CheckoutId, ContentKey, SegmentId};
-use aft_store::segment::Segment;
+use aft_store::segment::{Segment, SegmentError, SegmentWriter};
 use aft_store::text::{Located, TextCopy, TextLocator, TextSegment};
 
 use super::{
@@ -120,6 +120,76 @@ struct Plan {
     text: BTreeMap<ContentKey, TextFrom>,
     records: BTreeMap<RecordKey, Holder>,
     fragments: BTreeMap<FragmentKey, Holder>,
+}
+
+/// A kept graph's content and fragment units, pinned by the publication
+/// while the caller writes the projection or links its existing segment.
+pub(super) struct GraphProjection {
+    segments: Vec<Arc<Segment>>,
+    plan: Plan,
+}
+
+impl GraphProjection {
+    pub(super) fn load(published: &Published) -> Result<Self, DataError> {
+        let known = known_sections();
+        let cache = Arc::new(BlockCache::new(COPY_CACHE));
+        let snapshot = &published._snapshot;
+        let segments = snapshot
+            .manifest()
+            .segments()
+            .iter()
+            .map(|entry| {
+                snapshot
+                    .open_segment(entry.id, &known, Arc::clone(&cache))
+                    .map(Arc::new)
+                    .map_err(DataError::store)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = Checkout::plan(
+            &published.state,
+            Planes {
+                text: false,
+                callgraph: true,
+            },
+            &segments,
+        )?
+        .map_err(DataError::Damaged)?;
+        Ok(Self { segments, plan })
+    }
+
+    /// The plan has already looked up each required key. Matching its
+    /// counts against the source tables proves that the segment has neither
+    /// missing nor unneeded units; a mixed segment would also keep text or
+    /// other planes alive after the publication no longer needs them.
+    pub(super) fn exact_source(&self) -> Option<&Segment> {
+        let place = self.plan.fragments.values().next()?.0;
+        let segment = self.segments[place].as_ref();
+        let allowed = aft_store::content::KNOWN
+            .into_iter()
+            .chain(aft_store::graph::KNOWN)
+            .chain(aft_store::graph::KNOWN_OPTIONAL);
+        if !segment.has_only_sections(allowed)
+            || self
+                .plan
+                .fragments
+                .values()
+                .chain(self.plan.records.values())
+                .any(|&(source, _)| source != place)
+        {
+            return None;
+        }
+        let graph = GraphSegment::open(segment).ok()??;
+        let records = ContentSegment::open(segment)
+            .ok()?
+            .map_or(0, |content| content.len());
+        (graph.len() as usize == self.plan.fragments.len()
+            && records as usize == self.plan.records.len())
+        .then_some(segment)
+    }
+
+    pub(super) fn write(self, writer: &mut SegmentWriter) -> Result<(), SegmentError> {
+        write(writer, &self.segments, &self.plan)
+    }
 }
 
 /// Where a text unit comes from.
@@ -511,36 +581,6 @@ impl Checkout {
             }
         }
         Ok(Ok(plan))
-    }
-
-    pub(super) fn project_graph(
-        published: &Published,
-        writer: &mut aft_store::segment::SegmentWriter,
-    ) -> Result<(), DataError> {
-        let known = known_sections();
-        let cache = Arc::new(BlockCache::new(COPY_CACHE));
-        let snapshot = &published._snapshot;
-        let segments = snapshot
-            .manifest()
-            .segments()
-            .iter()
-            .map(|entry| {
-                snapshot
-                    .open_segment(entry.id, &known, Arc::clone(&cache))
-                    .map(Arc::new)
-                    .map_err(DataError::store)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let plan = Self::plan(
-            &published.state,
-            Planes {
-                text: false,
-                callgraph: true,
-            },
-            &segments,
-        )?
-        .map_err(DataError::Damaged)?;
-        write(writer, &segments, &plan).map_err(DataError::store)
     }
 
     /// Leaves out of `plan`, the units of checkout `checkout`, what the
