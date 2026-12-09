@@ -51,6 +51,98 @@ fn append(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn background_poll_work_counts_by_caller() {
+    use crate::bash_background::persistence::{create_task_layout, work_counts};
+
+    const TASKS: usize = 20;
+    const WATCHERS: usize = 10;
+    const PATTERNS_PER_TASK: usize = 2;
+    const POLLS: usize = 5;
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let tasks: Vec<_> = (0..TASKS)
+        .map(|index| {
+            let id = format!("bash-{index:016x}");
+            let layout = create_task_layout(storage.path(), "session", &id).unwrap();
+            let mut metadata = PersistedTask::starting(
+                id.clone(),
+                "session".into(),
+                "printf 'a realistic long build command'; ".repeat(128),
+                storage.path().into(),
+                Some(storage.path().into()),
+                None,
+                false,
+                false,
+            );
+            metadata.status = BgTaskStatus::Running;
+            metadata.sandbox_native = true;
+            write_task_at(&layout, &metadata).unwrap();
+            let mut handles = TaskIoHandles::create(&layout, BgMode::Pipes, false).unwrap();
+            handles
+                .write(TaskArtifact::Stdout, b"quiet output\n")
+                .unwrap();
+            registry
+                .insert_rehydrated_task(metadata, layout.paths, false)
+                .unwrap();
+            let task = registry.task(&id).unwrap();
+            for index in 0..PATTERNS_PER_TASK {
+                registry
+                    .register_watch(
+                        id.clone(),
+                        WatchPattern::Substring(format!("READY-{index}")),
+                        false,
+                    )
+                    .unwrap();
+            }
+            task
+        })
+        .collect();
+
+    let measure = |caller, poll: &mut dyn FnMut()| {
+        work_counts::reset();
+        for _ in 0..POLLS {
+            poll();
+        }
+        let counts = work_counts::get();
+        eprintln!("{caller}: {TASKS} tasks, {WATCHERS} watchers, {POLLS} polls: {counts:?}");
+        counts
+    };
+    measure("pattern-watch scan (shared)", &mut || {
+        for task in &tasks {
+            assert!(registry.scan_task_watch_output(task));
+        }
+    });
+    measure("status snapshot (no preview)", &mut || {
+        for _ in 0..WATCHERS {
+            for task in &tasks {
+                assert!(!task.snapshot(0).sandbox_unavailable);
+            }
+        }
+    });
+    measure("status snapshot (128-byte preview)", &mut || {
+        for _ in 0..WATCHERS {
+            for task in &tasks {
+                let snapshot = task.snapshot(128);
+                assert!(snapshot.output_preview.contains("quiet output"));
+                assert!(!snapshot.sandbox_unavailable);
+            }
+        }
+    });
+    let mut feed_cache = Default::default();
+    measure("live shells feed (shared snapshot cache)", &mut || {
+        assert_eq!(
+            registry
+                .shell_snapshots_cached(&mut feed_cache, |_| true)
+                .len(),
+            TASKS
+        );
+    });
+    measure("cleanup (not expired)", &mut || {
+        registry.cleanup_finished(Duration::from_secs(60 * 60));
+    });
+}
+
+#[test]
 fn an_unreadable_stderr_capture_does_not_stop_stdout_matches() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, _db, frames) = registry_with_db_and_frames(dir.path());
