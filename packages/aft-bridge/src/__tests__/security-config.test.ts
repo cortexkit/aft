@@ -4,6 +4,7 @@ import { malformedSecurityConfigErrors } from "../feature-config.js";
 describe("security configuration diagnostics", () => {
   test("security schema failures name every guarded root section", () => {
     for (const key of [
+      "approvals",
       "file_access",
       "url_fetch_allow_private",
       "sandbox",

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  cardCheckDropReason,
   DATA_LAYER_KEYS_REFUSED_FROM,
   DATA_LAYER_RETIRED_PATHS,
   dropProjectFiltersOverride,
@@ -20,6 +21,7 @@ import {
   RETIRED_ENABLED_FALSE_INDEXES_NOTE,
   RETIRED_HANG_THRESHOLD_NOTE,
   removedConfigKeyErrors,
+  resolveCardCheck,
   retiredIdleCheckoutHours,
   retiredIdleCheckoutHoursNote,
   SEMANTIC_COST_NOTICE,
@@ -41,6 +43,18 @@ test("retired sandbox values get a notice identity distinct from current values"
   expect(legacyConfigNoticeMessage("/project/aft.jsonc", translation)).toContain(
     "uses retired keys (sandbox.profile.worker)",
   );
+});
+
+test("approvals.card_check reports why each override is ignored", () => {
+  for (const [tier, reason] of [
+    ["user_harness", "This setting must be at the top level of the user settings file."],
+    ["project", "security: this setting only honors user-level config and project values are ignored"],
+  ] as const) {
+    expect(cardCheckDropReason({ card_check: "tap_and_check" }, tier)).toBe(reason);
+    expect(cardCheckDropReason({}, tier)).toBeUndefined();
+  }
+  expect(resolveCardCheck({ card_check: "tap_and_check" })).toBe("tap_and_check");
+  expect(resolveCardCheck()).toBe("tap");
 });
 
 test("bash.project_filters overrides drop only the filter policy and report why", () => {

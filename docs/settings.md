@@ -206,6 +206,16 @@ Additional absolute writable directories. User-scoped only; project config canno
 
 Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries.
 
+## approvals
+
+**Approvals.** Settings for AFT approval cards.
+
+## approvals.card_check
+
+**Approval card check.** Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
+
+Values: `tap`, `tap_and_check`. This setting must be at the top level of the user settings file.
+
 ## bash
 
 **Shell commands.** Control how agents run shell commands and how AFT handles their output.

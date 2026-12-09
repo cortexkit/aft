@@ -18,6 +18,10 @@ import { isOutsideProject, translateSettingsShape } from "./settings-shape.js";
 
 export {
   type CacheDirChoice,
+  CARD_CHECK_VALUES,
+  type CardCheck,
+  cardCheckDropReason,
+  DEFAULT_CARD_CHECK,
   DEFAULT_OUTSIDE_PROJECT,
   DEFAULT_PROJECT_FILTERS,
   dropProjectFiltersOverride,
@@ -29,6 +33,7 @@ export {
   type OutsideProject,
   PROJECT_FILTERS_VALUES,
   type ProjectFilters,
+  resolveCardCheck,
   USER_ONLY_CONFIG_REASON,
 } from "./settings-shape.js";
 
@@ -1408,6 +1413,7 @@ export class ConfigRejectedError extends Error {
 /** Sections whose schema failure must not replace explicit security settings with defaults. */
 // Storage validation has its own diagnostics and does not belong to the security sections.
 const SECURITY_CONFIG_SECTIONS = new Set([
+  "approvals",
   "file_access",
   "url_fetch_allow_private",
   "sandbox",

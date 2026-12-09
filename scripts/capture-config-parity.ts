@@ -38,6 +38,7 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
+  compareCardCheck?: boolean;
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
 }
@@ -140,6 +141,16 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       expected = goldenParamsFromMerged(merged, harness);
+      if (caseDef.compareCardCheck) {
+        // The engine resolves the source tiers itself. Compare the effective
+        // mode even when the plugin has no explicit user value.
+        const cardCheck = merged.approvals?.card_check;
+        if (cardCheck === undefined) throw new Error(`${caseDef.name}: missing approvals.card_check`);
+        expected = sortKeysDeep({
+          ...expected,
+          approvals: { card_check: cardCheck },
+        }) as Record<string, unknown>;
+      }
       if (caseDef.binaryOutsideProject) {
         if (JSON.stringify(expected.file_access) !== '{"outside_project":"ask"}') {
           throw new Error(`${caseDef.name}: the plugin must leave the retired key for the binary`);
@@ -361,6 +372,41 @@ const CASES: ParityCase[] = [
       name: `bash_project_filters_not_nested_under_compress_${harness}`,
       harness,
       user: { bash: { compress: { project_filters: "always" } } },
+    },
+  ]),
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `approvals_card_check_user_base_${harness}`,
+      harness,
+      compareCardCheck: true,
+      user: {
+        approvals: { card_check: "tap_and_check" },
+        harnesses: { [harness]: { approvals: { card_check: "tap" }, bash: { compress: false } } },
+      },
+      project: { approvals: { card_check: "tap" } },
+    },
+    {
+      name: `approvals_card_check_drop_overrides_${harness}`,
+      harness,
+      compareCardCheck: true,
+      user: { harnesses: { [harness]: { approvals: { card_check: "tap_and_check" } } } },
+      project: {
+        approvals: { card_check: "tap_and_check" },
+        harnesses: {
+          [harness]: { approvals: { card_check: "tap_and_check" }, bash: { background: false } },
+        },
+      },
+    },
+    {
+      name: `approvals_card_check_tap_${harness}`,
+      harness,
+      compareCardCheck: true,
+      user: { approvals: { card_check: "tap" } },
+    },
+    {
+      name: `approvals_card_check_invalid_${harness}`,
+      harness,
+      user: { approvals: { card_check: "unknown" } },
     },
   ]),
   { name: "privacy_user_on_project_off", user: { bash: { disclaim_privacy: true } }, project: { bash: { disclaim_privacy: false } } },

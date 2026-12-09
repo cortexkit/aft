@@ -1701,6 +1701,7 @@ fn security_config_section(key: &str, harness: Option<&Harness>) -> bool {
     matches!(
         key,
         "file_access"
+            | "approvals"
             | "url_fetch_allow_private"
             | "sandbox"
             | "indexes"
@@ -7507,6 +7508,24 @@ mod tests {
             .any(|drop| drop.key == "approvals.card_check"
                 && drop.tier == "user"
                 && drop.reason == TOP_LEVEL_ONLY_REASON));
+    }
+
+    #[test]
+    fn malformed_card_check_is_rejected() {
+        for (text, diagnostic) in [
+            (
+                r#"{"approvals":{"card_check":"unknown"}}"#,
+                "invalid_security_config:approvals",
+            ),
+            (
+                r#"{"harnesses":{"opencode":{"approvals":{"card_check":"unknown"}}}}"#,
+                "invalid_security_config:harnesses.opencode.approvals",
+            ),
+        ] {
+            let result =
+                resolve_config_for_harness(&[tier("user", text)], Some(&Harness::Opencode));
+            assert_eq!(result.errors, [diagnostic]);
+        }
     }
 
     #[test]

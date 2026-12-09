@@ -5,6 +5,24 @@ export type OutsideProject = (typeof OUTSIDE_PROJECT_VALUES)[number];
 export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask";
 export const USER_ONLY_CONFIG_REASON =
   "security: this setting only honors user-level config and project values are ignored";
+const TOP_LEVEL_ONLY_CONFIG_REASON =
+  "This setting must be at the top level of the user settings file.";
+
+export const CARD_CHECK_VALUES = ["tap", "tap_and_check"] as const;
+export type CardCheck = (typeof CARD_CHECK_VALUES)[number];
+export const DEFAULT_CARD_CHECK: CardCheck = "tap";
+
+export function resolveCardCheck(approvals?: { card_check?: CardCheck }): CardCheck {
+  return approvals?.card_check ?? DEFAULT_CARD_CHECK;
+}
+
+export function cardCheckDropReason(
+  approvals: { card_check?: CardCheck } | undefined,
+  tier: "project" | "user_harness",
+): string | undefined {
+  if (approvals?.card_check === undefined) return undefined;
+  return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
+}
 
 export const PROJECT_FILTERS_VALUES = ["always", "trusted_only"] as const;
 export type ProjectFilters = (typeof PROJECT_FILTERS_VALUES)[number];
@@ -17,9 +35,7 @@ export function dropProjectFiltersOverride(
 ): string | undefined {
   if (bash.project_filters === undefined) return undefined;
   delete bash.project_filters;
-  return tier === "user"
-    ? "This setting must be at the top level of the user settings file."
-    : USER_ONLY_CONFIG_REASON;
+  return tier === "user" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
 }
 
 export function isOutsideProject(value: unknown): value is OutsideProject {

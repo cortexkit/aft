@@ -32,13 +32,19 @@ import {
   removedConfigKeyErrors,
   translateConfigDocument,
 } from "../feature-config.js";
-import { DEFAULT_PROJECT_FILTERS, type OutsideProject } from "../settings-shape.js";
+import {
+  type CardCheck,
+  DEFAULT_PROJECT_FILTERS,
+  type OutsideProject,
+  resolveCardCheck,
+} from "../settings-shape.js";
 
 type TestConfig = {
   remote_exec?: { enabled?: boolean; project_off?: boolean; default_demand?: string };
   durability?: { macos_full_sync?: boolean };
   lsp?: { idle_minutes?: number | "never"; max_servers?: number; worker_rust_analyzers?: number };
   file_access?: { outside_project?: OutsideProject };
+  approvals?: { card_check?: CardCheck };
   disabled_tools?: string[];
   bash?: boolean | Record<string, unknown>;
   inspect?: Record<string, unknown>;
@@ -160,6 +166,24 @@ describe("applyLiveConfigKeys", () => {
     expect(result.applied).toContain("bash.env");
     expect(result.deferred).toEqual([]);
     expect(result.config).toMatchObject(next);
+  });
+
+  test("approvals.card_check applies live and resets to tap when removed", () => {
+    const current: TestConfig = { approvals: { card_check: "tap" }, disabled_tools: [] };
+    const next: TestConfig = {
+      approvals: { card_check: "tap_and_check" },
+      disabled_tools: ["aft_zoom"],
+    };
+    const tightened = applyLiveConfigKeys(current, next, KEYS);
+    expect(tightened.applied).toEqual(["approvals.card_check"]);
+    expect(tightened.deferred).toEqual(["disabled_tools"]);
+    expect(tightened.config.approvals?.card_check).toBe("tap_and_check");
+    expect(current.approvals?.card_check).toBe("tap");
+
+    const reset = applyLiveConfigKeys(tightened.config, { disabled_tools: [] }, KEYS);
+    expect(reset.applied).toEqual(["approvals.card_check"]);
+    expect(reset.config.approvals?.card_check).toBeUndefined();
+    expect(resolveCardCheck(reset.config.approvals)).toBe("tap");
   });
 
   test("bash.project_filters applies live without changing boolean compression", () => {

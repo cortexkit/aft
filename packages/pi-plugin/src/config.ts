@@ -5,6 +5,8 @@ import {
   type AftConfigFileMigrationResult,
   CALLGRAPH_CHUNK_KEY,
   type CacheDirChoice,
+  CARD_CHECK_VALUES,
+  cardCheckDropReason,
   ConfigRejectedError,
   type ConfigTier,
   DATA_LAYER_RETIRED_PATHS,
@@ -43,6 +45,7 @@ import {
   type ResolvedIndexesConfig,
   readConfigTiers,
   removedConfigKeyErrors,
+  resolveCardCheck,
   resolveCortexKitConfigPaths,
   resolveCortexKitUserConfigReadPath,
   resolveIndexes,
@@ -1180,6 +1183,7 @@ const AftConfigFieldsSchema = z.object({
     .object({ outside_project: z.enum(OUTSIDE_PROJECT_VALUES).optional() })
     .strict()
     .optional(),
+  approvals: z.object({ card_check: z.enum(CARD_CHECK_VALUES).optional() }).strict().optional(),
   indexes: IndexesConfigSchema.optional(),
   /** User-configured filesystem roots for indexed search; project config cannot change them. */
   index: IndexConfigSchema.optional(),
@@ -1238,7 +1242,12 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const { harnesses: _harnesses, ...base } = config;
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
-  const merged = { ...base, ...override } as AftConfigFields;
+  const { approvals, ...harnessSettings } = override;
+  const merged = { ...base, ...harnessSettings } as AftConfigFields;
+  const cardCheckReason = cardCheckDropReason(approvals, trusted ? "user_harness" : "project");
+  if (cardCheckReason) {
+    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.approvals.card_check (${cardCheckReason})`);
+  }
   if (!trusted && override.file_access?.outside_project !== undefined) {
     warn(
       `Ignoring harnesses.${ACTIVE_HARNESS}.file_access.outside_project (${USER_ONLY_CONFIG_REASON})`,
@@ -2601,6 +2610,12 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
 
   const projectConfig = loadConfigFromPath(projectConfigPath, "project");
   if (projectConfig) {
+    const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
+    if (cardCheckReason) {
+      warn(
+        `Ignoring approvals.card_check from project config ${projectConfigPath} (${cardCheckReason})`,
+      );
+    }
     if (
       projectConfig.semantic?.backend !== undefined ||
       projectConfig.semantic?.base_url !== undefined ||
@@ -2631,6 +2646,7 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
   }
   const resolved: AftConfig = {
     ...config,
+    approvals: { card_check: resolveCardCheck(config.approvals) },
     disabled_tools: sortedUnique(config.disabled_tools),
     indexes: resolveIndexes(config.indexes),
   };

@@ -69,10 +69,16 @@ pub fn editor_schema() -> Value {
     let outside = &mut file_access["properties"]["outside_project"];
     outside["title"] = json!("Access outside the project");
     outside["default"] = json!(crate::config::OutsideProject::default());
+    let approvals = fields.get_mut("approvals").expect("approvals schema");
+    approvals["title"] = json!("Approvals");
+    let card_check = &mut approvals["properties"]["card_check"];
+    card_check["title"] = json!("Approval card check");
+    card_check["default"] = json!(crate::config::CardCheck::default());
     // Only the active harness is interpreted as settings. Keep the other
     // blocks opaque while showing the same suggestions as the base settings.
     let mut harness_fields = fields.clone();
     harness_fields.remove("harnesses");
+    harness_fields.retain(|name, _| name != "approvals");
     harness_fields["bash"]["properties"]
         .as_object_mut()
         .expect("bash override fields")

@@ -133,6 +133,7 @@ export function aftLiveConfigKeys<C>(
   return [
     pathKey<C>("configure_warnings_delivery"),
     pathKey<C>("file_access.outside_project"),
+    pathKey<C>("approvals.card_check"),
     pathKey<C>("revision_reads"),
     pathKey<C>("durability.macos_full_sync"),
     pathKey<C>("inspect.diagnostics_timeout_ms"),
