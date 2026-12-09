@@ -138,7 +138,12 @@ impl Checker<'_> {
     pub(super) fn command(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         let head_node = node.child_by_field_name("name")?;
         let raw_head = text(head_node, self.source);
-        let head = fixed(head_node, self.source).or_else(|| path_head(raw_head))?;
+        // A whole `[` is literal; unlike a bracket pattern, it has no `]`.
+        let head = if raw_head == "[" {
+            raw_head.to_owned()
+        } else {
+            fixed(head_node, self.source).or_else(|| path_head(raw_head))?
+        };
         // The host may use zsh, whose modifiers and equals expansion can
         // select an executable that the Bash parse does not show. History can
         // also rewrite !-prefixed words, unlike the parsed `!` pipeline operator.
@@ -476,14 +481,7 @@ impl Checker<'_> {
         } else {
             args
         };
-        let known = |arg: Node<'_>| {
-            if arg.is_named() {
-                fixed(arg, self.source)
-            } else {
-                // Operator tokens of a parsed `[ ... ]` expression.
-                Some(text(arg, self.source).to_owned())
-            }
-        };
+        let known = |arg: Node<'_>| fixed(arg, self.source);
         for (index, arg) in args.iter().enumerate() {
             let next = args.get(index + 1);
             if let Some(word) = known(*arg) {
@@ -520,24 +518,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn test(&mut self, node: Node<'_>, local: bool) -> Option<()> {
-        let double = match node.child(0)?.kind() {
-            "[[" => true,
-            "[" => false,
-            _ => return None,
-        };
-        if !double {
-            // `[` is the test builtin, which sees the words only after
-            // expansion, whatever structure the grammar gives them.
-            let mut words = Vec::new();
-            test_leaves(node, &mut words);
-            self.test_words(&words, false)?;
-        }
-        self.test_expression(node, local, double)
+        // If the checked repair could not read `[` as a command, do not
+        // trust a conditional tree that can hide its redirects or words.
+        (node.child(0)?.kind() == "[[").then_some(())?;
+        self.test_expression(node, local)
     }
 
-    fn test_expression(&mut self, node: Node<'_>, local: bool, double: bool) -> Option<()> {
+    fn test_expression(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if node.kind() == "binary_expression"
-            && double
             && node.child_by_field_name("operator").is_some_and(|op| {
                 matches!(
                     text(op, self.source),
@@ -561,7 +549,7 @@ impl Checker<'_> {
                 "[" | "]" | "[[" | "]]" | "(" | ")" | "!" | "&&" | "||" | "=" | "==" | "!="
                 | "<" | ">" | "=~" | "test_operator" => {}
                 "binary_expression" | "unary_expression" | "parenthesized_expression" => {
-                    self.test_expression(child, local, double)?;
+                    self.test_expression(child, local)?;
                 }
                 _ if child.is_named() => self.word(child, local)?,
                 _ => return None,
@@ -630,18 +618,6 @@ fn time_operands_agree(args: &[Node<'_>], source: &str, syntax: ShellSyntax) -> 
         }
     }
     Some(())
-}
-
-fn test_leaves<'tree>(node: Node<'tree>, words: &mut Vec<Node<'tree>>) {
-    for child in children(node) {
-        match child.kind() {
-            "[" | "]" => {}
-            "binary_expression" | "unary_expression" | "parenthesized_expression" => {
-                test_leaves(child, words);
-            }
-            _ => words.push(child),
-        }
-    }
 }
 
 fn binary_test_operator(word: &str) -> bool {

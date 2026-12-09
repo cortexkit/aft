@@ -678,12 +678,10 @@ fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
 /// and checked token boundaries, but choose their own failure policy. See
 /// [`super::heredoc`] for the additional checks on the grammar's parse.
 /// A tree may come from a same-length copy of `command`, so read node text
-/// from `command`, never from the tree. A line with a bare `==` or `=~` word
-/// ending a command is read from such a copy when the copy's checks pass (see
-/// [`super::comparison_word`]), because the grammar misreads that word even
-/// in some lines it parses without an error.
+/// from `command`, never from the tree. That lets the scanner read `[` as a
+/// command name and bare `==` or `=~` at the end of a command as an argument.
 pub(super) fn parse_tree(command: &str) -> Option<Tree> {
-    super::comparison_word::repair(command).or_else(|| super::heredoc::parse_checked(command))
+    super::bracket_command::parse_checked(command)
 }
 
 /// [`parse_tree`] for best-effort guards: runon directory and write checks,
