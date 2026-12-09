@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use super::super::inspect::{render_findings, summary_for, text_gaps};
 use crate::context::AppContext;
 use crate::inspect_category::InspectCategory;
 use crate::protocol::{RawRequest, Response};
@@ -201,34 +202,53 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
         display_relative(session.root(), session.root()),
         children.len()
     )];
-    for (category, merged) in &summary {
-        if merged["off"] == true {
-            lines.push(format!(
-                "{}: off (inspect.categories.{category})",
-                category.replace('_', " ")
-            ));
-            continue;
-        }
-        let count = merged
-            .get("count")
-            .or_else(|| merged.get("total"))
-            .and_then(Value::as_u64);
-        lines.push(match count {
-            Some(count) => format!("{category}: {count}"),
-            None => format!("{category}: see summary"),
-        });
-    }
+    let findings = summary
+        .iter()
+        .filter_map(|(name, merged)| {
+            let category = name.parse::<InspectCategory>().ok()?;
+            let fields = merged.as_object()?;
+            if fields.is_empty() || merged["off"] == true || merged["callgraph_available"] == false
+            {
+                return None;
+            }
+            Some((name.clone(), summary_for(category, merged)))
+        })
+        .collect::<Map<_, _>>();
+    render_findings(&mut lines, &findings, &Map::new(), false);
+    let gaps = gaps.into_values();
+    let mut text_gaps = gaps.iter().map(parent_gap).collect::<Vec<_>>();
+    text_gaps.extend(
+        summary
+            .iter()
+            .filter(|(_, merged)| merged["off"] == true)
+            .map(|(category, _)| text_gaps::Gap::off(category)),
+    );
+    let text = text_gaps::render(lines, text_gaps);
     let mut body = json!({
         "summary": summary,
-        "text": lines.join("\n"),
         "scope_roots": scopes
             .iter()
             .map(|scope| display_relative(session.root(), scope))
             .collect::<Vec<_>>(),
         "complete": true,
     });
-    attach_gaps(&mut body, gaps.into_values());
+    attach_gaps(&mut body, gaps);
+    body["text"] = Value::String(text);
     Response::success(&req.id, body)
+}
+
+fn parent_gap(gap: &Value) -> text_gaps::Gap {
+    let repo = gap["path"].as_str().unwrap_or(".");
+    let reason = gap["reason"].as_str().unwrap_or_default();
+    let category = text_gaps::label(reason.split_once(':').map_or("", |(name, _)| name));
+    let line = match gap["kind"].as_str() {
+        Some("parent_inspect_category") => {
+            format!("{category}: not checked in {repo}; open that repository to check it.")
+        }
+        Some("parent_child_unavailable") => format!("{category}: no result for {repo}."),
+        _ => format!("{repo}: {reason}"),
+    };
+    text_gaps::Gap::missing_result(line)
 }
 
 #[cfg(test)]

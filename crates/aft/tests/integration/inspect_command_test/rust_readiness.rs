@@ -1,19 +1,28 @@
 use super::*;
 
-pub(super) const RUST_CHECK_RUNNING_LEAD: &str =
-    "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check ";
+pub(super) const RUST_CHECK_RUNNING_LEAD: &str = "PARTIAL: Rust wasn't checked for errors";
 
-/// True when `text` reports a running Rust check. The reason reads "still
-/// running" until a full check has finished in this checkout; after that it
-/// names the elapsed time and the last full check's duration instead.
+/// A report with the current Rust check still running has retry guidance.
 pub(super) fn names_running_rust_check(text: &str) -> bool {
-    text.split("diagnostics unknown: rust-analyzer @ .: cargo check ")
-        .skip(1)
-        .any(|rest| {
-            rest.starts_with("still running")
-                || (rest.starts_with("running for ")
-                    && rest.contains("; the last full check here took "))
-        })
+    text.contains("the checker is still starting") && text.contains("Retry in about")
+}
+
+/// A pending Rust check must not certify diagnostics for the current files.
+pub(super) fn reported_check_still_running(response: &Value) -> bool {
+    let still_checking = response["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|gap| gap["kind"] == "checking_producer");
+    if still_checking {
+        assert_eq!(response["complete"], false, "{response:#}");
+        let text = response["text"].as_str().expect("rendered text");
+        assert!(
+            text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
+            "{text}"
+        );
+    }
+    still_checking
 }
 
 pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u64) {
@@ -22,10 +31,14 @@ pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u6
     assert_eq!(diagnostics["errors"], expected_errors, "{response:#}");
     assert_eq!(diagnostics["coverage"]["authoritative"], 1, "{response:#}");
     assert!(
-        response["text"]
-            .as_str()
-            .unwrap()
-            .contains("from the last completed check"),
+        diagnostics["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|note| {
+                note.as_str()
+                    .is_some_and(|note| note.contains("from the last completed check"))
+            }),
         "{response:#}"
     );
 }

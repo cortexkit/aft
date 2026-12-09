@@ -3211,6 +3211,9 @@ fn format_inspect(response: &Response) -> String {
         return text;
     }
     let body = if let Some(text) = response.data.get("text").and_then(Value::as_str) {
+        if text == "FRESH" || text.starts_with("FRESH\n") || text.starts_with("PARTIAL: ") {
+            return text.to_string();
+        }
         if response.data["inspect_terminal"] == "partial" {
             text.to_string()
         } else {

@@ -1,0 +1,179 @@
+use super::fresh_payload_tests::{fresh_payloads_for_all_categories, header_response};
+use super::*;
+
+fn failure(producer: &str, reason: &str, files: &[&str]) -> Value {
+    serde_json::json!({"kind": "failed_producer", "producer": producer, "root": ".", "reason": reason, "affected_files": files})
+}
+
+fn diagnostics(items: Vec<Value>, gaps: Vec<Value>) -> Value {
+    let mut payload = serde_json::json!({
+        "items": items, "by_producer": {"bash": {"errors": 0, "warnings": 0, "info": 0, "hints": 0}}
+    });
+    for (count_key, severity) in [
+        ("errors", "error"),
+        ("warnings", "warning"),
+        ("info", "information"),
+        ("hints", "hint"),
+    ] {
+        payload[count_key] = if gaps.is_empty() {
+            payload["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["severity"] == severity)
+                .count()
+                .into()
+        } else {
+            Value::Null
+        };
+    }
+    if !gaps.is_empty() {
+        payload["complete"] = false.into();
+        for producer in gaps.iter().filter_map(|gap| gap["producer"].as_str()) {
+            payload["by_producer"][producer] =
+                serde_json::json!({"errors": null, "warnings": null, "info": null, "hints": null});
+        }
+        payload["gaps"] = gaps.into();
+    }
+    payload
+}
+
+#[test]
+fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gaps() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let items = (1..=12).flat_map(|line| {
+        ["warning", "error"].map(move |severity| serde_json::json!({
+            "file": "web/main.ts", "line": line, "column": 2, "severity": severity,
+            "message": format!("fixture {severity} {line}"), "source": "typescript", "complete": true,
+        }))
+    }).collect();
+    let reason = "I/O error: rust_analyzer_capacity_exhausted: daemon-wide worker-policy rust-analyzer process cap=1 reached (current=1); retry after another worker analyzer stops";
+    payloads.insert(
+        InspectCategory::Diagnostics,
+        diagnostics(
+            items,
+            vec![failure("rust", reason, &["src/main.rs", "src/lib.rs"])],
+        ),
+    );
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("PARTIAL: Rust wasn't checked for errors (the Rust checker was busy). Retry in about a minute."));
+    lines.next();
+    for line in 1..=10 {
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("web/main.ts:{line}: fixture error {line}")
+        );
+    }
+    for line in 1..=5 {
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("web/main.ts:{line}: fixture warning {line}")
+        );
+    }
+    assert_eq!(
+        lines.next(),
+        Some("+9 more; see sections: [\"diagnostics\"].")
+    );
+    let (findings, gaps) = text.split_once("\nNot checked:\n").unwrap();
+    assert!(findings.contains("TODOs: 1"), "{text}");
+    assert_eq!(
+        gaps,
+        "- Rust errors: 2 files; the Rust checker was busy. Retry in about a minute."
+    );
+    assert_eq!(
+        response.data["summary"]["diagnostics"]["gaps"][0]["reason"],
+        reason
+    );
+}
+
+#[test]
+fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let limit = "server not ready: language server limit reached (lsp.max_servers=8); all running servers are starting or have pending requests";
+    let mut gaps = vec![
+        failure("yaml", limit, &["ci.yml", "release.yml"]),
+        failure("python", limit, &["tool.py"]),
+        failure("vue", "vue-language-server is unavailable", &["app.vue"]),
+        failure(
+            "biome",
+            "producer exited without an authoritative diagnostic result; retry aft_inspect",
+            &["package.json"],
+        ),
+        failure(
+            "typescript",
+            "no workspace root marker found (looked for tsconfig.json, package.json)",
+            &["standalone.ts"],
+        ),
+        serde_json::json!({"kind": "checking_producer", "producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 5 s; the last full check here took 45s; retry"}),
+        serde_json::json!({"kind": "cargo_check_disabled_for_worker", "reason_code": "cargo_check_disabled_for_worker", "producer": "rust", "root": ".", "reason": "cargo_check_disabled_for_worker: compile diagnostics are rust-analyzer-only for this session", "suggestion": "Run cargo check via runon: \"linux,4c\" for compiler diagnostics."}),
+    ];
+    gaps.push(serde_json::json!({"kind": "uncovered_file", "file": "src/main.rs", "reason": "no LSP producer has a current diagnostic report for this file", "cause": {"producer": "rust", "root": ".", "reason": "rust-analyzer: cargo check running for 5 s; the last full check here took 45s; retry"}}));
+    payloads.insert(InspectCategory::Diagnostics, diagnostics(Vec::new(), gaps));
+    let outcome = header_response(&payloads, &Sections::summary_only());
+    let text = outcome.data["text"].as_str().unwrap();
+    for line in [
+        "- Python errors: 1 file and YAML errors: 2 files; too many language servers were busy. Retry in about a minute.",
+        "- Vue errors: 1 file; no Vue language server is installed.",
+        "- JavaScript/JSON lint: 1 file; the checker gave no answer. Retry in about a minute.",
+        "- TypeScript errors: 1 file; no project file (such as tsconfig.json) was found for them.",
+        "- Rust errors: 1 file; the checker is still starting. Retry in about 40 s.",
+        "- Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them.",
+    ] {
+        assert_eq!(text.lines().filter(|&actual| actual == line).count(), 1, "missing or repeated: {line}\n{text}");
+    }
+    assert!(
+        text.contains("Errors and warnings: none in Bash."),
+        "{text}"
+    );
+    for key in [
+        "lsp.max_servers",
+        "inspect.categories.",
+        "cargo_check_disabled_for_worker",
+        "age_s=",
+        "producer",
+        "authoritative",
+        "builder_state",
+        "diagnostics authority=",
+    ] {
+        assert!(
+            !text.lines().any(|line| line.contains(key)),
+            "{key} leaked into {text}"
+        );
+    }
+}
+
+#[test]
+fn inspect_shows_the_cached_result_with_age_without_certifying_it() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let last = serde_json::json!({
+        "count": 1, "items": [{"cost": 120, "files": ["src/a.rs:1-20", "src/b.rs:1-20"]}]
+    });
+    payloads.insert(InspectCategory::Duplicates, serde_json::json!({
+        "unavailable": true, "complete": false,
+        "gaps": [{"kind": "analysis_incomplete", "reason": "builder_state=building since 1796773301 (age_s=3); last complete result is stale (age_s=2621115)"}],
+        "building": {"state": "building", "started_at": 1796773301u64, "elapsed_ms": 3000, "progress": "scanning", "estimated_remaining_ms": 40000},
+        "last_complete": {"stale": true, "generated_at": 1794152186u64, "age_s": 2621115, "payload": last}
+    }));
+    let response = header_response(&payloads, &Sections::all());
+    let text = response.data["text"].as_str().unwrap();
+    let (findings, gaps) = text.split_once("\nNot checked:\n").unwrap();
+    assert!(findings.contains("Duplicates: result from 30 days ago\nDuplicates: 1 (top by cost):\n  120  src/a.rs:1-20 == src/b.rs:1-20"), "{text}");
+    assert_eq!(
+        gaps,
+        "- Duplicates: result from 30 days ago; a new one is building. Retry in about 40 s."
+    );
+    assert!(
+        !text.contains("age_s=") && !text.contains("1796773301"),
+        "{text}"
+    );
+    assert_eq!(response.data["complete"], false);
+    assert_eq!(
+        response.data["summary"]["duplicates"]["last_complete"]["payload"],
+        last
+    );
+    assert!(response.data["summary"]["duplicates"]
+        .get("count")
+        .is_none());
+}

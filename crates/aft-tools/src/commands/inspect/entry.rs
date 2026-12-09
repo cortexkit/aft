@@ -8,7 +8,7 @@ pub(super) fn append_inspect_notes(
     append_inspect_runtime_notes(payload, runtime_notes);
     if let Some(message) = crate::feature_status::disk_pause_detail(ctx) {
         if let Some(text) = payload["text"].as_str() {
-            payload["text"] = serde_json::json!(format!("{text}\n{message}"));
+            payload["text"] = serde_json::json!(text_gaps::before_gaps(text, &message));
         }
         payload["index_storage_note"] = serde_json::json!(message);
     }

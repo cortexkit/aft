@@ -1750,13 +1750,25 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "commands/inspect.rs",
         enclosing_item: "partial_reason_from_parts",
         location_or_primitive: "commands::inspect::MAX_INSPECT_HEADER_PARTS",
-        reason: "the PARTIAL status line shows every explicitly requested cause first, then previews unrequested causes up to MAX_INSPECT_HEADER_PARTS total parts and says `+N more`; every scanner reason stays in the body and the structured gaps, diagnostic overflow reasons are rendered in the body, and the cap never changes `complete`",
+        reason: "the structured partial_reason field previews causes; all detailed causes remain in structured gaps and the cap never changes completeness",
     },
     ExclusionEntry {
         file: "commands/inspect/gap_render.rs",
         enclosing_item: "incomplete_analysis_reason_with_files",
         location_or_primitive: "commands::inspect::MAX_PARSE_FAILURE_FILES",
         reason: "an incomplete-analysis explanation previews five parse-failure paths with their parse reasons and says `+N more`; this is a coverage gap, not a findings page. The full failure count and structured parse_errors stay visible and scope can narrow the affected files; the preview never changes completeness",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/reply.rs",
+        enclosing_item: "render_default_diagnostics",
+        location_or_primitive: "default preview of ten errors and five warnings",
+        reason: "summary prose previews errors and warnings and counts the remaining rows; the diagnostics section uses the existing pageable detail surface",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "gap, unsupported_languages, push_file_gap",
+        location_or_primitive: "two oversized paths, three unsupported languages, MAX_PARSE_FAILURE_FILES",
+        reason: "coverage prose previews the paths or languages and reports the number omitted; the structured gaps are not cut by these previews",
     },
     ExclusionEntry {
         file: "bounded_io.rs",

@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::list_surfaces::inspect::{attach_inspect_page_envelope, trailer_from_details};
 
-use super::{compact_inspect_reason, Sections};
+use super::text_gaps;
 
 const MACRO_DISABLED: &str = "proc-macro expansion is disabled";
 const ANALYZER_WARMING_SUFFIX: &str = " (analyzer warming)";
@@ -21,53 +21,6 @@ pub(super) fn metrics_summary_for(payload: &Value) -> Value {
         }
     }
     summary
-}
-
-pub(super) fn render_skipped_categories(
-    lines: &mut Vec<String>,
-    summary: &Map<String, Value>,
-    sections: &Sections,
-) {
-    let skipped = summary
-        .iter()
-        .filter(|(category, value)| {
-            value["not_computed"] == true
-                && (sections.detail_categories.is_empty()
-                    || category
-                        .parse()
-                        .is_ok_and(|category| sections.includes(category)))
-        })
-        .collect::<Vec<_>>();
-    if skipped.is_empty() {
-        return;
-    }
-    let labels = skipped
-        .iter()
-        .map(|(category, _)| category.replace('_', " "))
-        .collect::<Vec<_>>();
-    let mut line = format!(
-        "{}: not computed for scoped inspects; run aft_inspect without scope",
-        labels.join(", ")
-    );
-    let background = skipped
-        .iter()
-        .filter_map(|(category, value)| {
-            value["background_reason"].as_str().map(|reason| {
-                format!(
-                    "{}: {}",
-                    category.replace('_', " "),
-                    compact_inspect_reason(reason)
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    if !background.is_empty() {
-        line.push_str(&format!(
-            " (background analysis: {})",
-            background.join("; ")
-        ));
-    }
-    lines.push(line);
 }
 
 pub(super) fn attach_diagnostics_page(
@@ -135,30 +88,16 @@ pub(super) fn render_diagnostics_category(
     lines: &mut Vec<String>,
     summary: &Map<String, Value>,
     details: &Map<String, Value>,
+    default_rows: Option<&[Value]>,
 ) {
-    // Unknown totals belong only in the status header. Counts from producers
-    // that answered remain useful and must not imply an all-clear total.
-    if let Some(producers) = summary
-        .get("diagnostics")
-        .filter(|section| section["complete"] == false)
-        .and_then(|section| section["by_producer"].as_object())
-    {
-        for (producer, counts) in producers {
-            if let (Some(e), Some(w), Some(i), Some(h)) = (
-                counts["errors"].as_u64(),
-                counts["warnings"].as_u64(),
-                counts["info"].as_u64(),
-                counts["hints"].as_u64(),
-            ) {
-                lines.push(format!(
-                    "diagnostics: {e} errors, {w} warnings, {i} info, {h} hints from {producer}"
-                ));
-            }
-        }
-    } else if !summary
-        .get("diagnostics")
-        .is_some_and(|section| section["complete"] == false)
-    {
+    let Some(section) = summary.get("diagnostics") else {
+        return;
+    };
+    if let Some(rows) = default_rows {
+        render_default_diagnostics(lines, section, rows);
+        return;
+    }
+    if section["complete"] != false {
         if let Some(line) = crate::subc_format::format_diagnostics_summary_with(
             Some(&Value::Object(summary.clone())),
             true,
@@ -234,6 +173,46 @@ pub(super) fn render_diagnostics_category(
     }
     if let Some(trailer) = trailer {
         lines.push(trailer);
+    }
+}
+
+fn render_default_diagnostics(lines: &mut Vec<String>, summary: &Value, items: &[Value]) {
+    let mut more = 0;
+    for (severity, cap) in [("error", 10), ("warning", 5)] {
+        for (index, item) in items
+            .iter()
+            .filter(|item| item["severity"] == severity && item["complete"] != false)
+            .enumerate()
+        {
+            if index >= cap {
+                more += 1;
+                continue;
+            }
+            let file = item["file"].as_str().unwrap_or("(unknown file)");
+            let line = item["line"].as_u64().unwrap_or(0);
+            let message = item["message"].as_str().unwrap_or("(no message)");
+            lines.push(format!("{file}:{line}: {message}"));
+        }
+    }
+    if more > 0 {
+        lines.push(format!("+{more} more; see sections: [\"diagnostics\"]."));
+    }
+    if lines.is_empty() {
+        let checked = summary["by_producer"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, counts)| counts["errors"] == 0 && counts["warnings"] == 0)
+            .map(|(producer, _)| text_gaps::diagnostic_language(producer))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !checked.is_empty() {
+            lines.push(format!(
+                "Errors and warnings: none in {}.",
+                text_gaps::joined(&checked, "or")
+            ));
+        }
     }
 }
 
