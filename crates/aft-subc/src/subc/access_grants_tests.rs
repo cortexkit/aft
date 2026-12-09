@@ -1002,7 +1002,7 @@ fn outside_project_keeps_real_scope_grants_denials() {
 }
 
 #[test]
-fn outside_project_keeps_untrusted_bind_decisions() {
+fn outside_project_root_matrix_and_untrusted_bind_decisions() {
     use crate::access_policy::{ApprovalMode, AskRoute, OutsideRoots};
     use aft_base::config::OutsideProject;
 
@@ -1013,6 +1013,41 @@ fn outside_project_keeps_untrusted_bind_decisions() {
         ctx.update_config(|config| {
             config.project_root = has_root.then(|| head.project_root.clone())
         });
+        for (setting, code) in [
+            (OutsideProject::Allow, None),
+            (
+                OutsideProject::Ask,
+                Some(crate::access_policy::ACCESS_ASK_REQUIRED),
+            ),
+            (
+                OutsideProject::Refuse,
+                Some(if has_root {
+                    "path_outside_root"
+                } else {
+                    crate::access_policy::ACCESS_ASK_REQUIRED
+                }),
+            ),
+        ] {
+            ctx.update_config(|config| config.file_access.outside_project = setting);
+            call_policy::with_tool_call_policy(
+                &ctx,
+                &head,
+                "trusted-outside",
+                ask_route(&head),
+                BindTrust::FirstParty,
+                "read",
+                json!({}),
+                |_| {
+                    let result = ctx.validate_read_path("trusted-outside", &head.session, &outside);
+                    if let Some(code) = code {
+                        assert_eq!(result.unwrap_err().data["code"], code);
+                    } else {
+                        assert_eq!(result.unwrap(), outside);
+                    }
+                },
+                |result| result.unwrap(),
+            );
+        }
         for (route, expected, code) in [
             (
                 ask_route(&head),

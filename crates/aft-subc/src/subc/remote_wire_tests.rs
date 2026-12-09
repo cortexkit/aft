@@ -586,6 +586,8 @@ async fn outside_project_does_not_change_remote_folder_consent() {
     .unwrap();
     let outside = storage.path().join("outside.txt");
     std::fs::write(&outside, "outside the bound folder").unwrap();
+    let app = crate::test_app();
+    app.open_db(&storage.path().join("aft.db")).unwrap();
     let entries = registry(root.as_path());
     let executor = Arc::new(Executor::new());
     let (daemon, stream) = tokio::io::duplex(1024 * 1024);
@@ -597,7 +599,7 @@ async fn outside_project_does_not_change_remote_folder_consent() {
             read,
             write,
             &connection,
-            crate::test_app(),
+            app,
             executor.clone(),
             tool_dispatch,
             Some(bind_config_without_indexes(storage.path())),
@@ -651,8 +653,17 @@ async fn outside_project_does_not_change_remote_folder_consent() {
                 "preflight under {setting:?}"
             );
             let valid = reply(
-                peer.call(3, corr + 1, read(Path::new("inside.txt"), corr + 1))
-                    .await,
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    peer.call(3, corr + 1, read(Path::new("inside.txt"), corr + 1)),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "folder call timed out under {setting:?}, {} card requests",
+                        cards.load(Ordering::Relaxed)
+                    )
+                }),
             );
             assert!(
                 text(&valid).contains("registered folder contents"),
