@@ -4107,7 +4107,6 @@ mod tests {
         }
         assert!(external_ask_shapes("echo hi > out.txt && cd /usr", project.path()).is_empty());
     }
-    use crate::bash_permissions::normalize_path;
 
     #[cfg(windows)]
     #[test]
@@ -4185,6 +4184,14 @@ mod tests {
         }
     }
 
+    fn expected_new_file(scan_cwd: &Path, file: &str) -> PathBuf {
+        // The output doesn't exist yet. Canonicalize its existing parent on
+        // Unix to account for temp directory aliases such as macOS's /var.
+        #[cfg(unix)]
+        let scan_cwd = &scan_cwd.canonicalize().unwrap();
+        crate::bash_permissions::normalize_path(&scan_cwd.join(file))
+    }
+
     #[test]
     fn pwd_expands_against_scan_cwd() {
         let temp = tempfile::tempdir().unwrap();
@@ -4193,7 +4200,7 @@ mod tests {
 
         let path = arg_path("$PWD/output.log", Some(&scan_cwd)).unwrap();
 
-        assert_eq!(path, normalize_path(&scan_cwd.join("output.log")));
+        assert_eq!(path, expected_new_file(&scan_cwd, "output.log"));
     }
 
     #[test]
@@ -4211,7 +4218,7 @@ mod tests {
 
         let path = arg_path("./file.log", Some(&scan_cwd)).unwrap();
 
-        assert_eq!(path, normalize_path(&scan_cwd.join("file.log")));
+        assert_eq!(path, expected_new_file(&scan_cwd, "file.log"));
     }
 
     #[test]
