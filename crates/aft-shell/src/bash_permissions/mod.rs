@@ -19,8 +19,10 @@ mod bracket_command_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
+mod created_links;
 mod executable_case;
 mod function_scope;
+mod glob_matches;
 mod heredoc;
 mod heredoc_args;
 #[cfg(test)]
@@ -32,7 +34,9 @@ mod indirect_tests;
 mod indirect_word;
 #[cfg(test)]
 mod line_join_fuzz_tests;
+mod link_regions;
 pub(crate) mod locale;
+mod msys_path;
 mod parse_coverage;
 mod path_resolution;
 mod readability;
@@ -61,6 +65,8 @@ mod review_six_tests;
 mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
+#[cfg(test)]
+mod review_twenty_five_tests;
 #[cfg(test)]
 mod review_twenty_four_precision_tests;
 #[cfg(test)]
