@@ -13,6 +13,8 @@ pub(crate) mod writes;
 
 #[cfg(test)]
 mod arithmetic_review_tests;
+#[cfg(test)]
+mod bracket_command_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
