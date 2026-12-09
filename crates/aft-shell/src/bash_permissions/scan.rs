@@ -2607,8 +2607,9 @@ fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// The file a path argument `word` names when the shell is in `cwd`.
-#[cfg(test)]
+/// The file a path argument `word` names when the shell is in `cwd`. Only the
+/// Unix symlink tests use it.
+#[cfg(all(test, unix))]
 pub(super) fn path_target_for_tests(word: &str, cwd: &Path) -> Option<PathBuf> {
     arg_path(word, Some(cwd))
 }
