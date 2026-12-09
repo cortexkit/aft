@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) fn request_rust_analyzer_session(req: &RawRequest) -> RustAnalyzerSession {
+    if req.worker_session() {
+        RustAnalyzerSession::Worker
+    } else {
+        RustAnalyzerSession::Head
+    }
+}
+
 pub(super) fn append_inspect_notes(
     payload: &mut Value,
     ctx: &AppContext,
@@ -19,9 +27,7 @@ pub fn handle_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         return Response::error(&req.id, crate::root_cache::CACHE_DIR_UNAVAILABLE, reason);
     }
     let _activity = ctx.lsp_diagnostics_activity();
-    if req.worker_session() {
-        ctx.disable_rust_cargo_for_worker();
-    }
+    ctx.note_rust_analyzer_session(request_rust_analyzer_session(req));
     handle_inspect_payload(
         req,
         ctx,
@@ -37,5 +43,34 @@ pub fn handle_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         None,
         None,
         Vec::new(),
+    )
+}
+
+/// Register one inspect completion whose poll closure only observes the result channel.
+pub fn handle_inspect_deferred(req: &RawRequest, ctx: Arc<AppContext>) -> DispatchOutcome {
+    handle_inspect_deferred_with_reply_deadline(
+        req,
+        ctx,
+        false,
+        None,
+        Some(request_rust_analyzer_session(req)),
+    )
+}
+
+/// Prepare an inspect reply with the transport's restriction, deadline and caller policy.
+pub fn handle_inspect_deferred_with_reply_deadline(
+    req: &RawRequest,
+    ctx: Arc<AppContext>,
+    force_restrict: bool,
+    reply_deadline: Option<Instant>,
+    rust_analyzer_session: Option<RustAnalyzerSession>,
+) -> DispatchOutcome {
+    handle_inspect_deferred_with_clock(
+        req,
+        ctx,
+        force_restrict,
+        reply_deadline,
+        rust_analyzer_session,
+        Instant::now,
     )
 }
