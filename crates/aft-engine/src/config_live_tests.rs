@@ -103,9 +103,13 @@ fn outside_project_reload_holds_all_concurrent_project_loosenings() {
 
 #[test]
 fn project_filters_change_the_next_compression_after_reload_or_configure() {
-    use crate::compress::{compress, compress_with_registry_exit_code, project_filter_dir};
+    use crate::compress::{
+        compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
+    };
+    use crate::harness::Harness;
 
-    const COMMAND: &str = "project-filter-fixture";
+    const PROJECT_COMMAND: &str = "project-filter-fixture";
+    const USER_COMMAND: &str = "user-filter-fixture";
     const RAW: &str = "fixture chatter\nkeep this line\n";
     let doc = |policy| json!({"bash": {"compress": true, "project_filters": policy}});
     let resolve =
@@ -116,14 +120,19 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
         let user = dir.path().join("user.jsonc");
         let root = dir.path().join("project");
         let storage = dir.path().join("store");
-        let filters = project_filter_dir(&root);
-        std::fs::create_dir_all(&filters).unwrap();
-        std::fs::write(
-            filters.join("fixture.toml"),
-            "[filter]\nmatches = [\"project-filter-fixture\"]\n[strip]\npatterns = ['^fixture chatter$']\n",
-        )
-        .unwrap();
+        for (command, filters) in [
+            (PROJECT_COMMAND, project_filter_dir(&root)),
+            (USER_COMMAND, user_filter_dir(&storage, Harness::Pi)),
+        ] {
+            std::fs::create_dir_all(&filters).unwrap();
+            std::fs::write(
+                filters.join("fixture.toml"),
+                format!("[filter]\nmatches = [\"{command}\"]\n[strip]\npatterns = ['^fixture chatter$']\n"),
+            )
+            .unwrap();
+        }
         let mut initial = resolve(ProjectFilters::Always);
+        initial.harness = Some(Harness::Pi);
         initial.project_root = Some(root.clone());
         initial.storage_dir = Some(storage.clone());
         let ctx = AppContext::new(Box::new(crate::language::StubProvider), initial.clone());
@@ -152,7 +161,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
 
         let foreground = || {
             compress(
-                COMMAND,
+                PROJECT_COMMAND,
                 RAW.into(),
                 ctx.config().experimental_bash_compress,
                 &ctx.filter_registry(),
@@ -163,11 +172,11 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
         // context to load filters when it compresses a completion.
         let shared = ctx.shared_filter_registry();
         let enabled = ctx.bash_compress_flag();
-        let watchdog = move || {
+        let watchdog = move |command| {
             assert!(enabled.load(std::sync::atomic::Ordering::Relaxed));
-            compress_with_registry_exit_code(COMMAND, RAW, Some(0), &shared.read().unwrap()).text
+            compress_with_registry_exit_code(command, RAW, Some(0), &shared.read().unwrap()).text
         };
-        assert!(!watchdog().contains("fixture chatter"));
+        assert!(!watchdog(PROJECT_COMMAND).contains("fixture chatter"));
         for policy in [ProjectFilters::TrustedOnly, ProjectFilters::Always] {
             let rebuilds = ctx.filter_registry_rebuild_count_for_test();
             if subc {
@@ -199,7 +208,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
             // Read the captured handle first, with no foreground or
             // maintenance call to warm the registry for the watchdog.
             let expected_chatter = policy == ProjectFilters::TrustedOnly;
-            for output in [watchdog(), foreground()] {
+            for output in [watchdog(PROJECT_COMMAND), foreground()] {
                 assert!(output.contains("keep this line"), "{output:?}");
                 assert_eq!(
                     output.contains("fixture chatter"),
@@ -207,6 +216,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
                     "{output:?}"
                 );
             }
+            assert!(!watchdog(USER_COMMAND).contains("fixture chatter"));
             assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds + 1);
         }
     }

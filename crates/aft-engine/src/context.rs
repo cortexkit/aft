@@ -3773,17 +3773,14 @@ impl AppContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns the shared filter registry handle so threads
-    /// outside `AppContext` (notably the bash watchdog) can read it without
-    /// touching the rest of the context.
+    /// Returns the shared handle used by the Bash watchdog to load and read
+    /// filters without retaining the context.
     pub fn shared_filter_registry(&self) -> crate::compress::SharedFilterRegistry {
         drop(self.filter_registry());
         self.filter_registry.clone()
     }
 
-    /// Force a fresh load of the TOML filter registry. Called when configure
-    /// changes the project root, storage_dir, or trust state so subsequent
-    /// `compress::compress` calls pick up new filters.
+    /// Eagerly reload the TOML filters after configure or a trust change.
     pub fn reset_filter_registry(&self) {
         self.request_filter_registry_load(true);
         drop(self.filter_registry.read());
@@ -3799,7 +3796,12 @@ impl AppContext {
 
     fn filter_registry_paths(&self, config: &Config) -> crate::compress::FilterRegistryPaths {
         crate::compress::FilterRegistryPaths {
-            harness: self.harness().unwrap_or(Harness::Opencode),
+            // Configure publishes the new harness before updating its runtime mirror.
+            harness: config
+                .harness
+                .clone()
+                .or_else(|| self.harness_opt())
+                .unwrap_or(Harness::Opencode),
             storage_dir: config.storage_dir.clone(),
             project_root: config.project_root.clone(),
             project_filters: config.bash.project_filters,
@@ -3817,15 +3819,13 @@ impl AppContext {
         self.filter_registry.is_loaded()
     }
 
-    /// Take the compiled filters of an idle root out of the shared slot. They
-    /// are rebuilt from the same sources by the next
-    /// [`Self::filter_registry`] or [`Self::shared_filter_registry`] call, or
-    /// by [`Self::reload_released_filter_registry`] when a background bash
-    /// task is spawned. This releases private tables and overrides; immutable
-    /// compiled builtin regexes remain shared by the process.
+    /// Remove an idle root's compiled filters. A foreground read or the next
+    /// background Bash spawn repopulates the cache. Immutable compiled builtin
+    /// regexes remain shared by the process.
     pub(crate) fn take_filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        let registry = self.filter_registry.release();
         self.filter_registry_released.store(true, Ordering::Release);
-        self.filter_registry.release()
+        registry
     }
 
     /// Load the filters again if idle eviction took them. A background bash
