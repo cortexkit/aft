@@ -167,7 +167,8 @@ impl GraphProjection {
         let allowed = aft_store::content::KNOWN
             .into_iter()
             .chain(aft_store::graph::KNOWN)
-            .chain(aft_store::graph::KNOWN_OPTIONAL);
+            .chain(aft_store::graph::KNOWN_OPTIONAL)
+            .chain(aft_store::text::KNOWN);
         if !segment.has_only_sections(allowed)
             || self
                 .plan
@@ -175,6 +176,14 @@ impl GraphProjection {
                 .values()
                 .chain(self.plan.records.values())
                 .any(|&(source, _)| source != place)
+        {
+            return None;
+        }
+        // A kept projection made by the fold writer contains empty text
+        // sections. It must not keep any real text units alive.
+        if TextSegment::open(segment)
+            .ok()?
+            .is_some_and(|text| !text.is_empty())
         {
             return None;
         }
