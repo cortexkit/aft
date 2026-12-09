@@ -3582,9 +3582,14 @@ mod tests {
 
         let path = arg_path("$PWD/output.log", Some(&scan_cwd)).unwrap();
 
-        // A missing file resolves through the links above it, such as
-        // macOS's `/var` link to `/private/var`.
-        assert_eq!(path, scan_cwd.canonicalize().unwrap().join("output.log"));
+        // On Unix a missing file resolves through the links above it, such as
+        // macOS's `/var` link to `/private/var`. Windows keeps the folder's
+        // spelling (the runner's temp folder uses a short `RUNNER~1` name).
+        #[cfg(unix)]
+        let expected = scan_cwd.canonicalize().unwrap().join("output.log");
+        #[cfg(windows)]
+        let expected = scan_cwd.join("output.log");
+        assert_eq!(path, expected);
     }
 
     #[test]
@@ -3602,7 +3607,13 @@ mod tests {
 
         let path = arg_path("./file.log", Some(&scan_cwd)).unwrap();
 
-        assert_eq!(path, scan_cwd.canonicalize().unwrap().join("file.log"));
+        // Unix resolves the links above a missing file; Windows keeps the
+        // folder's spelling, as in `pwd_expands_against_scan_cwd`.
+        #[cfg(unix)]
+        let expected = scan_cwd.canonicalize().unwrap().join("file.log");
+        #[cfg(windows)]
+        let expected = scan_cwd.join("file.log");
+        assert_eq!(path, expected);
     }
 
     #[test]
