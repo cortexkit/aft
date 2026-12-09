@@ -480,6 +480,9 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
 }
 
 fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
+    let bracket = node
+        .child_by_field_name("name")
+        .is_some_and(|head| &source[head.byte_range()] == "[");
     let mut wrapper = node;
     while let Some(parent) = wrapper.parent() {
         if matches!(parent.kind(), "redirected_statement" | "list" | "pipeline") {
@@ -497,9 +500,17 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
             break;
         }
     }
+    if bracket {
+        if let Some((parent, _)) = super::scan::redirect_wrapper(node, true) {
+            wrapper = parent;
+        }
+    }
     let bindings = preceding_bindings(source, node);
     let mut paths = Vec::new();
     redirected(source, wrapper, &bindings, &mut paths);
+    if bracket && wrapper != node {
+        redirected(source, node, &bindings, &mut paths);
+    }
     let mut cursor = node.walk();
     let parts = shell_words(
         source,
