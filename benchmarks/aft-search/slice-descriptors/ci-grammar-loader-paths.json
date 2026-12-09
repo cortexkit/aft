@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "CI only: the grammar loader workflow runs on pull requests that touch downloaded-grammar code. No search ranking changes."
+}
