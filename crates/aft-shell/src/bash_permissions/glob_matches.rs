@@ -87,6 +87,17 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
     });
     if let Some((listed, entries, scan_deadline)) = budgeted {
         if let Some(listed) = listed {
+            // The caller resolves every match again for this word, which
+            // counts against the budget as on the first listing.
+            let count = listed.as_ref().map_or(0, Vec::len);
+            if count > entries || Instant::now() > scan_deadline {
+                return None;
+            }
+            BUDGET.with(|budget| {
+                if let Some(budget) = budget.borrow_mut().as_mut() {
+                    budget.entries -= count;
+                }
+            });
             return listed;
         }
         scan_left = entries;
