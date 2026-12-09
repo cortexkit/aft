@@ -3215,7 +3215,7 @@ fn push_external_path(
     path: &Path,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
-    if path.starts_with(project_root) || super::is_system_temp_path(path) {
+    if within(path, project_root) || super::is_system_temp_path(path) {
         return;
     }
     if read_exemption.is_some_and(|is_exempt| is_exempt(path)) {
@@ -3249,6 +3249,21 @@ fn push_external_path(
             targets: vec![grant],
         },
     );
+}
+
+/// Whether `path` lies in `root`. A `cd` keeps the logical spelling bash
+/// gives `$PWD`, so on Windows a path built from it may lack the `\\?\`
+/// prefix that a canonical project folder has; compare both without it.
+fn within(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows_path::normalize_windows_path(path)
+            .starts_with(crate::windows_path::normalize_windows_path(root))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
 }
 
 fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: PermissionAsk) {
@@ -4657,7 +4672,11 @@ mod tests {
                 &mut Default::default(),
             );
             actual.push((command, cwd));
-            expected.push((command, Some(resolve_existing(&home.join(suffix)))));
+            // `cd` keeps the logical spelling bash gives `$PWD`.
+            expected.push((
+                command,
+                Some(super::super::normalize_path(&home.join(suffix))),
+            ));
         }
         assert_eq!(actual, expected);
     }
