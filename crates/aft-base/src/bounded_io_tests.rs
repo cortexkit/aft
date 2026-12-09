@@ -69,6 +69,26 @@ fn stage2_skip_disclosure_is_sorted_bounded_deduplicated_and_non_failing() {
 }
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[cfg(all(test, unix))]
+pub(super) struct ResultWaitClock {
+    time: Mutex<Instant>,
+    waiting: Sender<(Instant, Sender<()>)>,
+}
+
+#[cfg(all(test, unix))]
+impl ResultWaitClock {
+    pub(super) fn now(&self) -> Instant {
+        *self.time.lock().unwrap()
+    }
+
+    pub(super) fn before_result_wait(&self, deadline: Instant) {
+        let (resume, paused) = channel();
+        if self.waiting.send((deadline, resume)).is_ok() {
+            let _ = paused.recv();
+        }
+    }
+}
+
 struct HelperGate {
     reached: Sender<()>,
     release: Receiver<()>,
@@ -748,6 +768,15 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queued-without-request-budget");
     let gate = stall_helper(&path);
+    let (waiting, waits) = channel();
+    let queued_at = Instant::now();
+    let clock = Arc::new(ResultWaitClock {
+        time: Mutex::new(queued_at),
+        waiting,
+    });
+    let limiter = Limiter::new(1);
+    assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
+    let access_budget = Duration::from_secs(60);
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
     let (result_tx, result_rx) = channel();
@@ -757,8 +786,8 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
             .send(run_with_timeout(
                 &path,
                 None,
-                Limiter::new(1),
-                Duration::from_secs(1),
+                limiter,
+                access_budget,
                 None,
                 move |_| {
                     started_tx.send(()).unwrap();
@@ -769,14 +798,29 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
             .unwrap();
     });
     gate.reached.recv_timeout(IO_BUDGET).unwrap();
-    assert!(result_rx.recv_timeout(Duration::from_millis(750)).is_err());
+    let (queue_deadline, check_queue) = waits.recv_timeout(IO_BUDGET).unwrap();
+    assert_eq!(queue_deadline, queued_at + access_budget);
+
+    // Drive both deadlines ourselves so scheduling delays cannot use up the
+    // time between releasing the queued helper and checking its access budget.
+    let started_at = queued_at + Duration::from_secs(45);
+    *clock.time.lock().unwrap() = started_at;
     drop(gate);
-    let started = started_rx.recv_timeout(IO_BUDGET);
-    let early = result_rx.recv_timeout(Duration::from_millis(500));
-    let _ = release_tx.send(());
+    started_rx
+        .recv_timeout(IO_BUDGET)
+        .expect("the filesystem operation must actually start");
+
+    // Keep work blocked as the caller observes the expired queue deadline.
+    *clock.time.lock().unwrap() = queued_at + Duration::from_secs(75);
+    check_queue.send(()).unwrap();
+    let (running_deadline, check_running) = waits
+        .recv_timeout(IO_BUDGET)
+        .expect("the caller must wait past the queue deadline");
+    assert_eq!(running_deadline, started_at + access_budget);
+    release_tx.send(()).unwrap();
+    check_running.send(()).unwrap();
+    let result = result_rx.recv_timeout(IO_BUDGET).unwrap();
     caller.join().unwrap();
-    started.expect("the filesystem operation must actually start");
-    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(IO_BUDGET).unwrap());
     assert_eq!(result.unwrap(), 42, "queueing is not a request deadline");
 }
 
