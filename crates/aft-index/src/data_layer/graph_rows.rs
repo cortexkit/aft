@@ -131,10 +131,13 @@ impl Nodes {
 /// Each reference of a parse by its reference key; the later of two
 /// references sharing a key wins.
 pub(crate) fn references_by_key(parse: &ParseBlob) -> HashMap<u32, &BlobRef> {
-    parse
-        .reference_keys()
+    references_by_key_of(&parse.refs)
+}
+
+pub(crate) fn references_by_key_of(refs: &[BlobRef]) -> HashMap<u32, &BlobRef> {
+    ParseBlob::reference_keys_of(refs)
         .into_iter()
-        .zip(&parse.refs)
+        .zip(refs)
         .collect()
 }
 
