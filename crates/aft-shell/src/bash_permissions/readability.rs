@@ -105,6 +105,15 @@ pub(super) fn check(
     if super::redirect_args::orphaned(root) {
         return None;
     }
+    // Commands in a function definition's redirect words run at each call,
+    // in the directory of that moment, which the scan does not resolve them
+    // in.
+    if super::redirect_args::function_redirects(root)
+        .into_iter()
+        .any(super::redirect_args::runs_commands)
+    {
+        return None;
+    }
     // A newline the grammar reads differently from bash can hide commands.
     if lines::joins_lines(root, source) {
         return None;
