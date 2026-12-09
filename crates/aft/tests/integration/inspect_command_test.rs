@@ -6101,7 +6101,7 @@ fn scoped_rust_inspect_recovers_after_a_stale_cargo_lock_is_fixed() {
     assert_eq!(
         text.lines()
             .filter(|line| line.starts_with("- Rust errors:")
-                && line.contains("the checker gave no answer"))
+                && line.contains("Cargo.lock needs updating"))
             .count(),
         1,
         "the checker failure must be printed once: {text}"
@@ -6953,9 +6953,8 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     let changed = scoped_diagnostics_inspect(&ctx, "saved-changed", "src");
     assert!(
-        !changed["text"]
-            .as_str()
-            .unwrap()
+        !changed["summary"]["diagnostics"]["notes"]
+            .to_string()
             .contains("no Rust inputs changed"),
         "{changed:#}"
     );

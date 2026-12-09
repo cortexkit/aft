@@ -49,6 +49,8 @@ enum Cause<'a> {
     Starting,
     Missing,
     NoAnswer,
+    PersistentNoAnswer,
+    StaleLockfile,
     Worker,
     FindingLanguages,
     CurrentFiles,
@@ -100,6 +102,10 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
         .filter(|marker| !marker.is_empty())
     {
         Cause::NoWorkspace(marker)
+    } else if has("cannot update the lock file") && has("--locked") {
+        Cause::StaleLockfile
+    } else if has("typescript_sync_unsupported:") {
+        Cause::PersistentNoAnswer
     } else if reason
         .split(';')
         .next()
@@ -247,6 +253,11 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 (reason, String::new())
             }
             Cause::NoAnswer => ("the checker gave no answer".into(), RETRY_MINUTE.into()),
+            Cause::PersistentNoAnswer => ("the checker gave no answer".into(), String::new()),
+            Cause::StaleLockfile => (
+                "the checker couldn't load the project (Cargo.lock needs updating)".into(),
+                String::new(),
+            ),
             Cause::Off => ("the checker is off for this project".into(), String::new()),
             Cause::NoWorkspace(marker) => (
                 format!("no project file (such as {marker}) was found for them"),

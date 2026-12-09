@@ -324,7 +324,7 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
             &mut gaps,
         );
         let mut unreadable = Vec::new();
-        let mut size_limits = BTreeSet::new();
+        let mut skipped_for_size = false;
         for row in rows(value, "skipped_files") {
             let limit = match row["reason"].as_str() {
                 Some(crate::inspect::scanners::source_text::TOO_LARGE) => 1,
@@ -334,7 +334,7 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
                     continue;
                 }
             };
-            size_limits.insert(limit);
+            skipped_for_size = true;
             let over = oversized.entry(limit).or_default();
             over.categories.insert(category);
             if let Some(path) = row["file"].as_str() {
@@ -343,21 +343,14 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
         }
         let total = value["skipped_files_count"].as_u64().unwrap_or_default() as usize;
         let omitted = total.saturating_sub(rows(value, "skipped_files").count());
-        // A capped scanner list can hide both duplicate paths and other reasons.
-        // Only use its total as a lower bound when all listed skips share one cause.
-        if let Some(&limit) = size_limits
-            .first()
-            .filter(|_| unreadable.is_empty() && size_limits.len() == 1)
-        {
-            let over = oversized.get_mut(&limit).unwrap();
-            over.lower_bound = over.lower_bound.max(total);
-        } else if omitted > 0 {
+        // The omitted files may have different reasons than the named ones.
+        if omitted > 0 {
             gaps.push(Gap::new(
                 Rank::Unparsed,
                 format!("{category}: {} skipped.", file_count(omitted)),
             ));
         }
-        let skipped = !unreadable.is_empty() || !size_limits.is_empty();
+        let skipped = !unreadable.is_empty() || skipped_for_size || omitted > 0;
         if !unreadable.is_empty() {
             push_file_gap(
                 unreadable,
@@ -423,7 +416,6 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
 struct Oversized<'a> {
     categories: BTreeSet<&'a str>,
     paths: BTreeSet<&'a str>,
-    lower_bound: usize,
 }
 
 impl Oversized<'_> {
@@ -436,7 +428,7 @@ impl Oversized<'_> {
                 .collect::<Vec<_>>(),
             "and",
         );
-        let total = self.lower_bound.max(self.paths.len());
+        let total = self.paths.len();
         let mut paths = self.paths.into_iter();
         let mut preview = [paths.next(), paths.next()]
             .into_iter()

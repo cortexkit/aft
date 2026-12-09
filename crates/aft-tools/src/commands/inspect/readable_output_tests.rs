@@ -145,6 +145,88 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
 }
 
 #[test]
+fn inspect_status_ranks_missing_results_then_unsupported_languages_then_file_skips() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    crate::inspect::job::attach_dead_code_language_coverage(
+        payloads.get_mut(&InspectCategory::DeadCode).unwrap(),
+        &[PathBuf::from("src/lib.rs"), PathBuf::from("tools/run.py")],
+    );
+    let complexity = payloads.get_mut(&InspectCategory::Complexity).unwrap();
+    complexity["complete"] = false.into();
+    complexity["skipped_files_count"] = 3.into();
+    complexity["skipped_files"] = serde_json::json!([
+        {"file": "src/big-a.rs", "reason": "over the 1 MiB size limit"},
+        {"file": "src/big-b.rs", "reason": "over the 1 MiB size limit"},
+        {"file": "src/big-c.rs", "reason": "over the 1 MiB size limit"}
+    ]);
+    let exports = payloads.get_mut(&InspectCategory::UnusedExports).unwrap();
+    exports["complete"] = false.into();
+    exports["parse_errors"] =
+        serde_json::json!([{"file": "web/broken.mjs", "message": "parse: invalid syntax"}]);
+    let complete_metrics = payloads.insert(InspectCategory::Metrics, serde_json::json!({
+        "unavailable": true, "complete": false,
+        "gaps": [{"kind": "analysis_incomplete", "producer": "metrics scanner", "reason": "analysis did not finish within its wait budget; retry aft_inspect"}]
+    })).unwrap();
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "PARTIAL: Metrics: didn't finish this time. Retry. 3 more gaps at the end."
+        ),
+        "{text}"
+    );
+    payloads.insert(InspectCategory::Metrics, complete_metrics);
+
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "PARTIAL: Dead code: no analysis for Python (1 file). 2 more gaps at the end."
+        ),
+        "{text}"
+    );
+    let (_, gaps) = text.split_once("\nNot checked:\n").unwrap();
+    assert_eq!(
+        gaps,
+        concat!(
+            "- Dead code: no analysis for Python (1 file).\n",
+            "- Over 1 MiB, skipped by complexity: src/big-a.rs, src/big-b.rs and 1 more.\n",
+            "- Unused exports: 1 file couldn't be parsed."
+        )
+    );
+    assert!(
+        !text.contains("src/big-c.rs") && !text.contains("web/broken.mjs"),
+        "{text}"
+    );
+}
+
+#[test]
+fn inspect_does_not_suggest_retry_when_a_checker_cannot_answer() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    let reason =
+        "typescript_sync_unsupported: semanticDiagnosticsSync is not available; retry aft_inspect";
+    payloads.insert(InspectCategory::Diagnostics, diagnostics(Vec::new(), vec![serde_json::json!({
+        "kind": "uncovered_file", "file": "web/main.ts",
+        "reason": "the reporting LSP server has not answered the diagnostics request for this file",
+        "cause": {"producer": "typescript", "root": "web", "reason": reason}
+    })]));
+    let response = header_response(&payloads, &Sections::summary_only());
+    let text = response.data["text"].as_str().unwrap();
+    assert!(
+        text.contains("- TypeScript errors: 1 file; the checker gave no answer."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Retry") && !text.contains("typescript_sync_unsupported"),
+        "{text}"
+    );
+    assert_eq!(
+        response.data["summary"]["diagnostics"]["gaps"][0]["cause"]["reason"],
+        reason
+    );
+}
+
+#[test]
 fn inspect_shows_the_cached_result_with_age_without_certifying_it() {
     let mut payloads = fresh_payloads_for_all_categories();
     let last = serde_json::json!({

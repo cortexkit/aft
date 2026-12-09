@@ -1771,6 +1771,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "coverage prose previews the paths or languages and reports the number omitted; the structured gaps are not cut by these previews",
     },
     ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "root_gap",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured scope-coverage reason for display after the walk; no files or results are cut here",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps/diagnostics.rs",
+        enclosing_item: "classify",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured diagnostics-coverage reason for display after the walk; no files or results are cut here",
+    },
+    ExclusionEntry {
         file: "bounded_io.rs",
         enclosing_item: "walk_permission_gap",
         location_or_primitive: ".take(3)",

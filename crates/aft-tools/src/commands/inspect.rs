@@ -5446,7 +5446,7 @@ mod render_text_tests {
             &mut payload,
             &[
                 PathBuf::from("src/app.py"),
-                PathBuf::from("src/app.sh"),
+                PathBuf::from("src/App.java"),
                 PathBuf::from("src/lib.rs"),
             ],
         );
@@ -5456,7 +5456,7 @@ mod render_text_tests {
         let text = render(serde_json::json!({"dead_code":summary}));
 
         assert!(
-            text.contains("- Dead code: no analysis for Bash (1 file) and Python (1)."),
+            text.contains("- Dead code: no analysis for Java (1 file) and Python (1)."),
             "dead-code skipped language note missing:\n{text}"
         );
     }
@@ -5721,17 +5721,22 @@ mod fresh_payload_tests {
         for sections in [Sections::summary_only(), Sections::all()] {
             let first = build_inspect_payload(&snapshot(), &payloads, &sections, 1, &ctx, None);
             let text = first["text"].as_str().unwrap();
-            assert!(
-                text.contains("proc-macro expansion is disabled at 2 locations"),
-                "{text}"
-            );
-            assert!(text.contains("1 from a warming analyzer"), "{text}");
-            assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
-            assert!(
-                text.contains("src/main.rs:3:1 error missing field"),
-                "{text}"
-            );
-            assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            if sections.includes(InspectCategory::Diagnostics) {
+                assert!(
+                    text.contains("proc-macro expansion is disabled at 2 locations"),
+                    "{text}"
+                );
+                assert!(text.contains("1 from a warming analyzer"), "{text}");
+                assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
+                assert!(
+                    text.contains("src/main.rs:3:1 error missing field"),
+                    "{text}"
+                );
+                assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            } else {
+                assert!(text.contains("src/main.rs:3: missing field"), "{text}");
+                assert!(!text.contains("proc-macro expansion is disabled"), "{text}");
+            }
             assert_eq!(
                 first["details"]["diagnostics_list_envelope"]["next_offset"],
                 1
@@ -5868,7 +5873,7 @@ mod fresh_payload_tests {
             assert!(response.data["text"]
                 .as_str()
                 .unwrap()
-                .contains("dead code: off"));
+                .contains("Dead code: off for this project."));
             assert_eq!(manager.reuse_start_count_for_test(), 0);
             assert_eq!(manager.source_scan_files_for_test(), 0);
             assert_eq!(ctx.lsp().server_count(), 0);
@@ -6140,10 +6145,13 @@ mod fresh_payload_tests {
             );
             assert!(text.starts_with("PARTIAL: "), "{category:?}: {text}");
             assert!(
-                text.lines()
-                    .next()
-                    .unwrap()
-                    .contains(text_gaps::label(category.as_str())),
+                text.lines().next().unwrap().contains(
+                    if *category == InspectCategory::Diagnostics {
+                        "weren't checked for errors"
+                    } else {
+                        text_gaps::label(category.as_str())
+                    }
+                ),
                 "{category:?}: {text}"
             );
             assert!(!response.data["gaps"].as_array().unwrap().is_empty());
@@ -6666,7 +6674,10 @@ mod fresh_payload_tests {
         assert!(text.contains("    src/gen_b.rs::gen_two\nshown 2 of 3 items (cap) · narrow: topK, scope, sections\n  test-only usage: 3:"));
         assert!(text.contains("    src/test_b.rs::t_two — used by tests/test_b.rs\nshown 2 of 3 items (cap) · narrow: topK, scope, sections"));
         assert!(text.contains("- src/diag_b.rs:20:8 error missing type [rustc]\nshown 2 of 4 items (cap) · narrow: topK, scope, sections"));
-        assert!(text.ends_with("shown 2 of 4 items (cap) · narrow: topK, scope, sections"));
+        assert!(
+            text.find("- src/diag_b.rs:20:8").unwrap() < text.find("Dead code:").unwrap(),
+            "{text}"
+        );
     }
 
     #[test]
@@ -7043,8 +7054,8 @@ mod fresh_payload_tests {
 
     /// A producer whose workspace failed to load (rust-analyzer run with
     /// `--locked` over a stale Cargo.lock) leaves the one scoped file without
-    /// diagnostics. The cargo error is compacted into one status line, not
-    /// repeated in file groups and a footer; coverage cannot read as success.
+    /// diagnostics. Text shows the short cause, and structured readers keep
+    /// the full cargo error. Coverage cannot read as success.
     #[test]
     fn failed_producer_error_renders_once_and_coverage_counts_authoritative_files() {
         let ctx = crate::test_context(
@@ -7096,7 +7107,7 @@ mod fresh_payload_tests {
         let text = payload["text"].as_str().expect("text");
 
         assert!(!text.contains("--locked was passed"), "{text}");
-        assert_eq!(text.lines().filter(|line| *line == "- Rust errors: 1 file; the checker gave no answer. Retry in about a minute.").count(), 1, "{text}");
+        assert_eq!(text.lines().filter(|line| *line == "- Rust errors: 1 file; the checker couldn't load the project (Cargo.lock needs updating).").count(), 1, "{text}");
         assert!(!text.contains("Diagnostics: checked"), "{text}");
         // The structured gap keeps the full reason for programmatic readers.
         assert_eq!(
@@ -7402,11 +7413,10 @@ mod deferred_terminal_tests {
                     "{data:#}"
                 );
                 let text = data["text"].as_str().unwrap();
+                assert!(text.starts_with("PARTIAL: "), "{text}");
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
                 assert!(
-                    text.lines()
-                        .next()
-                        .unwrap()
-                        .contains("analysis did not finish within its wait budget"),
+                    text.contains("- Scope: not all files were counted. Retry."),
                     "{text}"
                 );
                 assert!(!text.contains("(file walk incomplete)"), "{text}");

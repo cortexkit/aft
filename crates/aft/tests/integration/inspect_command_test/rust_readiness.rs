@@ -30,17 +30,16 @@ pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u6
     assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(diagnostics["errors"], expected_errors, "{response:#}");
     assert_eq!(diagnostics["coverage"]["authoritative"], 1, "{response:#}");
-    assert!(
-        diagnostics["notes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|note| {
-                note.as_str()
-                    .is_some_and(|note| note.contains("from the last completed check"))
-            }),
-        "{response:#}"
-    );
+    assert!(has_saved_compiler_check(diagnostics), "{response:#}");
+}
+
+fn has_saved_compiler_check(diagnostics: &Value) -> bool {
+    diagnostics["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|note| note.contains("from the last completed check"))
 }
 
 pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
@@ -400,14 +399,11 @@ fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_c
     }
 
     let response = scoped_diagnostics_inspect(&ctx, "cancelled-pull-saved-check", "src/lib.rs");
+    let diagnostics = &response["summary"]["diagnostics"];
     assert!(
-        response["text"]
-            .as_str()
-            .unwrap()
-            .contains("from the last completed check"),
+        has_saved_compiler_check(diagnostics),
         "the compiler check must be saved before the cancelled retry: {response:#}\n{trace}"
     );
-    let diagnostics = &response["summary"]["diagnostics"];
     assert_eq!(diagnostics["coverage"]["files"], 1, "{response:#}");
     assert_eq!(diagnostics["coverage"]["examined"], 1, "{response:#}");
     assert_eq!(diagnostics["coverage"]["authoritative"], 0, "{response:#}");
