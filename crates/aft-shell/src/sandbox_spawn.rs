@@ -1767,13 +1767,9 @@ fn sandbox_setup_refusal(
             crate::log_ctx::current_session().unwrap_or_else(|| "<unknown>".to_string())
         }
     };
-    // The health sentinel's `sandbox.refusal` rule matches "sandbox setup for
-    // <root> failed"; keep that shape in the log line.
-    crate::slog_warn!(
-        "sandbox setup for {} failed: {cause}; root={} session={session}",
-        root.display(),
-        root.display()
-    );
+    // The health sentinel's `sandbox.refusal` rule matches this log shape.
+    let root = root.display();
+    crate::slog_warn!("sandbox setup for {root} failed: {cause}; root={root} session={session}");
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
         message: "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.".into(),
