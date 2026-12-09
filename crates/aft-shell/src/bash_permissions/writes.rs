@@ -531,7 +531,12 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
     paths
 }
 
-fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
+fn command_writes(
+    source: &str,
+    node: Node<'_>,
+    cwd: Option<&Path>,
+    compounds_within: &[std::ops::Range<usize>],
+) -> Vec<LiteralWriteTarget> {
     let mut wrapper = node;
     while let Some(parent) = wrapper.parent() {
         if matches!(parent.kind(), "redirected_statement" | "list" | "pipeline") {
@@ -553,12 +558,19 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
     let mut paths = Vec::new();
     redirected(source, wrapper, &bindings, &mut paths);
     // Also the redirects bash applies to this command that the walk above
-    // can miss: those before its name, after a `!`, and on an enclosing
-    // compound command such as `{ …; } > file`.
-    for redirect in super::redirect_args::owned(node)
-        .into_iter()
-        .chain(super::redirect_args::compound_redirects(node))
-    {
+    // can miss: those before its name and after a `!`. A compound command's
+    // redirects are read once, where it starts (see `compound_writes`),
+    // except for compound commands inside `compounds_within`, which the
+    // directory walk does not visit.
+    for redirect in super::redirect_args::owned(node).into_iter().chain(
+        super::redirect_args::compound_redirects(node)
+            .into_iter()
+            .filter(|redirect| {
+                compounds_within
+                    .iter()
+                    .any(|range| range.contains(&redirect.start_byte()))
+            }),
+    ) {
         redirected(source, redirect, &bindings, &mut paths);
     }
     let mut cursor = node.walk();
@@ -822,11 +834,24 @@ pub(crate) fn literal_write_targets(
         }
     };
     walk_shell_commands(command, cwd, known_directory, &mut |node, cwd| {
-        add(command_writes(command, node, cwd));
+        // A compound command's redirects open once, before it runs, in the
+        // directory it starts in.
+        add(compound_writes(command, node, cwd));
+        if !matches!(node.kind(), "command" | "redirected_statement") {
+            return;
+        }
+        add(command_writes(command, node, cwd, &[]));
         // The grammar nests what follows a heredoc opener on its line, as in
         // `cat <<E | tee out`, under the opener, where the walk doesn't go.
+        // Those commands all run in this command's directory, and so do the
+        // compound commands among them.
+        let heredocs: Vec<_> = super::redirect_args::owned(node)
+            .into_iter()
+            .filter(|redirect| redirect.kind() == "heredoc_redirect")
+            .map(|redirect| redirect.byte_range())
+            .collect();
         for nested in heredoc_line_commands(command, node) {
-            add(command_writes(command, nested, cwd));
+            add(command_writes(command, nested, cwd, &heredocs));
         }
     });
     if let Some(tree) = super::scan::parse_tree_best_effort(command) {
@@ -848,6 +873,28 @@ pub(crate) fn literal_write_targets(
             .collect());
     }
     paths
+}
+
+/// Files the redirects of compound commands written around `node` write,
+/// such as `out` in `( cd sub && x ) > out`. Bash opens them just before
+/// `node` runs, in `cwd`.
+fn compound_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
+    let bindings = preceding_bindings(source, node);
+    let mut paths = Vec::new();
+    for statement in super::redirect_args::compound_statements_of(node) {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            redirected(source, redirect, &bindings, &mut paths);
+        }
+    }
+    paths
+        .iter()
+        .filter_map(|path| resolve(path, cwd))
+        .map(|path| LiteralWriteTarget {
+            path,
+            formatter_directory: false,
+        })
+        .collect()
 }
 
 /// Commands written after a heredoc opener on its line, which bash runs in

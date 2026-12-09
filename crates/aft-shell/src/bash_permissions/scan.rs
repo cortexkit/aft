@@ -412,10 +412,12 @@ fn scan_at_depth(
 
     // Unknown directory changes must not resolve later paths against a stale base.
     let initially_known_cwd = scan_cwd.is_some();
-    // A function's redirects open in the directory it is called from. That
-    // is the starting one when nothing in the line can change directory;
-    // otherwise the scan can't tell.
+    // A function's body and redirects run in the directory it is called
+    // from. That is the starting one when nothing in the line can change
+    // directory; otherwise the scan can't tell.
     let call_cwd = scan_cwd.clone().filter(|_| !readable.changes_cwd());
+    let functions = super::function_scope::names(root, source);
+    let mut scopes = super::function_scope::FunctionScopes::default();
     let mut unknown_cwd = false;
     // Directories pushed by `pushd` earlier in this command line. The shell's
     // own stack from before the command is unknown, so a `popd` past these
@@ -428,39 +430,51 @@ fn scan_at_depth(
     let mut compound = super::redirect_args::compound_statements(root)
         .into_iter()
         .peekable();
-    let mut open_compound = |before: Option<usize>,
-                             scan_cwd: Option<&Path>,
-                             asks: &mut Vec<PermissionAsk>,
-                             seen: &mut HashSet<String>,
-                             unknown_cwd: &mut bool| {
-        while let Some((statement, _)) = compound
-            .next_if(|(_, subject)| before.is_none_or(|start| subject.start_byte() <= start))
-        {
-            let Some(project_root) = local_project else {
-                continue;
-            };
-            let mut cursor = statement.walk();
-            for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-                collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
-                    push_redirect_target(
-                        asks,
-                        seen,
-                        project_root,
-                        read_exemption,
-                        unknown_cwd,
-                        target,
-                    )
-                });
-            }
+    let open_compound = |statement: Node<'_>,
+                         scan_cwd: Option<&Path>,
+                         asks: &mut Vec<PermissionAsk>,
+                         seen: &mut HashSet<String>,
+                         unknown_cwd: &mut bool| {
+        let Some(project_root) = local_project else {
+            return;
+        };
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
+                push_redirect_target(
+                    asks,
+                    seen,
+                    project_root,
+                    read_exemption,
+                    unknown_cwd,
+                    target,
+                )
+            });
         }
     };
     for node in command_nodes {
-        open_compound(
-            Some(node.start_byte()),
-            scan_cwd.as_deref(),
-            &mut asks,
-            &mut seen,
-            &mut unknown_cwd,
+        while let Some((statement, subject)) =
+            compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
+        {
+            scopes.enter(
+                subject,
+                call_cwd.as_deref(),
+                &mut scan_cwd,
+                &mut directory_stack,
+            );
+            open_compound(
+                statement,
+                scan_cwd.as_deref(),
+                &mut asks,
+                &mut seen,
+                &mut unknown_cwd,
+            );
+        }
+        scopes.enter(
+            node,
+            call_cwd.as_deref(),
+            &mut scan_cwd,
+            &mut directory_stack,
         );
         let bracket = readable.head(node) == Some("[");
         // Readability already refused unclear boundaries after a redirect
@@ -594,6 +608,14 @@ fn scan_at_depth(
                 )
             });
         }
+        // A call runs the function's body here, after its arguments and
+        // redirects are read. When anything in the line can change
+        // directory, the body may have done so, which leaves the directory
+        // after the call unknown.
+        if readable.changes_cwd() && functions.contains(decoded) {
+            scan_cwd = None;
+            directory_stack.clear();
+        }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
         // skip `cd`/`pushd`/`popd` (they have no externally visible effect
@@ -686,13 +708,21 @@ fn scan_at_depth(
         }
     }
 
-    open_compound(
-        None,
-        scan_cwd.as_deref(),
-        &mut asks,
-        &mut seen,
-        &mut unknown_cwd,
-    );
+    for (statement, subject) in compound {
+        scopes.enter(
+            subject,
+            call_cwd.as_deref(),
+            &mut scan_cwd,
+            &mut directory_stack,
+        );
+        open_compound(
+            statement,
+            scan_cwd.as_deref(),
+            &mut asks,
+            &mut seen,
+            &mut unknown_cwd,
+        );
+    }
 
     if let Some(project_root) = local_project {
         for redirect in super::redirect_args::function_redirects(root) {
@@ -841,6 +871,9 @@ pub(crate) fn top_level_directory_targets(
 
 /// Share the runon directory-flow model with checks of individual commands.
 /// An ambiguous working directory is reported as unknown, not guessed.
+/// `on_command` gets each simple command, and each compound command (a
+/// group, subshell, loop, `if`, `case`, `[[ ]]` or declaration), with the
+/// directory it starts in.
 #[cfg(any(unix, test))]
 pub(super) fn walk_shell_commands(
     command: &str,
@@ -1548,6 +1581,30 @@ fn walk_shell_commands_with_effects(
     ) -> Flow {
         if incoming.is_empty() {
             return Flow::success(incoming);
+        }
+        if matches!(
+            node.kind(),
+            "subshell"
+                | "compound_statement"
+                | "if_statement"
+                | "while_statement"
+                | "for_statement"
+                | "c_style_for_statement"
+                | "case_statement"
+                | "test_command"
+                | "declaration_command"
+                | "unset_command"
+        ) {
+            // Bash opens the redirects written after a compound command once,
+            // just before it runs, so report it with the directory it starts in.
+            let cwd = match &incoming {
+                Paths::Known(states) => states
+                    .first()
+                    .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
+                    .map(|state| state.cwd.as_path()),
+                Paths::Unknown(_) => None,
+            };
+            (targets.on_command)(node, cwd);
         }
         match node.kind() {
             "subshell" | "command_substitution" | "process_substitution" => {
