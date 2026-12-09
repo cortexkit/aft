@@ -5,21 +5,24 @@
 //! needs them and drops the strings after encoding its graph. The gates
 //! compare this projection with the independently assembled graph rows.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aft_store::content::CallSymbols;
+
 use super::callgraph::FileResolution;
 use super::dead_code::{path_key, Paths, OUTBOUND_KINDS};
 use super::graph_rows::{
-    macro_body_call, ref_kind, references_by_key, EdgeRow, NodeRow, Nodes, RefRow,
+    macro_body_call, ref_kind, references_by_key_of, EdgeRow, NodeRow, Nodes, RefRow,
 };
 
 use crate::callgraph_store::dead_code_projection::{
     is_method_dispatch_callee, is_resolved_edge, symbol_kind_from_label,
     UNRESOLVED_VALUE_PATH_PROVENANCE,
 };
-use crate::callgraph_store::join::{BlobRefKind, ParseBlob, ResolutionStatus};
+use crate::callgraph_store::join::{BlobRef, BlobRefKind, ParseBlob, ResolutionStatus};
 use crate::callgraph_store::{
     lang_from_label, MACRO_BODY_CALL_REF_KIND, PROVENANCE_TREESITTER, PROVENANCE_VALUE_REF,
     TOP_LEVEL_SYMBOL,
@@ -86,8 +89,8 @@ impl ViewCallGraph {
             if !source.has_file(&store_path) {
                 continue;
             }
-            let parse = source.parse(&store_path)?;
-            let indexed = IndexedFile::build(&store_path, &parse);
+            let symbols = source.call_symbols(&store_path)?;
+            let indexed = IndexedFile::build(&store_path, &symbols);
             exports.extend(file_exports(&indexed, paths.resolve(&store_path)));
         }
         Ok(exports)
@@ -132,6 +135,18 @@ pub trait CallGraphFiles: Sync {
     ///
     /// When its stored record cannot be read.
     fn parse(&self, path: &str) -> Result<Arc<ParseBlob>, String>;
+    /// Symbol rows used for exports, caller lookup and callee lookup.
+    ///
+    /// # Errors
+    ///
+    /// When the file's stored symbols cannot be read.
+    fn call_symbols(&self, path: &str) -> Result<CallSymbols, String>;
+    /// Reference rows joined to the file's resolved calls by reference key.
+    ///
+    /// # Errors
+    ///
+    /// When the file's stored references cannot be read.
+    fn call_references(&self, path: &str) -> Result<Cow<'_, [BlobRef]>, String>;
     /// `path`'s resolution.
     ///
     /// # Errors
@@ -178,12 +193,12 @@ struct IndexedFile {
 }
 
 impl IndexedFile {
-    fn build(path: &str, parse: &ParseBlob) -> Self {
+    fn build(path: &str, symbols: &CallSymbols) -> Self {
         // The same rows `graph_rows::assemble` inserts for this file, by its
         // `INSERT OR REPLACE` rules.
         let mut nodes = Nodes::default();
         let mut lookup = HashMap::<Box<str>, Box<str>>::new();
-        for symbol in &parse.symbols {
+        for symbol in &symbols.symbols {
             let id = crate::callgraph_store::view_node_id(path, &symbol.kind, &symbol.scoped_name);
             nodes.insert(NodeRow {
                 id: id.clone(),
@@ -199,10 +214,10 @@ impl IndexedFile {
                 signature: None,
                 exported: symbol.exported,
                 is_default_export: symbol.is_default_export,
-                entry_point: if parse.language == "go"
+                entry_point: if symbols.language == "go"
                     && matches!(symbol.kind.as_str(), "variable" | "method")
                 {
-                    parse.entry_point_symbols.contains(&symbol.scoped_name)
+                    symbols.entry_point_symbols.contains(&symbol.scoped_name)
                 } else {
                     symbol.exported
                 },
@@ -250,7 +265,7 @@ impl IndexedFile {
             .collect();
         lookup.shrink_to_fit();
         Self {
-            language: parse.language.as_str().into(),
+            language: symbols.language.as_str().into(),
             nodes,
             by_id,
             lookup,
@@ -635,8 +650,8 @@ impl<'f> DeadCodeGraph<'f> {
         self.files
             .get(path)?
             .full
-            .get_or_init(|| match self.source.parse(path) {
-                Ok(parse) => Some(IndexedFile::build(path, &parse)),
+            .get_or_init(|| match self.source.call_symbols(path) {
+                Ok(symbols) => Some(IndexedFile::build(path, &symbols)),
                 Err(error) => {
                     self.failure.lock().get_or_insert(error);
                     None
@@ -822,8 +837,8 @@ impl<'f> DeadCodeGraph<'f> {
             return full.as_ref().map(Target::Full);
         }
         cell.target
-            .get_or_init(|| match self.source.parse(path) {
-                Ok(parse) => Some(TargetIndex::of(&IndexedFile::build(path, &parse))),
+            .get_or_init(|| match self.source.call_symbols(path) {
+                Ok(symbols) => Some(TargetIndex::of(&IndexedFile::build(path, &symbols))),
                 Err(error) => {
                     self.failure.lock().get_or_insert(error);
                     None
@@ -906,11 +921,11 @@ impl<'f> DeadCodeGraph<'f> {
         let Some(file) = self.indexed(path) else {
             return Ok(FileProjection::default());
         };
-        let parse = self.source.parse(path)?;
+        let references = self.source.call_references(path)?;
         let resolution = self.source.resolution(path)?;
         let rows = self.file_rows(
             path,
-            &parse,
+            &references,
             &resolution,
             classify,
             keep_call_lines || &*file.language == "rust",
@@ -930,13 +945,13 @@ impl<'f> DeadCodeGraph<'f> {
     fn file_rows(
         &self,
         path: &str,
-        parse: &ParseBlob,
+        references: &[BlobRef],
         resolution: &FileResolution,
         classify: &dyn Fn(u32) -> SeedClass,
         keep_call_lines: bool,
     ) -> FileRows {
         let mut rows = FileRows::default();
-        let references = references_by_key(parse);
+        let references = references_by_key_of(references);
         let mut derived = resolution.rows.iter().collect::<Vec<_>>();
         derived.sort();
         for row in derived {
@@ -1295,8 +1310,8 @@ impl<'f> DeadCodeGraph<'f> {
             }
             let scratch;
             let target = if streaming && target_file != path {
-                let parse = self.source.parse(target_file)?;
-                scratch = IndexedFile::build(target_file, &parse);
+                let symbols = self.source.call_symbols(target_file)?;
+                scratch = IndexedFile::build(target_file, &symbols);
                 &scratch
             } else if let Some(file) = self.indexed(target_file) {
                 file
