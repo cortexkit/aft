@@ -1,0 +1,26 @@
+{
+  "request": {
+    "op": "agent_data.copy_session",
+    "params": {
+      "request_key": "empty",
+      "from": {
+        "harness": "pi",
+        "session": "old-chat"
+      },
+      "to": {
+        "harness": "pi",
+        "session": "new-chat"
+      },
+      "folder": "/projects/chat/subfolder"
+    }
+  },
+  "reply": {
+    "done": {
+      "undo_files": 0,
+      "undo_entries": 0,
+      "checkpoints": 0,
+      "dropped": {},
+      "already_done": false
+    }
+  }
+}

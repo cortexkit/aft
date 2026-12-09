@@ -609,7 +609,7 @@ impl BgTaskRegistry {
                     });
                 #[cfg(not(unix))]
                 let cancel_unknown = false;
-                if task.is_terminal() && !cancel_unknown {
+                if task.is_terminal() && !cancel_unknown && !task.has_live_windows_job() {
                     // A member the pause's own recorded intent already ended
                     // (its worker settled the pause first) was stopped by this
                     // pause, not finished before it.
@@ -662,6 +662,15 @@ impl BgTaskRegistry {
                     }
                 }
                 Ok(snapshot) => {
+                    #[cfg(windows)]
+                    if let Some(warning) = snapshot
+                        .kill_state_warning
+                        .as_deref()
+                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                    {
+                        errors.push(format!("{}: {warning}", task.task_id));
+                        continue;
+                    }
                     if let Some(cancel) = snapshot.remote_cancel.as_deref() {
                         crate::slog_info!(
                             "scope-end remote cancel task={}: {cancel}",

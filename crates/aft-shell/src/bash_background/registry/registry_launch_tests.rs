@@ -1,5 +1,8 @@
 // Local launch, platform wrappers, startup gates, and spawn logging tests.
 
+#[cfg(windows)]
+use super::completion::read_file_tail_capped;
+
 #[test]
 fn windows_sandbox_warning_survives_pipe_and_pty_capture() {
     use crate::config::SandboxMode;
@@ -64,7 +67,7 @@ fn off_worker_gh_warning_survives_pipe_and_pty_capture() {
 #[cfg(unix)]
 const QUICK_SUCCESS_COMMAND: &str = "true";
 #[cfg(windows)]
-const QUICK_SUCCESS_COMMAND: &str = "cmd /c exit 0";
+const QUICK_SUCCESS_COMMAND: &str = "exit 0";
 
 #[cfg(unix)]
 #[test]
@@ -106,7 +109,7 @@ fn bash_background_spawn_error_names_missing_workdir() {
 
 /// Upper bound for "a trivial child terminates". This asserts liveness, not
 /// speed: under a parallel libtest run on a contended Windows CI runner a
-/// `cmd /c exit 0` spawn has taken longer than the 5s these tests once
+/// trivial shell spawn has taken longer than the 5s these tests once
 /// allowed, and the scheduler's delay is not the product's.
 const CHILD_EXIT_LIVENESS_BOUND: Duration = Duration::from_secs(30);
 
@@ -653,6 +656,12 @@ fn rehydrating_sandboxed_task_never_respawns_persisted_command() {
 
 #[cfg(windows)]
 fn wait_for_file(path: &Path) -> String {
+    wait_for_nonempty_file(path, Duration::from_secs(30))
+        .unwrap_or_else(|| panic!("timed out waiting for non-empty {}", path.display()))
+}
+
+#[cfg(windows)]
+fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> Option<String> {
     // Task io/ artifacts are now pre-created empty (O_EXCL) at spawn under
     // the control/io split, then filled by the child (stdout/stderr) or the
     // daemon after observing exit (the exit marker). Existence is therefore
@@ -663,39 +672,122 @@ fn wait_for_file(path: &Path) -> String {
     loop {
         if let Ok(content) = fs::read_to_string(path) {
             if !content.trim().is_empty() {
-                return content;
+                return Some(content);
             }
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "timed out waiting for non-empty {}",
-            path.display()
-        );
+        if started.elapsed() >= timeout {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 #[cfg(windows)]
-fn spawn_windows_registry_command(command: &str) -> (BgTaskRegistry, tempfile::TempDir, String) {
-    spawn_windows_registry_command_with_plan(SpawnPlan::Unsandboxed, command, HashMap::new())
+fn windows_probe_diagnostics(
+    paths: &TaskPaths,
+    launched_at_ms: u64,
+    shell: crate::bash_background::BashShell,
+) -> String {
+    use std::io::Read;
+
+    const TAIL_BYTES: usize = 4096;
+    let output_tail = |tail: std::io::Result<Vec<u8>>| match tail {
+        Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
+        Err(error) => format!("<unreadable: {error}>"),
+    };
+    let stderr = read_file_tail_capped(paths, TaskArtifact::Stderr, TAIL_BYTES);
+    let witness_start_ms = |prefix| {
+        stderr.as_ref().ok().and_then(|bytes| {
+            String::from_utf8_lossy(bytes).lines().find_map(|line| {
+                let started: u64 = line.strip_prefix(prefix)?.parse().ok()?;
+                started.checked_sub(launched_at_ms)
+            })
+        })
+    };
+    let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
+    let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
+    let record = match read_task(&paths.json) {
+        Ok(record) => format!(
+            "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
+             exit_marker_unavailable={:?}, status_reason={:?}, started_at={}, finished_at={:?}",
+            record.status,
+            record.child_pid,
+            record
+                .child_pid
+                .map(|pid| is_recorded_process_alive(pid, record.started_at)),
+            record.windows_job,
+            record.exit_code,
+            record.exit_marker_unavailable,
+            record.status_reason,
+            record.started_at,
+            record.finished_at,
+        ),
+        Err(error) => format!("<unreadable: {error}>; root_alive=unknown"),
+    };
+    // The POSIX wrapper writes exit.tmp before renaming it to exit. If it
+    // got that far, the temp file can distinguish a rename failure from a
+    // command that never returned to the wrapper.
+    let pending = fs::File::open(paths.exit.with_extension("tmp"))
+        .and_then(|mut file| {
+            let mut bytes = [0; 64];
+            let len = file.read(&mut bytes)?;
+            Ok(format!("{:?}", String::from_utf8_lossy(&bytes[..len])))
+        })
+        .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+    let shell = crate::windows_shell::bash_tool_candidates(shell);
+    format!(
+        "Bash tool shell: {shell:?}\n\
+         persisted task record ({}): {record}\n\
+         pending exit marker (exit.tmp): {pending}\n\
+         spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
+         time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+         {} (last {TAIL_BYTES} bytes): {}\n\
+         {} (last {TAIL_BYTES} bytes): {}",
+        paths.json.display(),
+        unix_millis(),
+        paths.stdout.display(),
+        output_tail(read_file_tail_capped(paths, TaskArtifact::Stdout, TAIL_BYTES)),
+        paths.stderr.display(),
+        output_tail(stderr),
+    )
+}
+
+#[cfg(windows)]
+fn spawn_windows_registry_command(
+    command: &str,
+) -> (BgTaskRegistry, tempfile::TempDir, String) {
+    spawn_windows_registry_command_with_plan(
+        SpawnPlan::Unsandboxed,
+        crate::bash_background::BashShell::Bash,
+        command,
+        HashMap::new(),
+    )
 }
 
 #[cfg(windows)]
 fn spawn_windows_registry_command_with_plan(
     plan: SpawnPlan,
+    shell: crate::bash_background::BashShell,
     command: &str,
     environment: HashMap<String, String>,
 ) -> (BgTaskRegistry, tempfile::TempDir, String) {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     let dir = tempfile::tempdir().unwrap();
+    let shell_path = PathBuf::from(if shell.is_powershell() {
+        "pwsh.exe"
+    } else {
+        "cmd.exe"
+    });
     let task_id = registry
-        .spawn(
+        .spawn_with_shell(
             plan,
             command,
+            shell,
+            shell_path,
             "session".to_string(),
             dir.path().to_path_buf(),
             environment,
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            crate::bash_background::HardKill::After(Duration::from_secs(90)),
             None,
             dir.path().to_path_buf(),
             10,
@@ -708,44 +800,241 @@ fn spawn_windows_registry_command_with_plan(
 }
 
 #[cfg(windows)]
+fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
+    // Mark entry to the payload without reading or redirecting stdin.
+    let command = format!(
+        r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
+    );
+    assert_windows_piped_command_stdout(
+        crate::bash_background::BashShell::Bash,
+        &command,
+        HashMap::new(),
+        expected_stdout,
+    );
+}
+
+#[cfg(windows)]
+fn assert_windows_piped_command_stdout(
+    shell: crate::bash_background::BashShell,
+    command: &str,
+    environment: HashMap<String, String>,
+    expected_stdout: &[u8],
+) {
+    let launched_at_ms = unix_millis();
+    let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
+        SpawnPlan::Unsandboxed,
+        shell,
+        command,
+        environment,
+    );
+    let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
+    let task = registry.task_for_session(&task_id, "session").unwrap();
+    // Generous: a cold Windows PowerShell 5.1 start on a hosted Windows Arm
+    // runner took longer than 10 s before its first statement. A blocked
+    // stdin read still fails here, just later.
+    let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(60));
+    assert_eq!(
+        marker.as_deref().map(str::trim),
+        Some("0"),
+        "{command}: expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+        task.paths.exit.display(),
+        windows_probe_diagnostics(&task.paths, launched_at_ms, shell),
+    );
+    let stdout =
+        read_file_tail_capped(&task.paths, TaskArtifact::Stdout, expected_stdout.len() + 1);
+    assert!(
+        stdout
+            .as_deref()
+            .is_ok_and(|bytes| bytes == expected_stdout),
+        "{command}: expected stdout {:?}\n{}",
+        String::from_utf8_lossy(expected_stdout),
+        windows_probe_diagnostics(&task.paths, launched_at_ms, shell),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_piped_background_stdin_cat_reaches_eof() {
+    assert_windows_piped_background_stdin_eof("command -p cat", b"");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_piped_background_stdin_read_reaches_eof() {
+    assert_windows_piped_background_stdin_eof(
+        r#"read -r x; result=$?; [ "$result" -eq 1 ] && [ -z "$x" ]"#,
+        b"",
+    );
+}
+
+#[cfg(windows)]
+const POWERSHELL_STDIN_PROBE: &str = concat!(
+    "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
+    "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
+    "[Console]::Write([Console]::In.Read())",
+);
+
+#[cfg(windows)]
+#[test]
+fn windows_piped_background_stdin_powershell_reaches_eof() {
+    assert_windows_piped_background_stdin_eof(
+        &format!(
+            r#"powershell.exe -NoProfile -NonInteractive -Command "{POWERSHELL_STDIN_PROBE}""#
+        ),
+        b"-1",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_piped_background_stdin_powershell_shell_reaches_eof() {
+    assert_windows_piped_command_stdout(
+        crate::bash_background::BashShell::Powershell,
+        POWERSHELL_STDIN_PROBE,
+        HashMap::new(),
+        b"-1",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_piped_background_stdin_direct_powershell_shell_reaches_eof() {
+    // An environment variable above cmd.exe's limit bypasses the waiter.
+    let environment = HashMap::from([("AFT_LONG_PIPE_ENV".into(), "x".repeat(8192))]);
+    assert_windows_piped_command_stdout(
+        crate::bash_background::BashShell::Powershell,
+        POWERSHELL_STDIN_PROBE,
+        environment,
+        b"-1",
+    );
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
     use crate::sandbox_spawn::environment_tests::{
-        assert_stripped_environment, request_environment, with_daemon_environment,
+        assert_stripped_environment_with_path_check, request_environment,
+        with_configured_daemon_environment,
     };
-    with_daemon_environment(
-            "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
-            || {
-                let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
-                    SpawnPlan::Unenforced {
-                        mode: crate::config::SandboxMode::Standard,
-                        worker_gh_fence: true,
-                    },
-                    "cmd /d /c set",
-                    request_environment(),
-                );
-                let task = registry.task_for_session(&task_id, "session").unwrap();
-                assert_eq!(wait_for_file(&task.paths.exit).trim(), "0");
-                let stdout = String::from_utf8(
-                    registry
-                        .read_artifact(&task_id, "session", TaskArtifact::Stdout)
-                        .unwrap(),
-                )
+    use base64::Engine as _;
+    use std::collections::BTreeSet;
+
+    with_configured_daemon_environment(
+        concat!(module_path!(), "::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment"),
+        |command| {
+            // Use a controlled PATH while keeping the installed shell and
+            // native probe discoverable. Put a unique directory at each end
+            // so a reset or truncation cannot pass the membership check.
+            let fixture = tempfile::tempdir().unwrap();
+            let first = fixture.path().join("first tools");
+            let last = fixture.path().join("last tools");
+            fs::create_dir(&first).unwrap();
+            fs::create_dir(&last).unwrap();
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let mut entries = vec![
+                first.join(""),
+                PathBuf::new(),
+                system.join("WindowsPowerShell").join("v1.0"),
+                system.clone(),
+            ];
+            for binary in ["git.exe", "pwsh.exe"] {
+                if let Ok(path) = which::which(binary) {
+                    entries.extend(path.parent().map(Path::to_path_buf));
+                }
+            }
+            entries.extend((0..160).map(|i| {
+                system.join(format!("unused tool directory with long name {i:03}"))
+            }));
+            entries.push(last);
+            let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+            assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
+            command.env("PATH", path);
+            fixture
+        },
+        || {
+            // Read the native environment after Git Bash converts PATH back
+            // to Windows form. cmd.exe's SET is not a reliable witness for
+            // an inherited PATH longer than cmd.exe's 8191-character limit.
+            // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
+            let script = concat!(
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
+                "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
+                "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
+                "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
+                "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
+            );
+            // EncodedCommand preserves the script across Git Bash argument conversion.
+            let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let probe = format!(
+                "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+                base64::engine::general_purpose::STANDARD.encode(utf16le),
+            );
+            let launched_at_ms = unix_millis();
+            let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
+                SpawnPlan::Unenforced {
+                    mode: crate::config::SandboxMode::Standard,
+                    worker_gh_fence: true,
+                },
+                crate::bash_background::BashShell::Bash,
+                &probe,
+                request_environment(),
+            );
+            let task = registry.task_for_session(&task_id, "session").unwrap();
+            let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
+            assert_eq!(
+                marker.as_deref().map(str::trim),
+                Some("0"),
+                "expected zero exit in {} (None means timed out waiting for non-empty marker)\n{}",
+                task.paths.exit.display(),
+                windows_probe_diagnostics(
+                    &task.paths,
+                    launched_at_ms,
+                    crate::bash_background::BashShell::Bash,
+                ),
+            );
+            let stdout = registry
+                .read_artifact(&task_id, "session", TaskArtifact::Stdout)
                 .unwrap();
-                let environment = stdout
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
-                    .collect();
-                assert_stripped_environment(environment, true);
-            },
-        );
+            // NUL separates exact key and value fields, including multiline values.
+            let stdout = String::from_utf8(stdout).unwrap();
+            let mut fields = stdout
+                .strip_suffix('\0')
+                .expect("unterminated environment dump")
+                .split('\0');
+            let mut environment = HashMap::new();
+            while let Some(key) = fields.next() {
+                let value = fields.next().expect("environment key without a value");
+                environment.insert(key.to_ascii_uppercase(), value.to_owned());
+            }
+            assert_stripped_environment_with_path_check(environment, true, |path, expected| {
+                // Shells may add their own bins. MSYS can also drop empty
+                // list fields and normalize the spelling of directory paths.
+                let entries = |value: &str| -> BTreeSet<PathBuf> {
+                    std::env::split_paths(value)
+                        .filter(|entry| !entry.as_os_str().is_empty())
+                        .map(|entry| {
+                            PathBuf::from(
+                                entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                            )
+                        })
+                        .collect()
+                };
+                let actual = entries(path);
+                let expected = entries(expected);
+                let missing = expected.difference(&actual).collect::<Vec<_>>();
+                assert!(
+                    missing.is_empty(),
+                    "child lost AFT's effective PATH entries: {missing:?}\nexpected: {expected:?}\nactual: {actual:?}"
+                );
+            });
+        },
+    );
 }
 
 #[cfg(windows)]
 #[test]
 fn windows_spawn_writes_exit_marker_for_zero_exit() {
-    let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 0");
+    let (registry, _dir, task_id) = spawn_windows_registry_command("exit 0");
     let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
     let content = wait_for_file(&exit_path);
@@ -756,7 +1045,7 @@ fn windows_spawn_writes_exit_marker_for_zero_exit() {
 #[cfg(windows)]
 #[test]
 fn windows_spawn_writes_exit_marker_for_nonzero_exit() {
-    let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c exit 42");
+    let (registry, _dir, task_id) = spawn_windows_registry_command("exit 42");
     let exit_path = registry.task_exit_path(&task_id, "session").unwrap();
 
     let content = wait_for_file(&exit_path);
@@ -833,7 +1122,7 @@ fn windows_restart_recovers_explicit_exit_status_without_daemon() {
 #[cfg(windows)]
 #[test]
 fn windows_spawn_captures_stdout_to_disk() {
-    let (registry, _dir, task_id) = spawn_windows_registry_command("cmd /c echo hello");
+    let (registry, _dir, task_id) = spawn_windows_registry_command("echo hello");
     let task = registry.task_for_session(&task_id, "session").unwrap();
     let stdout_path = task.paths.stdout.clone();
     let exit_path = task.paths.exit.clone();
@@ -846,10 +1135,8 @@ fn windows_spawn_captures_stdout_to_disk() {
 
 #[cfg(windows)]
 #[test]
-fn windows_spawn_uses_pwsh_when_available() {
-    // Without $SHELL set, $SHELL probe yields None and pwsh wins.
-    // (We intentionally pass None for shell_env to keep this test
-    // independent of the runner's actual env.)
+fn windows_prefers_pwsh_when_no_posix_shell_is_available() {
+    // Simulate a host that has both PowerShell versions but no POSIX shell.
     let candidates = crate::windows_shell::shell_candidates_with(
         |binary| match binary {
             "pwsh.exe" => Some(std::path::PathBuf::from(r"C:\pwsh\pwsh.exe")),

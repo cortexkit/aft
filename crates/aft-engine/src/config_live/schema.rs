@@ -11,7 +11,9 @@ mod titles;
 
 #[doc(hidden)]
 pub fn settings_restart_required(path: &str) -> bool {
-    layers::user_only(path) && restart_required(path)
+    // Standing maintenance reads the new user list immediately when no session
+    // is bound. Bound sessions still defer the list to their next configure.
+    path != "index.roots" && layers::user_only(path) && restart_required(path)
 }
 
 const MAP_KEY: &str = "^.+$";

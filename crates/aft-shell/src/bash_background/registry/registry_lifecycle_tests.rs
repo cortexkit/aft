@@ -978,11 +978,7 @@ fn reclaimed_root_kills_pty_task_and_preserves_reason() {
     let registry = BgTaskRegistry::default();
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let command = if cfg!(windows) {
-        "Start-Sleep -Seconds 30"
-    } else {
-        "sleep 30"
-    };
+    let command = "sleep 30";
     let task_id = registry
         .spawn_pty(
             SpawnPlan::Unsandboxed,

@@ -29,20 +29,14 @@ use completion::completion_status_text;
 use completion::token_count_u32;
 #[cfg(test)]
 use garbage_collection::persisted_gc_slots;
-#[cfg(windows)]
-use kill::forced_terminal_exit_code;
-use kill::kill_marker_failure_reason;
 #[cfg(all(test, unix))]
 use kill::kill_survivors_line;
 use kill::live_descendants_summary;
 use kill::live_descendants_unavailable;
 use kill::pending_resource_stop_reason;
 use kill::reclaim_root_paths_match;
-use kill::terminal_exit_code_for_status;
 use kill::KILL_IN_FLIGHT_WAIT;
-#[cfg(windows)]
-use launch::detached_shell_command_for;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 use launch::log_bash_spawn;
 #[cfg(unix)]
 pub(crate) use launch::resolve_posix_shell;
@@ -51,9 +45,10 @@ pub use launch::scope_for_spawn;
 use launch::should_capture_pipeline_status;
 pub use launch::with_ledger_spawn;
 pub use launch::with_scope_spawn;
-use launch::LEDGER_SPAWN;
 #[cfg(unix)]
-use launch::{LocalIdentityGate, UncommittedLayout};
+use launch::LocalIdentityGate;
+use launch::UncommittedLayout;
+use launch::LEDGER_SPAWN;
 use recovery::concurrently_replaced;
 use recovery::restart_fate_unknown_reason;
 use recovery::skip_refused_task;
@@ -87,14 +82,11 @@ use crate::bash_background::{runner_notice_scheduler, TaskIdentityAuth};
 #[cfg(unix)]
 use crate::posix_spawn::Child;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
-#[cfg(windows)]
-use std::process::Stdio;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -128,9 +120,6 @@ use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use super::buffer::{combine_streams, BgBuffer, DiskTruncation, StreamKind, TokenCountInput};
 use super::output::{
     completion_preview_threshold, COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES,
@@ -153,7 +142,9 @@ use super::process::{
     is_process_alive, is_recorded_process_alive, live_process_group_members, GroupListing,
     LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
 };
-use super::pty_process::{spawn_pty_for_command, PTY_SCOPE_RETRY};
+use super::pty_process::spawn_pty_for_command;
+#[cfg(target_os = "linux")]
+use super::pty_process::PTY_SCOPE_RETRY;
 use super::pty_runtime::PtyRuntime;
 use super::watches::{
     PatternMatch, WatchPattern, WatchRegistry, WATCH_TARGET_ERASED_CONTEXT,
@@ -170,6 +161,8 @@ mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
+#[path = "../terminal_transition.rs"]
+mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
@@ -194,6 +187,9 @@ mod withdraw_liveness;
 use scope_spawn::{
     attach_sandbox_metadata, spawn_detached_child, write_unenforced_sandbox_warning,
 };
+#[cfg(windows)]
+#[path = "../windows_piped_spawn.rs"]
+mod windows_piped_spawn;
 
 #[derive(Debug)]
 pub enum RegistryError {
@@ -271,21 +267,7 @@ pub(crate) const OWNER_PAUSED_REASON: &str = "paused_by_owner";
 /// daemon confirmed the program's run scope ended.
 pub const RUN_ENDED_REASON: &str = "run_ended";
 
-/// How an owner-directed stop is labelled to the agent: a run or scope end,
-/// a cancellation that leaves the scope usable, or the person revoking a
-/// folder the command's sandbox allowed.
-/// `None` for any other status reason.
-pub fn scope_end_label(reason: Option<&str>) -> Option<&'static str> {
-    match reason {
-        Some(SCOPE_REVOKED_REASON | "scope revoked") => Some("scope revoked"),
-        Some(RUN_ENDED_REASON) => Some("run ended"),
-        Some(OWNER_PAUSED_REASON) => Some("cancelled by owner"),
-        Some(folder_grants::FOLDER_ACCESS_REVOKED_REASON) => {
-            Some(folder_grants::FOLDER_ACCESS_REVOKED_LABEL)
-        }
-        _ => None,
-    }
-}
+pub use kill_state::{person_stop_label, scope_end_label, ShellStop, STOPPED_BY_PERSON_REASON};
 #[path = "../folder_grants.rs"]
 pub mod folder_grants;
 #[path = "../remote.rs"]
@@ -1028,6 +1010,8 @@ mod shell_registry;
 mod task_row_mirror;
 #[cfg(test)]
 mod task_row_mirror_tests;
+#[path = "../terminal_persist.rs"]
+mod terminal_persist;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -1894,6 +1878,12 @@ mod watch_scan;
 
 #[path = "../verified_kill.rs"]
 mod verified_kill;
+#[cfg(all(test, windows))]
+#[path = "../windows_job_tests.rs"]
+mod windows_job_tests;
+#[cfg(windows)]
+#[path = "../windows_kill.rs"]
+mod windows_kill;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use verified_kill::install_kill_signal_gate_for_test;
 pub(super) use verified_kill::log_bash_kill;
@@ -1914,7 +1904,10 @@ mod pty_input_write;
 mod adopted_identity;
 mod kill_state;
 mod pty_capture;
-use kill_state::{KillSignalPlan, KillStateSave};
+use kill_state::{
+    forced_terminal_exit_code, kill_marker_failure_reason, kill_outcome_reason,
+    terminal_exit_code_for_status, KillSignalPlan, KillStateSave,
+};
 
 #[path = "../awaited_work.rs"]
 #[doc(hidden)]

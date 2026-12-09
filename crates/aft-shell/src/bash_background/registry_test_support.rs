@@ -25,6 +25,11 @@ pub fn terminal_watch_acks_empty(registry: &BgTaskRegistry) -> bool {
 }
 
 impl BgTaskRegistry {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::bash_background) fn leave_tasks_unwatched_for_test(&self) {
+        self.inner.watchdog_started.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn replay_live_task_for_test(&self, storage: &Path, session: &str, task: &str) {
         let resolved =
             crate::bash_background::persistence::resolve_task(storage, session, task).unwrap();

@@ -7,6 +7,8 @@ pub mod frames;
 
 pub mod buffer;
 pub mod capture_cut;
+#[cfg(target_os = "linux")]
+mod control_rollback;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
@@ -52,6 +54,8 @@ pub mod viewed_task;
 pub use crate::task_watch_lines as watch_lines;
 pub mod watchdog;
 pub use crate::task_watches as watches;
+#[cfg(any(windows, test))]
+mod windows_pty_startup;
 pub(crate) mod windows_waiter;
 #[doc(hidden)]
 pub mod worker_thread;

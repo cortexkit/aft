@@ -2741,36 +2741,45 @@ fn rebind_wait_diagnostics_name_active_job_without_waiting_on_database_slot() {
         "held-rebind-writer".into(),
         Box::new(move |_| {
             entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv();
             Response::success("held-rebind-writer", json!({}))
         }),
     );
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let (slot, _) = fixture.ctx.database_open_slot();
     let locked = slot.lock();
-    // The job snapshot is a non-blocking read; while the scheduler holds
-    // its lock it reports None, by design. Retry while the slot stays
-    // held, so the assertions below check what the snapshot names rather
-    // than lock timing.
+    // The separate barriers probe can name the writer even when the
+    // nonblocking root-jobs probe lost the scheduler lock. Retry only when
+    // the root-jobs section reports contention.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let diagnostic = loop {
+    loop {
         let diagnostic = rebind_wait_diagnostics(&executor, &fixture);
-        if diagnostic.contains("held-rebind-writer") || std::time::Instant::now() >= deadline {
-            break diagnostic;
+        let (_, sections) = diagnostic
+            .split_once("; root jobs (None means scheduler locked): ")
+            .unwrap_or_else(|| panic!("{diagnostic}"));
+        let (root_jobs, _) = sections
+            .split_once("; barriers: ")
+            .unwrap_or_else(|| panic!("{diagnostic}"));
+        if root_jobs == "None" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        assert!(
+            diagnostic.contains("database-open slot locked"),
+            "{diagnostic}"
+        );
+        for expected in [
+            r#"request_id: "held-rebind-writer""#,
+            "lane: Mutating",
+            "started_age_ms:",
+        ] {
+            assert!(root_jobs.contains(expected), "{diagnostic}");
+        }
+        break;
+    }
     drop(locked);
     release_tx.send(()).unwrap();
     assert!(writer.blocking_recv().unwrap().success);
-    for expected in [
-        "database-open slot locked",
-        "held-rebind-writer",
-        "lane: Mutating",
-        "started_age_ms:",
-    ] {
-        assert!(diagnostic.contains(expected), "{diagnostic}");
-    }
 }
 
 /// A rebind can put a working root back into "initializing": here the

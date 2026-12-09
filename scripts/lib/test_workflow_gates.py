@@ -333,49 +333,81 @@ class BunSetupWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", second, "a failed retry must fail the job")
 
 
-class ReleaseNarliWindowTests(unittest.TestCase):
+class ReleaseMacMiniWindowTests(unittest.TestCase):
     def setUp(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
         self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
 
-    def test_gate_uses_run_attempt_start_and_window_boundaries(self) -> None:
-        gate = self.jobs["narli-window"]
+    def test_scheduled_gate_samples_utc_once_and_reports_skipped_checks(self) -> None:
+        gate = self.jobs["mac-mini-window"]
+        self.assertNotIn("if", gate)
         self.assertEqual(gate["runs-on"], "ubuntu-latest")
-        self.assertEqual(gate["permissions"]["actions"], "read")
+        self.assertNotIn("needs", gate)
         self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
         script = next(step["run"] for step in gate["steps"] if step.get("id") == "window")
-        fake_gh = '''gh() {
-  printf '%s\\n' "$*" > "$GH_CALL"
+        fake_date = '''date() {
+  printf '%s\\n' "$*" >> "$DATE_CALLS"
   printf '%s\\n' "$STARTED_AT"
 }
 '''
         cases = [
-            ("schedule", "2026-01-01T01:59:59Z", "false"),
-            ("schedule", "2026-01-01T02:00:00Z", "true"),
-            ("schedule", "2026-01-01T05:59:59Z", "true"),
-            ("schedule", "2026-01-01T06:00:00Z", "false"),
-            ("schedule", "2026-01-01T19:34:00Z", "false"),
-            ("workflow_dispatch", "2026-01-01T19:34:00Z", "true"),
-            ("push", "2026-01-01T19:34:00Z", "true"),
+            ("schedule", "00:59", "false"),
+            ("schedule", "01:00", "true"),
+            ("schedule", "05:59", "true"),
+            ("schedule", "06:00", "false"),
+            ("schedule", "19:34", "false"),
+            ("push", "19:34", "true"),
+            ("workflow_dispatch", "19:34", "true"),
         ]
-        summary = "Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)\n"
         for event, timestamp, expected in cases:
             with self.subTest(event=event, timestamp=timestamp), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                output, step_summary, call = (root / name for name in ("output", "summary", "call"))
-                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp,
-                           GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
-                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(step_summary), GH_CALL=str(call))
-                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_gh + script], env=env, check=True)
-                self.assertEqual(output.read_text(), f"allowed={expected}\n")
-                self.assertEqual(step_summary.read_text() if step_summary.exists() else "",
-                                 summary if expected == "false" else "")
+                output, summary, calls = (root / name for name in ("output", "summary", "calls"))
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp, DATE_CALLS=str(calls),
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_date + script], env=env, check=True)
                 if event == "schedule":
-                    self.assertEqual(call.read_text(), "api repos/owner/repo/actions/runs/123/attempts/2 --jq .run_started_at\n")
+                    self.assertEqual(calls.read_text().splitlines(), ["-u +%H:%M"])
                 else:
-                    self.assertFalse(call.exists())
+                    self.assertFalse(calls.exists())
+                self.assertEqual(output.read_text(), f"allowed={expected}\n")
+                if expected == "true":
+                    self.assertFalse(summary.exists())
+                else:
+                    line, = summary.read_text().splitlines()
+                    self.assertTrue(line.startswith(
+                        f"Mac mini builds skipped: scheduled run started at {timestamp}Z, outside 01:00-06:00 UTC."
+                    ))
+                    self.assertIn("macOS E2E and the full packaging rehearsal", line)
 
-    def test_hosted_windows_jobs_ignore_narli_window_but_gate_artifact_consumers(self) -> None:
+    def test_both_mac_mini_builds_need_the_window_result(self) -> None:
+        for name in ("build-darwin-arm64", "build-darwin-x64"):
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(job["needs"], "mac-mini-window")
+                self.assertEqual(job["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+
+
+class ReleaseWindowsRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
+
+    def test_narli_rehearsal_window_is_gone(self) -> None:
+        # Windows release builds stay on GitHub-hosted runners, so the narli
+        # rehearsal-window gate and every edge on it are gone.
+        self.assertNotIn("narli-window", self.jobs)
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                needs = job.get("needs", [])
+                if isinstance(needs, str):
+                    needs = [needs]
+                self.assertNotIn("narli-window", needs)
+                self.assertNotIn("narli-window", job.get("if", ""))
+                for step in job.get("steps", []):
+                    self.assertNotIn("needs.narli-window", step.get("run", ""))
+
+    def test_hosted_windows_jobs_run_without_gating_but_gate_artifact_consumers(self) -> None:
         narli = {name for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
         self.assertFalse(narli)
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
@@ -387,8 +419,6 @@ class ReleaseNarliWindowTests(unittest.TestCase):
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
         self.assertNotIn("always()", rehearsal["if"])
-        for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
-            self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
 
     def test_hosted_windows_jobs_do_not_acquire_or_release_machine_holds(self) -> None:
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
@@ -1293,6 +1323,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                   printf '%s [aft] WARN cookie-unseen\n' "$stamp"
                 } > "$TMPDIR/.tmpfake/logs/aft.stderr.log"
                 printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e.rs:1:2:\\nmodule_warming live=false cookie-unseen\\n" >&2
+                printf "thread 'cookie-unseen' (42) panicked at /cookie-unseen/crates/aft/tests/rest/../tool_provider_subc_e2e/hosted_meaning.rs:83:9:\\ncookie-unseen\\n" >&2
+                printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e/cookie-unseen.rs:1:2:\\ncookie-unseen\\n" >&2
                 exit "$FIXTURE_EXIT"
                 '''))
             cargo = base / "cargo"
@@ -1316,6 +1348,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             self.assertEqual(set(logs), {"daemon.log", "modules.log", "test.stderr.log", "timeline.log"})
             self.assertIn("route.open accepted", logs["daemon.log"])
             self.assertIn("panic at tool_provider_subc_e2e.rs:1:2", logs["test.stderr.log"])
+            self.assertIn("panic at tool_provider_subc_e2e/hosted_meaning.rs:83:9 (message omitted)",
+                          logs["test.stderr.log"])
             self.assertIn("module_warming", logs["test.stderr.log"])
             self.assertIn("aft_stderr WARN (details omitted)", logs["modules.log"])
             for phase in ("test_start", "image_deploy_start", "daemon_connection_published", "aft_authenticated",
@@ -2203,9 +2237,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     "with": {"phase": "python"},
                 })
                 acquire, release = steps[2], steps[-1]
-                for step, phase in ((acquire, "acquire"), (release, "release")):
+                for step in (acquire, release):
                     self.assertEqual(step["uses"], "./.github/actions/macos-hold")
-                    self.assertEqual(step["with"], {"phase": phase})
+                self.assertEqual(acquire["with"], {"phase": "acquire", "release-window": "true"})
+                self.assertEqual(acquire["id"], "hold")
+                self.assertEqual(job["outputs"]["hold_granted"], "${{ steps.hold.outputs.granted }}")
+                self.assertEqual(release["with"], {"phase": "release"})
                 self.assertNotIn("if", acquire)
                 self.assertEqual(release["if"], "always() && steps.python-preflight.outcome == 'success'")
                 work_budget = work_budgets[name]
@@ -2215,6 +2252,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 # All release work must be inside a separately timed step.
                 arch = name.removeprefix("build-darwin-")
                 self.assertEqual(steps[3]["uses"], f"./.github/actions/release-darwin-{arch}")
+                self.assertEqual(steps[3]["if"], "steps.hold.outputs.granted == 'true'")
                 self.assertEqual(int(steps[3]["timeout-minutes"]), work_budget)
 
     def test_unit_archive_compilation_isolated_and_real_cli_is_retained(self) -> None:

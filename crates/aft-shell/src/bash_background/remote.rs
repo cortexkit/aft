@@ -1620,10 +1620,7 @@ pub(super) fn terminal_metadata_from_proof(metadata: &mut PersistedTask) -> Opti
         return None;
     }
     let (status, code, reason) = terminal_outcome(verdict, None);
-    let reason = remote_oom_kill(metadata)
-        .map(|oom| oom.message())
-        .or(reason);
-    let reason = source_cancel::with_output_limit_reason(metadata, &status, reason);
+    let reason = source_cancel::terminal_proof_reason(metadata, &status, reason);
     metadata.mark_terminal(status, code, reason);
     Some(())
 }
@@ -4605,18 +4602,18 @@ impl BgTaskRegistry {
             ) {
                 state.metadata.execution_note = Some(remote_note.clone());
             }
-            if status == BgTaskStatus::Killed
-                && super::scope_end_label(state.metadata.status_reason.as_deref()).is_some()
-            {
-                reason = state.metadata.status_reason.clone();
-            }
-            if !kill_unconfirmed {
-                reason = source_cancel::with_output_limit_reason(&state.metadata, &status, reason);
-            }
+            reason = source_cancel::terminal_note_reason(
+                &state.metadata,
+                &status,
+                reason,
+                kill_unconfirmed,
+            );
             let status_label = format!("{status:?}");
             let was_delivered = state.metadata.completion_delivered;
             if !(settled_owner_pause && late_proof) {
-                state.metadata.mark_terminal(status, code, reason.clone());
+                let reason =
+                    source_cancel::terminal_status_reason(&state.metadata, &status, reason.clone());
+                state.metadata.mark_terminal(status, code, reason);
             }
             if late_proof {
                 state.invalidate_terminal_preview();

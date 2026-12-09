@@ -602,24 +602,26 @@ impl BgTaskRegistry {
                     if !examined.insert((session_dir.clone(), task_id.clone())) {
                         continue;
                     }
-                    image_cleanup.record(self.cleanup_saved_task_image(
-                        &session_dir,
-                        task_id,
-                        || undisturbed(self) && !live_in_db(self, task_id),
-                    ));
                     // Deadline selection uses the pass clock, but a task may
                     // have been acknowledged after that clock was sampled.
                     let examined_at = clock();
                     let write_generation = memo.write_generation(&session_dir);
-                    // A task judged not deletable on an earlier lap, whose
-                    // folders and metadata are unchanged since, is skipped
-                    // without opening anything (see `gc_memo`).
+                    // Reuse a keep verdict only while its filesystem evidence holds.
                     if memo.still_waiting(
                         &session_dir,
                         session_stamp.as_ref(),
                         task_id,
                         PERSISTED_GC_GRACE,
                         examined_at,
+                        || {
+                            let result =
+                                self.cleanup_saved_task_image(&session_dir, task_id, || {
+                                    undisturbed(self) && !live_in_db(self, task_id)
+                                });
+                            let absent = result.remaining == 0;
+                            image_cleanup.record(result);
+                            absent
+                        },
                     ) {
                         pass.unchanged += 1;
                         continue;
@@ -1012,10 +1014,14 @@ impl BgTaskRegistry {
             };
             // Pruning the record ends the scratch's retention too: without the
             // record nothing could find and delete the directory later.
-            let ready = delivered_terminal && expired && self.reap_terminal_child(&task) && {
-                self.release_task_scratch(&task, false);
-                self.cleanup_terminal_task_temp(&task).unwrap_or(false)
-            };
+            let ready = delivered_terminal
+                && expired
+                && !task.has_live_windows_job()
+                && self.reap_terminal_child(&task)
+                && {
+                    self.release_task_scratch(&task, false);
+                    self.cleanup_terminal_task_temp(&task).unwrap_or(false)
+                };
             if !ready {
                 self.inner
                     .cleanup_queue

@@ -636,6 +636,8 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         preview_bytes: usize,
     ) -> BgTaskSnapshot {
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         #[cfg(any(test, feature = "test-support"))]
         self.inner.snapshots_built.fetch_add(1, Ordering::Relaxed);
         let mut snapshot = task.snapshot(preview_bytes);

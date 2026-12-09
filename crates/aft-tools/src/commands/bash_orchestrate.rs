@@ -43,16 +43,12 @@ struct BashOrchestrateParams {
 /// Foreground output and terminal diagnostics, including a status fallback when
 /// no exit diagnostic can explain a failed or killed task.
 pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
+    let reason = snapshot.info.status_reason.as_deref();
+    let kill_label = crate::bash_background::registry::scope_end_label(reason)
+        .or_else(|| crate::bash_background::registry::person_stop_label(reason));
     let terminal_status = match snapshot.info.status {
         BgTaskStatus::Failed if snapshot.exit_code.is_none_or(|code| code == 0) => Some("failed"),
-        BgTaskStatus::Killed
-            if crate::bash_background::registry::scope_end_label(
-                snapshot.info.status_reason.as_deref(),
-            )
-            .is_none() =>
-        {
-            Some("killed")
-        }
+        BgTaskStatus::Killed if kill_label.is_none() => Some("killed"),
         _ => None,
     };
     let mut rendered = if let Some(status) = terminal_status {
@@ -91,9 +87,7 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         }
     }
     if snapshot.info.status == BgTaskStatus::Killed {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(
-            snapshot.info.status_reason.as_deref(),
-        ) {
+        if let Some(label) = kill_label {
             rendered.push_str(&format!("\n[killed ({label})]"));
         }
     }
@@ -1528,6 +1522,16 @@ mod tests {
             assert!(response.data.get("_bash_duplicate_warning").is_none());
             assert!(response.data.get("_bash_env_keys").is_none());
         }
+    }
+
+    #[test]
+    fn foreground_person_stop_names_the_person_before_the_exit_code() {
+        let mut task = snapshot("output", false, None, BgTaskStatus::Killed, Some(137));
+        task.info.status_reason = Some("stopped_by_person".into());
+        assert_eq!(
+            format_foreground_result(&task),
+            "output\n[killed (stopped by the person)]\n[exit code: 137]"
+        );
     }
 
     #[test]

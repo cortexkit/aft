@@ -19,6 +19,10 @@ GRANT_WAIT = timedelta(minutes=50)
 RENEWAL_ACK_WAIT = timedelta(minutes=5)
 
 
+class GrantTimeout(RuntimeError):
+    pass
+
+
 def job_owner(env, shard=""):
     run, attempt, job = (env[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
     if not run or not attempt or not job:
@@ -29,26 +33,40 @@ def job_owner(env, shard=""):
 
 def require_grant(hold, deadline):
     if not hold.wait(deadline=deadline):
-        raise RuntimeError(
+        raise GrantTimeout(
             f"Timed out waiting for MOTOR grant {hold.identity} in {hold.grant_folder / 'granted.json'} "
             f"(deadline: {deadline.isoformat()}); refusing to run without exclusive access"
         )
     print(f"MOTOR hold granted: {hold.identity}", flush=True)
 
 
-def acquire(owner, holds, grants):
-    deadline = protocol.utcnow() + GRANT_WAIT
+def acquire(owner, holds, grants, *, scheduled_rehearsal=False):
+    now = protocol.utcnow()
+    expiry = now + GRANT_WAIT
+    window_end = None
+    if scheduled_rehearsal:
+        if not 1 <= now.hour < 6:
+            return False
+        window_end = now.replace(hour=6, minute=0, second=0, microsecond=0)
+    deadline = min(expiry, window_end) if window_end is not None else expiry
     # The initial lease only needs time to drain the fleet. Start the full
     # lease at the grant so the drain does not consume the build's work time.
-    hold = protocol.Hold(holds, deadline, grants, owner=owner)
+    hold = protocol.Hold(holds, expiry, grants, owner=owner)
     hold.request()
+    granted = False
     try:
         require_grant(hold, deadline)
         refresh(owner, holds, grants, deadline=deadline)
-    except BaseException:
-        # If renewal was published but not granted, its expiry has changed.
-        protocol.remove_owned_hold(holds, owner)
+        granted = window_end is None or protocol.utcnow() < window_end
+        return granted
+    except GrantTimeout:
+        if window_end is not None and protocol.utcnow() >= window_end:
+            return False
         raise
+    finally:
+        # If renewal was published but not granted, its expiry has changed.
+        if not granted:
+            protocol.remove_owned_hold(holds, owner)
 
 
 def refresh(owner, holds, grants, *, deadline=None):
@@ -87,14 +105,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("acquire", "refresh", "release"))
     parser.add_argument("--shard", default="", help="Include the matrix shard in the job owner")
+    parser.add_argument("--release-window", action="store_true", help="Enforce quiet hours for scheduled release builds")
     args = parser.parse_args()
     try:
         owner = job_owner(os.environ, args.shard)
         if args.phase == "release":
             release(owner, protocol.HOLD_DIR)
+        elif args.phase == "acquire":
+            granted = acquire(
+                owner, protocol.HOLD_DIR, protocol.GRANT_DIR,
+                scheduled_rehearsal=args.release_window and os.environ.get("GITHUB_EVENT_NAME") == "schedule",
+            )
+            if args.release_window:
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                    print(f"granted={str(granted).lower()}", file=output)
+            if not granted:
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                    print("Mac mini build skipped: no MOTOR hold acquired within 01:00-06:00 UTC. "
+                          "The full packaging rehearsal is also skipped.", file=summary)
         else:
-            action = acquire if args.phase == "acquire" else refresh
-            action(owner, protocol.HOLD_DIR, protocol.GRANT_DIR)
+            refresh(owner, protocol.HOLD_DIR, protocol.GRANT_DIR)
     except FileExistsError:
         print(f"::error::MOTOR hold already exists at {protocol.HOLD_DIR / 'hold.json'}; refusing to replace it", file=sys.stderr)
         return 1

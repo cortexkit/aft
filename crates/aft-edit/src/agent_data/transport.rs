@@ -169,6 +169,13 @@ impl JsonDoorTransport for ModuleTransport {
 pub struct EntorhinalRegistry(pub ModuleTransport);
 
 impl EntorhinalRegistry {
+    pub fn for_aft(connection_file: PathBuf) -> Self {
+        Self(ModuleTransport::entorhinal(
+            connection_file,
+            BindIdentity::new("aft", "aft-history-project-registry"),
+        ))
+    }
+
     #[doc(hidden)]
     pub async fn resolve_async(self, path: &Path) -> Result<ResolveReply, String> {
         self.read_async(resolve_request(path)?).await

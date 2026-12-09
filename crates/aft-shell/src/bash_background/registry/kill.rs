@@ -138,37 +138,6 @@ pub(super) fn reclaim_root_paths_match(stored: &Path, requested: &Path, windows:
     }
 }
 
-/// Status reason for a task being ended as killed whose exit marker could not
-/// be written. The task still ends: its process group is already gone, and
-/// leaving it in `killing` would mean no completion is ever delivered. The
-/// reason keeps any caller-supplied reason and names the failed write so the
-/// missing marker is visible in `bash_status` and the completion.
-pub(super) fn kill_marker_failure_reason(reason: Option<&str>, error: &str) -> String {
-    let failure = format!("the exit marker could not be written: {error}");
-    match reason {
-        Some(reason) => format!("{reason}; {failure}"),
-        None => failure,
-    }
-}
-
-pub(super) fn terminal_exit_code_for_status(status: &BgTaskStatus) -> Option<i64> {
-    match status {
-        BgTaskStatus::TimedOut => Some(124),
-        BgTaskStatus::Killed => Some(137),
-        _ => None,
-    }
-}
-
-pub(super) fn forced_terminal_exit_code(status: &BgTaskStatus, resource_kill: bool) -> Option<i64> {
-    // A failed resource-limit stop is still a known forced termination. Ordinary
-    // failures without an observed code must continue to report an unknown code.
-    if resource_kill {
-        Some(137)
-    } else {
-        terminal_exit_code_for_status(status)
-    }
-}
-
 pub(super) fn pending_resource_stop_reason(state: &BgTaskState) -> Option<String> {
     (state.pending_terminal_override == Some(BgTaskStatus::Failed)
         && (state.metadata.memory_policy.is_some()
@@ -179,33 +148,6 @@ pub(super) fn pending_resource_stop_reason(state: &BgTaskState) -> Option<String
 }
 
 impl BgTaskRegistry {
-    pub(super) fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
-        let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
-        let sample = match pgid {
-            Some(pgid) => {
-                #[cfg(test)]
-                self.inner
-                    .process_group_sample_count
-                    .fetch_add(1, Ordering::SeqCst);
-                live_process_group_members(pgid)
-            }
-            None => Err(LiveDescendantsUnavailable::without_group()),
-        };
-        let mut db = DeferredDbWrites::new(self, task);
-        if let Ok(mut state) = task.lock_state() {
-            record_group_check(&mut state.metadata, &sample);
-            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!(
-                    "failed to persist live descendants for {}: {error}",
-                    task.task_id
-                );
-            }
-            state.descendant_sample_pending = false;
-        }
-        task.descendant_sample_saved.notify_all();
-        sample.ok()
-    }
-
     pub fn kill_relaxed(
         &self,
         task_id: &str,
@@ -562,6 +504,7 @@ impl BgTaskRegistry {
         }
         #[cfg(unix)]
         if task.lock_state().is_ok_and(|s| s.metadata.remote.is_some()) {
+            let person_stop = person_stop_label(reason.as_deref()).is_some();
             if scope_end_label(reason.as_deref()).is_some() {
                 let mut db = DeferredDbWrites::new(self, &task);
                 let mut state = task
@@ -585,7 +528,12 @@ impl BgTaskRegistry {
                 return Ok(snapshot);
             }
             return self
-                .kill_remote_task_with_saves(&task, saves, reply_kill && !resource_kill)
+                .kill_remote_task_with_saves(
+                    &task,
+                    saves,
+                    reply_kill && !resource_kill,
+                    person_stop,
+                )
                 .map_err(RegistryError::from);
         }
         let mut terminalized = false;
@@ -614,6 +562,12 @@ impl BgTaskRegistry {
                 .lock_state()
                 .map_err(|_| "background task lock poisoned".to_string())?;
             if state.metadata.status.is_terminal() {
+                if person_stop_label(reason.as_deref()).is_some() {
+                    drop(state);
+                    return Ok(
+                        self.snapshot_with_terminal_cache(&task, RUNNING_OUTPUT_PREVIEW_BYTES)
+                    );
+                }
                 state.pending_terminal_override = None;
                 let live_count = state
                     .metadata
@@ -674,7 +628,9 @@ impl BgTaskRegistry {
                         reason.clone()
                     } else if committed_piped_override.is_some() {
                         state.metadata.status_reason.clone()
-                    } else if marker == ExitMarker::Killed {
+                    } else if marker == ExitMarker::Killed
+                        && person_stop_label(reason.as_deref()).is_none()
+                    {
                         reason.clone()
                     } else {
                         None
@@ -826,7 +782,14 @@ impl BgTaskRegistry {
         match plan {
             KillSignalPlan::Nothing => {}
             #[cfg(any(windows, test, feature = "test-support"))]
-            KillSignalPlan::DrainPty => self.poll_task(&task)?,
+            KillSignalPlan::DrainPty => {
+                #[cfg(windows)]
+                {
+                    deferred_error = self.kill_terminal_windows_job(&task, kill_reason).err();
+                    scope_kill_attempted = true;
+                }
+                self.poll_task(&task)?;
+            }
             KillSignalPlan::RetirePty(runtime) => {
                 if let Some(mut runtime) = runtime {
                     close_pty_master(runtime.master.take());
@@ -834,6 +797,8 @@ impl BgTaskRegistry {
             }
             KillSignalPlan::AwaitOtherKill => {
                 // The kill in flight owns the scope too.
+                #[cfg(test)]
+                wait_on_kill_signal_gate_for_test(&format!("{task_id}:awaiting-other-kill"));
                 self.await_kill_in_flight(&task);
                 scope_kill_attempted = true;
             }
@@ -951,11 +916,10 @@ impl BgTaskRegistry {
                     )
                     .filter(|_| scope_result.is_err() || natural_exit_before_signal.is_none());
                     if let Some(unconfirmed) = unconfirmed {
-                        // An unconfirmed stop must not schedule the same kill on each poll.
-                        state.metadata.mark_terminal(
-                            BgTaskStatus::FateUnknown,
-                            None,
-                            Some(unconfirmed),
+                        kill_state::mark_piped_kill_unconfirmed(
+                            &mut state.metadata,
+                            reason.as_deref(),
+                            unconfirmed,
                         );
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
@@ -999,7 +963,10 @@ impl BgTaskRegistry {
                                 crate::slog_warn!(
                                 "background task {task_id} was terminated but its exit marker could not be written: {error}"
                             );
-                                Some(kill_marker_failure_reason(reason.as_deref(), &error))
+                                kill_outcome_reason(
+                                    reason.as_deref(),
+                                    kill_marker_failure_reason(reason.as_deref(), &error),
+                                )
                             }
                         };
 
@@ -1030,10 +997,9 @@ impl BgTaskRegistry {
                     coverage_note = self.signal_live_pty_kill(&task, pid, evidence);
                 }
                 #[cfg(windows)]
-                {
-                    // Keep the waiter alive until taskkill has enumerated its
-                    // PowerShell descendants. A direct handle kill comes last
-                    // as a fallback, outside the process-tree traversal.
+                if task.windows_job.is_none() {
+                    // For a task without a job, kill the root by handle only
+                    // after taskkill has had a chance to find descendants.
                     let mut state = task
                         .lock_state()
                         .map_err(|_| "background task lock poisoned".to_string())?;
@@ -1043,6 +1009,9 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pid.map(|pid| pid as i32));
                 close_pty_master(master);
+                #[cfg(windows)]
+                let scope_result = Ok(());
+                #[cfg(not(windows))]
                 let scope_result = self.kill_task_scope_with_reason(&task.task_id, kill_reason);
                 scope_kill_attempted = true;
                 let unconfirmed =

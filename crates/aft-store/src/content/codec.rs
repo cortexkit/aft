@@ -106,6 +106,7 @@ pub struct Decoder<'a> {
     input: &'a [u8],
     position: usize,
     strings: Vec<&'a str>,
+    keep_strings: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -114,6 +115,7 @@ impl<'a> Decoder<'a> {
             input,
             position: 0,
             strings: Vec::new(),
+            keep_strings: true,
         };
         let count = decoder.usize()?;
         // Each table entry takes at least its one-byte length, so the bytes
@@ -181,7 +183,12 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn string(&mut self) -> Result<String, DecodeError> {
-        self.str().map(str::to_string)
+        let value = self.str()?;
+        Ok(if self.keep_strings {
+            value.to_owned()
+        } else {
+            String::new()
+        })
     }
 
     pub fn opt_string(&mut self) -> Result<Option<String>, DecodeError> {
@@ -190,14 +197,41 @@ impl<'a> Decoder<'a> {
             index => self
                 .strings
                 .get(index - 1)
-                .map(|value| Some((*value).to_string()))
+                .map(|value| {
+                    Some(if self.keep_strings {
+                        (*value).to_owned()
+                    } else {
+                        String::new()
+                    })
+                })
                 .ok_or(DecodeError("string index out of range")),
         }
     }
 
     pub fn strings(&mut self) -> Result<Vec<String>, DecodeError> {
+        self.list(self.keep_strings, Self::string)
+    }
+
+    /// Validate every item even when the caller doesn't need its value. Use
+    /// the same reader in both cases so the field order cannot drift.
+    pub(super) fn list<T>(
+        &mut self,
+        keep: bool,
+        mut item: impl FnMut(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
         let count = self.count()?;
-        (0..count).map(|_| self.string()).collect()
+        if keep {
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                list.push(item(self)?);
+            }
+            return Ok(list);
+        }
+        let old = std::mem::replace(&mut self.keep_strings, false);
+        let result = (0..count).try_for_each(|_| item(self).map(drop));
+        self.keep_strings = old;
+        result?;
+        Ok(Vec::new())
     }
 
     pub fn blob(&mut self) -> Result<&'a [u8], DecodeError> {

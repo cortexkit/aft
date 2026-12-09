@@ -395,15 +395,14 @@ Omit an optional setting instead of using `null`.
   // in standalone mode. Other providers are "openai_compatible" (any /v1/embeddings
   // endpoint) and "ollama" (self-hosted at /api/embeddings).
   //
-  // USER-only fields: "backend", "base_url", "api_key_env" (project config cannot
+  // USER-only fields: "backend", "base_url", "api_key", "api_key_env" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
   // "model", "query_instruction", "timeout_ms", "max_batch_size", "max_files",
   // and "max_input_tokens".
   //
   // Switching "backend", "model", or "base_url" deletes the persisted index and
   // rebuilds from scratch on next session start (necessary because dimensions and
-  // semantic spaces differ across models). Rotating an API key without changing
-  // "api_key_env" does NOT trigger a rebuild.
+  // semantic spaces differ across models). Rotating an API key does NOT trigger a rebuild.
   "semantic": {
     "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama" | "synapse"
     "model": "all-MiniLM-L6-v2",       // model id; omit for Synapse's default embedding model
@@ -412,7 +411,8 @@ Omit an optional setting instead of using `null`.
                                          // fastembed and other model families remain bare. This does not
                                          // change document vectors or trigger an index rebuild.
     // "base_url": "https://api.openai.com/v1",   // required for openai_compatible / ollama
-    // "api_key_env": "OPENAI_API_KEY",            // env var name (not the key itself)
+    // "api_key": "{vault:apikey:openai}",         // CortexKit: vault reference (not the key)
+    // "api_key_env": "OPENAI_API_KEY",            // standalone only: environment variable name
     "timeout_ms": 25000,                // INDEX BUILD request floor. HTTP batch deadlines scale with
                                          // batch size and a successful wall-time-per-item EMA (25% new,
                                          // 75% prior) with 2x safety. Before the first success, the
@@ -714,7 +714,8 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
                                   //   jina-reranker-v1-turbo or gte-reranker-modernbert-base.
                                   // remote: required; synapse: omit for its default reranking model.
       // "endpoint": "https://host/v1",   // remote only: base URL; AFT appends /rerank
-      // "api_key_env": "RERANK_API_KEY",  // remote only: env var holding the key (not the key)
+      // "api_key": "{vault:apikey:voyage}", // remote on CortexKit: vault reference (not the key)
+      // "api_key_env": "RERANK_API_KEY",  // remote in standalone: environment variable name
       "top_n": 20,                // results reranked per search (default 20, at most 200; the
                                   //   backend caps it too: 64 for onnx, 20 for remote and synapse)
       "timeout_ms": 1500          // budget per search (default 1500, clamped to 50..15000)
@@ -730,7 +731,9 @@ What gets reranked:
 - Each candidate is scored as `path:line`, a name line (the symbol's name, or for a whole-file result the query's identifier found in the file, else the file name), and up to about 1 KB of its text.
 - Scoring never blocks a search. While a backend is still being built, or when it times out, is busy or fails, the search keeps the fused order and appends `(rerank skipped: <reason>)` to the response. The first outcome for a result list (an order or a skip) is reused for every later page of that list, so pages never repeat or lose results.
 
-**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key_env`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
+**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key`, `api_key_env`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
+
+For `semantic.api_key` and `search.rerank.api_key`, use a `{vault:<credential id>}` reference in user config. AFT declares read access to the vault's embedding-provider group; keys in that group work with no extra grant. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order. Standalone OpenCode and Pi have no vault; use `api_key_env` there instead.
 
 Backends:
 
@@ -923,15 +926,21 @@ Additional write denies cover:
 
 Deny targets are re-canonicalized at launch, including missing/dangling targets; standard also retains alias paths and matches ASCII case aliases for protected names on case-insensitive volumes. Write protection includes replacing enclosing governance directories, not just overwriting their files.
 
+### Worker project execution controls
+
+In `standard` and `strict`, worker shells add editor, agent and shell-tooling controls to the checkout write denies. The paths are relative to each writable project, worktree or granted checkout root. They include `.mcp.json`, `.vscode/`, `.idea/`, `.claude/commands/`, `.claude/agents/`, `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/`, `.zed/`, `.opencode/`, `opencode.json`, `opencode.jsonc`, `.pi/`, `.codex/` and `.github/copilot-instructions.md`. Startup and tooling controls include `.bashrc`, `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.envrc`, `.gitconfig`, `.gitmodules` and `.ripgreprc`.
+
+On macOS these pathname denies also cover direct creation of missing controls and ASCII case variants. They do not affect shells run by the coordinating agent (the head), or any shell at the `off` or `credentials` level.
+
 ### Linux and Windows guarantee boundary
 
-**Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
+**Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
 
 **Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. Landlock grants are additive. `credentials` and `standard` fall back to broad read/write grants and report the unenforced denies in `sandbox-launch: profile=… unenforced=[...]`. Without bubblewrap neither profile is a credential or filesystem write boundary. AFT does not install bubblewrap automatically.
 
 Linux `strict` retains the allowlist and requires Landlock ABI version 3 or newer. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
 
-- Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree` or `.cortexkit`; each limitation is reported. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
+- Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree`, `.cortexkit` or the worker project execution controls; each limitation is reported. A worker can create or modify any of those project controls inside its writable checkout with direct Landlock. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
 - Unix-domain socket connects are not mediated. TCP/DNS remain open; strict's default/operator-selected sccache loopback ports are reported as unenforced because blocking only those destinations would require restricting all other ports too.
 - Project reads may be split around nested denies using children present at launch. Newly created root-level files may remain unreadable until the next command recomputes grants. Shared `/tmp` and sensitive runtime trees are not granted by strict.
 - `/proc` is readable for tooling. With Yama `ptrace_scope=0`, another same-UID process can expose environment or memory; missing/unreadable Yama configuration produces a conservative exposure warning.

@@ -1,7 +1,7 @@
 /// <reference path="../bun-test.d.ts" />
 /**
- * A command AFT's bash scanner could not parse must reach the person on
- * OpenCode 2, even when the host's rules allow every shell command.
+ * Unreadable commands keep asking when ordinary shell rules need them or
+ * the host cannot prove the allow-only case.
  *
  * The scanner fails closed with one ask for `*` marked `unreadable`. Under
  * `"*": allow` that `*` would match and the command would run unasked, while
@@ -16,7 +16,7 @@ import { resolve } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
 
-import { requestPermission } from "../permissions/v2.js";
+import { requestPermission, type V2PermissionHostContext } from "../permissions/v2.js";
 import { executeV2Bash } from "../tools/bash/executor.js";
 import { createBashTool } from "../tools/bash.js";
 import { projectV2Tool } from "../tools/definitions/v2.js";
@@ -78,12 +78,50 @@ function fakeEngine(ask: Record<string, unknown>) {
   return { ctx, ran: () => ran };
 }
 
-async function runShell(command: string, ask: Record<string, unknown>, rules: V2PermissionRule[]) {
+async function runShell(
+  command: string,
+  ask: Record<string, unknown>,
+  rules: V2PermissionRule[],
+  options: {
+    version?: string;
+    sessionRules?: V2PermissionRule[];
+    lookupFailure?: "agent" | "session";
+    partialAgent?: boolean;
+    wrongLocation?: boolean;
+  } = {},
+) {
   const evaluate = await registeredEvaluateHooks();
   const { host, calls, prompts } = permissionHost({
     agentRules: rules,
+    sessionRules: options.sessionRules,
     evaluate: (input, effect) => evaluate({ ...input, effect }) as V2PermissionRule["effect"],
   });
+  const withPolicy = {
+    ...host,
+    app: { version: options.version },
+    session: {
+      get: ({ sessionID }: { sessionID: string }) =>
+        options.lookupFailure === "session"
+          ? Effect.fail("could not read session")
+          : Effect.succeed({
+              id: sessionID,
+              agent: "build",
+              location: { directory: PROJECT_CWD },
+              permissions: options.sessionRules,
+            }),
+    },
+    agent: {
+      get: ({ agentID }: { agentID: string }) =>
+        options.lookupFailure === "agent"
+          ? Effect.fail("could not read agent")
+          : Effect.succeed({
+              data: { id: agentID, permissions: options.partialAgent ? undefined : rules },
+              location: {
+                directory: options.wrongLocation ? `${PROJECT_CWD}/elsewhere` : PROJECT_CWD,
+              },
+            }),
+    },
+  } as unknown as V2PermissionHostContext;
   const { ctx, ran } = fakeEngine(ask);
   const projected = projectV2Tool(
     "bash",
@@ -92,7 +130,7 @@ async function runShell(command: string, ask: Record<string, unknown>, rules: V2
     {
       executeBash: executeV2Bash,
       requestPermission: (request, context, signal) =>
-        requestPermission(host, request, context, signal),
+        requestPermission(withPolicy, request, context, signal),
     },
   );
   const exit = await Effect.runPromiseExit(
@@ -110,16 +148,67 @@ async function runShell(command: string, ask: Record<string, unknown>, rules: V2
 }
 
 describe("OpenCode 2: a command the scanner could not read", () => {
-  test("asks under an allow-all rule instead of running unasked", async () => {
-    const { exit, prompts } = await runShell(
-      UNREADABLE,
-      { kind: "bash", patterns: ["*"], always: [], unreadable: true },
-      ALLOW_ALL_BUT_STASH,
-    );
+  const unreadable = { kind: "bash", patterns: ["*"], always: [], unreadable: true };
+
+  test("keeps asking when a shell-specific deny exists and the star would otherwise allow", async () => {
+    const { exit, prompts } = await runShell(UNREADABLE, unreadable, ALLOW_ALL_BUT_STASH, {
+      version: "2.4.4",
+    });
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toMatchObject({ action: "shell", resources: ["*"] });
     expect(prompts[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
     expect(exit._tag).toBe("Success");
+  });
+
+  test("a capable allow-only host receives the native opaque marker and no forced prompt", async () => {
+    const { exit, calls, prompts, ran } = await runShell(
+      UNREADABLE,
+      unreadable,
+      ALLOW_ALL_BUT_STASH.slice(0, 1),
+      { version: "2.4.4" },
+    );
+    expect(prompts).toHaveLength(0);
+    expect(calls[0]?.metadata).toEqual({ input: { command: UNREADABLE }, reason: "" });
+    expect(ran).toBe(1);
+    expect(exit._tag).toBe("Success");
+  });
+
+  test("a wildcard session ask and a legacy action deny still force a prompt", async () => {
+    for (const action of ["s?ell", "b*sh", "*"]) {
+      for (const effect of ["ask", "deny"] as const) {
+        const { prompts } = await runShell(
+          UNREADABLE,
+          unreadable,
+          ALLOW_ALL_BUT_STASH.slice(0, 1),
+          {
+            version: "2.4.5",
+            sessionRules: [{ action, resource: "git stash *", effect }],
+          },
+        );
+        expect(prompts).toHaveLength(1);
+      }
+    }
+  });
+
+  test("a missing capability or partial policy keeps the prompt", async () => {
+    for (const options of [
+      {},
+      { version: "2.4.3" },
+      { version: "2.4.4-beta.1" },
+      { version: "2.4.4", lookupFailure: "agent" as const },
+      { version: "2.4.4", lookupFailure: "session" as const },
+      { version: "2.4.4", partialAgent: true },
+      { version: "2.4.4", wrongLocation: true },
+    ]) {
+      const { calls, prompts } = await runShell(
+        UNREADABLE,
+        unreadable,
+        ALLOW_ALL_BUT_STASH.slice(0, 1),
+        options,
+      );
+      expect(prompts).toHaveLength(1);
+      expect(calls[0]?.metadata).not.toHaveProperty("reason");
+    }
   });
 
   test("is still denied by a deny rule that matches it", async () => {

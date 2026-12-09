@@ -96,7 +96,7 @@ pub(super) fn terminal_metadata_from_marker(
         ExitMarker::Killed => metadata.mark_terminal(
             BgTaskStatus::Killed,
             terminal_exit_code_for_status(&BgTaskStatus::Killed),
-            reason,
+            reason.or_else(|| kill_state::saved_person_stop_reason(&metadata)),
         ),
         ExitMarker::Unknown => metadata.mark_terminal(
             BgTaskStatus::FateUnknown,
@@ -379,7 +379,9 @@ impl BgTaskRegistry {
             };
             let reason = memory_reason.clone().or(reason).or(inherited_reason);
             let reason = match (reason, output_incomplete) {
-                (Some(reason), Some(incomplete)) => Some(format!("{reason}; {incomplete}")),
+                (Some(reason), Some(incomplete)) => {
+                    kill_outcome_reason(Some(&reason), format!("{reason}; {incomplete}"))
+                }
                 (None, Some(incomplete)) => Some(incomplete.to_owned()),
                 (reason, None) => reason,
             };

@@ -42,6 +42,7 @@ fn bwrap_failures_child() {
                 &InnerProfile {
                     profile,
                     unenforced: vec![],
+                    listing_dirs: vec![],
                 },
             )
             .unwrap();
@@ -479,6 +480,73 @@ for try_access in [lambda: outside.read_bytes(), lambda: outside.write_bytes(b'n
         assert!(!sentinel.exists());
     }
     assert_eq!(fs::read_to_string(outside).unwrap(), SEED);
+}
+
+#[test]
+fn bwrap_failures_strict_fallback_protects_exact_project_control_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut profile = fixture(&root, SandboxMode::Strict);
+    profile.worker_jail = true;
+    let target = root.join("outside/config.json");
+    let plain = root.join("outside/plain.json");
+    seed(&target);
+    seed(&plain);
+    let checkout = &profile.writable_roots[0];
+    let link = checkout.join(".mcp.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let nested = checkout.join(".vscode");
+    fs::create_dir(&nested).unwrap();
+    profile.writable_files = vec![target.clone(), plain.clone()];
+    profile.write_deny_nested = vec![link.clone(), target.clone(), nested.clone()];
+    profile.linux_mounts = Some(LinuxMountPolicy {
+        read_only: vec![link.clone(), target.clone(), nested.clone()],
+        ..Default::default()
+    });
+
+    let script = r#"
+from pathlib import Path
+import sys
+target, plain = map(Path, sys.argv[1:])
+plain.write_text('allowed')
+try:
+    target.write_text('not allowed')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('Strict fallback granted write access to the project control target')
+"#;
+    let payload = [
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        "-c",
+        script,
+        target.to_str().unwrap(),
+        plain.to_str().unwrap(),
+    ];
+    let mut cmd = child("fallback", &profile, &root.join("marker"), &payload);
+    install_marker(&mut cmd, &root.join("fd"), 4);
+    let stderr = passed(
+        cmd.env(STATUS_PROBE, root.join("missing-bwrap"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), SEED);
+    assert_eq!(fs::read_to_string(&plain).unwrap(), "allowed");
+    assert!(stderr.contains(Fallback::Missing.code()), "{stderr}");
+    assert!(
+        stderr.contains(&format!("read_only_bind:{}", link.display())),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("read_only_bind:{}", nested.display())),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("read_only_bind:{}", target.display())),
+        "{stderr}"
+    );
 }
 
 #[test]

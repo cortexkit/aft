@@ -89,7 +89,7 @@ fn read_for_token_count_from_disk(
     }
 }
 
-fn read_file_tail_capped(
+pub(super) fn read_file_tail_capped(
     paths: &TaskPaths,
     artifact: TaskArtifact,
     max_bytes: usize,
@@ -174,6 +174,8 @@ impl BgTaskRegistry {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         if let Some(capture) = &task.changed_files {
             capture.finish();
         }
@@ -294,32 +296,6 @@ impl BgTaskRegistry {
         release_terminal_io_handles(task);
         self.cleanup_terminal_task_image(task).report();
         Ok(())
-    }
-
-    pub(super) fn publish_uncaptured_drain_terminal(
-        &self,
-        task: &Arc<BgTask>,
-        metadata: &PersistedTask,
-    ) {
-        if metadata
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.explicit_runon && !remote.accepted)
-        {
-            // Publish the terminal diagnostics, hints and bounded-output metadata
-            // in the snapshot. The caller renders the reply without taking
-            // task-state locks.
-            let snapshot = self.snapshot_with_terminal_cache(
-                task,
-                super::super::output::RUNNING_OUTPUT_PREVIEW_BYTES,
-            );
-            let reply = Arc::new(snapshot);
-            task.drain_reply
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .uncaptured_terminal = Some(reply);
-        }
     }
 
     pub(super) fn settle_recovered_call(
@@ -1288,7 +1264,7 @@ impl BgTaskRegistry {
                             .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
-                    if let Some(note) = rendered_execution_note(&state.metadata) {
+                    if let Some(note) = completion_preview::completion_note(&state.metadata) {
                         output_preview = format!("{note}\n{output_preview}");
                     }
                 }

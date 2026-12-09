@@ -924,12 +924,17 @@ impl ParseBlob {
     /// Singleton references retain their historical key; collision suffixes
     /// hash only stable, path-free source facts, never map order or rowids.
     pub fn reference_keys(&self) -> Vec<u32> {
+        Self::reference_keys_of(&self.refs)
+    }
+
+    /// Reference keys from the stored reference rows alone.
+    pub fn reference_keys_of(refs: &[BlobRef]) -> Vec<u32> {
         let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        for (position, reference) in self.refs.iter().enumerate() {
+        for (position, reference) in refs.iter().enumerate() {
             groups.entry(reference.ordinal).or_default().push(position);
         }
         let mut used = groups.keys().copied().collect::<BTreeSet<_>>();
-        let mut keys = self.refs.iter().map(|r| r.ordinal).collect::<Vec<_>>();
+        let mut keys = refs.iter().map(|r| r.ordinal).collect::<Vec<_>>();
         for (ordinal, positions) in groups {
             if positions.len() < 2 {
                 continue;
@@ -937,7 +942,7 @@ impl ParseBlob {
             let calls = positions
                 .iter()
                 .copied()
-                .filter(|p| self.refs[*p].kind == BlobRefKind::Call)
+                .filter(|p| refs[*p].kind == BlobRefKind::Call)
                 .collect::<Vec<_>>();
             let primary = if calls.len() == 1 {
                 calls[0]
@@ -948,7 +953,7 @@ impl ParseBlob {
                 if position == primary {
                     continue;
                 }
-                let reference = &self.refs[position];
+                let reference = &refs[position];
                 let bytes = serde_json::to_vec(&(
                     "bound-reference-v2",
                     ordinal,

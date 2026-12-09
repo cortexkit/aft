@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use aft_store::content::{ContentRecord, ContentSectionsBuilder, ContentSegment, RecordKey};
+use aft_store::content::{
+    CallSymbols, ContentRecord, ContentSectionsBuilder, ContentSegment, RecordKey,
+};
 use aft_store::graph::{
     FragmentKey, GraphSectionsBuilder, GraphSectionsSpill, GraphSegment, PackedFragment, TermKind,
 };
@@ -25,11 +27,11 @@ use aft_store::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
 
 use super::callgraph::{CheckoutInputs, FileResolution};
 use super::checkout::DataError;
-use super::content::blob_from_record;
+use super::content::{blob_from_record, blob_reference};
 use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
 use crate::callgraph_store::fact_answers::FactQuestion;
-use crate::callgraph_store::join::CallgraphBlob;
+use crate::callgraph_store::join::{BlobRef, CallgraphBlob};
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -1050,6 +1052,44 @@ impl StoredSlices {
         }
     }
 
+    /// Symbol rows for dead code without unpacking the file's body.
+    pub(crate) fn call_symbols_of(&self, file: &str) -> Result<CallSymbols, String> {
+        self.parse_projection(file, |content, ordinal| {
+            let surface = content
+                .surface(ordinal)
+                .map_err(|error| error.to_string())?;
+            ContentRecord::call_symbols_of(&surface)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("{file}: its stored record is not a parse"))
+        })
+    }
+
+    /// A caller's reference rows, without decoding resolver facts.
+    pub(crate) fn call_references_of(&self, file: &str) -> Result<Vec<BlobRef>, String> {
+        self.parse_projection(file, |content, ordinal| {
+            let body = content.body(ordinal).map_err(|error| error.to_string())?;
+            ContentRecord::call_references_of(&body)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|reference| blob_reference(reference).map_err(|error| error.to_string()))
+                .collect()
+        })
+    }
+
+    fn parse_projection<T>(
+        &self,
+        file: &str,
+        read: impl FnOnce(ContentSegment<'_>, u32) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let located = self
+            .paths
+            .get(file)
+            .ok_or_else(|| format!("no stored parse for {file}"))?;
+        self.content(located.record.0)
+            .and_then(|content| read(content, located.record.1))
+            .inspect_err(|error| self.fail(format!("parse of {file}: {error}")))
+    }
+
     /// `file`'s stored record key and fragment key: together they identify
     /// what the stored call graph says about the file.
     pub(crate) fn identity_of(&self, file: &str) -> Option<(&str, FragmentKey)> {
@@ -1090,15 +1130,13 @@ impl StoredSlices {
             .paths
             .get(file)
             .ok_or_else(|| format!("no stored record for {file}"))?;
-        let record = self
-            .content(located.record.0)?
-            .record(located.record.1)
-            .map_err(|error| format!("record of {file}: {error}"))?;
-        Ok(match record.data {
-            aft_store::content::RecordBody::Parsed { body, .. } => body.dead_code,
-            aft_store::content::RecordBody::Config { .. }
-            | aft_store::content::RecordBody::Markers => None,
-        })
+        let content = self.content(located.record.0)?;
+        let error = |error: aft_store::segment::SegmentError| format!("record of {file}: {error}");
+        let surface = content.surface(located.record.1).map_err(error)?;
+        let body = content.body(located.record.1).map_err(error)?;
+        ContentRecord::dead_code_facts_of(&surface, &body)
+            .map(|facts| facts.map(<[u8]>::to_vec))
+            .map_err(|error| format!("record of {file}: {error}"))
     }
 
     /// `file`'s stored resolution, read and decoded now. A read that fails

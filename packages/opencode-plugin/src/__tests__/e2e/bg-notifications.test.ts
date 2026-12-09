@@ -152,18 +152,13 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       const alreadyFinishedTaskId = await spawnBackground(
         h,
         bash,
-        process.platform === "win32"
-          ? "Start-Sleep -Seconds 3; Write-Output older-finished"
-          : "sleep 3; printf older-finished",
+        "sleep 3; printf older-finished",
       );
       expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
       await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
       const waitResult = bash.execute(
         {
-          command:
-            process.platform === "win32"
-              ? "Start-Sleep -Seconds 40; Write-Output finished"
-              : "sleep 40; printf finished",
+          command: "sleep 40; printf finished",
           description: "Wait for delayed output",
           wait: true,
           timeout: 45_000,
@@ -258,22 +253,13 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
       const sessionID = "e2e-session";
       const bridge = pool.getBridge(h.tempDir);
-      const alreadyFinishedTaskId = await spawnBackground(
-        h,
-        bash,
-        process.platform === "win32"
-          ? "Start-Sleep -Seconds 2; Write-Output older-promote"
-          : "sleep 2; printf older-promote",
-      );
+      const alreadyFinishedTaskId = await spawnBackground(h, bash, "sleep 2; printf older-promote");
       expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
       await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
 
       const promoted = (await bash.execute(
         {
-          command:
-            process.platform === "win32"
-              ? "Start-Sleep -Seconds 40; Write-Output finished"
-              : "sleep 40; printf finished",
+          command: "sleep 40; printf finished",
           description: "Run the command that will be promoted",
           timeout: 45_000,
         },

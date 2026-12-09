@@ -577,10 +577,19 @@ impl BgTaskRegistry {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
+            #[cfg(windows)]
+            windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files,
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(
+                metadata
+                    .control_rollback
+                    .clone()
+                    .map(super::super::control_rollback::PendingCapture::Recovered),
+            ),
             completion_secrets: Mutex::new(
                 metadata
                     .has_safe_completion_redaction_after_restart()

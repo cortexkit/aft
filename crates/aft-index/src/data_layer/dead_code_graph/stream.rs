@@ -22,7 +22,7 @@ impl DeadCodeGraph<'_> {
         self.stream_targets.get_or_init(parking_lot::Mutex::default);
         let mut packages = BTreeMap::<_, Vec<_>>::new();
         for path in self.file_paths() {
-            if self.source.parse(path)?.language == "go" {
+            if self.source.call_symbols(path)?.language == "go" {
                 packages
                     .entry(parent(path))
                     .or_default()
@@ -52,14 +52,14 @@ impl DeadCodeGraph<'_> {
         cache.lock().read(
             path,
             || {
-                let parse = match self.source.parse(path) {
-                    Ok(parse) => parse,
+                let symbols = match self.source.call_symbols(path) {
+                    Ok(symbols) => symbols,
                     Err(error) => {
                         self.failure.lock().get_or_insert(error);
                         return None;
                     }
                 };
-                let index = TargetIndex::of(&IndexedFile::build(path, &parse));
+                let index = TargetIndex::of(&IndexedFile::build(path, &symbols));
                 let bytes = index.text.len()
                     + std::mem::size_of_val(&*index.keys)
                     + std::mem::size_of_val(&*index.ids);

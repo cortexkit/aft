@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::executable_case::{basename, fold_basename, FOLD_EXECUTABLE_CASE};
+use super::readability::bare_comparison_word;
 use super::scan::{collect_commands, parse_tree_best_effort};
 
 type Words = [Option<String>];
@@ -81,8 +82,13 @@ fn literal_word(source: &str, node: Node<'_>) -> Option<String> {
 fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
     let mut words = Vec::new();
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "command_elements" {
+    for child in node.children(&mut cursor) {
+        if bare_comparison_word(child, source) {
+            // Bash treats `=~` as literal here, but `literal_word` rejects unquoted `~`.
+            words.push(Some(text(source, child).to_owned()));
+        } else if !child.is_named() {
+            continue;
+        } else if child.kind() == "command_elements" {
             words.extend(command_words(source, child));
         } else if !matches!(
             child.kind(),
@@ -503,7 +509,34 @@ fn small_head_pipeline(source: &str, node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{executable_words, is_synthetic_load};
+    use super::{
+        collect_commands, command_words, executable_words, is_synthetic_load,
+        parse_tree_best_effort,
+    };
+
+    #[test]
+    fn bare_comparison_arguments_stay_in_load_guard_argv() {
+        for (source, expected) in [
+            (
+                "echo a == b",
+                &[Some("echo"), Some("a"), Some("=="), Some("b")][..],
+            ),
+            (
+                "(echo a =~ b )",
+                &[Some("echo"), Some("a"), Some("=~"), Some("b")],
+            ),
+            // A regex node spanning multiple shell words cannot prove the operator is literal.
+            ("(echo a =~ b c )", &[Some("echo"), Some("a"), None]),
+        ] {
+            let tree = parse_tree_best_effort(source).unwrap();
+            let mut commands = Vec::new();
+            collect_commands(tree.root_node(), &mut commands);
+            assert_eq!(commands.len(), 1, "{source}");
+            let words = command_words(source, commands[0]);
+            let argv: Vec<_> = words.iter().map(Option::as_deref).collect();
+            assert_eq!(argv, expected, "{source}");
+        }
+    }
 
     #[test]
     fn executable_case_peels_mixed_case_load_guard_launchers() {

@@ -353,10 +353,20 @@ fn deferred_inspect_honors_the_shared_request_deadline() {
     assert_eq!(terminal.data["complete"], false);
     assert_eq!(terminal.data["summary"]["dead_code"]["complete"], false);
     assert!(terminal.data["summary"]["dead_code"].get("count").is_none());
-    assert!(terminal.data["text"]
-        .as_str()
-        .unwrap()
-        .contains("analysis did not finish within its wait budget"));
+    let text = terminal.data["text"].as_str().unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line == "- Dead code: didn't finish this time. Retry."),
+        "{text}"
+    );
+    assert!(
+        terminal.data["summary"]["dead_code"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| { gap["reason"] == "analysis did not finish within its wait budget" }),
+        "{terminal:?}"
+    );
     assert!(cancellation.cancel_requested_before_commit());
     assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
     wait_for_deferred_inspect_cleanup(&ctx, "subc-inspect-deadline");
@@ -569,6 +579,7 @@ async fn deferred_inspect_producer_notifies_completion() {
             &inspect_request("inspect-wake"),
             Arc::clone(&ctx),
             true,
+            None,
             None,
         )
     else {
