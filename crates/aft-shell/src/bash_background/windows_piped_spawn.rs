@@ -352,6 +352,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             terminal_persist_dirty: AtomicBool::new(false),
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),
