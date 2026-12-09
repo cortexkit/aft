@@ -590,7 +590,7 @@ mod bash_background {
                 tokio::time::timeout(Duration::from_secs(5), legacy_rx.recv()).await,
                 Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == open.key
             ));
-            assert!(!f.ctx.bash_background().knows_awaited_work(&open.key));
+            assert!(!f.ctx.bash_background().has_awaited_open_pending(&open.key));
         }
         no_more(&mut calls).await;
     }
@@ -618,6 +618,33 @@ mod bash_background {
         let promotion = reply(&mut rx).await;
         assert_eq!(promotion.response_for_test().data["status"], "running");
         f.release();
+        no_more(&mut calls).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_startup_promotion_without_registry_task_falls_back() {
+        let f = Fixture::new();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let scope = call_scope(true);
+        let awaited = TEST_SERVICE.with(|slot| {
+            let previous = slot.replace(Some(service.clone()));
+            let awaited = Promotion::for_call(
+                Some(&scope),
+                "shell-session",
+                &json!({"command":"printf ready"}),
+            );
+            slot.replace(previous);
+            awaited.unwrap()
+        });
+        let key = "bash-0000000000000100";
+        let registry = f.ctx.bash_background();
+        assert!(!registry.knows_awaited_work(key));
+        let result =
+            bash::committed_startup_reply_for_test(&awaited, &f.executor, &f.root, registry, key)
+                .await;
+        assert!(result.response.success);
+        assert_eq!(result.response.data["task_id"], key);
+        assert!(result.text.contains("It won't wake you when it finishes"));
         no_more(&mut calls).await;
     }
 
