@@ -2079,6 +2079,8 @@ mod run_permission_tests {
     }
 }
 
+const BASH_STARTUP_MAX_MS: u64 = 20_000;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit_deferred_bash(
     handles_progress: bool,
@@ -2096,7 +2098,7 @@ pub(super) fn submit_deferred_bash(
     flags: Flags,
     ver: u8,
     arguments: Value,
-    mut format_context: crate::subc_format::FormatContext,
+    format_context: crate::subc_format::FormatContext,
     cancel: BashWaitCancel,
     bind_trust: BindTrust,
     spawn_principal: crate::sandbox_spawn::AuthenticatedPrincipal,
@@ -2170,16 +2172,222 @@ pub(super) fn submit_deferred_bash(
         );
         return;
     }
-    let received_at = reply_budget.received_at;
     // Granted permissions resume a call after a prompt, which may outlast the
     // startup allowance. Start admission now, but keep the caller's reply clock.
     let startup_started_at = if permissions_granted.is_some() {
         reply_budget.now()
     } else {
-        received_at
+        reply_budget.received_at
     };
     #[cfg(test)]
     let timing_for_test = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone());
+    let state = executor.try_actor_context(&root);
+    // Keep the frame loop's 5 ms probe, but a preempted scheduler lock holder
+    // should not refuse a shell that still has time to start.
+    let lookup_root = state.is_none().then(|| root.clone());
+    let retry = lookup_root.as_ref().map(|root| {
+        let claim = metrics.held_bash_calls.insert(route, corr);
+        let spawn_cancel = JobCancellation::new();
+        if let Some(session) = super::stop_session::key_for_principal(&spawn_principal) {
+            metrics.held_bash_calls.record_startup(
+                route,
+                corr,
+                drain::BashStartup {
+                    session,
+                    root: root.clone(),
+                    receipt: None,
+                    cancel: spawn_cancel.clone(),
+                },
+            );
+        }
+        (claim, spawn_cancel)
+    });
+    let submit = |state: Option<Option<Arc<AppContext>>>,
+                  retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
+                  executor: &Arc<Executor>,
+                  completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+                  poll_touch_tx: &mpsc::Sender<ProjectRootId>,
+                  metrics: &Arc<DispatchPathMetrics>| {
+        let cancelled = retry.as_ref().is_some_and(|(claim, token)| {
+            claim.cancel_requested()
+                || token.cancel_requested_before_commit()
+                || cancel.connection.is_cancelled()
+                || cancel.route.is_cancelled()
+        });
+        let draining = retry.is_some() && cancel.drain.is_active();
+        let spawn_ctx = match state {
+            Some(Some(ctx)) if !cancelled && !draining => ctx,
+            state => {
+                let (code, message) = if cancelled {
+                    ("request_cancelled", "request cancelled before execution")
+                } else {
+                    let code = if state.is_some() && !draining {
+                        "actor_not_registered"
+                    } else {
+                        "executor_busy"
+                    };
+                    (
+                        code,
+                        "bash refused before startup: executor admission state is unavailable",
+                    )
+                };
+                let response = Response::error(&request_id, code, message);
+                let result = bash_result_from_response(response, &format_context);
+                let completion_tx = completion_tx.clone();
+                let metrics = metrics.clone();
+                tokio::spawn(async move {
+                    send_bash_deferred_completion(
+                        &completion_tx,
+                        &metrics,
+                        route,
+                        corr,
+                        flags,
+                        ver,
+                        root,
+                        request_id,
+                        Some(result),
+                        false,
+                    )
+                    .await;
+                });
+                return;
+            }
+        };
+        submit_admitted_bash(
+            handles_progress,
+            executor,
+            completion_tx,
+            poll_touch_tx,
+            metrics,
+            dispatch,
+            root,
+            project_root,
+            session_id,
+            request_id,
+            route,
+            corr,
+            flags,
+            ver,
+            arguments,
+            format_context,
+            cancel,
+            bind_trust,
+            spawn_principal,
+            edit_slot_survives,
+            call_key,
+            schema_pin,
+            permissions_granted,
+            repeat,
+            worker_session,
+            worker_preset,
+            worker_jail,
+            server_completion,
+            remote_source,
+            reply_budget,
+            startup_started_at,
+            spawn_ctx,
+            retry,
+            #[cfg(test)]
+            timing_for_test,
+        );
+    };
+    let Some(lookup_root) = lookup_root else {
+        submit(
+            state,
+            retry,
+            executor,
+            completion_tx,
+            poll_touch_tx,
+            metrics,
+        );
+        return;
+    };
+
+    // The actor supplies the startup window. Until the lookup succeeds, use a
+    // short retry within the reply budget without resetting the startup clock.
+    let retry_deadline = reply_budget.cap(
+        (reply_budget.now() + Duration::from_millis(100))
+            .min(startup_started_at + Duration::from_millis(BASH_STARTUP_MAX_MS)),
+    );
+    let lookup_executor = executor.clone();
+    let executor = executor.clone();
+    let completion_tx = completion_tx.clone();
+    let poll_touch_tx = poll_touch_tx.clone();
+    let metrics = metrics.clone();
+    let identity = super::secret_consent::current_identity();
+    let grant_scope = crate::access_policy::current_scope();
+    let grant_denial = crate::access_policy::scope_grants_denial();
+    let ask_route = crate::access_policy::current_ask_route();
+    tokio::spawn(async move {
+        let mut lookup = tokio::task::spawn_blocking(move || {
+            let remaining = retry_deadline.saturating_duration_since(reply_budget.now());
+            if remaining.is_zero() {
+                return None;
+            }
+            lookup_executor.actor_context_for(&lookup_root, remaining)
+        });
+        let state = match reply_budget.timeout_at(retry_deadline, &mut lookup).await {
+            Ok(Ok(state)) if reply_budget.now() < retry_deadline => state,
+            _ => {
+                lookup.abort();
+                None
+            }
+        };
+        // Capture the route's authority on the caller's thread, and restore it
+        // only for synchronous dispatch preparation on this task's thread.
+        let _identity = super::secret_consent::SecretIdentityGuard::install_optional(identity);
+        let _scope = crate::access_policy::scope_guard(grant_scope);
+        let _denial = crate::access_policy::scope_grants_guard(grant_denial);
+        let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
+        submit(
+            state,
+            retry,
+            &executor,
+            &completion_tx,
+            &poll_touch_tx,
+            &metrics,
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_admitted_bash(
+    handles_progress: bool,
+    executor: &Arc<Executor>,
+    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+    poll_touch_tx: &mpsc::Sender<ProjectRootId>,
+    metrics: &Arc<DispatchPathMetrics>,
+    dispatch: DispatchFn,
+    root: ProjectRootId,
+    project_root: PathBuf,
+    session_id: String,
+    request_id: String,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    ver: u8,
+    arguments: Value,
+    mut format_context: crate::subc_format::FormatContext,
+    cancel: BashWaitCancel,
+    bind_trust: BindTrust,
+    spawn_principal: crate::sandbox_spawn::AuthenticatedPrincipal,
+    edit_slot_survives: Option<bool>,
+    call_key: Option<String>,
+    schema_pin: Option<String>,
+    permissions_granted: Option<Vec<String>>,
+    repeat: Option<crate::run_tool_call::RepeatObservation>,
+    worker_session: bool,
+    worker_preset: bool,
+    worker_jail: bool,
+    server_completion: bool,
+    remote_source: super::remote_policy::RemoteSource,
+    reply_budget: crate::blocking_wait::ReplyBudget,
+    startup_started_at: Instant,
+    spawn_ctx: Arc<AppContext>,
+    retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
+    #[cfg(test)] timing_for_test: Option<Arc<BashTimingForTest>>,
+) {
+    let received_at = reply_budget.received_at;
     #[cfg(test)]
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
@@ -2218,44 +2426,7 @@ pub(super) fn submit_deferred_bash(
     let ask_route = crate::access_policy::current_ask_route();
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
-    // The attested scope decides confinement independently of consent routing:
-    // heads and workers both ask, but only worker shells require the jail.
-    let spawn_ctx = match executor.try_actor_context(&root) {
-        Some(Some(ctx)) => ctx,
-        state => {
-            let code = if state.is_none() {
-                "executor_busy"
-            } else {
-                "actor_not_registered"
-            };
-            let response = Response::error(
-                &request_id,
-                code,
-                "bash refused before startup: executor admission state is unavailable",
-            );
-            let result = bash_result_from_response(response, &format_context);
-            let completion_tx = completion_tx.clone();
-            let metrics = metrics.clone();
-            tokio::spawn(async move {
-                send_bash_deferred_completion(
-                    &completion_tx,
-                    &metrics,
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    root,
-                    request_id,
-                    Some(result),
-                    false,
-                )
-                .await;
-            });
-            return;
-        }
-    };
-    // Reuse the admitted context so a hint cannot wait on the scheduler lock
-    // and prevent a busy executor from returning its refusal promptly.
+    // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
     let disabled = secret_identity
         .as_ref()
         .map(|identity| identity.disabled_tools.as_slice())
@@ -2423,7 +2594,7 @@ pub(super) fn submit_deferred_bash(
     // call keeps the existing 15 s startup admission budget, then waits for a
     // committed command until its blocking cap, even if startup bookkeeping is slow.
     let startup_window = if server_completion {
-        20_000
+        BASH_STARTUP_MAX_MS
     } else if blocking_intent {
         15_000.min(blocking_cap_ms.expect("blocking wait cap"))
     } else {
@@ -2431,7 +2602,7 @@ pub(super) fn submit_deferred_bash(
             spawn_ctx.config().foreground_wait_window_ms,
         )
     }
-    .min(20_000);
+    .min(BASH_STARTUP_MAX_MS);
     // A nonblocking foreground `runon` call answers within the same foreground
     // window as a local command, counted from when the call arrived, never
     // from when the runner accepts the job. The runner can take far longer than
@@ -2513,7 +2684,12 @@ pub(super) fn submit_deferred_bash(
     let receipt_for_spawn = Arc::clone(&receipt);
     let admitted = Arc::new(AtomicBool::new(false));
     let admitted_for_spawn = Arc::clone(&admitted);
-    let claim = metrics.held_bash_calls.insert(route, corr);
+    let (claim, spawn_cancel) = retry.unwrap_or_else(|| {
+        (
+            metrics.held_bash_calls.insert(route, corr),
+            JobCancellation::new(),
+        )
+    });
     // Approval resumes a program whose held first reply already ended the
     // original REQUEST (tool-provider CONTRACT.md §4.4).
     if let Some(progress) = cancel.keepalive.as_ref().filter(|_| !program_approval) {
@@ -2563,7 +2739,6 @@ pub(super) fn submit_deferred_bash(
     // A task records the same requester as its call's ledger row.
     let task_requester = cancel.ledger_carrier.clone();
     let submit_executor = executor.clone();
-    let spawn_cancel = JobCancellation::new();
     if let Some(session) = super::stop_session::key_for_principal(&spawn_principal) {
         metrics.held_bash_calls.record_startup(
             route,
@@ -2571,7 +2746,7 @@ pub(super) fn submit_deferred_bash(
             drain::BashStartup {
                 session,
                 root: root.clone(),
-                receipt: receipt.clone(),
+                receipt: Some(receipt.clone()),
                 cancel: spawn_cancel.clone(),
             },
         );
