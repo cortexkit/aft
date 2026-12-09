@@ -46,7 +46,6 @@ import {
   type ResolvedIndexesConfig,
   readConfigTiers,
   removedConfigKeyErrors,
-  resolveCardCheck,
   resolveCortexKitConfigPaths,
   resolveCortexKitUserConfigReadPath,
   resolveIndexes,
@@ -2648,10 +2647,10 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
   }
   const resolved: AftConfig = {
     ...config,
-    approvals: { card_check: resolveCardCheck(config.approvals) },
     disabled_tools: sortedUnique(config.disabled_tools),
     indexes: resolveIndexes(config.indexes),
   };
+  if (resolved.approvals?.card_check === undefined) delete resolved.approvals;
   const invalid = validateResolvedConfig(resolved);
   if (invalid.length > 0) throw new ConfigRejectedError(invalid);
   // Queued with the migration notices, which the adapters deliver before any

@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveCardCheck } from "../packages/aft-bridge/src/settings-shape.ts";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
@@ -38,7 +39,7 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
-  compareCardCheck?: boolean;
+  compareCardCheck?: "explicit" | "default";
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
 }
@@ -144,11 +145,13 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       if (caseDef.compareCardCheck) {
         // The engine resolves the source tiers itself. Compare the effective
         // mode even when the plugin has no explicit user value.
-        const cardCheck = merged.approvals?.card_check;
-        if (cardCheck === undefined) throw new Error(`${caseDef.name}: missing approvals.card_check`);
+        const present = merged.approvals?.card_check !== undefined;
+        if (present !== (caseDef.compareCardCheck === "explicit")) {
+          throw new Error(`${caseDef.name}: unexpected presence of approvals.card_check (${present})`);
+        }
         expected = sortKeysDeep({
           ...expected,
-          approvals: { card_check: cardCheck },
+          approvals: { card_check: resolveCardCheck(merged.approvals) },
         }) as Record<string, unknown>;
       }
       if (caseDef.binaryOutsideProject) {
@@ -378,7 +381,7 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_user_base_${harness}`,
       harness,
-      compareCardCheck: true,
+      compareCardCheck: "explicit",
       user: {
         approvals: { card_check: "tap_and_check" },
         harnesses: { [harness]: { approvals: { card_check: "tap" }, bash: { compress: false } } },
@@ -388,7 +391,7 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_drop_overrides_${harness}`,
       harness,
-      compareCardCheck: true,
+      compareCardCheck: "default",
       user: { harnesses: { [harness]: { approvals: { card_check: "tap_and_check" } } } },
       project: {
         approvals: { card_check: "tap_and_check" },
@@ -400,7 +403,7 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_tap_${harness}`,
       harness,
-      compareCardCheck: true,
+      compareCardCheck: "explicit",
       user: { approvals: { card_check: "tap" } },
     },
     {

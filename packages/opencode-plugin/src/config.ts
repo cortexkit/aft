@@ -43,7 +43,6 @@ import {
   type ResolvedIndexesConfig,
   readConfigTiers,
   removedConfigKeyErrors,
-  resolveCardCheck,
   resolveCortexKitConfigPaths,
   resolveCortexKitUserConfigReadPath,
   resolveIndexes,
@@ -2594,10 +2593,10 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
 
   const resolved: AftConfig = {
     ...config,
-    approvals: { card_check: resolveCardCheck(config.approvals) },
     disabled_tools: sortedUnique(config.disabled_tools ?? []),
     indexes: resolveIndexes(config.indexes),
   };
+  if (resolved.approvals?.card_check === undefined) delete resolved.approvals;
   if (config.disabled_tools === undefined) {
     // Unreachable by construction; reject rather than silently enable every tool.
     throw new ConfigRejectedError(["invalid_resolved_config:missing:disabled_tools"]);
