@@ -1,13 +1,6 @@
-use super::{ask, context, json, write, Path, Value};
+use super::{ask, context, json, write, Path};
 
-const PIN: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../grammars/hlsl.pin.json"
-));
-const SHADER: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../grammars/corpus/hlsl.hlsl"
-));
+const SHADER: &str = include_str!("hlsl_fixture.hlsl");
 const CHILD_ROOT: &str = "AFT_TEST_HLSL_CHILD_ROOT";
 
 fn in_child(name: &str, check: fn(&Path)) {
@@ -17,18 +10,17 @@ fn in_child(name: &str, check: fn(&Path)) {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let pin = serde_json::from_str::<Value>(PIN).unwrap();
-    let sha256 = pin["artifact"]["sha256"].as_str().unwrap();
+    let production = crate::grammar::production_manifest("hlsl").expect("production HLSL entry");
     let manifest = json!({"grammars": [{
-        "language": pin["language"],
-        "extensions": pin["extensions"],
-        "grammar_repository": pin["grammar"]["repository"],
-        "grammar_commit": pin["grammar"]["commit"],
-        "abi": pin["grammar"]["abi"],
-        "license": pin["grammar"]["license"],
-        "sha256": sha256,
-        "size": pin["artifact"]["size"],
-        "url": format!("https://example.invalid/{sha256}.wasm"),
+        "language": production.language,
+        "extensions": production.extensions,
+        "grammar_repository": production.grammar_repository,
+        "grammar_commit": production.grammar_commit,
+        "abi": production.abi,
+        "license": production.license,
+        "sha256": production.sha256,
+        "size": production.size,
+        "url": format!("https://example.invalid/{}.wasm", production.sha256),
     }]});
     let manifest_path = write(
         &root,
@@ -54,7 +46,7 @@ fn in_child(name: &str, check: fn(&Path)) {
 
 #[cfg(feature = "wasm-grammars")]
 #[test]
-#[ignore = "requires the verified HLSL candidate via AFT_TEST_HLSL_WASM"]
+#[ignore = "requires the verified HLSL artifact via AFT_TEST_HLSL_WASM"]
 fn hlsl_outline_and_zoom_with_a_staged_grammar() {
     in_child("hlsl_outline_and_zoom_with_a_staged_grammar", |temp| {
         let project = temp.join("project");
