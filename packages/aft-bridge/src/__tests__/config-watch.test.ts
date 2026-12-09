@@ -32,7 +32,7 @@ import {
   removedConfigKeyErrors,
   translateConfigDocument,
 } from "../feature-config.js";
-import type { OutsideProject } from "../settings-shape.js";
+import { DEFAULT_PROJECT_FILTERS, type OutsideProject } from "../settings-shape.js";
 
 type TestConfig = {
   remote_exec?: { enabled?: boolean; project_off?: boolean; default_demand?: string };
@@ -51,6 +51,7 @@ function resolveBash(config: TestConfig): ResolvedBashForLiveReload & Record<str
   return {
     enabled: top !== false,
     compress: top === true || (object.compress ?? true) === true,
+    project_filters: object.project_filters === "always" ? "always" : DEFAULT_PROJECT_FILTERS,
     background: top === true || (object.background ?? true) === true,
     host_fallback: object.host_fallback === true,
     subagent_background: object.subagent_background !== false,
@@ -159,6 +160,23 @@ describe("applyLiveConfigKeys", () => {
     expect(result.applied).toContain("bash.env");
     expect(result.deferred).toEqual([]);
     expect(result.config).toMatchObject(next);
+  });
+
+  test("bash.project_filters applies live without changing boolean compression", () => {
+    const current: TestConfig = { bash: { compress: false, runon_env: ["TZ"] } };
+    const next: TestConfig = { bash: { compress: true, project_filters: "always" } };
+
+    const enabled = applyLiveConfigKeys(current, next, KEYS);
+    expect(enabled.applied).toEqual(["bash.project_filters"]);
+    expect(enabled.deferred).toContain("bash.compress");
+    expect(enabled.config.bash).toMatchObject({
+      compress: false,
+      project_filters: "always",
+      runon_env: ["TZ"],
+    });
+    const reset = applyLiveConfigKeys(enabled.config, current, KEYS);
+    expect(reset.applied).toEqual(["bash.project_filters"]);
+    expect(reset.config.bash).toMatchObject({ compress: false, project_filters: "trusted_only" });
   });
 
   test("a live bash key keeps every other bash setting as loaded", () => {

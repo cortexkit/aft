@@ -10,9 +10,11 @@ import {
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_OUTSIDE_PROJECT,
+  DEFAULT_PROJECT_FILTERS,
   DEFAULT_SANDBOX_PROFILES,
   DEFAULT_WORKER_WAIT_MAX_MS,
   deliverMigrationNoticeOnce,
+  dropProjectFiltersOverride,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -33,6 +35,8 @@ import {
   OPENCODE_ONLY_KEYS,
   OUTSIDE_PROJECT_VALUES,
   type OutsideProject,
+  PROJECT_FILTERS_VALUES,
+  type ProjectFilters,
   partitionProjectDisables,
   type RawIndexesConfig,
   REMOVED_DATA_LAYER_PATHS,
@@ -373,6 +377,7 @@ export interface BashConfig {
   enabled?: boolean;
   rewrite?: boolean;
   compress?: boolean;
+  project_filters?: ProjectFilters;
   background?: boolean;
   /** Permit per-command host fallback after AFT transport failure. Default false. */
   host_fallback?: boolean;
@@ -569,6 +574,7 @@ export interface ResolvedBashConfig {
   enabled: boolean;
   rewrite: boolean;
   compress: boolean;
+  project_filters: ProjectFilters;
   background: boolean;
   /** Emergency local execution gate. Default false, including for `bash: true`. */
   host_fallback: boolean;
@@ -659,6 +665,9 @@ export function resolveBashConfig(config: AftConfig): ResolvedBashConfig {
     enabled: false,
     rewrite: false,
     compress: false,
+    project_filters:
+      (typeof top === "object" && top !== null ? top.project_filters : undefined) ??
+      DEFAULT_PROJECT_FILTERS,
     background: false,
     host_fallback: false,
     subagent_background: true,
@@ -902,6 +911,7 @@ const BashFeaturesSchema = z.object({
   enabled: z.boolean().optional(),
   rewrite: z.boolean().optional(),
   compress: z.boolean().optional(),
+  project_filters: z.enum(PROJECT_FILTERS_VALUES).optional(),
   background: z.boolean().optional(),
   host_fallback: z.boolean().optional(),
   /** When false, subagent background requests block up to the hard cap. Default true for multi-turn workers using bash_watch. */
@@ -1255,7 +1265,11 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   // instead of replacing it, so adding one name under `harnesses.<name>`
   // cannot silently drop every base name.
   if (override.bash !== undefined) {
-    merged.bash = mergeBashConfig(base.bash, override.bash);
+    merged.bash = mergeBashConfig(
+      base.bash,
+      override.bash,
+      trusted ? "user_harness" : "project_harness",
+    );
   }
   const disabled = unionDisabledTools(base.disabled_tools, override.disabled_tools);
   if (disabled === undefined) delete merged.disabled_tools;
@@ -2169,10 +2183,8 @@ function mergeSandboxConfig(
 function mergeBashConfig(
   baseBash: AftConfig["bash"],
   overrideBash: AftConfig["bash"],
-  // `"tier"` is a harness block over the same file's base: it overrides, as
-  // before. `"project"` is the project tier over the user tier: the memory cap
-  // may only tighten, so the lower value wins.
-  mode: "tier" | "project" = "tier",
+  // When merging project over user config, the memory cap may only tighten.
+  mode: "user_harness" | "project_harness" | "project",
 ): Exclude<AftConfig["bash"], boolean> {
   if (baseBash === undefined && overrideBash === undefined) return undefined;
 
@@ -2184,6 +2196,11 @@ function mergeBashConfig(
 
   const base = expand(baseBash);
   const override = expand(overrideBash);
+  const reason = dropProjectFiltersOverride(override, mode === "user_harness" ? "user" : "project");
+  if (reason !== undefined) {
+    const prefix = mode === "project" ? "" : `harnesses.${ACTIVE_HARNESS}.`;
+    warn(`Ignoring ${prefix}bash.project_filters (${reason})`);
+  }
   const merged = { ...base, ...override };
   if (
     mode === "project" &&

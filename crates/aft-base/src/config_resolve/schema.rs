@@ -48,8 +48,11 @@ pub fn editor_schema() -> Value {
     // Annotate optional values with their runtime defaults without filling in
     // missing fields: absence and an explicit choice can merge differently.
     let bash = fields.get_mut("bash").expect("bash schema");
+    bash["title"] = json!("Shell commands");
+    bash["properties"]["project_filters"]["title"] = json!("Project output filters");
     let defaults = crate::config::BashConfig::default();
     for (key, default) in [
+        ("project_filters", json!(defaults.project_filters)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",
@@ -70,6 +73,10 @@ pub fn editor_schema() -> Value {
     // blocks opaque while showing the same suggestions as the base settings.
     let mut harness_fields = fields.clone();
     harness_fields.remove("harnesses");
+    harness_fields["bash"]["properties"]
+        .as_object_mut()
+        .expect("bash override fields")
+        .remove("project_filters");
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
         "properties": harness_fields,
     });

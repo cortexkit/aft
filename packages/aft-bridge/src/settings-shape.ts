@@ -6,6 +6,22 @@ export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask";
 export const USER_ONLY_CONFIG_REASON =
   "security: this setting only honors user-level config and project values are ignored";
 
+export const PROJECT_FILTERS_VALUES = ["always", "trusted_only"] as const;
+export type ProjectFilters = (typeof PROJECT_FILTERS_VALUES)[number];
+export const DEFAULT_PROJECT_FILTERS: ProjectFilters = "trusted_only";
+
+/** Strip the filter policy from a copied override before merging its other bash fields. */
+export function dropProjectFiltersOverride(
+  bash: { project_filters?: ProjectFilters },
+  tier: "user" | "project",
+): string | undefined {
+  if (bash.project_filters === undefined) return undefined;
+  delete bash.project_filters;
+  return tier === "user"
+    ? "This setting must be at the top level of the user settings file."
+    : USER_ONLY_CONFIG_REASON;
+}
+
 export function isOutsideProject(value: unknown): value is OutsideProject {
   return OUTSIDE_PROJECT_VALUES.some((mode) => mode === value);
 }

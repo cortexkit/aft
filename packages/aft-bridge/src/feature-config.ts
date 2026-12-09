@@ -19,12 +19,16 @@ import { isOutsideProject, translateSettingsShape } from "./settings-shape.js";
 export {
   type CacheDirChoice,
   DEFAULT_OUTSIDE_PROJECT,
+  DEFAULT_PROJECT_FILTERS,
+  dropProjectFiltersOverride,
   hasMalformedCacheDirChoice,
   isCacheDirChoice,
   mergeHarnessFileAccess,
   nullSettingPath,
   OUTSIDE_PROJECT_VALUES,
   type OutsideProject,
+  PROJECT_FILTERS_VALUES,
+  type ProjectFilters,
   USER_ONLY_CONFIG_REASON,
 } from "./settings-shape.js";
 

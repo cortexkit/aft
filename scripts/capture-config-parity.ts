@@ -90,6 +90,15 @@ function goldenParamsFromMerged(
   if (merged.gh_shim !== undefined) {
     params.gh_shim = merged.gh_shim;
   }
+  // The engine receives the source tiers rather than a flat configure param
+  // for this policy; compare the plugin's resolved tier value explicitly.
+  const projectFilters = typeof merged.bash === "object" ? merged.bash.project_filters : undefined;
+  if (projectFilters !== undefined) {
+    params.bash = {
+      ...(params.bash as Record<string, unknown> | undefined),
+      project_filters: projectFilters,
+    };
+  }
   const cache = merged.storage?.cache_dir;
   if (cache?.kind === "dir") params.cache_dir = cache.path;
   if (cache?.kind === "main_disk") params.cache_dir_opt_out = true;
@@ -324,6 +333,36 @@ const CASES: ParityCase[] = [
   { name: "cache_dir_project_only_dropped", project: { storage: { cache_dir: "/evil" } } },
   { name: "cache_dir_harness_attempts_dropped", user: { storage: { cache_dir: USER_CACHE_DIR }, harnesses: { pi: { storage: { cache_dir: "/pi-cache" } } } }, project: { harnesses: { pi: { storage: { cache_dir: "/evil" } } } }, harness: "pi" },
   { name: "cache_dir_harness_only_dropped", user: { harnesses: { pi: { storage: { cache_dir: "/pi-cache" } } } }, harness: "pi" },
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `bash_project_filters_user_base_${harness}`,
+      harness,
+      user: {
+        bash: { project_filters: "always", compress: false },
+        harnesses: { [harness]: { bash: { project_filters: "trusted_only", background: false } } },
+      },
+      project: { bash: { project_filters: "trusted_only" } },
+    },
+    {
+      name: `bash_project_filters_drop_overrides_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { bash: { project_filters: "always", compress: false } } } },
+      project: {
+        bash: { project_filters: "always" },
+        harnesses: { [harness]: { bash: { project_filters: "always", background: false } } },
+      },
+    },
+    {
+      name: `bash_project_filters_invalid_value_${harness}`,
+      harness,
+      user: { bash: { project_filters: "unknown" } },
+    },
+    {
+      name: `bash_project_filters_not_nested_under_compress_${harness}`,
+      harness,
+      user: { bash: { compress: { project_filters: "always" } } },
+    },
+  ]),
   { name: "privacy_user_on_project_off", user: { bash: { disclaim_privacy: true } }, project: { bash: { disclaim_privacy: false } } },
   { name: "privacy_project_on", user: { bash: { disclaim_privacy: false } }, project: { bash: { disclaim_privacy: true } } },
   { name: "privacy_project_off_dropped", project: { bash: { disclaim_privacy: false } } },

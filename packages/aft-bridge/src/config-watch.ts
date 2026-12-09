@@ -25,7 +25,7 @@ import {
   watch,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { outsideProjectRank } from "./settings-shape.js";
+import { outsideProjectRank, type ProjectFilters } from "./settings-shape.js";
 
 /** How long a burst of file events must be quiet before the files are read. */
 export const CONFIG_WATCH_DEBOUNCE_MS = 150;
@@ -50,6 +50,7 @@ export interface LiveConfigKey<C> {
 /** The bash settings this module needs from a host's `resolveBashConfig`. */
 export interface ResolvedBashForLiveReload {
   changed_files?: "off" | "list" | "diff";
+  project_filters: ProjectFilters;
   foreground_wait_window_ms: number;
   host_fallback: boolean;
   subagent_background: boolean;
@@ -108,7 +109,12 @@ function bashKey<C>(
     name: `bash.${name}`,
     read: (config) => resolveBash(config)[name],
     write(config, value) {
-      const resolved: Record<string, unknown> = { ...resolveBash(config), [name]: value };
+      const current = (config as AnyConfig).bash;
+      const resolved: Record<string, unknown> = {
+        ...(typeof current === "object" && current !== null ? current : {}),
+        ...resolveBash(config),
+        [name]: value,
+      };
       for (const key of Object.keys(resolved)) {
         if (resolved[key] === undefined) delete resolved[key];
       }
@@ -153,6 +159,7 @@ export function aftLiveConfigKeys<C>(
     bashKey<C>("memory_limit_mib", resolveBash),
     bashKey<C>("env", resolveBash),
     bashKey<C>("changed_files", resolveBash),
+    bashKey<C>("project_filters", resolveBash),
   ];
 }
 

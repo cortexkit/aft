@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   DATA_LAYER_KEYS_REFUSED_FROM,
   DATA_LAYER_RETIRED_PATHS,
+  dropProjectFiltersOverride,
   dropRemovedDataLayerKeys,
   getRunningRelease,
   LEGACY_TOOL_ALIASES,
@@ -40,6 +41,18 @@ test("retired sandbox values get a notice identity distinct from current values"
   expect(legacyConfigNoticeMessage("/project/aft.jsonc", translation)).toContain(
     "uses retired keys (sandbox.profile.worker)",
   );
+});
+
+test("bash.project_filters overrides drop only the filter policy and report why", () => {
+  for (const [tier, reason] of [
+    ["user", "This setting must be at the top level of the user settings file."],
+    ["project", "security: this setting only honors user-level config and project values are ignored"],
+  ] as const) {
+    const bash = { compress: false, project_filters: "always" as const };
+    expect(dropProjectFiltersOverride(bash, tier)).toBe(reason);
+    expect(bash).toEqual({ compress: false });
+    expect(dropProjectFiltersOverride(bash, tier)).toBeUndefined();
+  }
 });
 
 test("retired runon gate translates user blocks and drops project gates with a notice", () => {
