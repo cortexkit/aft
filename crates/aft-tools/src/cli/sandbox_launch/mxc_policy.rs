@@ -1,5 +1,5 @@
 use aft::config::SandboxMode;
-use aft_db::sandbox_profile::SandboxProfile;
+use aft_db::sandbox_profile::{SandboxProfile, CARGO_HOME_FILES};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -31,8 +31,6 @@ pub(super) fn compile(
         return Ok(None);
     }
     let data = &profile.data_policy;
-    let protect_worker_controls =
-        profile.worker_jail && aft_db::access_policy::project_controls::enabled(profile.mode);
     let mut hard_denies = profile
         .read_deny
         .iter()
@@ -42,7 +40,7 @@ pub(super) fn compile(
         .collect::<BTreeSet<_>>();
     // The shared profile uses a filename prefix for Cargo. MXC has no prefix
     // selectors. Deny both supported names plus the aliases resolved during
-    // credential discovery; grant the registry and Git caches, not Cargo home.
+    // credential discovery; grant only Cargo's cache directories and files.
     let cargo_homes = profile
         .deny_prefixes
         .iter()
@@ -72,7 +70,7 @@ pub(super) fn compile(
         .filter(|path| {
             cargo_homes
                 .iter()
-                .all(|home| cargo_write_allowed(path, home))
+                .all(|home| cargo_write_allowed(path, home, &profile.writable_files))
         })
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -95,14 +93,13 @@ pub(super) fn compile(
                 .iter()
                 .chain(&profile.write_deny_nested)
                 .filter(|path| {
-                    // A worker checkout can be a read/write carve-out inside a
+                    // A checkout can be a read/write carve-out inside a
                     // private store. Keep its write restrictions without granting
                     // reads anywhere the checkout exception doesn't already cover.
                     write_candidates.iter().any(|grant| under(path, grant))
                         && !hard_denies.iter().any(|deny| under(path, deny))
                         && (!data.deny.iter().any(|deny| under(path, deny))
-                            || (protect_worker_controls
-                                && rw.iter().any(|grant| under(path, grant))
+                            || (rw.iter().any(|grant| under(path, grant))
                                 && within_private_exception(path, &data.deny, &data.read_allow)))
                 }),
         )
@@ -251,11 +248,18 @@ fn within_private_exception<'a>(
     })
 }
 
-fn cargo_write_allowed(path: &Path, home: &Path) -> bool {
+fn cargo_write_allowed(path: &Path, home: &Path, writable_files: &[PathBuf]) -> bool {
+    // The credential floor keeps original spellings as well as canonical ones.
+    // Compare cache paths the same way so an alias cannot cancel a valid grant.
     !under(path, home)
         || ["registry", "git"]
             .iter()
-            .any(|child| path.starts_with(home.join(child)))
+            .any(|child| under(path, &home.join(child)))
+        || (writable_files.iter().any(|file| file == path)
+            && CARGO_HOME_FILES.iter().any(|name| {
+                let file = home.join(name);
+                under(path, &file) && under(&file, path)
+            }))
 }
 
 #[cfg(windows)]

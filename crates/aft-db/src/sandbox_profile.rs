@@ -5,6 +5,17 @@ use std::path::{Component, Path, PathBuf};
 
 pub const SANDBOX_PROFILE_VERSION: u32 = 7;
 
+/// Cargo's cache locks, tracking database, and SQLite sidecars in `CARGO_HOME`.
+/// Grant these by name instead of making Cargo's configuration and tools writable.
+pub const CARGO_HOME_FILES: &[&str] = &[
+    ".package-cache",
+    ".package-cache-mutate",
+    ".global-cache",
+    ".global-cache-journal",
+    ".global-cache-wal",
+    ".global-cache-shm",
+];
+
 /// Private stores with narrowly scoped exceptions. These exceptions apply only
 /// to these trees, never to the credential floor or user-supplied read denies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

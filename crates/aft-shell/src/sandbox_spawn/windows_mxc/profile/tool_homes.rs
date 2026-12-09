@@ -151,9 +151,8 @@ pub(crate) fn credential_paths(
     ]
 }
 
-pub(crate) fn cargo_read_paths(home: &Path, override_home: Option<OsString>) -> [PathBuf; 3] {
-    let cargo = absolute(override_home).unwrap_or_else(|| home.join(".cargo"));
-    ["bin", "config", "config.toml"].map(|path| cargo.join(path))
+pub(super) fn cargo_home(home: &Path, override_home: Option<OsString>) -> PathBuf {
+    absolute(override_home).unwrap_or_else(|| home.join(".cargo"))
 }
 
 fn absolute(value: Option<OsString>) -> Option<PathBuf> {

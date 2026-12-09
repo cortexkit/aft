@@ -106,19 +106,32 @@ fn mxc_policy_keeps_private_carveouts_without_overriding_the_credential_floor() 
 }
 
 #[test]
-fn mxc_policy_worker_controls_stay_readonly_in_private_checkout() {
+fn mxc_policy_mandatory_controls_stay_readonly_in_private_checkout_for_both_roles() {
     let checkout = path("private/worktree");
-    let expected = [
+    let mandatory = [
         checkout.join(".git/config"),
+        checkout.join(".git/hooks"),
         checkout.join(".cortexkit/aft.jsonc"),
-        checkout.join(".mcp.json"),
     ];
+    let worker_control = checkout.join(".mcp.json");
     let credential = checkout.join("credential");
     let ungranted = path("private/other");
-    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+    for (mode, worker) in [
+        (SandboxMode::Credentials, false),
+        (SandboxMode::Credentials, true),
+        (SandboxMode::Standard, false),
+        (SandboxMode::Standard, true),
+        (SandboxMode::Strict, false),
+        (SandboxMode::Strict, true),
+    ] {
         let mut profile = profile(mode);
+        let mut expected = BTreeSet::from(mandatory.clone());
         profile.writable_roots.push(checkout.clone());
-        profile.write_deny.extend(expected.clone());
+        profile.write_deny.extend(mandatory.clone());
+        if worker && mode != SandboxMode::Credentials {
+            profile.write_deny.push(worker_control.clone());
+            expected.insert(worker_control.clone());
+        }
         profile
             .write_deny
             .extend([credential.clone(), ungranted.clone()]);
@@ -126,24 +139,20 @@ fn mxc_policy_worker_controls_stay_readonly_in_private_checkout() {
         profile.data_policy.deny.push(path("private"));
         profile.data_policy.write_allow.push(checkout.clone());
         profile.data_policy.read_allow.push(checkout.clone());
-        profile.worker_jail = true;
+        profile.worker_jail = worker;
 
         let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
         assert!(paths(&compiled, "readwritePaths").contains(&checkout));
         assert_eq!(
             paths(&compiled, "readonlyPaths"),
-            BTreeSet::from(expected.clone())
+            expected,
+            "mode={mode}, worker={worker}"
         );
         assert_eq!(
             paths(&compiled, "deniedPaths"),
             BTreeSet::from([path("private"), credential.clone()])
         );
 
-        profile.worker_jail = false;
-        let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
-        assert!(paths(&compiled, "readonlyPaths").is_empty());
-
-        profile.worker_jail = true;
         profile.data_policy.read_allow.clear();
         let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
         assert!(paths(&compiled, "readonlyPaths").is_empty());
@@ -216,7 +225,7 @@ fn mxc_policy_worker_checkout_is_granted_in_fixture_and_alfonso_layouts() {
 }
 
 #[test]
-fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
+fn mxc_policy_cargo_cache_files_are_writable_without_granting_credentials_or_home() {
     let mut profile = profile(SandboxMode::Credentials);
     let home = path("work/.cargo");
     let registry = home.join("registry");
@@ -230,10 +239,26 @@ fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
         git.clone(),
         home.join("other"),
     ]);
+    let cache_files = [
+        ".package-cache",
+        ".package-cache-mutate",
+        ".global-cache",
+        ".global-cache-journal",
+        ".global-cache-wal",
+        ".global-cache-shm",
+    ]
+    .map(|name| home.join(name));
+    profile.writable_files.extend(cache_files.clone());
+    profile.writable_files.extend([
+        home.join("credentials.toml"),
+        home.join(".global-cache-extra"),
+        home.join(".global-cache/child"),
+    ]);
+    let expected = BTreeSet::from([path("work"), path("temp"), registry, git]);
     let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
     assert_eq!(
         paths(&compiled, "readwritePaths"),
-        BTreeSet::from([path("work"), path("temp"), registry, git])
+        expected.iter().cloned().chain(cache_files).collect()
     );
     assert_eq!(
         paths(&compiled, "readonlyPaths"),
@@ -244,8 +269,36 @@ fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
         BTreeSet::from([
             home.join("credentials"),
             home.join("credentials.toml"),
-            alias
+            alias,
         ])
+    );
+
+    profile.writable_files.clear();
+    profile.writable_roots.push(home.join(".global-cache"));
+    let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+    assert_eq!(paths(&compiled, "readwritePaths"), expected);
+}
+
+#[test]
+fn mxc_policy_cargo_grants_survive_credential_home_aliases() {
+    let mut profile = profile(SandboxMode::Strict);
+    let home = path("cargo");
+    let alias = if cfg!(windows) {
+        PathBuf::from(r"\\?\C:\fixture\CARGO")
+    } else {
+        path("CARGO")
+    };
+    profile.deny_prefixes = vec![home.join("credentials"), alias.join("credentials")];
+    let registry = home.join("registry");
+    let git = home.join("git");
+    let lock = home.join(".package-cache");
+    profile.cache_roots.extend([registry.clone(), git.clone()]);
+    profile.writable_files.push(lock.clone());
+
+    let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+    assert_eq!(
+        paths(&compiled, "readwritePaths"),
+        BTreeSet::from([path("work"), path("temp"), registry, git, lock])
     );
 }
 

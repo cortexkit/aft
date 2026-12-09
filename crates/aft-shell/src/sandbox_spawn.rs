@@ -85,8 +85,9 @@ pub(crate) mod policy_fixture;
 
 #[cfg(all(test, unix))]
 use crate::sandbox_profile::resolved_env_deny_paths;
-
 use crate::sandbox_profile::SandboxProfile;
+#[cfg(unix)]
+use crate::sandbox_profile::CARGO_HOME_FILES;
 
 pub use host::*;
 
@@ -2461,20 +2462,6 @@ struct WorkerJailGrants {
     /// sit in a private store, whose own deny already blocks other writes.
     read_dirs: Vec<PathBuf>,
 }
-
-/// Cargo's lock and global-cache tracking files at the root of CARGO_HOME. The
-/// directory itself also holds `bin` and `config.toml`, which stay read-only:
-/// a shell that could rewrite them could run code outside the sandbox later.
-
-#[cfg(unix)]
-const CARGO_HOME_FILES: &[&str] = &[
-    ".package-cache",
-    ".package-cache-mutate",
-    ".global-cache",
-    ".global-cache-journal",
-    ".global-cache-wal",
-    ".global-cache-shm",
-];
 
 /// What a jailed worker's shell may write outside its worktree. Every entry
 /// comes from operator configuration: the AFT process environment, cargo
