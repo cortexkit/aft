@@ -4,26 +4,21 @@ on:
   pull_request:
     # Pull requests run this 6-platform workflow only when they touch
     # downloaded-grammar code, its fixtures, the build inputs it depends on, or
-    # this workflow. The Tests workflow already builds and unit-tests the
-    # wasm-grammars feature on every pull request, and every push to main runs
-    # this workflow in full, so a break elsewhere still shows on main.
+    # this workflow. The Rust PR advisory workflow builds and unit-tests the
+    # wasm-grammars feature on pull requests, the Tests workflow does on train
+    # branches, and every push to main runs this workflow in full, so a break
+    # elsewhere still shows on main.
     paths:
       - Cargo.toml
       - Cargo.lock
       - crates/*/Cargo.toml
       - grammars/**
       - crates/aft-parse/**
-      - crates/aft-base/src/grammar_state.rs
       - crates/aft-base/src/lang_id.rs
-      - crates/aft-index/src/grammar/**
-      - crates/aft-index/src/luau/**
-      - crates/aft-index/src/luau.rs
-      - crates/aft-index/src/data_layer/grammar.rs
-      - crates/aft-tools/src/commands/grammar_tests.rs
-      - crates/aft-tools/src/commands/grammar_tests/**
-      - crates/aft/tests/fixtures/grammars/**
-      - crates/aft/tests/integration/grammar_loader_test.rs
-      - crates/aft/examples/grammar_hardened_smoke.rs
+      - crates/**/grammar*
+      - crates/**/grammar*/**
+      - crates/**/luau*
+      - crates/**/luau*/**
       - scripts/stage-card.sh
       - scripts/ck-aft.entitlements.plist
       - scripts/check-cmake.sh
