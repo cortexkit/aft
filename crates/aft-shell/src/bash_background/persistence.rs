@@ -547,6 +547,9 @@ pub struct PersistedTask {
     pub remote: Option<super::registry::remote::RemoteTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_note: Option<String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) control_rollback: Option<super::control_rollback::DurableCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_scope_runtime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,6 +735,8 @@ impl PersistedTask {
             lifecycle_scope: None,
             remote: None,
             execution_note: None,
+            #[cfg(target_os = "linux")]
+            control_rollback: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
             incomplete_output: Vec::new(),
@@ -943,6 +948,8 @@ impl From<BashTaskRow> for PersistedTask {
             lifecycle_scope: None,
             remote: None,
             execution_note: None,
+            #[cfg(target_os = "linux")]
+            control_rollback: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
             incomplete_output: Vec::new(),

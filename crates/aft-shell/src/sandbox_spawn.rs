@@ -99,7 +99,7 @@ use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
@@ -555,7 +555,7 @@ pub(crate) mod local_launch;
 pub(crate) use local_launch::{restore_local_launch, save_local_launch};
 
 impl SpawnPlan {
-    fn policy(&self) -> &Self {
+    pub(crate) fn policy(&self) -> &Self {
         #[cfg(unix)]
         if let Self::Prepared { plan, .. } = self {
             return plan.policy();
@@ -1974,17 +1974,14 @@ fn build_native_profile(
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
         enter_profile_step(ProfileStep::CheckoutControls);
-        let mut control_roots = if jailed {
-            project_roots.clone()
-        } else {
-            Vec::new()
-        };
-        control_roots.extend(policy.shell_grants(crate::access_policy::AccessOperation::Write));
-        control_roots.sort_unstable();
-        control_roots.dedup();
+        let control_roots = checkout_controls::strict_control_roots(
+            &project_roots,
+            policy.shell_grants(crate::access_policy::AccessOperation::Write),
+            jailed,
+        );
         for root in &control_roots {
             let git = resolve_git_policy(root)?;
-            write_deny_nested.extend(checkout_control_denies(root, &git)?);
+            write_deny_nested.extend(checkout_controls::shell_denies(root, &git, jailed)?);
         }
         // Only a worker jail denies the gh-shim canary; that deny is how the
         // shim tells AFT's worker jail from any other sandbox. A canary that
@@ -2192,6 +2189,9 @@ fn build_native_profile(
             profile.writable_roots.sort_unstable();
             profile.writable_roots.dedup();
             profile.writable_files = jail.files;
+        }
+        if jailed {
+            checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
         }
         protect_worker_credential_services(&mut profile, &home)?;
         enter_profile_step(ProfileStep::Canonicalize);

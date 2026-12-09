@@ -90,6 +90,8 @@ mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
+#[path = "terminal_transition.rs"]
+mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
@@ -2623,6 +2625,8 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         preview_bytes: usize,
     ) -> BgTaskSnapshot {
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         #[cfg(any(test, feature = "test-support"))]
         self.inner.snapshots_built.fetch_add(1, Ordering::Relaxed);
         let mut snapshot = task.snapshot(preview_bytes);
@@ -2854,6 +2858,8 @@ impl BgTaskRegistry {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         if let Some(capture) = &task.changed_files {
             capture.finish();
         }
@@ -2909,39 +2915,14 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
-        let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
-        let sample = match pgid {
-            Some(pgid) => {
-                #[cfg(test)]
-                self.inner
-                    .process_group_sample_count
-                    .fetch_add(1, Ordering::SeqCst);
-                live_process_group_members(pgid)
-            }
-            None => Err(LiveDescendantsUnavailable::without_group()),
-        };
-        let mut db = DeferredDbWrites::new(self, task);
-        if let Ok(mut state) = task.lock_state() {
-            record_group_check(&mut state.metadata, &sample);
-            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!(
-                    "failed to persist live descendants for {}: {error}",
-                    task.task_id
-                );
-            }
-            state.descendant_sample_pending = false;
-        }
-        task.descendant_sample_saved.notify_all();
-        sample.ok()
-    }
-
     fn finish_terminal_transition(
         &self,
         task: &Arc<BgTask>,
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         #[cfg(unix)]
         task.provider_preflight
             .lock()
@@ -3001,26 +2982,6 @@ impl BgTaskRegistry {
         release_terminal_io_handles(task);
         self.cleanup_terminal_task_image(task).report();
         Ok(())
-    }
-
-    fn publish_uncaptured_drain_terminal(&self, task: &Arc<BgTask>, metadata: &PersistedTask) {
-        if metadata
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.explicit_runon && !remote.accepted)
-        {
-            // Publish the terminal diagnostics, hints and bounded-output metadata
-            // in the snapshot. The caller renders the reply without taking
-            // task-state locks.
-            let snapshot = self
-                .snapshot_with_terminal_cache(task, super::output::RUNNING_OUTPUT_PREVIEW_BYTES);
-            let reply = Arc::new(snapshot);
-            task.drain_reply
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .uncaptured_terminal = Some(reply);
-        }
     }
 
     /// Writes a task's JSON and aft.db row for a caller that does not hold
@@ -4964,6 +4925,13 @@ impl BgTaskRegistry {
         metadata.memory_policy = memory_monitor
             .as_ref()
             .map(|monitor| monitor.policy.clone());
+        #[cfg(target_os = "linux")]
+        let project_controls = super::control_rollback::Capture::for_plan(
+            &spawn_plan,
+            &canonical_project_root,
+            &task_layout.dirs.control,
+            &mut metadata,
+        );
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -5142,6 +5110,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
@@ -5507,6 +5477,13 @@ impl BgTaskRegistry {
         metadata.memory_policy = memory_monitor
             .as_ref()
             .map(|monitor| monitor.policy.clone());
+        #[cfg(target_os = "linux")]
+        let project_controls = super::control_rollback::Capture::for_plan(
+            &spawn_plan,
+            &canonical_project_root,
+            &task_layout.dirs.control,
+            &mut metadata,
+        );
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -5514,7 +5491,6 @@ impl BgTaskRegistry {
         let mut io_handles = TaskIoHandles::create(&task_layout, BgMode::Pty, false)
             .map_err(|error| format!("failed to pre-open PTY output handles: {error}"))?;
         write_unenforced_sandbox_warning(&spawn_plan, &io_handles, TaskArtifact::Pty)?;
-
         // Commit point; see `spawn_with_shell`.
         if let Err(error) = super::commit_spawn_receipt(&task_id) {
             let _ = delete_resolved_task(&task_layout);
@@ -5656,6 +5632,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
@@ -6632,38 +6610,6 @@ impl BgTaskRegistry {
                 return Err(format!("failed to update completion delivery: {error}"));
             }
         }
-        Ok(())
-    }
-
-    fn enqueue_replay_completion_if_needed(
-        &self,
-        metadata: &mut PersistedTask,
-        paths: &TaskPaths,
-        binding_session_id: &str,
-    ) -> Result<(), String> {
-        if metadata.status.is_terminal()
-            && !metadata.completion_delivered
-            && metadata.launching_identity.is_none()
-            && self.should_retire_foreign_delivery(&metadata.session_id, binding_session_id)
-        {
-            metadata.completion_delivered = true;
-            self.persist_task(paths, metadata).map_err(|error| {
-                format!(
-                    "failed to retire orphaned background completion {}: {error}",
-                    metadata.task_id
-                )
-            })?;
-            let _ = self.remove_pending_completion(&metadata.task_id);
-            self.ack_persisted_watches_for_task(&metadata.session_id, &metadata.task_id, true);
-            crate::slog_info!(
-                "retired orphaned background completion: task_id={} originating_session={}",
-                metadata.task_id,
-                metadata.session_id
-            );
-            return Ok(());
-        }
-
-        self.enqueue_completion_if_needed(metadata, Some(paths), false);
         Ok(())
     }
 
@@ -12402,6 +12348,13 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files,
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(
+                metadata
+                    .control_rollback
+                    .clone()
+                    .map(super::control_rollback::PendingCapture::Recovered),
+            ),
             completion_secrets: Mutex::new(
                 metadata
                     .has_safe_completion_redaction_after_restart()

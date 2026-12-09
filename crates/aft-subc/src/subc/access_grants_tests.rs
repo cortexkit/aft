@@ -2392,8 +2392,11 @@ fn grants_deferred_delete_carries_scope() {
             false,
         )
     });
-    let crate::response_finalize::DispatchOutcome::Deferred(mut pending) = outcome else {
-        panic!("external temp-file delete must defer");
+    let mut pending = match outcome {
+        crate::response_finalize::DispatchOutcome::Deferred(pending) => pending,
+        crate::response_finalize::DispatchOutcome::Immediate(response) => {
+            panic!("external temp-file delete must defer: {response:?}");
+        }
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     let response = loop {

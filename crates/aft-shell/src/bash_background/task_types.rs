@@ -5,6 +5,8 @@ pub struct BgTask {
     #[cfg(unix)]
     pub(super) provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
     pub(super) changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
+    #[cfg(target_os = "linux")]
+    pub(super) control_rollback: Mutex<Option<super::super::control_rollback::PendingCapture>>,
     /// Absent after replay: secret values must never be persisted or recovered
     /// from payload files. Completion notices withhold output when this is absent.
     pub(super) completion_secrets: Mutex<Option<crate::log_redact::SecretValues>>,
