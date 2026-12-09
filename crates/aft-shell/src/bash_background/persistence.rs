@@ -3727,7 +3727,11 @@ mod tests {
     }
 
     fn counted_task(storage: &Path) -> (ResolvedTask, PersistedTask) {
-        let task = create_task_layout(storage, "counted", &valid_id(42)).unwrap();
+        counted_task_with_id(storage, 42)
+    }
+
+    fn counted_task_with_id(storage: &Path, id: u64) -> (ResolvedTask, PersistedTask) {
+        let task = create_task_layout(storage, "counted", &valid_id(id)).unwrap();
         let metadata = PersistedTask::starting(
             task.paths.task_id.clone(),
             "counted".into(),
@@ -3740,6 +3744,40 @@ mod tests {
         );
         write_task_at(&task, &metadata).unwrap();
         (task, metadata)
+    }
+
+    #[test]
+    fn artifact_watch_poll_work_counts() {
+        const TASKS: u64 = 20;
+        const WATCHERS: usize = 10;
+        const POLLS: usize = 5;
+        let storage = tempfile::tempdir().unwrap();
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|id| {
+                let (task, _) = counted_task_with_id(storage.path(), id);
+                let mut handles = TaskIoHandles::create(&task, BgMode::Pipes, false).unwrap();
+                handles.write(TaskArtifact::Stdout, b"stdout").unwrap();
+                handles.write(TaskArtifact::Stderr, b"stderr").unwrap();
+                task.paths
+            })
+            .collect();
+        work_counts::reset();
+        for _ in 0..POLLS {
+            for _ in 0..WATCHERS {
+                for paths in &tasks {
+                    for (artifact, expected) in [
+                        (TaskArtifact::Stdout, b"stdout"),
+                        (TaskArtifact::Stderr, b"stderr"),
+                    ] {
+                        let mut file = open_task_artifact(paths, artifact).unwrap();
+                        assert_eq!(file.read_all().unwrap(), expected);
+                    }
+                }
+            }
+        }
+        let counts = work_counts::get();
+        eprintln!("{TASKS} tasks, {WATCHERS} watchers, {POLLS} polls: {counts:?}");
+        assert_eq!(counts.artifact_opens, TASKS as usize * WATCHERS * POLLS * 2);
     }
 
     #[test]
