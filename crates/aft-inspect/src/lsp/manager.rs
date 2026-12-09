@@ -11279,7 +11279,7 @@ mod rust_initialization_options_tests {
                 initialization_options_for_spawn(&server, &source, root.path(), &result.config);
             if kind == ServerKind::Rust {
                 let refusal = options.unwrap_err().to_string();
-                assert_eq!(refusal, "server not ready: lsp.servers.rust.initialization_options must contain valid JSON text");
+                assert_eq!(refusal, "server not ready: The startup options for language server rust are invalid. Ask the person to correct them, then retry.");
                 assert!(!refusal.contains("private-canary"));
             } else {
                 assert_eq!(options.unwrap().unwrap()["gofumpt"], true);

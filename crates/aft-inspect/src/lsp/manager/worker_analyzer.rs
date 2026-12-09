@@ -691,7 +691,7 @@ mod tests {
         assert!(failure
             .result
             .failure_reason()
-            .contains("language server limit reached (lsp.max_servers=1)"));
+            .contains("All language-server slots are busy. Retry later or narrow the request."));
         assert_eq!(manager.lock().server_count(), 0);
     }
 

@@ -6,10 +6,6 @@ pub fn is_github_resource_path(path: &str) -> bool {
     path.starts_with("issue://") || path.starts_with("pr://")
 }
 
-/// Where and how to turn GitHub comment writes on; shared by every refusal so
-/// the agent always learns the exact setting.
-pub const GITHUB_WRITE_ENABLE_HINT: &str = "set \"github\": { \"write\": true } in the user config (~/.config/cortexkit/aft.jsonc) and restart the host";
-
 /// Error code for a GitHub address handed to a tool that only works on files.
 pub const GITHUB_RESOURCE_NOT_FILE: &str = "github_resource_not_file";
 
@@ -17,12 +13,8 @@ pub const GITHUB_RESOURCE_NOT_FILE: &str = "github_resource_not_file";
 /// that can only touch local files. Such a spelling must never be resolved
 /// into a project path: joined onto the root it becomes `<root>/issue:/N` and
 /// a file or directory would be created there instead of a comment.
-pub fn github_resource_not_file_message(operation: &str, path: &str) -> String {
-    format!(
-        "{operation}: '{path}' is a GitHub issue or pull-request address, not a local file, so nothing was changed. \
-         Only `write` (post a new comment) and `edit` with one edits[] find/replace entry on issue://N/comments/K \
-         (change a comment) accept GitHub addresses, and only while github.write is enabled: {GITHUB_WRITE_ENABLE_HINT}."
-    )
+pub fn github_resource_not_file_message(_operation: &str, _path: &str) -> String {
+    "Nothing changed: this tool requires a local file. To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address. If comment writes are unavailable, ask the person to enable them and reconnect the session.".into()
 }
 
 /// Returns an error response when `path` is a GitHub address. Mutating

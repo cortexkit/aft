@@ -73,7 +73,9 @@ fn assert_worker_hand_off(label: &str, text: &str) {
     // The task's own kill deadline is named, apart from any wait on it.
     assert!(
         text.contains("AFT kills this task at ")
-            && text.contains("when it has run 30 minutes (its default background limit), but each wait you make on it moves that kill"),
+            && text.contains(
+                "when it has run 30 minutes (its current deadline). Keep watching to extend it"
+            ),
         "{label}: a worker must be told the task's kill deadline: {text:?}"
     );
 }
@@ -251,29 +253,47 @@ fn assert_detached_at_limit(
     );
     let task_id = response["task_id"].as_str().expect("task id").to_string();
     let text = response["output"].as_str().unwrap_or_default();
-    assert!(
-        text.contains("still running after 1.5s"),
-        "{label}: {text:?}"
-    );
     assert!(text.contains(&task_id), "{label}: {text:?}");
-    assert!(text.contains("it was not killed"), "{label}: {text:?}");
     assert!(text.contains("It has run for"), "{label}: {text:?}");
     assert!(text.contains("bash_kill"), "{label}: {text:?}");
     if main_session {
         assert!(
-            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            text.contains(&format!(
+                "The wait ended; the command is still running in the background as {task_id}."
+            )),
+            "{label}: {text:?}"
+        );
+        assert!(
+            text.contains("A completion notice will bring the result."),
             "{label}: {text:?}"
         );
     } else {
         assert!(
-            text.contains("It won't wake you when it finishes."),
+            text.contains(&format!("The command is still running after 1.5s, so it now runs in the background as {task_id}; it was not killed.")),
+            "{label}: {text:?}"
+        );
+        assert!(
+            text.contains("It won't wake you when it finishes. Wait for it again to keep waiting"),
+            "{label}: {text:?}"
+        );
+        assert!(
+            !text.contains("even after you end your turn"),
+            "{label}: {text:?}"
+        );
+        assert!(
+            !text.contains("bash.worker_wait_max_ms"),
             "{label}: {text:?}"
         );
         assert!(!text.contains("completion reminder"), "{label}: {text:?}");
     }
+    let deadline = if main_session {
+        "when it has run 30 minutes (its default background limit)"
+    } else {
+        "when it has run 30 minutes (its current deadline). Keep watching to extend it"
+    };
     assert!(
         text.contains("AFT kills this task at ")
-            && text.contains("when it has run 30 minutes (its default background limit)")
+            && text.contains(deadline)
             && text.contains("remain."),
         "{label}: the reply names the task's own kill deadline: {text:?}"
     );
@@ -371,15 +391,27 @@ fn worker_wait_returns_the_result_before_the_limit() {
 fn worker_wait_promotes_a_held_command_at_the_limit() {
     let project = tempfile::tempdir().expect("worker held project");
     let mut aft = spawn_with_worker_limit();
-    aft.configure(project.path());
+    let configure = aft.send(
+        &json!({
+            "id": "cfg",
+            "command": "configure",
+            "harness": "broca",
+            "project_root": project.path(),
+        })
+        .to_string(),
+    );
+    assert_eq!(configure["success"], true, "{configure:?}");
     let (marker, release) = queue_gated_worker_wait(&mut aft, project.path());
     let response = read_gated_worker_wait(&mut aft);
     assert_eq!(response["success"], true, "{response:?}");
     assert_eq!(response["status"], "running", "{response:?}");
-    assert!(response["output"]
-        .as_str()
-        .unwrap()
-        .contains("still running after 1.5s"));
+    let output = response["output"].as_str().unwrap();
+    assert!(output.contains("still running after 1.5s"), "{output}");
+    assert!(
+        output.contains("Its result reaches you when it ends, even after you end your turn."),
+        "{output}"
+    );
+    assert!(!output.contains("won't wake you"), "{output}");
     wait_for_worker_marker(&marker);
     assert!(!release.0.exists(), "command was released before promotion");
     let task_id = response["task_id"].as_str().expect("promoted task id");

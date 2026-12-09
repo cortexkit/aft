@@ -177,12 +177,15 @@ describe("OpenCode V2 tool surface", () => {
     expect(hashes).toEqual({
       ...directBase.sha256,
       // Pin reviewed description changes separately from the frozen baseline.
+      aft_inspect: "99f7d7d08625c43d263299fe5a7cbe650015b6c619429b9bacebe97e31488d44",
       aft_search: "b54e9b60c7beb92fa46d667bf9571dc40c3a7db17bc8fcbd7da1d50f792a34f7",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
       aft_safety: "fb216b0b379bdc10a59160ecc19c8e4c20877a5941d81619f8754dc80766acdc",
+      bash_watch: "bf6ed9829b462290bf0cceebc5d6fa1fc32682b415dd91e264ad0bb5a4e3b24c",
       glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
       grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
-      shell: "040121f576f8eb41ba6f445f59be3bcb59db21acd22334a6268be2126c5debc4",
+      patch: "690476f9e9c552b04a4ebb778f137710990b8f87ce996bc74557680abf990f1c",
+      shell: "67ccaf9434f3420d417af815185b6158748f2649b6445a333dd31514c8f9bd94",
     });
   });
 

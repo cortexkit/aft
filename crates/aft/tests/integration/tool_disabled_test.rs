@@ -70,11 +70,9 @@ fn assert_disabled(response: &Value, tool: &str, label: &str) {
     assert_eq!(response["success"], false, "{label}: {response:#}");
     assert_eq!(response["code"], "tool_disabled", "{label}: {response:#}");
     let message = response["message"].as_str().unwrap_or_default();
-    assert!(
-        message.starts_with(&format!("tool_disabled {tool}:"))
-            && message.contains(&format!("remove \"{tool}\" from `disabled_tools`"))
-            && message.contains("~/.config/cortexkit/aft.jsonc")
-            && message.contains("npx @cortexkit/aft setup"),
+    assert_eq!(
+        message,
+        format!("`{tool}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."),
         "{label}: refusal must name the tool and the fix: {response:#}"
     );
 }
