@@ -118,6 +118,10 @@ fn project_control_file_tools_follow_worker_level() {
             ctx.update_config(|config| {
                 config.sandbox.profile.head = mode;
                 config.sandbox.profile.worker = mode;
+                // Test user-set levels, not the implicit worker default, which
+                // falls back to Off on Windows when MXC is unavailable.
+                config.sandbox.profile_explicit.head = true;
+                config.sandbox.profile_explicit.worker = true;
             });
             for (operation, handler, params, control, exists) in &operations {
                 let _ = fs::remove_dir_all(root.join(".vscode"));
