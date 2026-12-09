@@ -39,25 +39,25 @@ pub fn planes(kinds: &[IndexKind]) -> Planes {
 }
 
 /// Brings the data layer's `planes` of the checkout at `root`, with its
-/// family store under `storage`, up to date with the files on disk, in the
-/// foreground, and
-/// returns whether it now holds exactly them: the bind's scan found
-/// nothing changed since the publication, or a build scanned the whole
-/// checkout and published. `still_wanted` is asked before the work and
-/// again after it: once it returns `false`, so does this, even if the work
-/// published. A standing pass passes one that turns `false` when a session
-/// binds the root or the pass's job is cancelled, so such a pass never
-/// clears the root's strict-verification flag.
+/// family store under `storage`, up to date in the foreground and returns the
+/// outcome of that verification. The bind can find the store
+/// already current, or a build can publish a replacement. A cancelled pass
+/// returns `Ok(None)`, even if it published, so it cannot clear the root's
+/// strict-verification flag.
 #[doc(hidden)]
 pub fn verify_current(
     root: &Path,
     storage: &Path,
     planes: Planes,
     still_wanted: impl Fn() -> bool,
-) -> bool {
+) -> Result<Option<super::surfaces::IndexOutcome>, String> {
     if !still_wanted() {
-        return false;
+        return Ok(None);
     }
-    let current = super::surfaces::index_root(root, storage, planes).is_ok();
-    current && still_wanted()
+    let outcome = super::surfaces::index_root(root, storage, planes);
+    if still_wanted() {
+        outcome.map(Some)
+    } else {
+        Ok(None)
+    }
 }

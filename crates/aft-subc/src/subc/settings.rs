@@ -4,6 +4,7 @@
 
 use super::{readiness, *};
 use crate::{
+    config::Config,
     config_resolve::{ConfigTier, RawAftConfig},
     subc_config::ApprovedUser,
 };
@@ -174,6 +175,16 @@ fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config)
     Ok((tier, resolved.config))
 }
 
+fn publish_process_roots(ctx: &AppContext, user: &Config) {
+    // Keep the process context's storage and cache leases. Publishing an
+    // AppContext config also publishes its process-wide durability and memory.
+    ctx.update_config(|current| {
+        current.index.roots.clone_from(&user.index.roots);
+        current.durability.macos_full_sync = user.durability.macos_full_sync;
+        current.memory = user.memory;
+    });
+}
+
 async fn report(
     control: &readiness::DaemonControl,
     view: &ConfigView,
@@ -196,6 +207,7 @@ async fn report(
 
 pub(super) struct Session {
     schema: Arc<Schema>,
+    process_context: Arc<AppContext>,
     user: ApprovedUser,
     view: tokio::sync::Mutex<ConfigView>,
     hint: Notify,
@@ -208,9 +220,16 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn new(schema: Arc<Schema>, user: ConfigTier, view: ConfigView, project_views: bool) -> Self {
+    fn new(
+        schema: Arc<Schema>,
+        process_context: Arc<AppContext>,
+        user: ConfigTier,
+        view: ConfigView,
+        project_views: bool,
+    ) -> Self {
         Self {
             schema,
+            process_context,
             user: ApprovedUser::new(user),
             pending: AtomicBool::new(view.declaration_pending.is_some()),
             view: tokio::sync::Mutex::new(view),
@@ -274,6 +293,7 @@ impl Session {
             return Ok(());
         }
         let user = self.user.clone();
+        let process_context = self.process_context.clone();
         let candidate = next.clone();
         let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -286,8 +306,7 @@ impl Session {
             {
                 return Err("settings_require_restart");
             }
-            aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
-            crate::memory::profile::publish(config.memory);
+            publish_process_roots(&process_context, &config);
             overrides.configure(&config);
             user.replace(tier);
             Ok(())
