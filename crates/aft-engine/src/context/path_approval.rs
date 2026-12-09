@@ -305,6 +305,32 @@ mod access_policy_tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_worker_checkout_does_not_refuse_a_symlinked_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::path_identity::canonicalize_normalized(temp.path());
+        let worktrees = home.join(".local/share/cortexkit/alfonso/worktrees");
+        let group = worktrees.join("repo/hash");
+        let own = group.join("own");
+        let sibling = group.join("sibling");
+        let shared = worktrees.join("shared");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &sibling).unwrap();
+
+        let mut policy = AccessPolicy::from_config(
+            &crate::config::Config::default(),
+            &home.join("storage"),
+            vec![own],
+            &home,
+        );
+        policy.install_scope_grants(Vec::new(), true);
+
+        let missing_file = sibling.join("src/new.rs");
+        assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn missing_worker_checkout_is_refused_through_a_symlinked_data_folder() {
         let temp = tempfile::tempdir().unwrap();
         let home = crate::path_identity::canonicalize_normalized(temp.path());
