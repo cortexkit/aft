@@ -28,6 +28,8 @@ mod indirect;
 mod indirect_tests;
 mod indirect_word;
 pub(crate) mod locale;
+#[cfg(all(test, unix))]
+mod outside_access_tests;
 mod parse_coverage;
 mod path_resolution;
 mod readability;
@@ -57,6 +59,7 @@ mod review_ten_tests;
 mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
+mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 

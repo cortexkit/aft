@@ -561,10 +561,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                 );
-                if local_trusted_shell {
-                    if let Err(response) = ctx.filter_bash_outside_asks(&req.id, &mut asks) {
-                        return response;
-                    }
+                if let Err(response) =
+                    ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
+                {
+                    return response;
                 }
                 if !permissions_granted_cover(&asks, &params.permissions_granted) {
                     return scanner_permission_required(&req.id, asks);
@@ -700,10 +700,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         launch_names.as_ref(),
         safe_locale,
     );
-    if local_trusted_shell {
-        if let Err(response) = ctx.filter_bash_outside_asks(&req.id, &mut permission_asks) {
-            return response;
-        }
+    if let Err(response) =
+        ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
+    {
+        return response;
     }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);

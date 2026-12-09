@@ -12,12 +12,16 @@ use crate::protocol::Response;
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
 
 impl super::AppContext {
-    /// Apply the file-access setting to named targets of a local shell scan.
+    /// Apply the file-access setting to named targets of a shell scan.
     /// The scanner's command asks and the sandbox's own rules still apply.
+    /// `local_shell` is false for `runon` calls and principals that need the
+    /// strict sandbox: they keep their asks under `allow`, but `refuse` still
+    /// refuses every outside target no saved grant covers.
     pub fn filter_bash_outside_asks(
         &self,
         req_id: &str,
         asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+        local_shell: bool,
     ) -> Result<(), Response> {
         use crate::access_policy::AskRoute;
         use crate::bash_permissions::PermissionKind::ExternalDirectory;
@@ -34,7 +38,7 @@ impl super::AppContext {
             return Ok(());
         };
         let rule = OutsideRoots::from_config(&config);
-        if rule == OutsideRoots::Ask {
+        if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
             return Ok(());
         }
         if rule == OutsideRoots::Allow

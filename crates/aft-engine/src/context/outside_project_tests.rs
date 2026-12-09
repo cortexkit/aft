@@ -326,3 +326,54 @@ fn outside_project_linked_main_checkout_exemption() {
         "path_outside_root"
     );
 }
+
+#[test]
+fn refuse_applies_to_shells_that_keep_their_outside_asks() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::bash_permissions::{PermissionAsk, PermissionKind};
+
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let pattern = f.target.display().to_string();
+    let ask = PermissionAsk {
+        kind: PermissionKind::ExternalDirectory,
+        patterns: vec![pattern.clone()],
+        always: vec![pattern],
+        reason: None,
+        unreadable: false,
+        targets: vec![AccessGrant {
+            path: f.target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        }],
+    };
+    // A `runon` call or a principal that needs the strict sandbox is not a
+    // local shell. Under `refuse` its outside target is refused all the same;
+    // under `ask` and `allow` it keeps the ask, and only a local shell drops
+    // it under `allow`.
+    for local_shell in [true, false] {
+        for (setting, kept) in [
+            (OutsideProject::Refuse, None),
+            (OutsideProject::Ask, Some(1)),
+            (OutsideProject::Allow, Some(usize::from(!local_shell))),
+        ] {
+            f.set(setting);
+            let mut asks = vec![ask.clone()];
+            let result = f
+                .ctx
+                .filter_bash_outside_asks("outside", &mut asks, local_shell);
+            match kept {
+                None => assert_eq!(
+                    result.unwrap_err().data["code"],
+                    "path_outside_root",
+                    "local {local_shell}"
+                ),
+                Some(kept) => {
+                    assert!(result.is_ok(), "{setting:?} local {local_shell}");
+                    assert_eq!(asks.len(), kept, "{setting:?} local {local_shell}");
+                }
+            }
+        }
+    }
+}
