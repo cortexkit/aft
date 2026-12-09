@@ -512,13 +512,11 @@ fn publish_escape_setting(f: &Fixture, setting: SandboxEscape) {
 #[cfg(unix)]
 async fn escape_reply(
     mut completed: mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
-) -> Response {
+) -> super::super::bash::BashDeferredCompletion {
     tokio::time::timeout(Duration::from_secs(10), completed.recv())
         .await
         .expect("sandbox escape settled")
         .expect("sandbox escape reply")
-        .response_for_test()
-        .clone()
 }
 
 #[cfg(unix)]
@@ -529,7 +527,7 @@ async fn decline_escape(
 ) {
     let card = tokio::select! {
         card = wait_for_request_at(&f.fake, index) => card,
-        done = completed.recv() => panic!("expected a card, got {:?}", done.map(|done| done.response_for_test().clone())),
+        done = completed.recv() => panic!("expected a card, got {:?}", done.as_ref().map(|done| done.response_for_test())),
     };
     assert_eq!(card["kind"], "sandbox_escape");
     f.fake.answer(
@@ -537,7 +535,7 @@ async fn decline_escape(
         answer(&card, "answered", Some("decline")),
     );
     assert_eq!(
-        escape_reply(completed).await.data["code"],
+        escape_reply(completed).await.response_for_test().data["code"],
         "sandbox_escape_declined"
     );
 }
@@ -568,7 +566,8 @@ async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
 
     publish_escape_setting(&f, SandboxEscape::Allow);
     let (completed, _touched) = submit_head_bash(&f, &identity, "live-allow", arguments.clone());
-    let response = escape_reply(completed).await;
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["exit_code"], 0);
     assert_eq!(f.fake.calls("consent.request").len(), 1);
@@ -605,7 +604,8 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
         "permissions_requested": true,
     });
     let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-first", arguments.clone());
-    let response = escape_reply(completed).await;
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
     assert_eq!(
         response.data["code"],
         crate::protocol::ERROR_PERMISSION_REQUIRED,
@@ -621,7 +621,8 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
     arguments["permissions_granted"] =
         json!(super::super::bash::permission_grants_for_retry(&asks));
     let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-approved", arguments);
-    let response = escape_reply(completed).await;
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
     assert!(response.success, "{response:?}");
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
     assert!(f.fake.calls("consent.request").is_empty());
@@ -652,7 +653,8 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
         "ordinary-allow",
         json!({"command":"printf ordinary"}),
     );
-    let response = escape_reply(completed).await;
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
     let observations = sandbox_spawn_test_observations(&identity.project_root);
     clear_sandbox_spawn_test_seam(&identity.project_root);
     assert!(response.success, "{response:?}");
@@ -662,7 +664,7 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
         .iter()
         .all(|observation| observation.requested_tier == RequestedSandboxTier::Native));
     assert!(f.fake.calls("consent.request").is_empty());
-    let count: u64 = f
+    let count: i64 = f
         .ctx
         .db()
         .unwrap()
@@ -727,11 +729,11 @@ async fn sandbox_escape_allow_cannot_approve_for_an_ended_head_scope() {
         }),
     );
     assert_eq!(
-        escape_reply(completed).await.data["code"],
+        escape_reply(completed).await.response_for_test().data["code"],
         "sandbox_escape_unavailable"
     );
     assert!(f.fake.calls("consent.request").is_empty());
-    let count: u64 = db
+    let count: i64 = db
         .lock()
         .unwrap()
         .query_row("SELECT count(*) FROM sandbox_escape_records", [], |row| {
@@ -843,7 +845,8 @@ async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the
         }),
         dispatch_short_escape,
     );
-    let response = escape_reply(completed).await;
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
     assert!(response.success, "{response:?}");
     let task_id = response.data["task_id"].as_str().unwrap();
     let db = f.ctx.db().unwrap();
