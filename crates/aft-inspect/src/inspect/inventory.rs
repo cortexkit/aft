@@ -326,6 +326,25 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// The longest the first census waits for a sibling-seeded checkout.
+const SIBLING_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`SIBLING_WAIT_CAP`] on this thread, so a test can wait out a
+    /// sibling build on a slow runner without changing the production cap.
+    static SIBLING_WAIT_CAP_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn sibling_wait_cap() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(cap) = SIBLING_WAIT_CAP_FOR_TEST.with(std::cell::Cell::get) {
+        return cap;
+    }
+    SIBLING_WAIT_CAP
+}
+
 #[doc(hidden)]
 pub struct InventoryGuard(Option<Arc<InspectInventory>>);
 
@@ -353,7 +372,7 @@ impl InspectInventory {
         if let Some(view) = checkout.view() {
             return Self::from_checkout(root, &view);
         }
-        let deadline = wait_until?.min(Instant::now() + Duration::from_secs(1));
+        let deadline = wait_until?.min(Instant::now() + sibling_wait_cap());
         if canonicalize_normalized(root) != canonicalize_normalized(checkout.root())
             || walks_use_other_ignore_settings(root)
             || !checkout.may_publish_seeded_view()
