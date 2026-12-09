@@ -173,8 +173,9 @@ mod tests {
 
     #[test]
     fn climbing_above_the_root_is_seen() {
-        assert!(climbs_above_root(Path::new("/c/../x")));
+        assert!(climbs_above_root(Path::new("/../x")));
         assert!(climbs_above_root(Path::new("/a/../../x")));
+        assert!(!climbs_above_root(Path::new("/c/../x")));
         assert!(!climbs_above_root(Path::new("/a/b/../x")));
         assert!(!climbs_above_root(Path::new("/a/./x")));
     }

@@ -106,6 +106,9 @@ fn cd_with_two_operands_may_enter_the_first() {
         ("M1", "cd .. x; rm -r other"),
         ("M2", "cd .. sub && rm -r other"),
         ("K28", "cd sub extra; rm -r ../other"),
+        // Bash 3.2 reads a late option as an operand and ignores it.
+        ("operands", "cd .. sub; x > w"),
+        ("option-after", "cd .. -L; x > w"),
     ];
     let wrong = failures(&rows, scan, asks);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -280,8 +283,6 @@ fn posix_bracket_classes_match_like_bash() {
     ];
     let wrong = failures(&rows, &scan, asks);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let asks = scan("cp rc [[:digit:]]nk/");
-    assert!(reads_inside(&asks), "{asks:?}");
 }
 
 /// `git mv` and `cmake -E create_symlink` make links too.

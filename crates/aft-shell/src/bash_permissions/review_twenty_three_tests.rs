@@ -116,9 +116,6 @@ fn lines_that_stay_inside_the_project_still_read() {
         ("C50", "command cd .. & x > w"),
         ("C51", "command cd .. | x > w"),
         ("subshell", "(cd ..); x > w"),
-        // Too many operands: bash stays in the project.
-        ("operands", "cd .. sub; x > w"),
-        ("option-after", "cd .. -L; x > w"),
     ];
     let wrong = failures(&rows, |asks| {
         !unreadable(asks) && !unknown_cwd(asks) && !reports(asks, "workspace/w")
