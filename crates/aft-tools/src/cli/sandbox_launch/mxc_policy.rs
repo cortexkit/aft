@@ -31,6 +31,8 @@ pub(super) fn compile(
         return Ok(None);
     }
     let data = &profile.data_policy;
+    let protect_worker_controls =
+        profile.worker_jail && aft_db::access_policy::project_controls::enabled(profile.mode);
     let mut hard_denies = profile
         .read_deny
         .iter()
@@ -93,11 +95,15 @@ pub(super) fn compile(
                 .iter()
                 .chain(&profile.write_deny_nested)
                 .filter(|path| {
-                    // Write-only restrictions must not create new read grants outside
-                    // an already-granted tree, or inside a separate read denial.
+                    // A worker checkout can be a read/write carve-out inside a
+                    // private store. Keep its write restrictions without granting
+                    // reads anywhere the checkout exception doesn't already cover.
                     write_candidates.iter().any(|grant| under(path, grant))
                         && !hard_denies.iter().any(|deny| under(path, deny))
-                        && !data.deny.iter().any(|deny| under(path, deny))
+                        && (!data.deny.iter().any(|deny| under(path, deny))
+                            || (protect_worker_controls
+                                && rw.iter().any(|grant| under(path, grant))
+                                && within_private_exception(path, &data.deny, &data.read_allow)))
                 }),
         )
         .cloned()

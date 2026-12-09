@@ -106,6 +106,51 @@ fn mxc_policy_keeps_private_carveouts_without_overriding_the_credential_floor() 
 }
 
 #[test]
+fn mxc_policy_worker_controls_stay_readonly_in_private_checkout() {
+    let checkout = path("private/worktree");
+    let expected = [
+        checkout.join(".git/config"),
+        checkout.join(".cortexkit/aft.jsonc"),
+        checkout.join(".mcp.json"),
+    ];
+    let credential = checkout.join("credential");
+    let ungranted = path("private/other");
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = profile(mode);
+        profile.writable_roots.push(checkout.clone());
+        profile.write_deny.extend(expected.clone());
+        profile
+            .write_deny
+            .extend([credential.clone(), ungranted.clone()]);
+        profile.read_deny.push(credential.clone());
+        profile.data_policy.deny.push(path("private"));
+        profile.data_policy.write_allow.push(checkout.clone());
+        profile.data_policy.read_allow.push(checkout.clone());
+        profile.worker_jail = true;
+
+        let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+        assert!(paths(&compiled, "readwritePaths").contains(&checkout));
+        assert_eq!(
+            paths(&compiled, "readonlyPaths"),
+            BTreeSet::from(expected.clone())
+        );
+        assert_eq!(
+            paths(&compiled, "deniedPaths"),
+            BTreeSet::from([path("private"), credential.clone()])
+        );
+
+        profile.worker_jail = false;
+        let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+        assert!(paths(&compiled, "readonlyPaths").is_empty());
+
+        profile.worker_jail = true;
+        profile.data_policy.read_allow.clear();
+        let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+        assert!(paths(&compiled, "readonlyPaths").is_empty());
+    }
+}
+
+#[test]
 fn mxc_policy_cargo_credentials_are_denied_without_losing_the_two_caches() {
     let mut profile = profile(SandboxMode::Credentials);
     let home = path("work/.cargo");

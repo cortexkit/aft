@@ -68,10 +68,15 @@ pub(super) fn build(
     profile
         .read_deny
         .extend(config.sandbox.read_deny.iter().cloned());
-    let write_roots = access.shell_grants(AccessOperation::Write);
-    for root in [&checkout].into_iter().chain(&write_roots) {
+    let mut control_roots = std::iter::once(checkout.clone())
+        .chain(access.shell_grants(AccessOperation::Write))
+        .collect::<Vec<_>>();
+    for root in &control_roots {
         git::add(&mut profile, root, &access.roots)?;
     }
+    control_roots.sort_unstable();
+    control_roots.dedup();
+    super::super::checkout_controls::add_mxc_worker_controls(&mut profile, &control_roots)?;
     super::super::add_credential_floor(&mut profile, &home, &[checkout])?;
     for path in tool_homes::credential_paths(&home, |key| std::env::var_os(key)) {
         profile.read_deny.push(path.clone());
